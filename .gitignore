@@ -1,0 +1,22 @@
+# 编辑器与系统文件
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地构建、运行产物与缓存
+/build/
+/tmp/
+*.log
+*.luac
+luac.out
+/.venv/
+__pycache__/
+*.py[co]
+
+# 本地环境文件
+.env
+.env.*
