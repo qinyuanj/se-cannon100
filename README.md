@@ -1,31 +1,134 @@
 # se-cannon
 
-`se-cannon` 的工程起点：建立 Lua 5.4 的 `client/`、`common/`、`server/` 分区、仓库结构校验和只读 CI。
+蛋仔派对世界版（SE）《代号：大炮》的地图 Lua 工程仓库。
 
-当前只有工程骨架和静态校验，不含可运行地图、玩法逻辑、素材、宿主 API 或编辑器配置。
+**现状：工程底座，零玩法。** 没有玩法逻辑、素材、地图配置或可运行流程；`client/main.lua`、`server/main.lua` 是占位入口，`common/identity.lua` 只标识仓库。语法、lint、测试和 EmmyLua 诊断都是静态 / 离线门禁：通过不等于做过编辑器试玩，也不等于地图或玩法已验收。
 
-## 校验
+## 环境与依赖（Windows）
 
-要求 Lua 5.4，在仓库根运行：
+全部命令在仓库根用 PowerShell 或 Git Bash 运行。
 
-```sh
-lua tools/cli.lua test full
-lua tools/cli.lua test full --compact
-lua tools/cli.lua --help
+- **Windows** 与 Git。
+- **Lua 5.4**：`lua -v` 应为 5.4.x，且 `lua` 与 `luac` 来自同一安装；CI 固定 5.4.6。
+- **LuaRocks 包**：`busted`、`luafilesystem`（`require("lfs")`）、`dkjson`、`luacheck`。与 CI 相同的安装命令：
+
+  ```sh
+  luarocks install busted 2.3.0-1
+  luarocks install luafilesystem 1.9.0-1
+  luarocks install dkjson 2.11-1
+  luarocks install luacheck 1.2.0-1
+  ```
+
+  CI 用 hererocks 安装 Lua 5.4.6 与 LuaRocks 3.12.2，完整步骤见 `.github/workflows/test.yml`。
+- **`emmylua_check` 0.25.1**（只有 `lua tools/cli.lua emmylua` 需要）：从 [emmylua-analyzer-rust 0.25.1](https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/tag/0.25.1) 下载 `emmylua_check-win32-x64.zip`，解压后把 `emmylua_check.exe` 所在目录加入 PATH；或 `cargo install emmylua_check --version 0.25.1 --locked`。版本不符时 `emmylua` 以退出码 3 报错。
+- **外部工具（按需）**：`editor-cli`（`editor`、`screenshot` 的 editor-cli 后端、`deploy --apply` 的编辑器收尾），`curl`（`docs sync`），`pwsh`（`screenshot`）。缺失时对应命令以退出码 3 报「外部工具不可用」。
+
+## 宿主绑定：`.eggy-workspace`
+
+`deploy` 与 `sync` 只作用于**本仓当前这张地图**的 SE 编辑器宿主目录，地址必须显式给出：
+
+1. 环境变量 `EGGY_WORKSPACE` 优先；
+2. 否则读仓库根 `.eggy-workspace`（已 gitignore，不入库）中第一行非空、非 `#` 的内容；
+3. 都没有就报错。没有隐式默认宿主；值必须是绝对路径。
+
+`.eggy-workspace` 的内容只写一行占位示例所示的绝对路径：
+
+```text
+D:/path/to/LuaSource_<你的地图名>
 ```
 
-`test full` 是最小质量门，检查：
+临时覆盖（PowerShell）：
 
-- 全仓 `.lua` 的 Lua 5.4 语法；
-- `client/`、`common/`、`server/`、`tools/` 分区和入口锚点；
-- `common/` 不依赖 `client/` 或 `server/`，`client/` 与 `server/` 互不依赖（字面 `require`）；
-- 受检文本无 BOM、使用 LF 并以换行结尾。
+```powershell
+$env:EGGY_WORKSPACE = 'D:/path/to/LuaSource_<你的地图名>'
+lua tools/cli.lua deploy
+```
 
-这是静态检查，不是玩法、运行时或地图验收。GitHub Actions 使用同一入口，权限仅为 `contents: read`。
+- 文档、issue 与提交里只用占位路径；不要写真实本机路径、用户名或私有目录。
+- `EggyAPI.lua` 与 `data/` 只来自本图绑定宿主的 `sync`，不引入其他地图的配置或内部路径。`EggyEditorAPI.lua` 是可选宿主产物，已被 gitignore，lint 与 EmmyLua 也忽略它。
 
-## 布局
+## 命令
 
-- `client/`：客户端入口占位。
-- `common/`：三端共享的纯 Lua 模块；目前只有仓库身份。
-- `server/`：服务端入口占位。
-- `tools/`：无第三方依赖的 Lua 5.4 命令入口和静态校验器。
+`lua tools/cli.lua --help` 列出全部 9 个子命令；`lua tools/cli.lua <子命令> --help` 是各自参数与退出码的单一真源。所有子命令都在仓库根执行。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `test` | 用 busted 按车道跑测试，缺省 `fast`。 |
+| `deploy` | 预览 / 把仓库 `client/` `common/` `server/` 的 `.lua` 镜像到编辑器宿主。 |
+| `sync` | 预览 / 把本图宿主的 `EggyAPI.lua`、可选的 `EggyEditorAPI.lua` 与 `data/` 回同步进仓库。 |
+| `docs` | 同步并离线检索 SE 官方手册缓存；从 `EggyAPI.lua` 查类型存根。 |
+| `editor` | 经 editor-cli 打开、查看或停止编辑器与地图。 |
+| `screenshot` | 抓编辑器 / 游戏画面存 PNG。 |
+| `emmylua` | `emmylua_check` 0.25.1 诊断门禁。 |
+| `git-hook-init` | 安装 / 升级本地 pre-commit。 |
+| `worktree-init` | 为新 worktree 补齐可跑 `test full` 的本地 hook 安装。 |
+
+退出码：`0` 成功；`1` 业务失败（含测试失败）；`2` 用法错误；`3` 外部工具不可用。
+
+### 测试与门禁
+
+```sh
+lua tools/cli.lua test                        # 缺省 fast
+lua tools/cli.lua test fast --compact
+lua tools/cli.lua test full --compact
+lua tools/cli.lua test fast --compact -- --filter=<用例名>
+lua tools/cli.lua emmylua
+```
+
+- **语法**：CI 对 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的 `.lua` 逐个运行 `luac -p`。
+- **lint**：`luacheck . --no-color --codes` 零告警；配置在 `.luacheckrc`。
+- **fast / full**：fast 跑 `tests/native` 与 `tests/unit/cannon`；full 再加 `tests/native/slow` 的临时目录 transport 测试。`--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
+- **emmy**：`emmylua` 用 `emmylua_check` 0.25.1 扫描 `client/`、`common/`、`server/`（排除 tests 与 packages），超出 `tools/emmylua_baseline.txt` 基线的诊断即失败；`--update-baseline` 只在没有超额诊断时收窄基线。
+- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行：语法检查 → Luacheck → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
+- 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
+
+### deploy / sync：缺省 dry-run
+
+```sh
+lua tools/cli.lua deploy                          # 只打印计划：不写宿主，不连编辑器
+lua tools/cli.lua deploy --apply                  # 应用新增 / 修改
+lua tools/cli.lua deploy --apply --allow-delete   # 计划含删除时必须同时给出
+lua tools/cli.lua deploy --clean --apply --allow-delete
+lua tools/cli.lua sync                            # 只打印计划
+lua tools/cli.lua sync --apply --allow-delete
+```
+
+- 不加 `--apply` 一律 dry-run、零写入。计划里有删除时，必须同时给 `--apply` 与 `--allow-delete`，否则预检失败且零写入。
+- `deploy --apply` 按计划先删后写，写完逐字节复核宿主与仓库一致，再做编辑器收尾，并输出 `editor_verified=true`，或 `editor_verified=false reason=<原因>`（例如 editor-cli 缺失、地图未打开）。`editor_verified=false` 不是试玩通过。
+- `deploy --clean` 只清理仓库拥有的宿主三端条目，不复制、不做编辑器收尾，同样受 `--apply` / `--allow-delete` 保护。
+- `sync` 把文本的 CRLF / CR 归一为 LF，二进制不变；内容未变的文件不重写；全部源读取成功后才落盘；`data/.gitkeep` 是仓库元数据，不参与比较或删除；`eggy.json` 与三端 `packages/` 不回灌。
+
+### docs、editor、screenshot
+
+```sh
+lua tools/cli.lua docs sync
+lua tools/cli.lua docs sync api <类型名或官方 URL>
+lua tools/cli.lua docs search <查询>
+lua tools/cli.lua docs get <文档键>
+lua tools/cli.lua docs stub <类型名|类型.成员|类型:成员>
+lua tools/cli.lua editor status
+lua tools/cli.lua editor open --map <id|目录>
+lua tools/cli.lua screenshot --info
+```
+
+- `docs` 的缓存位于 gitignored 的 `.toolcache/se-manual/`，只在显式 `docs sync` 时刷新；任一下载或解析失败时保留旧缓存。`docs stub` 离线读仓库根 `EggyAPI.lua`。
+- `editor` 经 editor-cli 操作，缺省动作是 `open`，`--wait <秒>` 控制等待。`--map` 省略时会取 map_ledger 中最近更新的 SE 地图，所以操作本仓地图时请显式带 `--map <id|目录>`。
+- `screenshot` 成功时 stdout 只输出 PNG 的绝对路径（缺省 `tmp/screenshot-<时间>.png`）；缺省后台 PrintWindow，`--backend auto|editor-cli` 等选项见 `screenshot --help`。`screenshot game` 要求编辑器窗口在前台且非最小化。
+- 以上只是命令说明，不是已经执行过的编辑器验证。
+
+### 本地钩子
+
+```sh
+lua tools/cli.lua git-hook-init
+lua tools/cli.lua worktree-init
+```
+
+两条都幂等，安装 / 升级同一个 pre-commit：先 `lua tools/cli.lua test fast --compact`，再 `lua tools/cli.lua emmylua`；已有他人的不同 hook 时拒绝覆盖。`--root <检出根>` 可指定目标（缺省为当前仓库 / 当前目录）。
+
+## 目录
+
+- `client/`、`server/`：客户端、服务端入口占位；目前不调用宿主 API，没有玩法。
+- `common/`：三端共享纯 Lua；`common/packages/spoke/` 是上游 `spoke` 提交 `a665942afaeba7ac1d798d5c250c548f67d9b5c9`（短写 `a665942`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
+- `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
+- `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。
+- 评审规约见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。

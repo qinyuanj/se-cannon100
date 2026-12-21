@@ -1,26 +1,106 @@
 name: test
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   full:
-    name: static-full
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    name: busted-full
+    runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - name: 检出代码
+      - name: 检出仓库
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: 安装 Lua 5.4.6
-        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13.1.0
+
+      - name: 缓存固定 Lua 与 busted 工具链
+        id: lua-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          luaVersion: "5.4.6"
-      - name: 静态校验
+          path: ${{ runner.temp }}/se-cannon-hererocks
+          key: se-cannon-hererocks-${{ runner.os }}-${{ runner.arch }}-ec31d070ae0076415c0175a2006b29496494d37a-lua-5.4.6-luarocks-3.12.2-busted-2.3.0-1-lfs-1.9.0-1-dkjson-2.11-1-luacheck-1.2.0-1
+
+      - name: 配置 MSVC
+        if: steps.lua-cache.outputs.cache-hit != 'true'
+        uses: step-security/msvc-dev-cmd@22c98154b708dbd743e6f27a933cf6ceba3305c4 # v1.13.1
+
+      - name: 安装固定 Lua 与 busted 工具链
+        if: steps.lua-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install "hererocks @ https://github.com/luarocks/hererocks/archive/ec31d070ae0076415c0175a2006b29496494d37a.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-hererocks"
+          python -m hererocks $dest --lua 5.4.6 --luarocks 3.12.2 --target vs
+          $bin = Join-Path $dest "bin"
+          $env:PATH = "$bin;$env:PATH"
+          luarocks install busted 2.3.0-1
+          luarocks install luafilesystem 1.9.0-1
+          luarocks install dkjson 2.11-1
+          luarocks install luacheck 1.2.0-1
+
+      - name: 缓存固定 EmmyLua 诊断器
+        id: emmylua-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/se-cannon-emmylua-0.25.1
+          key: se-cannon-emmylua-${{ runner.os }}-${{ runner.arch }}-0.25.1-577982e68d925972
+
+      - name: 安装固定 EmmyLua 诊断器
+        if: steps.emmylua-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-emmylua-0.25.1"
+          $zip = Join-Path $env:RUNNER_TEMP "emmylua_check-0.25.1.zip"
+          $url = "https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_check-win32-x64.zip"
+          $expected = "577982e68d925972d8ae35f54b5f384ad77a84a2e31e340bd663d1efd2ef5983"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "emmylua_check SHA256 不匹配: $actual != $expected" }
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Remove-Item -Path $zip -Force
+
+      - name: 配置 Lua 与 EmmyLua 环境
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-hererocks"
+          $bin = Join-Path $dest "bin"
+          $emmy = Join-Path $env:RUNNER_TEMP "se-cannon-emmylua-0.25.1"
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $emmy | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LUA_CPATH=$dest\lib\lua\5.4\?.dll;.\?.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 检查 Lua 语法
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path client,common,server,tools,tests,data -Recurse -Filter *.lua
+          foreach ($file in $files) {
+            & luac -p $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Lua 语法检查失败: $($file.FullName)" }
+          }
+          Write-Host "luac -p: $($files.Count) 个文件通过"
+
+      - name: 运行 Luacheck 静态检查
+        run: luacheck . --no-color --codes
+
+      - name: 运行完整测试
         run: lua tools/cli.lua test full --compact
+
+      - name: 运行 EmmyLua 诊断门禁
+        run: lua tools/cli.lua emmylua

@@ -1,242 +1,171 @@
--- test full：只读的语法、结构、分层和文本基线校验。
+-- test 子命令：驱动 busted 按 .busted 车道运行测试。
+local seam = require("tools.seam")
+local exit_code = require("tools.exit_code")
+
 local M = {}
 
-local REQUIRED_ANCHORS = {
-  ".gitattributes",
-  ".github/workflows/test.yml",
-  ".gitignore",
-  "AGENTS.md",
-  "README.md",
-  "client/main.lua",
-  "common/identity.lua",
-  "server/main.lua",
-  "tools/cli.lua",
-  "tools/test.lua",
+M.LANES = {
+  { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/cannon" },
+  { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 测试" },
 }
-local REQUIRED_LAYERS = { "client/", "common/", "server/", "tools/" }
-local IGNORED_PREFIXES = { ".git/", "build/", "tmp/" }
-local DEPENDENCY_RULES = {
-  { prefix = "client/", layer = "client", forbidden = { "server" } },
-  { prefix = "common/", layer = "common", forbidden = { "client", "server" } },
-  { prefix = "server/", layer = "server", forbidden = { "client" } },
-}
+M.DEFAULT_LANE = "fast"
 
-local function usage()
-  return table.concat({
-    "用法: lua tools/cli.lua test full [--compact]",
-    "",
-    "full        运行全量静态校验；缺省即为 full。",
-    "--compact   成功时只输出单行摘要，失败时仍列出原因。",
-    "",
-    "仅检查语法、结构、模块依赖方向和文本格式；未包含玩法/运行时测试。",
-  }, "\n") .. "\n"
+local function lane_names()
+  local names = {}
+  for i, lane in ipairs(M.LANES) do names[i] = lane.name end
+  return table.concat(names, ", ")
 end
 
-local function parse_args(args)
-  local options = { compact = false, mode = "full" }
-  local mode_seen = false
-  for _, value in ipairs(args) do
-    if value == "--help" or value == "-h" then
-      options.help = true
-    elseif value == "--compact" then
-      options.compact = true
-    elseif value == "full" then
-      if mode_seen then return nil, "重复的测试模式: " .. value end
-      mode_seen = true
-    else
-      return nil, "未知参数: " .. value
-    end
-  end
-  return options
-end
-
-local function quote_posix(value)
-  return "'" .. value:gsub("'", "'\\''") .. "'"
-end
-
-local function is_ignored(relative)
-  for _, prefix in ipairs(IGNORED_PREFIXES) do
-    if relative:sub(1, #prefix) == prefix then return true end
+local function is_lane(name)
+  for _, lane in ipairs(M.LANES) do
+    if lane.name == name then return true end
   end
   return false
 end
 
-local function list_lua_files(root)
-  local command
-  local is_windows = package.config:sub(1, 1) == "\\"
-  if is_windows then
-    local win_root = root:gsub("/", "\\"):gsub("\\$", "")
-    command = 'dir /b /s "' .. win_root .. '\\*.lua" 2>nul'
-  else
-    command = "find " .. quote_posix(root) .. " -type f -name '*.lua' -print 2>/dev/null"
+function M.usage()
+  local lines = {
+    "用法: lua tools/cli.lua test [fast|full] [--compact] [-- <busted参数>...]",
+    "",
+    "在仓库根按 .busted 车道驱动 busted 运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
+    "",
+    "车道（与 .busted 任务同名）：",
+  }
+  for _, lane in ipairs(M.LANES) do
+    lines[#lines + 1] = string.format("  %-6s %s", lane.name, lane.summary)
   end
-  local pipe = io.popen(command, "r")
-  if not pipe then return nil, "无法启动文件枚举" end
-  local files, seen = {}, {}
-  local prefix = root:gsub("/$", "") .. "/"
-  for line in pipe:lines() do
-    local path = line:gsub("\r$", ""):gsub("\\", "/")
-    local start = path:sub(1, #prefix)
-    local relative
-    if start == prefix or (is_windows and start:lower() == prefix:lower()) then
-      relative = path:sub(#prefix + 1)
-    elseif path:sub(1, 2) == "./" then
-      relative = path:sub(3)
-    else
-      relative = path
-    end
-    if relative ~= "" and not is_ignored(relative) and not seen[relative] then
-      seen[relative] = true
-      files[#files + 1] = relative
-    end
-  end
-  local ok, reason, code = pipe:close()
-  if not ok and code ~= 0 then
-    return nil, "文件枚举失败: " .. tostring(reason) .. " (" .. tostring(code) .. ")"
-  end
-  table.sort(files)
-  return files
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = "--compact  紧凑输出模式：通过时只输出末行汇总统计，失败或报错时完整输出失败详情。"
+  lines[#lines + 1] = "-- 之后的参数原样追加给 busted，例如: lua tools/cli.lua test fast -- --filter=<用例名>"
+  lines[#lines + 1] = "退出码：0 通过；1 测试失败或配置无效；2 用法错误；3 busted 不可用。"
+  return table.concat(lines, "\n") .. "\n"
 end
 
-local function read_file(path)
-  local file, err = io.open(path, "rb")
-  if not file then return nil, err end
-  local content = file:read("a")
-  file:close()
-  return content
+function M.parse(args)
+  local opts = {
+    lane = M.DEFAULT_LANE,
+    compact = false,
+    rest = {},
+  }
+  local seen_lane = false
+  local i = 1
+  while i <= #args do
+    local a = args[i]
+    if a == "--" then
+      for j = i + 1, #args do opts.rest[#opts.rest + 1] = args[j] end
+      break
+    elseif a == "--help" or a == "-h" then
+      opts.help = true
+    elseif a == "--compact" then
+      opts.compact = true
+    elseif a:sub(1, 1) == "-" then
+      return nil, "未知参数: " .. a .. "（busted 参数写在 -- 之后）"
+    elseif seen_lane then
+      return nil, "只能指定一个车道（已有 " .. opts.lane .. "）: " .. a
+    elseif not is_lane(a) then
+      return nil, "未知车道: " .. a .. "（可用车道: " .. lane_names() .. "）"
+    else
+      opts.lane, seen_lane = a, true
+    end
+    i = i + 1
+  end
+  return opts
 end
 
-local function literal_requires(source)
-  local modules = {}
-  for module in source:gmatch("require%s*%(%s*['\"]([^'\"]+)['\"]%s*%)") do
-    modules[#modules + 1] = module
+function M.summary_of(output)
+  local last
+  for line in tostring(output or ""):gmatch("[^\r\n]+") do
+    local s, f, e, p = line:match("(%d+)%s+success%a*%s*/%s*(%d+)%s+failure%a*%s*/%s*(%d+)%s+error%a*%s*/%s*(%d+)%s+pending")
+    if s then
+      last = {
+        successes = tonumber(s),
+        failures = tonumber(f),
+        errors = tonumber(e),
+        pending = tonumber(p),
+      }
+    end
   end
-  for module in source:gmatch("require%s*['\"]([^'\"]+)['\"]") do
-    modules[#modules + 1] = module
-  end
-  return modules
+  return last
 end
 
-local function run(root, options)
-  local failures = {}
-  local function fail(stage, message)
-    failures[#failures + 1] = { stage = stage, message = message }
-  end
+local function repo_root(env)
+  local root = env and env.repo_root
+  if root and seam.is_absolute(root) then return root end
+  return assert(seam.absolute("."))
+end
 
-  local lua_files, list_error = list_lua_files(root)
-  if not lua_files then
-    fail("结构", list_error)
-    lua_files = {}
-  end
-  if #lua_files == 0 then fail("结构", "未发现任何 .lua 文件") end
-
-  local text_seen, text_count = {}, 0
-  local function check_text(label, content)
-    if text_seen[label] then return end
-    text_seen[label] = true
-    text_count = text_count + 1
-    if content:sub(1, 3) == "\239\187\191" then
-      fail("文本格式", label .. ": 含 UTF-8 BOM")
-    end
-    if content:find("\r", 1, true) then
-      fail("文本格式", label .. ": 含 CR，须使用 LF")
-    end
-    if content ~= "" and content:sub(-1) ~= "\n" then
-      fail("文本格式", label .. ": 缺少末尾换行")
-    end
-  end
-
-  local lua_sources, syntax_ok = {}, 0
-  for _, relative in ipairs(lua_files) do
-    local full_path = root .. "/" .. relative
-    local content = read_file(full_path)
-    if not content then
-      fail("Lua 语法", relative .. ": 无法读取")
-    else
-      lua_sources[relative] = content
-      local chunk, syntax_error = loadfile(full_path, "t")
-      if chunk then
-        syntax_ok = syntax_ok + 1
-      else
-        fail("Lua 语法", tostring(syntax_error))
-      end
-      check_text(relative, content)
-    end
-  end
-
-  local anchors_ok = 0
-  for _, anchor in ipairs(REQUIRED_ANCHORS) do
-    local content = read_file(root .. "/" .. anchor)
-    if content then
-      anchors_ok = anchors_ok + 1
-      check_text(anchor, content)
-    else
-      fail("结构", "缺少锚点: " .. anchor)
-    end
-  end
-
-  local layers_ok = 0
-  for _, layer in ipairs(REQUIRED_LAYERS) do
-    local present = false
-    for _, relative in ipairs(lua_files) do
-      if relative:sub(1, #layer) == layer then present = true; break end
-    end
-    if present then
-      layers_ok = layers_ok + 1
-    else
-      fail("结构", "分区缺少 Lua 文件: " .. layer)
-    end
-  end
-
-  for _, relative in ipairs(lua_files) do
-    local source = lua_sources[relative]
-    if source then
-      for _, rule in ipairs(DEPENDENCY_RULES) do
-        if relative:sub(1, #rule.prefix) == rule.prefix then
-          for _, module in ipairs(literal_requires(source)) do
-            local top_level = module:gsub("/", "."):match("^([^%.]+)")
-            for _, denied in ipairs(rule.forbidden) do
-              if top_level == denied then
-                fail("分层", relative .. " 不得 require " .. module .. "（" .. rule.layer .. " 分区）")
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-
-  if #failures > 0 then
-    for _, item in ipairs(failures) do
-      io.stderr:write("失败 [" .. item.stage .. "]：" .. item.message .. "\n")
-    end
-    io.stderr:write(string.format("test full: FAIL（%d 项失败；未含玩法/运行时测试）\n", #failures))
-    return false
-  end
-
-  if not options.compact then
-    io.write(string.format("[1/3] Lua 5.4 语法：%d 个文件通过\n", syntax_ok))
-    io.write(string.format("[2/3] 结构基线：%d 个锚点、%d 个分区通过；字面 require 分层通过\n", anchors_ok, layers_ok))
-    io.write(string.format("[3/3] 文本格式：%d 个文件无 BOM、使用 LF、末尾有换行\n", text_count))
-  end
-  io.write(string.format(
-    "test full: PASS（Lua 文件 %d；锚点 %d；分区 %d；文本 %d；仅静态校验，未含玩法/运行时测试）\n",
-    syntax_ok, anchors_ok, layers_ok, text_count
-  ))
-  return true
+local function load_config(root)
+  local path = root .. "/.busted"
+  local chunk, load_err = loadfile(path, "t", {})
+  if not chunk then return nil, "无法加载 .busted: " .. tostring(load_err) end
+  local ok, cfg = pcall(chunk)
+  if not ok or type(cfg) ~= "table" then return nil, ".busted 未返回配置表" end
+  return cfg
 end
 
 function M.main(args, env)
-  local options, parse_error = parse_args(args or {})
-  if not options then
-    io.stderr:write(parse_error .. "\n\n" .. usage())
-    return 2
+  local opts, parse_err = M.parse(args or {})
+  if not opts then
+    io.stderr:write("test: " .. parse_err .. "\n\n" .. M.usage())
+    return exit_code.USAGE
   end
-  if options.help then
-    io.write(usage())
-    return 0
+  if opts.help then
+    io.stdout:write(M.usage())
+    return exit_code.OK
   end
-  return run(env.repo_root, options) and 0 or 1
+
+  local root = repo_root(env)
+  local cfg, cfg_err = load_config(root)
+  if not cfg then
+    io.stderr:write("test: " .. cfg_err .. "\n")
+    return exit_code.FAILURE
+  end
+  local task = cfg[opts.lane] or cfg.default
+  if type(task) ~= "table" or type(task.ROOT) ~= "table" or #task.ROOT == 0 then
+    io.stderr:write("test: .busted 的车道 " .. opts.lane .. " 没有 ROOT，无法运行\n")
+    return exit_code.FAILURE
+  end
+
+  local busted = seam.which("busted")
+  if not busted then
+    io.stderr:write("test: 找不到 busted。按固定版本用 luarocks 安装（luarocks install busted 2.3.0-1），"
+      .. "并确认 luarocks bin 目录在 PATH 中\n")
+    return exit_code.UNAVAILABLE
+  end
+
+  local argv = { busted, "--run=" .. opts.lane }
+  for _, a in ipairs(opts.rest) do argv[#argv + 1] = a end
+  local run_token = string.format("%d-%d", os.time(), math.floor(os.clock() * 1000 + 0.5))
+  local child_env = { SE_TEST_PROCESS = run_token }
+
+  if not opts.compact then
+    if seam.spawn({ argv = argv, cwd = root, env = child_env }) ~= 0 then
+      return exit_code.FAILURE
+    end
+    return exit_code.OK
+  end
+
+  local started = os.clock()
+  local code, output = seam.capture({ argv = argv, cwd = root, tmp_dir = root .. "/tmp", env = child_env })
+  local sum = M.summary_of(output or "")
+  local failed = code ~= 0 or not sum or sum.failures > 0 or sum.errors > 0
+  if failed then
+    if output and output ~= "" then
+      io.stdout:write(output)
+      if output:sub(-1) ~= "\n" then io.stdout:write("\n") end
+    end
+    if not sum then
+      io.stdout:write("test: 没有输出汇总行（没跑完或超时），已计入 errors\n")
+      io.stdout:write(string.format("0 successes / 0 failures / 1 errors / 0 pending : %.2f seconds\n", os.clock() - started))
+    end
+    return exit_code.FAILURE
+  end
+  if sum.successes == 0 then
+    io.stdout:write("test: 这次一条用例都没有跑到（--filter 是否写错？），0 成功不等于通过\n")
+  end
+  io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
+    sum.successes, sum.failures, sum.errors, sum.pending, os.clock() - started))
+  return exit_code.OK
 end
 
 return M
