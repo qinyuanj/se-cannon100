@@ -5,9 +5,42 @@ local sync_client = require("client.rules.sync_client")
 
 local runtime = {}
 
+local REMOTE_WAIT_TIMEOUT_SECONDS = 2
+
 local function safe_call(fn, ...)
   if type(fn) == "function" then
     return fn(...)
+  end
+  return nil
+end
+
+local function resolve_client_remote_event(eventName)
+  local okSvc, replicatedStorage = pcall(function()
+    return game:GetService("ReplicatedStorage")
+  end)
+  if okSvc and replicatedStorage then
+    if type(replicatedStorage.FindFirstChild) == "function" then
+      local existing = replicatedStorage:FindFirstChild(eventName)
+      if existing then
+        return existing
+      end
+    end
+    if type(replicatedStorage.WaitForChild) == "function" then
+      local okWait, waited = pcall(replicatedStorage.WaitForChild, replicatedStorage, eventName, REMOTE_WAIT_TIMEOUT_SECONDS)
+      if okWait and waited then
+        return waited
+      end
+    end
+    local created = game:CreateUnit("RemoteEvent", {
+      Name = eventName,
+      Parent = replicatedStorage,
+    })
+    if created then
+      return created
+    end
+  end
+  if type(RemoteEvent) == "table" and type(RemoteEvent.New) == "function" then
+    return RemoteEvent.New(eventName)
   end
   return nil
 end
@@ -63,8 +96,8 @@ function runtime.start(hooks)
     end
   end
 
-  -- 1) 先创建同名 RemoteEvent 并注册接收监听
-  local remote = game:CreateUnit("RemoteEvent", { Name = constants.REMOTE_EVENT_NAME })
+  -- 1) 先从 ReplicatedStorage 获取或挂载同名 RemoteEvent 并注册接收监听
+  local remote = resolve_client_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
   if remote then
     instance.connections[#instance.connections + 1] = remote.OnClientEvent:Connect(function(payload)

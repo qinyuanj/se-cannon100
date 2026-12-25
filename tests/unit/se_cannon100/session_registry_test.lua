@@ -136,6 +136,29 @@ describe("server.rules.session_registry 唯一入场、出船与泊位规则", f
     assert.is_true(done.message.entitlements.autoAimOwned)
     assert.is_false(done.message.entitlements.autoAimEnabled)
     assert.are.equal(1, session_registry.get_occupied_capacity(reg))
+
+    -- 读档瞬时失败（FAILED）后，客户端再次发 SYNC_REQUEST 必须重置回 RECOVERING 并标注 retryRecovery=true
+    session_registry.register_player(reg, {
+      accountKey = "u_retry",
+      displayName = "TesterRetry",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      connectionId = "conn-retry",
+      requiresRecovery = true,
+    }, 10)
+    local failed = session_registry.fail_recovery(reg, "u_retry", 11)
+    assert.are.equal("recovery_failed", failed.action)
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, failed.session.recoveryStatus)
+
+    local retrySync = session_registry.handle_sync_request(reg, {
+      accountKey = "u_retry",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      connectionId = "conn-retry",
+    }, protocol.build_sync_request("req-retry-failed"), 12)
+    assert.are.equal("snapshot", retrySync.action)
+    assert.is_true(retrySync.retryRecovery)
+    assert.are.equal(constants.RECOVERY_STATUS.RECOVERING, retrySync.session.recoveryStatus)
+    assert.are.equal(constants.RECOVERY_STATUS.RECOVERING, retrySync.message.recoveryStatus)
+    assert.is_true(retrySync.message.snapshotVersion > failed.session.snapshotVersion)
   end)
 
   it("按本图出生点实际容量和位置分配泊位，不硬编码单实例上限为 100", function()
@@ -276,6 +299,7 @@ describe("server.rules.session_registry 唯一入场、出船与泊位规则", f
     assert.are.equal("cleanup_ship", left.action)
     assert.are.equal(oldEntryId, left.entryId)
     assert.are.equal(oldVoyageId, left.voyageId)
+    assert.are.equal(constants.ACTOR_KINDS.PLAYER, left.actorKind)
     assert.are.equal(0, session_registry.get_occupied_capacity(reg))
 
     local okAfterLeave, reasonAfterLeave = session_registry.validate_action_authority(

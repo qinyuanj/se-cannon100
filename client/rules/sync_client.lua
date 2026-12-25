@@ -236,4 +236,15 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   }
 end
 
+function sync_client.get_status_summary(state)
+  return {
+    recoveryStatus = state.recoveryStatus,
+    lastRejectReason = state.lastRejectReason,
+    hasAuthorizedShip = state.hasAuthorizedShip == true,
+    awaitingSnapshot = state.awaitingSnapshot == true,
+    activeEntryId = state.activeEntryId,
+    confirmedProgress = state.currentSnapshot and state.currentSnapshot.confirmedProgress or 0,
+  }
+end
+
 return sync_client

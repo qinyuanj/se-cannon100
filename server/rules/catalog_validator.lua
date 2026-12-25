@@ -190,6 +190,14 @@ function catalog_validator.validate_runtime_item(envCatalog, runtimeGoods, busin
     )
   end
 
+  if item.purchaseLimitType ~= nil and goodsInfo.PurchaseLimitType ~= item.purchaseLimitType then
+    add_error(
+      errors,
+      "purchase_limit_type_mismatch",
+      string.format("expected=%s actual=%s", tostring(item.purchaseLimitType), tostring(goodsInfo.PurchaseLimitType))
+    )
+  end
+
   if goodsInfo.BatchLimit ~= item.batchLimit then
     add_error(
       errors,
@@ -389,6 +397,17 @@ function catalog_validator.cross_check_editor_snapshot(params)
             "editor_runtime_purchase_limit_drift",
             rtGoods and rtGoods.PurchaseLimit or item.permanentLimit,
             editorGoods.PurchaseLimit
+          )
+        end
+
+        local rtLimitType = rtGoods and rtGoods.PurchaseLimitType or nil
+        local editorLimitType = editorGoods.PurchaseLimitType
+        if (item.purchaseLimitType ~= nil and editorLimitType ~= item.purchaseLimitType)
+          or ((rtLimitType ~= nil or editorLimitType ~= nil) and rtLimitType ~= editorLimitType) then
+          record_drift(
+            "editor_runtime_purchase_limit_type_drift",
+            item.purchaseLimitType ~= nil and item.purchaseLimitType or rtLimitType,
+            editorLimitType
           )
         end
 

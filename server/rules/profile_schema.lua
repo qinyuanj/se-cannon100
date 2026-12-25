@@ -20,7 +20,7 @@ local profile_schema = {
   DEFAULT_MAX_CONFLICT_RETRIES = 5,
   DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS = 30,
 
-  BOT_STORAGE_KEY_PREFIX = "bot:",
+  BOT_STORAGE_KEY_PREFIX = "bot_",
 
   RECOVERY_SOURCE = {
     DATASTORE = "datastore",
@@ -112,17 +112,25 @@ end
 function profile_schema.build_storage_key(accountKey, actorKind)
   assert(is_non_empty_string(accountKey), "accountKey must be a non-empty string")
   local kind = actorKind or constants.ACTOR_KINDS.PLAYER
+  local storageKey
   if kind == constants.ACTOR_KINDS.LOCAL_BOT then
     if accountKey:sub(1, #profile_schema.BOT_STORAGE_KEY_PREFIX) == profile_schema.BOT_STORAGE_KEY_PREFIX then
-      return accountKey
+      storageKey = accountKey
+    else
+      storageKey = profile_schema.BOT_STORAGE_KEY_PREFIX .. accountKey
     end
-    return profile_schema.BOT_STORAGE_KEY_PREFIX .. accountKey
+  else
+    assert(
+      accountKey:sub(1, #profile_schema.BOT_STORAGE_KEY_PREFIX) ~= profile_schema.BOT_STORAGE_KEY_PREFIX,
+      "player accountKey must not use bot storage prefix"
+    )
+    storageKey = accountKey
   end
   assert(
-    accountKey:sub(1, #profile_schema.BOT_STORAGE_KEY_PREFIX) ~= profile_schema.BOT_STORAGE_KEY_PREFIX,
-    "player accountKey must not use bot storage prefix"
+    is_valid_datastore_identifier(storageKey),
+    "storageKey must contain only letters, digits, underscore and length <= 50"
   )
-  return accountKey
+  return storageKey
 end
 
 function profile_schema.create_new_profile(params)
@@ -239,6 +247,33 @@ function profile_schema.clone_profile(record)
     return nil
   end
   return profile_schema.deep_copy(record)
+end
+
+function profile_schema.get_credited_count(record, businessId)
+  if type(record) ~= "table" or not is_non_empty_string(businessId) then
+    return 0
+  end
+  local entitlements = type(record.entitlements) == "table" and record.entitlements or nil
+  if not entitlements then
+    return 0
+  end
+  local credited = type(entitlements.creditedCounts) == "table" and entitlements.creditedCounts or {}
+  local explicitTotal = tonumber(credited[businessId]) or 0
+  local versionPrefix = businessId .. ":"
+  local sumByVersion = 0
+  for key, value in pairs(credited) do
+    if type(key) == "string"
+      and key:sub(1, #versionPrefix) == versionPrefix
+      and type(value) == "number"
+      and value > 0 then
+      sumByVersion = sumByVersion + value
+    end
+  end
+  local total = math.max(explicitTotal, sumByVersion)
+  if businessId == "auto_aim" and entitlements.autoAimOwned == true and total < 1 then
+    return 1
+  end
+  return total
 end
 
 function profile_schema.to_session_profile_data(record)

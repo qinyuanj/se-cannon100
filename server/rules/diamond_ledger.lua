@@ -21,6 +21,7 @@ local LedgerMethods = {}
 LedgerMethods.__index = LedgerMethods
 
 local DIAMOND_BUSINESS_ID = catalog.BUSINESS_IDS.DIAMOND_100
+local DEFAULT_DIAMOND_ITEM = catalog.get_default_item(DIAMOND_BUSINESS_ID)
 local VERSION_COUNT_PREFIX = DIAMOND_BUSINESS_ID .. ":"
 
 local function is_non_empty_string(value)
@@ -155,17 +156,56 @@ local function ensure_diamond_evidence(draft)
 end
 
 local function get_total_credited_units(draft)
-  local credited = draft.entitlements.creditedCounts
-  local explicitTotal = tonumber(credited[DIAMOND_BUSINESS_ID]) or 0
-  local sumByVersion = 0
-  for key, value in pairs(credited) do
-    if type(key) == "string"
-      and key:sub(1, #VERSION_COUNT_PREFIX) == VERSION_COUNT_PREFIX
-      and type(value) == "number" and value > 0 then
-      sumByVersion = sumByVersion + value
+  return profile_schema.get_credited_count(draft, DIAMOND_BUSINESS_ID)
+end
+
+local function map_mutation_failure(commitRes, opts)
+  local profile = opts.profile
+  local basis = opts.deliveryBasis
+  local extra = opts.extra
+  if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR then
+    local detail = tostring(commitRes.detail or opts.defaultAbortDetail or "noop")
+    local okVal = type(opts.isAbortOk) == "function" and opts.isAbortOk(detail) or false
+    local res = {
+      ok = okVal,
+      mutated = false,
+      deltaUnits = 0,
+      deltaDiamonds = 0,
+      grantOutcome = detail,
+      deliveryBasis = basis,
+      profileRevision = profile and profile.revision or nil,
+      profile = profile,
+    }
+    if opts.includeReasonOnAbort then
+      res.reason = okVal and nil or detail
+    end
+    if type(extra) == "table" then
+      for k, v in pairs(extra) do
+        res[k] = v
+      end
+    end
+    return res
+  end
+
+  local errMsg = commitRes.reason or commitRes.error
+  local res = {
+    ok = false,
+    mutated = false,
+    deltaUnits = 0,
+    deltaDiamonds = 0,
+    grantOutcome = "mutation_failed",
+    deliveryBasis = basis,
+    error = opts.useReasonField and nil or errMsg,
+    reason = opts.useReasonField and errMsg or nil,
+    profileRevision = profile and profile.revision or nil,
+    profile = profile,
+  }
+  if type(extra) == "table" then
+    for k, v in pairs(extra) do
+      res[k] = v
     end
   end
-  return math.max(explicitTotal, sumByVersion)
+  return res
 end
 
 local function get_version_credited_units(draft, versionKey)
@@ -359,31 +399,13 @@ local function reconcile_unique_deliveries(ctx, params)
   }, params.nowSeconds)
 
   if not commitRes.ok then
-    if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR then
-      local detail = tostring(commitRes.detail or "noop")
-      local isConflict = detail == "basis_conflict_rejected"
-      return {
-        ok = not isConflict,
-        mutated = false,
-        deltaUnits = 0,
-        deltaDiamonds = 0,
-        grantOutcome = detail,
-        deliveryBasis = basis,
-        profileRevision = profile.revision,
-        profile = profile,
-      }
-    end
-    return {
-      ok = false,
-      mutated = false,
-      deltaUnits = 0,
-      deltaDiamonds = 0,
-      grantOutcome = "mutation_failed",
-      deliveryBasis = basis,
-      error = commitRes.reason or commitRes.error,
-      profileRevision = profile.revision,
+    return map_mutation_failure(commitRes, {
       profile = profile,
-    }
+      deliveryBasis = basis,
+      isAbortOk = function(detail)
+        return detail ~= "basis_conflict_rejected"
+      end,
+    })
   end
 
   local opResult = type(commitRes.opResult) == "table" and commitRes.opResult or {}
@@ -410,6 +432,24 @@ local function find_pending_verification(list, verificationId)
   for index = 1, #list do
     local entry = list[index]
     if type(entry) == "table" and entry.verificationId == verificationId then
+      return entry, index
+    end
+  end
+  return nil, nil
+end
+
+local function find_unresolved_pending_by_snapshot(list, sourceKey, versionKey, observedCount, creditedUnits)
+  if type(list) ~= "table" then
+    return nil, nil
+  end
+  for index = 1, #list do
+    local entry = list[index]
+    if type(entry) == "table"
+      and entry.resolved ~= true
+      and entry.sourceKey == sourceKey
+      and entry.commodityVersion == versionKey
+      and entry.observedInventoryCount == observedCount
+      and (entry.creditedUnitsAtObservation == nil or entry.creditedUnitsAtObservation == creditedUnits) then
       return entry, index
     end
   end
@@ -454,17 +494,30 @@ local function reconcile_mutable_inventory(ctx, params)
     }
   end
 
-  local verificationId = is_non_empty_string(platformQuery.verificationId)
-    and platformQuery.verificationId
+  local creditedUnits = get_total_credited_units(profile)
+  local explicitVerificationId = is_non_empty_string(platformQuery.verificationId) and platformQuery.verificationId or nil
+  local verificationId = explicitVerificationId
     or string.format(
       "diamond_100:pending:%s:%s:%d:%d",
       tostring(params.sourceKey),
       tostring(params.versionKey),
       observedCount,
-      math.floor(params.nowSeconds)
+      creditedUnits
     )
 
   local existing = find_pending_verification(profile.entitlements.pendingVerifications, verificationId)
+  if not existing and explicitVerificationId == nil then
+    existing = find_unresolved_pending_by_snapshot(
+      profile.entitlements.pendingVerifications,
+      params.sourceKey,
+      params.versionKey,
+      observedCount,
+      creditedUnits
+    )
+    if existing then
+      verificationId = existing.verificationId
+    end
+  end
   if existing then
     return {
       ok = true,
@@ -488,6 +541,15 @@ local function reconcile_mutable_inventory(ctx, params)
     opType = "diamond_100_pending_verification",
     mutator = function(draft)
       local found = find_pending_verification(draft.entitlements.pendingVerifications, verificationId)
+      if not found and explicitVerificationId == nil then
+        found = find_unresolved_pending_by_snapshot(
+          draft.entitlements.pendingVerifications,
+          params.sourceKey,
+          params.versionKey,
+          observedCount,
+          get_total_credited_units(draft)
+        )
+      end
       if found then
         return false, found.resolved == true and "already_resolved_noop" or "pending_verification_exists"
       end
@@ -501,6 +563,7 @@ local function reconcile_mutable_inventory(ctx, params)
         commodityId = ctx.item and ctx.item.commodityId or nil,
         commodityVersion = params.versionKey,
         observedInventoryCount = observedCount,
+        creditedUnitsAtObservation = get_total_credited_units(draft),
         trigger = ctx.trigger or "Reconcile",
         externalEvidence = profile_schema.deep_copy(evidenceCopy),
         createdAtSeconds = params.nowSeconds,
@@ -521,31 +584,15 @@ local function reconcile_mutable_inventory(ctx, params)
   }, params.nowSeconds)
 
   if not commitRes.ok then
-    if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR then
-      return {
-        ok = true,
-        mutated = false,
-        deltaUnits = 0,
-        deltaDiamonds = 0,
-        verificationId = verificationId,
-        grantOutcome = tostring(commitRes.detail or "pending_verification_exists"),
-        deliveryBasis = basis,
-        profileRevision = profile.revision,
-        profile = profile,
-      }
-    end
-    return {
-      ok = false,
-      mutated = false,
-      deltaUnits = 0,
-      deltaDiamonds = 0,
-      verificationId = verificationId,
-      grantOutcome = "mutation_failed",
-      deliveryBasis = basis,
-      error = commitRes.reason or commitRes.error,
-      profileRevision = profile.revision,
+    return map_mutation_failure(commitRes, {
       profile = profile,
-    }
+      deliveryBasis = basis,
+      defaultAbortDetail = "pending_verification_exists",
+      isAbortOk = function()
+        return true
+      end,
+      extra = { verificationId = verificationId },
+    })
   end
 
   local isReplay = commitRes.idempotentReplay == true
@@ -570,8 +617,8 @@ function LedgerMethods:reconcile(ctx)
   local item = ctx.item or catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
   local platformQuery = ctx.platformQuery
   local nowSeconds = ctx.nowSeconds or 0
-  local diamondPerUnit = (item and item.diamondPerUnit) or 100
-  local permanentLimit = (item and item.permanentLimit) or 5
+  local diamondPerUnit = (item and item.diamondPerUnit) or DEFAULT_DIAMOND_ITEM.diamondPerUnit
+  local permanentLimit = (item and item.permanentLimit) or DEFAULT_DIAMOND_ITEM.permanentLimit
   local versionKey = resolve_commodity_version(item, platformQuery)
   local sourceKey = resolve_source_key(item, platformQuery, versionKey)
   local basis = resolve_delivery_basis(platformQuery, self.defaultBasis)
@@ -692,31 +739,13 @@ function LedgerMethods:reconcile(ctx)
   }, nowSeconds)
 
   if not commitRes.ok then
-    if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR then
-      local detail = tostring(commitRes.detail or "noop")
-      local isConflict = detail == "basis_conflict_rejected"
-      return {
-        ok = not isConflict,
-        mutated = false,
-        deltaUnits = 0,
-        deltaDiamonds = 0,
-        grantOutcome = detail,
-        deliveryBasis = basis,
-        profileRevision = profile.revision,
-        profile = profile,
-      }
-    end
-    return {
-      ok = false,
-      mutated = false,
-      deltaUnits = 0,
-      deltaDiamonds = 0,
-      grantOutcome = "mutation_failed",
-      deliveryBasis = basis,
-      error = commitRes.reason or commitRes.error,
-      profileRevision = profile.revision,
+    return map_mutation_failure(commitRes, {
       profile = profile,
-    }
+      deliveryBasis = basis,
+      isAbortOk = function(detail)
+        return detail ~= "basis_conflict_rejected"
+      end,
+    })
   end
 
   local opResult = type(commitRes.opResult) == "table" and commitRes.opResult or {}
@@ -867,8 +896,8 @@ function LedgerMethods:settle_pending_verification(params)
   end
 
   local item = catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
-  local diamondPerUnit = (item and item.diamondPerUnit) or 100
-  local permanentLimit = (item and item.permanentLimit) or 5
+  local diamondPerUnit = (item and item.diamondPerUnit) or DEFAULT_DIAMOND_ITEM.diamondPerUnit
+  local permanentLimit = (item and item.permanentLimit) or DEFAULT_DIAMOND_ITEM.permanentLimit
   local opId = string.format(
     "diamond_100:settle:%s:%s",
     params.verificationId,
@@ -901,7 +930,6 @@ function LedgerMethods:settle_pending_verification(params)
         and credential.commodityVersion
         or (is_non_empty_string(pending.commodityVersion) and pending.commodityVersion or resolve_commodity_version(item, nil))
 
-      -- 沿同一记账路径单次原子更新余额、按道具版本保存的已入账份数与交付依据
       local creditRes = apply_diamond_credit_in_draft(draft, {
         permanentLimit = permanentLimit,
         diamondPerUnit = diamondPerUnit,
@@ -947,10 +975,6 @@ function LedgerMethods:settle_pending_verification(params)
 
   if not commitRes.ok then
     if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR then
-      local detail = tostring(commitRes.detail or "noop")
-      local isIdempotentNoop = detail == "already_resolved_noop"
-        or detail == "duplicate_delivery_noop"
-        or detail == "limit_reached_blocked"
       self:_record_audit({
         timestampSeconds = nowSeconds,
         source = credential.credentialType,
@@ -959,28 +983,21 @@ function LedgerMethods:settle_pending_verification(params)
         entryId = params.entryId,
         businessId = DIAMOND_BUSINESS_ID,
         deliveryBasis = credential.credentialType,
-        grantOutcome = detail,
+        grantOutcome = tostring(commitRes.detail or "noop"),
         opId = opId,
       })
-      return {
-        ok = isIdempotentNoop,
-        mutated = false,
-        deltaUnits = 0,
-        deltaDiamonds = 0,
-        grantOutcome = detail,
-        reason = isIdempotentNoop and nil or detail,
-        opId = opId,
-      }
     end
-    return {
-      ok = false,
-      mutated = false,
-      deltaUnits = 0,
-      deltaDiamonds = 0,
-      grantOutcome = "mutation_failed",
-      reason = commitRes.reason or commitRes.error,
-      opId = opId,
-    }
+    return map_mutation_failure(commitRes, {
+      deliveryBasis = credential.credentialType,
+      includeReasonOnAbort = true,
+      useReasonField = true,
+      isAbortOk = function(detail)
+        return detail == "already_resolved_noop"
+          or detail == "duplicate_delivery_noop"
+          or detail == "limit_reached_blocked"
+      end,
+      extra = { opId = opId },
+    })
   end
 
   local opResult = type(commitRes.opResult) == "table" and commitRes.opResult or {}
@@ -1020,7 +1037,7 @@ function LedgerMethods:record_platform_revocation(params)
   assert(is_positive_integer(params.revokedUnits), "revokedUnits must be a positive integer")
 
   local item = catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
-  local diamondPerUnit = (item and item.diamondPerUnit) or 100
+  local diamondPerUnit = (item and item.diamondPerUnit) or DEFAULT_DIAMOND_ITEM.diamondPerUnit
   local revokedDiamonds = params.revokedDiamonds ~= nil
     and params.revokedDiamonds
     or (params.revokedUnits * diamondPerUnit)

@@ -577,7 +577,6 @@ function ship_control.step(state, dtSeconds, nowSeconds, externalResolver)
     end
   end
 
-  -- 4) 统一写回权威位姿
   local snapshots = {}
   local movedShips = {}
   for index = 1, count do

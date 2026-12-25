@@ -52,10 +52,18 @@ local function create_local_snapshot_storage(repo, isolation)
   }
 end
 
+-- SE DataStore 错误码约定：504 为 VersionMismatch（可重试冲突），412 为 DataStoreServiceNotReady（非冲突）。
 local function is_version_conflict_error(err)
   local msg = string.lower(tostring(err or ""))
-  return msg:find("conflict", 1, true) ~= nil
-    or msg:find("412", 1, true) ~= nil
+  if msg:find("412", 1, true) ~= nil
+    or msg:find("notready", 1, true) ~= nil
+    or msg:find("not ready", 1, true) ~= nil then
+    return false
+  end
+  return msg:find("504", 1, true) ~= nil
+    or msg:find("versionmismatch", 1, true) ~= nil
+    or msg:find("version mismatch", 1, true) ~= nil
+    or msg:find("conflict", 1, true) ~= nil
     or msg:find("etag", 1, true) ~= nil
     or msg:find("precondition", 1, true) ~= nil
 end
@@ -451,6 +459,7 @@ function profile_store.new(config)
     queuesByAccount = {},
     taskSeq = 0,
     pendingSaveTasks = {},
+    completedSaveTasks = {},
     unresolvedSaves = {},
     reconcileHistory = {},
     localSnapshotRepo = localSnapshotRepo,
@@ -1220,6 +1229,10 @@ function StoreMethods:list_unresolved_saves()
   return profile_schema.deep_copy(self.unresolvedSaves)
 end
 
+function StoreMethods:get_reconcile_history()
+  return profile_schema.deep_copy(self.reconcileHistory)
+end
+
 function StoreMethods:run_leave_save_task(taskKey, nowSeconds)
   local task = self.pendingSaveTasks[taskKey]
   if not task then
@@ -1233,23 +1246,32 @@ function StoreMethods:run_leave_save_task(taskKey, nowSeconds)
     finalMutator = task.finalMutator,
   }, nowSeconds)
 
+  if self.pendingSaveTasks[taskKey] ~= task then
+    return result
+  end
+
   if result.ok or result.status == profile_schema.COMMIT_STATUS.CANCELLED then
     self.pendingSaveTasks[taskKey] = nil
     task.completed = true
+    self.completedSaveTasks[taskKey] = {
+      ok = result.ok == true,
+      status = result.status,
+      completedAtSeconds = nowSeconds,
+    }
   else
     self.pendingSaveTasks[taskKey] = nil
+    self.completedSaveTasks[taskKey] = {
+      ok = false,
+      status = result.status,
+      completedAtSeconds = nowSeconds,
+    }
     record_unresolved_save(self, task, result.reason or result.error or "unknown", nowSeconds)
   end
   return result
 end
 
-function StoreMethods:run_shutdown_flush(params)
-  local cfg = type(params) == "table" and params or {}
-  local nowSeconds = cfg.nowSeconds or 0
-  local elapsedSeconds = cfg.elapsedSeconds or 0
-  local maxWaitSeconds = self.shutdownWaitTimeoutSeconds
-
-  -- 为仍在线的活跃会话补充登记待保存任务（与 PlayerRemoving 已有任务自动去重共用）
+function StoreMethods:begin_shutdown_tracking(nowSeconds)
+  local now = nowSeconds or 0
   local activeAccounts = {}
   for accountKey in pairs(self.activeLeases) do
     activeAccounts[#activeAccounts + 1] = accountKey
@@ -1262,28 +1284,59 @@ function StoreMethods:run_shutdown_flush(params)
         accountKey = active.accountKey,
         entryId = active.entryId,
         actorKind = active.actorKind,
-      }, nowSeconds)
+      }, now)
     end
   end
 
-  local pendingKeys = {}
+  local taskKeys = {}
+  local pendingTasks = {}
   for taskKey in pairs(self.pendingSaveTasks) do
-    pendingKeys[#pendingKeys + 1] = taskKey
+    taskKeys[#taskKeys + 1] = taskKey
   end
-  table.sort(pendingKeys)
+  table.sort(taskKeys)
+  for index = 1, #taskKeys do
+    local task = self.pendingSaveTasks[taskKeys[index]]
+    pendingTasks[index] = {
+      taskKey = task.taskKey,
+      accountKey = task.accountKey,
+      entryId = task.entryId,
+      storageKey = task.storageKey,
+      opId = task.opId,
+    }
+  end
+
+  return {
+    startedAtSeconds = now,
+    startUnresolvedCount = #self.unresolvedSaves,
+    taskKeys = taskKeys,
+    pendingTasks = pendingTasks,
+  }
+end
+
+function StoreMethods:finalize_shutdown_tracking(tracker, params)
+  assert(type(tracker) == "table", "tracker must be a table")
+  local cfg = type(params) == "table" and params or {}
+  local nowSeconds = cfg.nowSeconds or 0
+  local elapsedSeconds = cfg.elapsedSeconds or 0
+  local maxWaitSeconds = self.shutdownWaitTimeoutSeconds
 
   local completedCount = 0
-  local newUnresolved = {}
-  local startUnresolvedCount = #self.unresolvedSaves
-
-  for _, taskKey in ipairs(pendingKeys) do
-    local result = self:run_leave_save_task(taskKey, nowSeconds)
-    if result and result.ok then
-      completedCount = completedCount + 1
+  for _, taskKey in ipairs(tracker.taskKeys or {}) do
+    local pending = self.pendingSaveTasks[taskKey]
+    if pending then
+      self.pendingSaveTasks[taskKey] = nil
+      record_unresolved_save(self, pending, cfg.timeoutReason or "shutdown_timeout", nowSeconds)
+    else
+      local done = self.completedSaveTasks[taskKey]
+      if done and done.ok == true then
+        completedCount = completedCount + 1
+      end
     end
   end
 
-  for i = startUnresolvedCount + 1, #self.unresolvedSaves do
+  local newUnresolved = {}
+  local startCount = tracker.startUnresolvedCount or 0
+  for i = startCount + 1, #self.unresolvedSaves do
     newUnresolved[#newUnresolved + 1] = profile_schema.deep_copy(self.unresolvedSaves[i])
   end
 
@@ -1296,6 +1349,18 @@ function StoreMethods:run_shutdown_flush(params)
     unresolved = newUnresolved,
     remainingPendingCount = #self:list_pending_save_tasks(),
   }
+end
+
+function StoreMethods:run_shutdown_flush(params)
+  local cfg = type(params) == "table" and params or {}
+  local nowSeconds = cfg.nowSeconds or 0
+  local tracker = self:begin_shutdown_tracking(nowSeconds)
+
+  for _, taskKey in ipairs(tracker.taskKeys) do
+    self:run_leave_save_task(taskKey, nowSeconds)
+  end
+
+  return self:finalize_shutdown_tracking(tracker, cfg)
 end
 
 return profile_store

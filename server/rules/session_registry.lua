@@ -324,6 +324,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
     }
   end
 
+  local retryRecovery = false
   local session = state.sessionsByAccount[accountKey]
   if not session then
     local joined = session_registry.register_player(state, {
@@ -341,6 +342,13 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
       }
     end
     session = state.sessionsByAccount[accountKey]
+  elseif session.recoveryStatus == constants.RECOVERY_STATUS.FAILED and session.voyageId == nil then
+    session.connectionId = sender.connectionId or session.connectionId
+    session.recoveryStatus = constants.RECOVERY_STATUS.RECOVERING
+    session.state = constants.SESSION_STATE.RECOVERING
+    session.snapshotVersion = session.snapshotVersion + 1
+    session.updatedAtSeconds = nowSeconds
+    retryRecovery = true
   elseif session.state == constants.SESSION_STATE.DISCONNECTED then
     session.connectionId = sender.connectionId or session.connectionId
     session.state = session.voyageId ~= nil
@@ -353,6 +361,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
   session.lastRequestId = payload.requestId
   return {
     action = "snapshot",
+    retryRecovery = retryRecovery,
     session = clone_session_view(session),
     message = build_snapshot_message(session, payload.requestId),
   }
@@ -413,6 +422,7 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
   return {
     action = "cleanup_ship",
     accountKey = accountKey,
+    actorKind = session.actorKind,
     entryId = entryId,
     voyageId = voyageId,
     spawnPointId = spawnPointId,

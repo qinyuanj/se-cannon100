@@ -1,5 +1,6 @@
 -- 服务端 DataStore 薄装配层：桥接 SE DataStoreService、BindToClose 30 秒汇合与本地快照降级标注。
 local constants = require("common.m0.constants")
+local host_utils = require("server.host.host_utils")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local session_registry = require("server.rules.session_registry")
@@ -9,23 +10,11 @@ local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
 local SHUTDOWN_POLL_INTERVAL_SECONDS = 0.1
+local LEASE_WAIT_GRACE_SECONDS = 5
+local RENEWAL_TICK_INTERVAL_SECONDS = 1
 
-local function safe_call(fn, ...)
-  if type(fn) == "function" then
-    return fn(...)
-  end
-  return nil
-end
-
-local function server_now(world)
-  if world and world.GetServerTime then
-    local ok, now = pcall(world.GetServerTime, world)
-    if ok and type(now) == "number" then
-      return now
-    end
-  end
-  return 0
-end
+local safe_call = host_utils.safe_call
+local server_now = host_utils.server_now
 
 local function open_se_datastore_handle(dataStoreName, testScope)
   local okSvc, dsService = pcall(function()
@@ -116,6 +105,7 @@ function datastore_bridge.new(config)
     store = store,
     inFlightRecoveryEntries = {},
     inFlightSaveTasks = {},
+    saveCompletionListeners = {},
     accountQueuePumping = {},
     renewalAccumulatorSeconds = 0,
     closeBound = false,
@@ -171,7 +161,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
 
   self:_spawn(function()
     local startedAt = self:_now()
-    local maxWaitWindow = self.store.leaseTtlSeconds + 5
+    local maxWaitWindow = self.store.leaseTtlSeconds + LEASE_WAIT_GRACE_SECONDS
     local result
 
     while true do
@@ -241,13 +231,13 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
   end)
 end
 
-function BridgeMethods:submit_account_mutation(runtimeInstance, params, onComplete)
+function BridgeMethods:_enqueue_profile_write(runtimeInstance, params, writeFn, onComplete)
   local accountKey = params.accountKey
   local entryId = params.entryId
   local guard = self.store:create_async_guard(accountKey, entryId)
 
   self.store:enqueue_account_task(accountKey, entryId, params.opId, function()
-    local result = self.store:apply_account_mutation(params, self:_now())
+    local result = writeFn(self.store, params, self:_now())
     local validGuard = self.store:verify_async_guard(guard, accountKey, entryId)
     local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
     local validSession = currentSession ~= nil and currentSession.entryId == entryId
@@ -266,43 +256,74 @@ function BridgeMethods:submit_account_mutation(runtimeInstance, params, onComple
   end)
 
   self:_pump_account_queue(accountKey)
+end
+
+function BridgeMethods:submit_account_mutation(runtimeInstance, params, onComplete)
+  self:_enqueue_profile_write(runtimeInstance, params, function(store, writeParams, nowSeconds)
+    return store:apply_account_mutation(writeParams, nowSeconds)
+  end, onComplete)
 end
 
 function BridgeMethods:submit_test_progress(runtimeInstance, params, onComplete)
-  local accountKey = params.accountKey
-  local entryId = params.entryId
-  local guard = self.store:create_async_guard(accountKey, entryId)
-
-  self.store:enqueue_account_task(accountKey, entryId, params.opId, function()
-    local result = self.store:record_test_progress(params, self:_now())
-    local validGuard = self.store:verify_async_guard(guard, accountKey, entryId)
-    local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
-    local validSession = currentSession ~= nil and currentSession.entryId == entryId
-
-    if validGuard and validSession and result.ok and result.sessionProfileData then
-      session_registry.update_progress_and_entitlements(
-        runtimeInstance.registry,
-        accountKey,
-        result.sessionProfileData.confirmedProgress,
-        result.sessionProfileData.entitlements
-      )
-      runtimeInstance:send_snapshot(accountKey)
-    end
-    safe_call(onComplete, result, validGuard and validSession)
-    return result
-  end)
-
-  self:_pump_account_queue(accountKey)
+  self:_enqueue_profile_write(runtimeInstance, params, function(store, writeParams, nowSeconds)
+    return store:record_test_progress(writeParams, nowSeconds)
+  end, onComplete)
 end
 
-function BridgeMethods:schedule_leave_save(cleanup)
+local function make_save_task_key(accountKey, entryId)
+  return tostring(accountKey) .. "::" .. tostring(entryId)
+end
+
+function BridgeMethods:_notify_save_listeners(taskKey, result)
+  local listeners = self.saveCompletionListeners[taskKey]
+  self.saveCompletionListeners[taskKey] = nil
+  if type(listeners) == "table" then
+    for index = 1, #listeners do
+      safe_call(listeners[index], result)
+    end
+  end
+end
+
+function BridgeMethods:on_leave_save_settled(accountKey, entryId, callback)
+  if type(callback) ~= "function" then
+    return
+  end
+  if not accountKey or not entryId then
+    callback(nil)
+    return
+  end
+  local taskKey = make_save_task_key(accountKey, entryId)
+  if not self.inFlightSaveTasks[taskKey] then
+    callback(nil)
+    return
+  end
+  local listeners = self.saveCompletionListeners[taskKey]
+  if not listeners then
+    listeners = {}
+    self.saveCompletionListeners[taskKey] = listeners
+  end
+  listeners[#listeners + 1] = callback
+end
+
+function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   if not cleanup or not cleanup.accountKey or not cleanup.entryId then
+    safe_call(onComplete, nil)
     return nil
   end
   local taskInfo = self.store:register_leave_save_task({
     accountKey = cleanup.accountKey,
     entryId = cleanup.entryId,
+    actorKind = cleanup.actorKind,
   }, self:_now())
+
+  if type(onComplete) == "function" then
+    local listeners = self.saveCompletionListeners[taskInfo.taskKey]
+    if not listeners then
+      listeners = {}
+      self.saveCompletionListeners[taskInfo.taskKey] = listeners
+    end
+    listeners[#listeners + 1] = onComplete
+  end
 
   if self.inFlightSaveTasks[taskInfo.taskKey] then
     return taskInfo
@@ -310,8 +331,9 @@ function BridgeMethods:schedule_leave_save(cleanup)
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
   self:_spawn(function()
-    self.store:run_leave_save_task(taskInfo.taskKey, self:_now())
+    local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now())
     self.inFlightSaveTasks[taskInfo.taskKey] = nil
+    self:_notify_save_listeners(taskInfo.taskKey, result)
   end)
   return taskInfo
 end
@@ -328,7 +350,20 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       self:schedule_leave_save({
         accountKey = session.accountKey,
         entryId = session.entryId,
+        actorKind = session.actorKind,
       })
+    end
+
+    local tracker = self.store:begin_shutdown_tracking(self:_now())
+    for _, task in ipairs(tracker.pendingTasks) do
+      if not self.inFlightSaveTasks[task.taskKey] then
+        local activeLease = self.store:get_active_lease(task.accountKey)
+        self:schedule_leave_save({
+          accountKey = task.accountKey,
+          entryId = task.entryId,
+          actorKind = activeLease and activeLease.actorKind or nil,
+        })
+      end
     end
 
     local waitedSeconds = 0
@@ -342,7 +377,8 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       waitedSeconds = waitedSeconds + SHUTDOWN_POLL_INTERVAL_SECONDS
     end
 
-    local report = self.store:run_shutdown_flush({
+    -- 30 秒超时后仅将仍挂起的任务记为未决项，绝不二次同步执行已在途的异步释放。
+    local report = self.store:finalize_shutdown_tracking(tracker, {
       nowSeconds = self:_now(),
       elapsedSeconds = waitedSeconds,
     })
@@ -359,45 +395,39 @@ end
 
 function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   local extra = type(extraHooks) == "table" and extraHooks or {}
-  return {
-    requiresRecovery = function(accountKey, player)
-      if type(extra.requiresRecovery) == "function" then
-        return extra.requiresRecovery(accountKey, player)
-      end
-      return true
-    end,
+  local composed = host_utils.shallow_copy_hooks(extra)
 
-    onRegisterPlatformCallbacks = extra.onRegisterPlatformCallbacks,
-    onSessionSpawned = extra.onSessionSpawned,
-    onCharacterRebind = extra.onCharacterRebind,
-    onSessionDisconnected = extra.onSessionDisconnected,
-    onControlInput = extra.onControlInput,
-    onCustomMessage = extra.onCustomMessage,
-    onRecoveryCompleted = extra.onRecoveryCompleted,
+  composed.requiresRecovery = function(accountKey, player)
+    if type(extra.requiresRecovery) == "function" then
+      return extra.requiresRecovery(accountKey, player)
+    end
+    return true
+  end
 
-    onPlayerJoined = function(runtimeInstance, player, session)
-      if session and session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
-        bridge:start_recovery(runtimeInstance, player, session)
-      end
-      safe_call(extra.onPlayerJoined, runtimeInstance, player, session)
-    end,
+  composed.onPlayerJoined = function(runtimeInstance, player, session)
+    if session and session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+      bridge:start_recovery(runtimeInstance, player, session)
+    end
+    safe_call(extra.onPlayerJoined, runtimeInstance, player, session)
+  end
 
-    onSessionCleanup = function(runtimeInstance, cleanup, player)
-      bridge:schedule_leave_save(cleanup)
-      safe_call(extra.onSessionCleanup, runtimeInstance, cleanup, player)
-    end,
+  composed.onSessionCleanup = function(runtimeInstance, cleanup, player)
+    bridge:schedule_leave_save(cleanup)
+    safe_call(extra.onSessionCleanup, runtimeInstance, cleanup, player)
+  end
 
-    onSimulationStep = function(runtimeInstance, deltaTimeSim)
-      bridge.renewalAccumulatorSeconds = bridge.renewalAccumulatorSeconds + (tonumber(deltaTimeSim) or 0)
-      if bridge.renewalAccumulatorSeconds >= 1 then
-        bridge.renewalAccumulatorSeconds = 0
-        bridge:_spawn(function()
-          bridge.store:tick_renewals(bridge:_now())
-        end)
-      end
-      safe_call(extra.onSimulationStep, runtimeInstance, deltaTimeSim)
-    end,
-  }
+  composed.onSimulationStep = function(runtimeInstance, deltaTimeSim)
+    bridge.renewalAccumulatorSeconds = bridge.renewalAccumulatorSeconds + (tonumber(deltaTimeSim) or 0)
+    if bridge.renewalAccumulatorSeconds >= RENEWAL_TICK_INTERVAL_SECONDS then
+      bridge.renewalAccumulatorSeconds = 0
+      bridge:_spawn(function()
+        bridge.store:tick_renewals(bridge:_now())
+      end)
+    end
+    safe_call(extra.onSimulationStep, runtimeInstance, deltaTimeSim)
+  end
+
+  return composed
 end
 
 return datastore_bridge

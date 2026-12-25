@@ -320,7 +320,20 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
     assert.is_true(store:get_active_lease("account_a").profile.entitlements.autoAimOwned)
     assert.is_false(ledger:is_account_pending_reconcile("account_a"))
 
-    -- 2) 离场后到达的回调：同样标记账号待核对并在下次入场重查
+    -- 2) 持有活跃租约时查询失败会把 pendingReconcile=true 持久化到主档，换全新实例重进仍可恢复待核对态
+    cFixture:queue_query_fault("account_a", 10001, "transient_query_error")
+    local failBeforeLeave = ledger:reconcile_business_item({
+      accountKey = "account_a",
+      entryId = "entry-a-1",
+      businessId = "auto_aim",
+      trigger = "EntryReconcile",
+      platformQuery = cFixture:query_account_commodity("account_a", 10001, true),
+      nowSeconds = 218,
+    })
+    assert.is_false(failBeforeLeave.ok)
+    assert.is_true(store:get_active_lease("account_a").profile.entitlements.pendingReconcile)
+
+    -- 离场后换全新 store2 + ledger2（零内存状态）重进：仅从持久化主档即可恢复 pendingReconcile=true
     store:release_entry({ accountKey = "account_a", entryId = "entry-a-1" }, 220)
     local afterLeave = ledger:record_purchase_completed({
       accountKey = "account_a",
@@ -333,7 +346,6 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
     assert.are.equal("deferred_pending_reconcile", afterLeave.action)
     assert.is_true(ledger:is_account_pending_reconcile("account_a"))
 
-    -- 下次入场重查（幂等不重复发放，并清除待核对标记）
     local store2 = profile_store.new({
       storage = dsFixture:open_handle(TEST_ISOLATION.dataStoreName, TEST_ISOLATION.testScope, "srv-2"),
       isolation = TEST_ISOLATION,
@@ -342,8 +354,9 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
       envCatalog = envCatalog,
       profileStore = store2,
     })
-    ledger2:mark_account_pending_reconcile("account_a", "post_leave_callback", 225)
-    acquire_account(store2, "account_a", "entry-a-2", "owner-2", 230, "account_a")
+    local acq2 = acquire_account(store2, "account_a", "entry-a-2", "owner-2", 230, "account_a")
+    assert.is_true(acq2.profile.entitlements.pendingReconcile)
+    assert.is_true(ledger2:is_account_pending_reconcile("account_a"))
     local reEntryRes = ledger2:reconcile_on_entry({
       accountKey = "account_a",
       entryId = "entry-a-2",
@@ -356,6 +369,7 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
     assert.is_false(reEntryRes.items.auto_aim.mutated)
     assert.are.equal("already_owned_noop", reEntryRes.items.auto_aim.grantOutcome)
     assert.is_false(ledger2:is_account_pending_reconcile("account_a"))
+    assert.is_false(store2:get_active_lease("account_a").profile.entitlements.pendingReconcile)
   end)
 
   it("平台查询失败时保留已有主档记录、状态显示核对中并暂停重复购买", function()
@@ -440,10 +454,47 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
     acquire_account(store, "account_a", "entry-a-1", "owner-1", 400, "account_a")
     acquire_account(store, "account_b", "entry-b-1", "owner-1", 400, "account_b")
 
-    -- 1) 初始恢复中状态
+    -- 1) 初始恢复中状态，以及超时/失败态区分与重试/进度摘要、术语统一为「自瞄」
     local viewA = shop_view.new()
-    assert.are.equal(constants.SHOP_ITEM_STATUS.RECOVERING, shop_view.get_item_view(viewA, "auto_aim").status)
-    assert.is_false(shop_view.get_item_view(viewA, "auto_aim").canOpenPanel)
+    local initialAutoAim = shop_view.get_item_view(viewA, "auto_aim")
+    assert.are.equal(constants.SHOP_ITEM_STATUS.RECOVERING, initialAutoAim.status)
+    assert.is_truthy(initialAutoAim.title:find("自瞄", 1, true))
+    assert.is_nil(initialAutoAim.title:find("自动瞄准", 1, true))
+    assert.is_false(initialAutoAim.canOpenPanel)
+
+    shop_view.apply_recovery_status(viewA, constants.RECOVERY_STATUS.TIMED_OUT, { requestId = "req-1" })
+    local timedOutSummary = shop_view.get_status_summary(viewA)
+    assert.are.equal(constants.RECOVERY_STATUS.TIMED_OUT, timedOutSummary.recoveryStatus)
+    assert.are.equal("同步超时", timedOutSummary.recoveryLabel)
+    assert.is_true(timedOutSummary.canRetrySync)
+    assert.is_false(timedOutSummary.canReconcile)
+    assert.are.equal("同步超时", shop_view.get_item_view(viewA, "auto_aim").statusLabel)
+
+    shop_view.apply_recovery_status(viewA, constants.RECOVERY_STATUS.FAILED, {
+      reason = constants.REJECT_REASON.PROTOCOL_MISMATCH,
+    })
+    local failedSummary = shop_view.get_status_summary(viewA)
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, failedSummary.recoveryStatus)
+    assert.are.equal("恢复失败", failedSummary.recoveryLabel)
+    assert.are.equal(constants.REJECT_REASON.PROTOCOL_MISMATCH, failedSummary.lastRejectReason)
+    assert.is_true(failedSummary.canRetrySync)
+    assert.are.equal("恢复失败", shop_view.get_item_view(viewA, "auto_aim").statusLabel)
+
+    shop_view.apply_recovery_status(viewA, constants.RECOVERY_STATUS.READY, {
+      entryId = "entry-a-1",
+      confirmedProgress = 3,
+      entitlements = { autoAimOwned = false, autoAimEnabled = false, diamondBalance = 0 },
+    })
+    local readySummary = shop_view.get_status_summary(viewA)
+    assert.are.equal(3, readySummary.confirmedProgress)
+    assert.is_false(readySummary.canRetrySync)
+    assert.is_true(readySummary.canReconcile)
+    assert.is_nil(readySummary.lastRejectReason)
+
+    local manualReconcile = shop_view.request_reconcile(viewA, nil, "manual_refresh")
+    assert.are.equal("send_reconcile_request", manualReconcile.action)
+    assert.are.equal(constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST, manualReconcile.message.type)
+    assert.are.equal("entry-a-1", manualReconcile.message.entryId)
 
     -- 2) 同步就绪目录后，按服务端 RawId 开窗并取消：甲、乙主档与平台库存零变化
     local syncA = ledger:build_account_shop_state({
@@ -758,5 +809,36 @@ describe("M0 商品协议、auto_aim 永久权益账本与客户端最小视图"
     }))
     assert.are.equal("ignored_stale_version", stale.action)
     assert.are.equal(0, view.diamondBalance)
+
+    -- 5) entitlement_ledger 与 diamond_ledger 统一按跨版本聚合 creditedCounts 判定永久限购
+    store:apply_account_mutation({
+      accountKey = "account_a",
+      entryId = "entry-a-1",
+      opId = "seed_versioned_credited_counts",
+      opType = "test_seed",
+      mutator = function(draft)
+        draft.entitlements.creditedCounts.diamond_100 = 2
+        draft.entitlements.creditedCounts["diamond_100:10002"] = 3
+        draft.entitlements.creditedCounts["diamond_100:10002:v2"] = 2
+        return true, {}
+      end,
+    }, 610)
+    local openDiamondCheck = ledger:validate_open_panel({
+      accountKey = "account_a",
+      entryId = "entry-a-1",
+      businessId = "diamond_100",
+      runtimeGoods = cFixture:get_goods(),
+    })
+    assert.is_false(openDiamondCheck.allowed)
+    assert.are.equal(constants.REJECT_REASON.PURCHASE_LIMIT_REACHED, openDiamondCheck.reason)
+    local shopSnap = ledger:build_account_shop_state({
+      accountKey = "account_a",
+      entryId = "entry-a-1",
+      snapshotVersion = 6,
+      recoveryStatus = constants.RECOVERY_STATUS.READY,
+      runtimeGoods = cFixture:get_goods(),
+    })
+    assert.are.equal(5, shopSnap.items[2].creditedCount)
+    assert.is_false(shopSnap.items[2].canOpenPanel)
   end)
 end)

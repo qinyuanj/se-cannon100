@@ -213,19 +213,38 @@ end
 
 function LedgerMethods:mark_account_pending_reconcile(accountKey, reason, nowSeconds)
   assert(is_non_empty_string(accountKey), "accountKey required")
+  local now = nowSeconds or 0
   local entry = self.pendingReconcileAccounts[accountKey]
   if not entry then
     entry = {
       accountKey = accountKey,
       pending = true,
       reasons = {},
-      markedAtSeconds = nowSeconds or 0,
+      markedAtSeconds = now,
     }
     self.pendingReconcileAccounts[accountKey] = entry
   end
   entry.pending = true
-  entry.updatedAtSeconds = nowSeconds or 0
+  entry.updatedAtSeconds = now
   entry.reasons[#entry.reasons + 1] = tostring(reason or "unspecified")
+
+  local active = self.profileStore:get_active_lease(accountKey)
+  if active and active.profile and active.profile.entitlements
+    and active.profile.entitlements.pendingReconcile ~= true then
+    self.profileStore:apply_account_mutation({
+      accountKey = accountKey,
+      entryId = active.entryId,
+      opType = "mark_pending_reconcile",
+      mutator = function(draft)
+        if draft.entitlements.pendingReconcile == true then
+          return false, "already_pending_reconcile"
+        end
+        draft.entitlements.pendingReconcile = true
+        return true, { pendingReconcile = true }
+      end,
+    }, now)
+  end
+
   return profile_schema.deep_copy(entry)
 end
 
@@ -692,7 +711,6 @@ function LedgerMethods:validate_open_panel(params)
   local recovering = (active == nil) or (params.recovering == true)
   local profile = active and active.profile or nil
   local entitlements = profile and profile.entitlements or {}
-  local creditedCounts = entitlements.creditedCounts or {}
   local queryFailed = self:_is_query_failed(params.accountKey, params.businessId)
   local pendingReconcile = self:is_account_pending_reconcile(params.accountKey)
   local pendingVerifications = count_pending_verifications_for(profile, params.businessId)
@@ -707,7 +725,7 @@ function LedgerMethods:validate_open_panel(params)
       verifying = queryFailed or pendingReconcile or pendingVerifications > 0,
       queryFailed = queryFailed,
       autoAimOwned = entitlements.autoAimOwned == true,
-      creditedCount = creditedCounts[params.businessId] or 0,
+      creditedCount = profile_schema.get_credited_count(profile, params.businessId),
     },
   })
 end
@@ -718,7 +736,6 @@ function LedgerMethods:build_account_shop_state(params)
   local profile = active and active.profile or nil
   local entitlements = profile and profile.entitlements or {}
   local wallet = profile and profile.wallet or {}
-  local creditedCounts = entitlements.creditedCounts or {}
   local recoveryStatus = params.recoveryStatus
     or (active and constants.RECOVERY_STATUS.READY or constants.RECOVERY_STATUS.RECOVERING)
   local pendingReconcile = self:is_account_pending_reconcile(params.accountKey)
@@ -737,7 +754,7 @@ function LedgerMethods:build_account_shop_state(params)
     local queryFailed = self:_is_query_failed(params.accountKey, businessId)
     local pendingCount = count_pending_verifications_for(profile, businessId)
     local owned = (businessId == catalog.BUSINESS_IDS.AUTO_AIM) and (entitlements.autoAimOwned == true) or false
-    local creditedCount = tonumber(creditedCounts[businessId]) or (owned and 1 or 0)
+    local creditedCount = profile_schema.get_credited_count(profile, businessId)
     local openCheck = catalog_validator.validate_open_panel({
       envCatalog = self.envCatalog,
       runtimeGoods = params.runtimeGoods,

@@ -53,6 +53,7 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
         IsForSale = true,
         Status = catalog.GOODS_STATUS.Normal,
         PurchaseLimit = 5,
+        PurchaseLimitType = 1,
         BatchLimit = 1,
       },
     }
@@ -77,6 +78,11 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
     assert.is_nil(autoAim.productId)
     assert.is_nil(autoAim.commodityId)
     assert.are.same({}, autoAim.commodityInfos)
+
+    local defaultDiamond = catalog.get_default_item("diamond_100")
+    assert.are.equal(100, defaultDiamond.diamondPerUnit)
+    assert.are.equal(5, defaultDiamond.permanentLimit)
+    assert.is_nil(defaultDiamond.goodsIdMapping)
 
     local diamond100 = catalog.find_by_business_id(envCatalog, "diamond_100")
     assert.is_table(diamond100)
@@ -271,6 +277,7 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
         CommodityInfos = { { CommodityId = 10002, CommodityNum = 1 } },
         Visible = true,
         PurchaseLimit = 5,
+        PurchaseLimitType = 1,
         BatchLimit = 1,
       },
     }
@@ -294,8 +301,9 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
     assert.is_true(cleanReport.ok)
     assert.are.equal(0, #cleanReport.drifts)
 
-    -- 制造编辑态与运行时漂移：diamond_100 编辑态价格改为 120、道具模式误改为 PERMANENT
+    -- 制造编辑态与运行时漂移：diamond_100 编辑态价格改为 120、限购周期类型改为 2、道具模式误改为 PERMANENT
     editorGoodsList[2].Price = { [catalog.CURRENCY_TYPES.GALLERY] = 120 }
+    editorGoodsList[2].PurchaseLimitType = 2
     editorCommodityList[2].ConsumptionMode = catalog.CONSUMPTION_MODES.PERMANENT
 
     local driftReport = catalog_validator.cross_check_editor_snapshot({
@@ -305,13 +313,14 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
       editorCommodityList = editorCommodityList,
     })
     assert.is_false(driftReport.ok)
-    assert.is_true(#driftReport.drifts >= 2)
+    assert.is_true(#driftReport.drifts >= 3)
 
     local codes = {}
     for _, drift in ipairs(driftReport.drifts) do
       codes[drift.code] = true
     end
     assert.is_true(codes.editor_runtime_price_drift)
+    assert.is_true(codes.editor_runtime_purchase_limit_type_drift)
     assert.is_true(codes.editor_commodity_mode_drift)
   end)
 end)

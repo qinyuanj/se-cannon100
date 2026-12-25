@@ -17,6 +17,7 @@ local local_bot = {
     IDLE = "idle",
     ENTERING = "entering",
     SAILING = "sailing",
+    DESTROYING = "destroying",
     DESTROYED = "destroyed",
   },
   BOT_ACCOUNT_PREFIX = "bot_",
@@ -203,6 +204,275 @@ function local_bot.format_event_log(entry)
   )
 end
 
+local function ensure_bot_record(state, identity, now)
+  local accountKey = identity.accountKey
+  local bot = state.botsByAccount[accountKey]
+  local isReentry = bot ~= nil and bot.phase == local_bot.PHASES.DESTROYED
+  if not bot then
+    state.botOrderSeq = state.botOrderSeq + 1
+    bot = {
+      botId = identity.botId,
+      accountKey = accountKey,
+      storageKey = identity.storageKey,
+      displayName = identity.displayName,
+      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+      testAccountAlias = identity.testAccountAlias,
+      connectionId = identity.connectionId,
+      createdOrder = state.botOrderSeq,
+      phase = local_bot.PHASES.IDLE,
+      cycleCount = 0,
+      entryId = nil,
+      voyageId = nil,
+      spawnPointId = nil,
+      slotIndex = nil,
+      inputSeq = 0,
+      pendingMessages = {},
+      lastCleanedEntryId = nil,
+      lastCleanedVoyageId = nil,
+      lastCleanedSpawnPointId = nil,
+      lastCleanedSlotIndex = nil,
+      enteredAtSeconds = now,
+      destroyedAtSeconds = nil,
+    }
+    state.botsByAccount[accountKey] = bot
+  end
+  return bot, isReentry
+end
+
+function local_bot.begin_host_entry(state, params, nowSeconds)
+  assert(type(state) == "table", "state required")
+  local now = tonumber(nowSeconds) or 0
+  if not local_bot.can_spawn(state) then
+    append_log(state, {
+      timestampSeconds = now,
+      event = "bot_rejected",
+      accountKey = type(params) == "table" and params.botId or nil,
+      reason = state.gateReason,
+    })
+    return {
+      ok = false,
+      reason = state.gateReason,
+    }
+  end
+  assert(type(params) == "table", "params must be a table")
+
+  local identity = local_bot.build_bot_identity({
+    botId = params.botId,
+    accountKey = params.accountKey,
+    displayName = params.displayName,
+    testAccountAlias = params.testAccountAlias,
+    botAccountPrefix = state.botAccountPrefix,
+    aliasPrefix = state.aliasPrefix,
+  })
+  local bot, isReentry = ensure_bot_record(state, identity, now)
+  return {
+    ok = true,
+    isReentry = isReentry,
+    identity = identity,
+    bot = clone_bot_view(bot),
+  }
+end
+
+function local_bot.record_host_register_result(state, accountKey, regResult, nowSeconds)
+  assert(type(state) == "table", "state required")
+  local bot = state.botsByAccount[accountKey]
+  if not bot then
+    return { ok = false, reason = "bot_not_found" }
+  end
+  local now = tonumber(nowSeconds) or 0
+  if type(regResult) ~= "table" or regResult.action == "capacity_full" or regResult.action == "rejected" or not regResult.session then
+    local reason = type(regResult) == "table" and (regResult.reason or "register_failed") or "register_failed"
+    local logEntry = append_log(state, {
+      timestampSeconds = now,
+      event = "bot_enter_failed",
+      accountKey = bot.accountKey,
+      storageKey = bot.storageKey,
+      reason = reason,
+    })
+    return {
+      ok = false,
+      reason = reason,
+      logEntry = logEntry,
+    }
+  end
+
+  local isReentry = bot.phase == local_bot.PHASES.DESTROYED
+  if regResult.action == "deduplicated" and regResult.session.voyageId ~= nil and bot.phase == local_bot.PHASES.SAILING then
+    return {
+      ok = true,
+      deduplicated = true,
+      bot = clone_bot_view(bot),
+    }
+  end
+
+  bot.phase = local_bot.PHASES.ENTERING
+  bot.entryId = regResult.session.entryId
+  local logEntry = append_log(state, {
+    timestampSeconds = now,
+    event = isReentry and "bot_reentering" or "bot_entered",
+    accountKey = bot.accountKey,
+    storageKey = bot.storageKey,
+    entryId = bot.entryId,
+    cycleCount = bot.cycleCount + 1,
+  })
+  return {
+    ok = true,
+    isReentry = isReentry,
+    bot = clone_bot_view(bot),
+    logEntry = logEntry,
+  }
+end
+
+function local_bot.sync_host_session(state, accountKey, session, nowSeconds)
+  assert(type(state) == "table", "state required")
+  local bot = state.botsByAccount[accountKey]
+  if not bot then
+    return { transition = "missing_bot" }
+  end
+  local now = tonumber(nowSeconds) or 0
+
+  if session and session.voyageId ~= nil and session.state == constants.SESSION_STATE.ACTIVE then
+    if bot.phase ~= local_bot.PHASES.SAILING or bot.voyageId ~= session.voyageId then
+      local isReentry = bot.cycleCount > 0
+      bot.phase = local_bot.PHASES.SAILING
+      bot.entryId = session.entryId
+      bot.voyageId = session.voyageId
+      bot.spawnPointId = session.spawnPointId
+      bot.slotIndex = session.slotIndex
+      bot.inputSeq = 0
+      bot.pendingMessages = {}
+      bot.enteredAtSeconds = now
+      bot.cycleCount = bot.cycleCount + 1
+      local logEntry = append_log(state, {
+        timestampSeconds = now,
+        event = isReentry and "bot_reentered" or "bot_spawned",
+        accountKey = bot.accountKey,
+        storageKey = bot.storageKey,
+        entryId = bot.entryId,
+        voyageId = bot.voyageId,
+        spawnPointId = bot.spawnPointId,
+        slotIndex = bot.slotIndex,
+        cycleCount = bot.cycleCount,
+      })
+      return {
+        transition = isReentry and "reentered" or "spawned",
+        bot = clone_bot_view(bot),
+        logEntry = logEntry,
+      }
+    end
+    return { transition = "unchanged", bot = clone_bot_view(bot) }
+  end
+
+  if session and session.recoveryStatus == constants.RECOVERY_STATUS.FAILED
+    and bot.phase == local_bot.PHASES.ENTERING then
+    local failedEntryId = session.entryId or bot.entryId
+    bot.phase = local_bot.PHASES.IDLE
+    bot.entryId = nil
+    bot.voyageId = nil
+    bot.spawnPointId = nil
+    bot.slotIndex = nil
+    local logEntry = append_log(state, {
+      timestampSeconds = now,
+      event = "bot_recovery_failed",
+      accountKey = bot.accountKey,
+      storageKey = bot.storageKey,
+      entryId = failedEntryId,
+      reason = "recovery_failed",
+    })
+    return {
+      transition = "recovery_failed",
+      failedEntryId = failedEntryId,
+      bot = clone_bot_view(bot),
+      logEntry = logEntry,
+    }
+  end
+
+  return { transition = "unchanged", bot = clone_bot_view(bot) }
+end
+
+function local_bot.begin_host_destroy(state, accountKey, nowSeconds)
+  assert(type(state) == "table", "state required")
+  if not local_bot.can_spawn(state) then
+    return { ok = false, reason = state.gateReason }
+  end
+  local bot = state.botsByAccount[accountKey]
+  if not bot then
+    return { ok = false, reason = "bot_not_found" }
+  end
+  local clearedMessages = #bot.pendingMessages
+  bot.pendingMessages = {}
+  bot.phase = local_bot.PHASES.DESTROYING
+  bot.destroyedAtSeconds = tonumber(nowSeconds) or 0
+  return {
+    ok = true,
+    clearedMessages = clearedMessages,
+    entryId = bot.entryId,
+    voyageId = bot.voyageId,
+    spawnPointId = bot.spawnPointId,
+    slotIndex = bot.slotIndex,
+    bot = clone_bot_view(bot),
+  }
+end
+
+function local_bot.complete_host_destroy(state, deps, accountKey, cleanup, nowSeconds)
+  assert(type(state) == "table", "state required")
+  assert(type(deps) == "table", "deps required")
+  local bot = state.botsByAccount[accountKey]
+  if not bot then
+    return { ok = false, reason = "bot_not_found" }
+  end
+  local now = tonumber(nowSeconds) or 0
+  local clean = type(cleanup) == "table" and cleanup or {}
+  local cleanedEntryId = clean.entryId or bot.entryId
+  local cleanedVoyageId = clean.voyageId or bot.voyageId
+  local cleanedSpawnPointId = clean.spawnPointId or bot.spawnPointId
+  local cleanedSlotIndex = clean.slotIndex or bot.slotIndex
+  local clearedMessages = #bot.pendingMessages
+  bot.pendingMessages = {}
+
+  bot.phase = local_bot.PHASES.DESTROYED
+  bot.lastCleanedEntryId = cleanedEntryId
+  bot.lastCleanedVoyageId = cleanedVoyageId
+  bot.lastCleanedSpawnPointId = cleanedSpawnPointId
+  bot.lastCleanedSlotIndex = cleanedSlotIndex
+  bot.entryId = nil
+  bot.voyageId = nil
+  bot.spawnPointId = nil
+  bot.slotIndex = nil
+  bot.destroyedAtSeconds = now
+
+  local residual = local_bot.inspect_residual(state, deps, accountKey)
+  local logEntry = append_log(state, {
+    timestampSeconds = now,
+    event = "bot_destroyed",
+    accountKey = accountKey,
+    storageKey = bot.storageKey,
+    entryId = cleanedEntryId,
+    voyageId = cleanedVoyageId,
+    spawnPointId = cleanedSpawnPointId,
+    slotIndex = cleanedSlotIndex,
+    cycleCount = bot.cycleCount,
+    reason = residual.isClean and "cleaned" or "residual_detected",
+    detail = {
+      clearedMessages = clearedMessages,
+      isClean = residual.isClean,
+    },
+  })
+
+  return {
+    ok = residual.isClean,
+    accountKey = accountKey,
+    cleanedEntryId = cleanedEntryId,
+    cleanedVoyageId = cleanedVoyageId,
+    cleanedSpawnPointId = cleanedSpawnPointId,
+    cleanedSlotIndex = cleanedSlotIndex,
+    clearedMessages = clearedMessages,
+    residual = residual,
+    bot = clone_bot_view(bot),
+    logEntry = logEntry,
+  }
+end
+
 function local_bot.enter_and_spawn(state, deps, params, nowSeconds)
   assert(type(state) == "table", "state required")
   local now = tonumber(nowSeconds) or 0
@@ -234,36 +504,7 @@ function local_bot.enter_and_spawn(state, deps, params, nowSeconds)
     aliasPrefix = state.aliasPrefix,
   })
   local accountKey = identity.accountKey
-
-  local bot = state.botsByAccount[accountKey]
-  local isReentry = bot ~= nil and bot.phase == local_bot.PHASES.DESTROYED
-  if not bot then
-    state.botOrderSeq = state.botOrderSeq + 1
-    bot = {
-      botId = identity.botId,
-      accountKey = accountKey,
-      storageKey = identity.storageKey,
-      displayName = identity.displayName,
-      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
-      testAccountAlias = identity.testAccountAlias,
-      connectionId = identity.connectionId,
-      createdOrder = state.botOrderSeq,
-      phase = local_bot.PHASES.IDLE,
-      cycleCount = 0,
-      entryId = nil,
-      voyageId = nil,
-      spawnPointId = nil,
-      slotIndex = nil,
-      inputSeq = 0,
-      pendingMessages = {},
-      lastCleanedEntryId = nil,
-      lastCleanedVoyageId = nil,
-      lastCleanedSpawnPointId = nil,
-      lastCleanedSlotIndex = nil,
-      enteredAtSeconds = now,
-    }
-    state.botsByAccount[accountKey] = bot
-  end
+  local bot, isReentry = ensure_bot_record(state, identity, now)
 
   local reg = session_registry.register_player(deps.registry, {
     accountKey = accountKey,

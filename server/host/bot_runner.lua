@@ -1,6 +1,7 @@
 -- 服务端 Studio 本地机器人薄装配层：读取 RunService:IsStudio() 与显式测试开关，
 -- 仅在双条件满足时经真实 runtime/ship_body/datastore_bridge/route_tracker/commodity_bridge 接入机器人。
 local constants = require("common.m0.constants")
+local host_utils = require("server.host.host_utils")
 local local_bot = require("server.rules.local_bot")
 local session_registry = require("server.rules.session_registry")
 
@@ -11,36 +12,19 @@ RunnerMethods.__index = RunnerMethods
 local DEFAULT_DRILL_BOT_ID = "drill_1"
 local CONTROL_SEND_INTERVAL_SECONDS = 0.2
 
-local function read_server_now(world, fallbackSeconds)
-  if world and world.GetServerTime then
-    local ok, now = pcall(world.GetServerTime, world)
-    if ok and type(now) == "number" and now > 0 then
-      return now
-    end
-  end
-  return fallbackSeconds or 0
-end
+local safe_call = host_utils.safe_call
 
 local function read_engine_players(playersService)
   local list = {}
-  if not playersService or type(playersService.GetPlayers) ~= "function" then
-    return list
-  end
-  local ok, rawPlayers = pcall(playersService.GetPlayers, playersService)
-  if not ok or type(rawPlayers) ~= "table" then
-    return list
-  end
-  for _, player in pairs(rawPlayers) do
-    if type(player) == "table" or type(player) == "userdata" then
-      local userId = player.UserId
-      if userId ~= nil then
-        local name = (type(player.GetName) == "function") and player:GetName() or tostring(userId)
-        list[#list + 1] = {
-          accountKey = tostring(userId),
-          displayName = tostring(name),
-        }
-      end
-    end
+  local players = host_utils.iter_players_sorted(playersService)
+  for index = 1, #players do
+    local player = players[index]
+    local userId = player.UserId
+    local name = (type(player.GetName) == "function") and player:GetName() or tostring(userId)
+    list[#list + 1] = {
+      accountKey = tostring(userId),
+      displayName = tostring(name),
+    }
   end
   return list
 end
@@ -119,7 +103,7 @@ function bot_runner.new(deps, config)
 end
 
 function RunnerMethods:_now()
-  return read_server_now(self.world, self.simClockSeconds)
+  return host_utils.server_now(self.world, self.simClockSeconds)
 end
 
 function RunnerMethods:_rule_deps()
@@ -132,36 +116,18 @@ function RunnerMethods:_rule_deps()
 end
 
 function RunnerMethods:_sync_bot_phase_from_runtime(accountKey, nowSeconds)
-  local bot = self.state.botsByAccount[accountKey]
-  if not bot or not self.runtime then
-    return bot
+  if not self.runtime then
+    return local_bot.get_bot(self.state, accountKey)
   end
   local session = session_registry.get_session(self.runtime.registry, accountKey)
-  if session and session.voyageId ~= nil and session.state == constants.SESSION_STATE.ACTIVE then
-    if bot.phase ~= local_bot.PHASES.SAILING or bot.voyageId ~= session.voyageId then
-      bot.phase = local_bot.PHASES.SAILING
-      bot.entryId = session.entryId
-      bot.voyageId = session.voyageId
-      bot.spawnPointId = session.spawnPointId
-      bot.slotIndex = session.slotIndex
-      bot.inputSeq = 0
-      bot.enteredAtSeconds = nowSeconds
-      bot.cycleCount = bot.cycleCount + 1
-      print(string.format(
-        "[se-cannon100] bot_spawned session=%s run=%s acct=%s key=%s entry=%s voyage=%s berth=%s#%s cycle=%d",
-        tostring(self.state.playSessionId),
-        tostring(self.state.runId),
-        tostring(bot.accountKey),
-        tostring(bot.storageKey),
-        tostring(bot.entryId),
-        tostring(bot.voyageId),
-        tostring(bot.spawnPointId),
-        tostring(bot.slotIndex),
-        bot.cycleCount
-      ))
-    end
+  local synced = local_bot.sync_host_session(self.state, accountKey, session, nowSeconds)
+  if synced.logEntry then
+    print(local_bot.format_event_log(synced.logEntry))
   end
-  return bot
+  if synced.transition == "recovery_failed" then
+    self.runtime:remove_bot(accountKey)
+  end
+  return synced.bot
 end
 
 function RunnerMethods:log_roster()
@@ -180,44 +146,20 @@ function RunnerMethods:spawn_bot(botId, options)
     return { ok = false, reason = self.gateReason }
   end
   local opts = type(options) == "table" and options or {}
-  local identity = local_bot.build_bot_identity({
+  local now = self:_now()
+  local began = local_bot.begin_host_entry(self.state, {
     botId = botId or self.drillBotId,
     displayName = opts.displayName,
     testAccountAlias = opts.testAccountAlias,
-    botAccountPrefix = self.state.botAccountPrefix,
-    aliasPrefix = self.state.aliasPrefix,
-  })
-  local accountKey = identity.accountKey
-  local now = self:_now()
+  }, now)
+  if not began.ok then
+    return began
+  end
 
-  local bot = self.state.botsByAccount[accountKey]
-  if not bot then
-    self.state.botOrderSeq = self.state.botOrderSeq + 1
-    bot = {
-      botId = identity.botId,
-      accountKey = accountKey,
-      storageKey = identity.storageKey,
-      displayName = identity.displayName,
-      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
-      testAccountAlias = identity.testAccountAlias,
-      connectionId = identity.connectionId,
-      createdOrder = self.state.botOrderSeq,
-      phase = local_bot.PHASES.IDLE,
-      cycleCount = 0,
-      entryId = nil,
-      voyageId = nil,
-      spawnPointId = nil,
-      slotIndex = nil,
-      inputSeq = 0,
-      pendingMessages = {},
-      lastCleanedEntryId = nil,
-      lastCleanedVoyageId = nil,
-      lastCleanedSpawnPointId = nil,
-      lastCleanedSlotIndex = nil,
-      enteredAtSeconds = now,
-      destroyedAtSeconds = nil,
-    }
-    self.state.botsByAccount[accountKey] = bot
+  local identity = began.identity
+  local accountKey = identity.accountKey
+  if began.bot and began.bot.phase == local_bot.PHASES.DESTROYING then
+    return { ok = false, reason = "destroy_in_progress", identity = identity }
   end
 
   local reg = self.runtime:register_bot({
@@ -226,10 +168,14 @@ function RunnerMethods:spawn_bot(botId, options)
     connectionId = identity.connectionId,
     requiresRecovery = true,
   })
-  if reg.action == "capacity_full" or not reg.session then
-    return { ok = false, reason = reg.reason or "register_failed", identity = identity }
+  local recorded = local_bot.record_host_register_result(self.state, accountKey, reg, now)
+  if recorded.logEntry then
+    print(local_bot.format_event_log(recorded.logEntry))
   end
-  if reg.action == "deduplicated" and reg.session.voyageId ~= nil then
+  if not recorded.ok then
+    return { ok = false, reason = recorded.reason, identity = identity }
+  end
+  if recorded.deduplicated then
     self:_sync_bot_phase_from_runtime(accountKey, now)
     return {
       ok = true,
@@ -238,9 +184,6 @@ function RunnerMethods:spawn_bot(botId, options)
       session = reg.session,
     }
   end
-
-  bot.phase = local_bot.PHASES.ENTERING
-  bot.entryId = reg.session.entryId
 
   if reg.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
     and self.profileBridge
@@ -283,53 +226,82 @@ function RunnerMethods:submit_stop(botId)
   return local_bot.submit_stop(self.state, self:_rule_deps(), accountKey, now)
 end
 
-function RunnerMethods:destroy_bot(botId)
+function RunnerMethods:destroy_bot(botId, onComplete)
   if not self.enabled then
-    return { ok = false, reason = self.gateReason }
+    local denied = { ok = false, reason = self.gateReason }
+    safe_call(onComplete, denied)
+    return denied
   end
   local accountKey = resolve_bot_account_key(self.state, botId or self.drillBotId)
-  local bot = accountKey and self.state.botsByAccount[accountKey] or nil
-  if not bot then
-    return { ok = false, reason = "bot_not_found" }
+  local botView = accountKey and local_bot.get_bot(self.state, accountKey) or nil
+  if not botView then
+    local missing = { ok = false, reason = "bot_not_found" }
+    safe_call(onComplete, missing)
+    return missing
   end
+  if botView.phase == local_bot.PHASES.DESTROYING then
+    local pending = { ok = true, pendingRelease = true, accountKey = accountKey }
+    if self.profileBridge and type(self.profileBridge.on_leave_save_settled) == "function" then
+      self.profileBridge:on_leave_save_settled(accountKey, botView.entryId, function()
+        safe_call(onComplete, {
+          ok = true,
+          accountKey = accountKey,
+          residual = local_bot.inspect_residual(self.state, self:_rule_deps(), accountKey),
+        })
+      end)
+    else
+      safe_call(onComplete, pending)
+    end
+    return pending
+  end
+
   local now = self:_now()
-  local clearedMessages = #bot.pendingMessages
-  bot.pendingMessages = {}
+  local beganDestroy = local_bot.begin_host_destroy(self.state, accountKey, now)
+  if not beganDestroy.ok then
+    safe_call(onComplete, beganDestroy)
+    return beganDestroy
+  end
 
-  local cleanup = self.runtime:remove_bot(accountKey)
-  bot.phase = local_bot.PHASES.DESTROYED
-  bot.lastCleanedEntryId = cleanup.entryId or bot.entryId
-  bot.lastCleanedVoyageId = cleanup.voyageId or bot.voyageId
-  bot.lastCleanedSpawnPointId = cleanup.spawnPointId or bot.spawnPointId
-  bot.lastCleanedSlotIndex = cleanup.slotIndex or bot.slotIndex
-  bot.entryId = nil
-  bot.voyageId = nil
-  bot.spawnPointId = nil
-  bot.slotIndex = nil
-  bot.destroyedAtSeconds = now
   self.lastControlSentByAccount[accountKey] = nil
+  local cleanup = self.runtime:remove_bot(accountKey)
+  local targetEntryId = cleanup.entryId or beganDestroy.entryId
+  local clearedMessages = beganDestroy.clearedMessages
 
-  local residual = local_bot.inspect_residual(self.state, self:_rule_deps(), accountKey)
-  print(string.format(
-    "[se-cannon100] bot_destroyed session=%s run=%s acct=%s key=%s entry=%s voyage=%s berth=%s#%s clearedMsgs=%d clean=%s",
-    tostring(self.state.playSessionId),
-    tostring(self.state.runId),
-    tostring(accountKey),
-    tostring(bot.storageKey),
-    tostring(bot.lastCleanedEntryId),
-    tostring(bot.lastCleanedVoyageId),
-    tostring(bot.lastCleanedSpawnPointId),
-    tostring(bot.lastCleanedSlotIndex),
-    clearedMessages,
-    tostring(residual.isClean)
-  ))
-  self:log_roster()
-  return {
-    ok = true,
-    cleanup = cleanup,
-    clearedMessages = clearedMessages,
-    residual = residual,
-  }
+  local function finalize_destroy()
+    local done = local_bot.complete_host_destroy(self.state, self:_rule_deps(), accountKey, cleanup, self:_now())
+    done.cleanup = cleanup
+    done.clearedMessages = clearedMessages + (done.clearedMessages or 0)
+    if done.logEntry then
+      print(local_bot.format_event_log(done.logEntry))
+    end
+    self:log_roster()
+    safe_call(onComplete, done)
+    return done
+  end
+
+  -- 等异步离场释放租约完成后再执行残留核对，避免与 in-flight 释放产生竞态误报。
+  if self.profileBridge
+    and type(self.profileBridge.on_leave_save_settled) == "function"
+    and targetEntryId ~= nil then
+    local settledSync = false
+    local syncResult = nil
+    self.profileBridge:on_leave_save_settled(accountKey, targetEntryId, function()
+      settledSync = true
+      syncResult = finalize_destroy()
+    end)
+    if settledSync then
+      return syncResult
+    end
+    return {
+      ok = true,
+      pendingRelease = true,
+      accountKey = accountKey,
+      cleanup = cleanup,
+      clearedMessages = clearedMessages,
+    }
+  end
+
+  return finalize_destroy()
 end
 
 function RunnerMethods:reenter_bot(botId, options)
@@ -338,10 +310,23 @@ function RunnerMethods:reenter_bot(botId, options)
   end
   local targetId = botId or self.drillBotId
   local accountKey = resolve_bot_account_key(self.state, targetId)
+  local currentBot = accountKey and local_bot.get_bot(self.state, accountKey) or nil
+  if currentBot and currentBot.phase == local_bot.PHASES.DESTROYING then
+    return { ok = false, reason = "destroy_in_progress" }
+  end
   local deps = self:_rule_deps()
   local residual = accountKey and local_bot.inspect_residual(self.state, deps, accountKey) or nil
   if residual and not residual.isClean then
-    self:destroy_bot(targetId)
+    local spawnedResult = nil
+    local destroyed = self:destroy_bot(targetId, function(done)
+      if done and done.ok then
+        spawnedResult = self:spawn_bot(targetId, options)
+      end
+    end)
+    if destroyed.pendingRelease then
+      return { ok = true, pendingReentry = true, accountKey = accountKey }
+    end
+    return spawnedResult or { ok = false, reason = "destroy_failed", destroyResult = destroyed }
   end
   return self:spawn_bot(targetId, options)
 end

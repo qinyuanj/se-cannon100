@@ -226,5 +226,12 @@ describe("client.rules.sync_client 同步补发、超时、版本筛选与独立
     assert.are.equal(constants.RECOVERY_STATUS.FAILED, client.recoveryStatus)
     assert.is_false(client.hasAuthorizedShip)
     assert.are.equal("noop", sync_client.tick(client, 2).action)
+
+    local summary = sync_client.get_status_summary(client)
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, summary.recoveryStatus)
+    assert.are.equal(constants.REJECT_REASON.PROTOCOL_MISMATCH, summary.lastRejectReason)
+
+    sync_client.retry_sync(client, 3)
+    assert.is_nil(sync_client.get_status_summary(client).lastRejectReason)
   end)
 end)

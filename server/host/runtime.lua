@@ -1,16 +1,12 @@
 -- 服务端引擎薄装配层：严格按「建 RemoteEvent 并绑定接收 → 平台回调 → 玩家加入/离开 → GetPlayers 补齐」启动。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 
 local runtime = {}
-
-local function safe_call(fn, ...)
-  if type(fn) == "function" then
-    return fn(...)
-  end
-  return nil
-end
+local safe_call = host_utils.safe_call
+local disconnect_list = host_utils.disconnect_list
 
 local function read_spawn_points(world)
   local list = {}
@@ -45,24 +41,14 @@ local function read_spawn_points(world)
   return list
 end
 
-local function disconnect_list(connections)
-  if not connections then
-    return
-  end
-  for i = #connections, 1, -1 do
-    local conn = connections[i]
-    if conn and conn.Disconnect then
-      conn:Disconnect()
-    end
-    connections[i] = nil
-  end
-end
-
 function runtime.start(hooks)
   local activeHooks = type(hooks) == "table" and hooks or {}
   local world = game:GetService("World")
   local playersService = game:GetService("Players")
   local runService = game:GetService("RunService")
+  local isStudio = runService ~= nil
+    and type(runService.IsStudio) == "function"
+    and runService:IsStudio() == true
 
   local jobId = game.JobId
   local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or game:GenerateGUID()
@@ -99,10 +85,7 @@ function runtime.start(hooks)
   }
 
   local function server_now()
-    if world and world.GetServerTime then
-      return world:GetServerTime()
-    end
-    return 0
+    return host_utils.server_now(world)
   end
 
   local function fire_to_account(accountKey, message)
@@ -209,8 +192,8 @@ function runtime.start(hooks)
     end
   end
 
-  -- 1) 先创建同名 RemoteEvent 并绑定接收
-  local remote = game:CreateUnit("RemoteEvent", { Name = constants.REMOTE_EVENT_NAME })
+  -- 1) 先在 ReplicatedStorage 创建或复用同名 RemoteEvent 并绑定接收
+  local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
   if remote then
     instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
@@ -252,15 +235,29 @@ function runtime.start(hooks)
 
         local hadSession = session_registry.get_session(registry, accountKey) ~= nil
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
-        if not hadSession and result.action == "snapshot" and result.session then
-          if result.session.voyageId then
-            safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
-          elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+        if result.action == "snapshot" and result.session then
+          if not hadSession then
+            if result.session.voyageId then
+              safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+            elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+              safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+            end
+          elseif result.retryRecovery == true then
             safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
           end
         end
         if result.message then
           remote:FireClient(player, result.message)
+          if result.action == "snapshot" and result.session then
+            safe_call(
+              instance.hooks.onSyncSnapshotSent,
+              instance,
+              accountKey,
+              result.session,
+              result.message,
+              player
+            )
+          end
         end
       end
     )
@@ -274,12 +271,10 @@ function runtime.start(hooks)
     instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerAdded:Connect(handle_player_added)
     instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerRemoving:Connect(handle_player_removing)
 
-    -- 4) 用 GetPlayers() 补齐已在线玩家并由 session_registry 按身份与连接去重
-    local existingPlayers = playersService:GetPlayers()
-    if type(existingPlayers) == "table" then
-      for _, player in pairs(existingPlayers) do
-        handle_player_added(player)
-      end
+    -- 4) 用 GetPlayers() 按 UserId 确定性顺序补齐已在线玩家并由 session_registry 去重
+    local existingPlayers = host_utils.iter_players_sorted(playersService)
+    for index = 1, #existingPlayers do
+      handle_player_added(existingPlayers[index])
     end
   end
 
@@ -327,7 +322,17 @@ function runtime.start(hooks)
     return message
   end
 
+  function instance:update_ship_pose(accountKey, position, headingDeg)
+    return session_registry.update_ship_pose(self.registry, accountKey, position, headingDeg)
+  end
+
   function instance:register_bot(botParams)
+    if not isStudio then
+      return {
+        action = "rejected",
+        reason = "not_studio",
+      }
+    end
     local result = session_registry.register_player(self.registry, {
       accountKey = botParams.accountKey,
       displayName = botParams.displayName or botParams.accountKey,

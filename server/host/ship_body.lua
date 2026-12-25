@@ -1,5 +1,7 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
 local constants = require("common.m0.constants")
+local host_utils = require("server.host.host_utils")
+local session_registry = require("server.rules.session_registry")
 local ship_control = require("server.rules.ship_control")
 
 local ship_body = {}
@@ -8,7 +10,7 @@ local SHIP_HULL_WIDTH_METERS = 3.2
 local SHIP_HULL_HEIGHT_METERS = 1.4
 local SHIP_HULL_LENGTH_METERS = 5.6
 local SHORE_CAST_SKIN_METERS = 0.08
-local MIN_CAST_DISTANCE_METERS = 1e-4
+local DIRECTION_EPSILON = constants.SHIP_DIRECTION_EPSILON
 
 local function build_ship_cframe(position, headingDeg)
   local rad = math.rad(headingDeg or 0)
@@ -30,14 +32,11 @@ local function collect_exclude_units(unitsByAccount, playersService)
       exclude[#exclude + 1] = unit
     end
   end
-  if playersService and playersService.GetPlayers then
-    local players = playersService:GetPlayers()
-    if type(players) == "table" then
-      for _, player in pairs(players) do
-        if player and player.Character then
-          exclude[#exclude + 1] = player.Character
-        end
-      end
+  local players = host_utils.iter_players_sorted(playersService)
+  for index = 1, #players do
+    local player = players[index]
+    if player and player.Character then
+      exclude[#exclude + 1] = player.Character
     end
   end
   return exclude
@@ -66,28 +65,27 @@ function ship_body.create(options)
   }
 
   local function read_server_time()
-    if world and world.GetServerTime then
-      local t = world:GetServerTime()
-      if type(t) == "number" and t > 0 then
-        return t
-      end
-    end
-    return manager.simClockSeconds
+    return host_utils.server_now(world, manager.simClockSeconds)
   end
 
   local function create_hull_unit(session)
     if not world then
       return nil
     end
-    local unit = world:CreateUnit("WorldUnit", {
+    -- BasePart.Size 为渲染层派生只读属性（无模型时为 nil），简化船体显式使用 Scale 与可选 RenderMeshId。
+    local unitProps = {
       Name = constants.SHIP_UNIT_NAME_PREFIX .. tostring(session.voyageId),
-      Size = Vector3.New(SHIP_HULL_WIDTH_METERS, SHIP_HULL_HEIGHT_METERS, SHIP_HULL_LENGTH_METERS),
+      Scale = Vector3.New(SHIP_HULL_WIDTH_METERS, SHIP_HULL_HEIGHT_METERS, SHIP_HULL_LENGTH_METERS),
       BodyType = Enums.BodyType.Kinematic,
       CanCollide = true,
       CanQuery = true,
       CanTouch = true,
       PhysicsActive = true,
-    })
+    }
+    if type(opts.renderMeshId) == "string" and #opts.renderMeshId > 0 then
+      unitProps.RenderMeshId = opts.renderMeshId
+    end
+    local unit = world:CreateUnit("WorldUnit", unitProps)
     if unit then
       if unit.SetNetworkOwner then
         unit:SetNetworkOwner(nil)
@@ -106,7 +104,7 @@ function ship_body.create(options)
     local dx = candidatePos.x - startPos.x
     local dz = candidatePos.z - startPos.z
     local dist = math.sqrt(dx * dx + dz * dz)
-    if dist <= MIN_CAST_DISTANCE_METERS then
+    if dist <= DIRECTION_EPSILON then
       return candidatePos, false
     end
 
@@ -133,11 +131,11 @@ function ship_body.create(options)
     -- 命中岸边后沿水平切向尝试贴岸滑动，仍阻挡则停在安全接触点防穿岸
     local remain = dist - safeDist
     local normal = hit.Normal
-    if remain > MIN_CAST_DISTANCE_METERS and normal then
+    if remain > DIRECTION_EPSILON and normal then
       local nx = normal.x or 0
       local nz = normal.z or 0
       local nLen = math.sqrt(nx * nx + nz * nz)
-      if nLen > MIN_CAST_DISTANCE_METERS then
+      if nLen > DIRECTION_EPSILON then
         nx = nx / nLen
         nz = nz / nLen
         local remX = ux * remain
@@ -147,7 +145,7 @@ function ship_body.create(options)
           local slideX = remX - into * nx
           local slideZ = remZ - into * nz
           local slideDist = math.sqrt(slideX * slideX + slideZ * slideZ)
-          if slideDist > MIN_CAST_DISTANCE_METERS then
+          if slideDist > DIRECTION_EPSILON then
             local slideOrigin = Vector3.New(safeX, startPos.y, safeZ)
             local slideHit = physicsService:Spherecast(
               slideOrigin, radius, Vector3.New(slideX, 0, slideZ), params
@@ -236,9 +234,20 @@ function ship_body.create(options)
     for index = 1, #stepResult.ships do
       local shipSnap = stepResult.ships[index]
       local prevHeading = self.lastAppliedHeading[shipSnap.accountKey]
-      local headingChanged = prevHeading == nil or math.abs(shipSnap.headingDeg - prevHeading) > 1e-4
+      local headingChanged = prevHeading == nil
+        or math.abs(shipSnap.headingDeg - prevHeading) > DIRECTION_EPSILON
       if shipSnap.moved or headingChanged then
         apply_pose_to_unit(shipSnap)
+        if runtimeInstance and type(runtimeInstance.update_ship_pose) == "function" then
+          runtimeInstance:update_ship_pose(shipSnap.accountKey, shipSnap.position, shipSnap.headingDeg)
+        elseif runtimeInstance and runtimeInstance.registry then
+          session_registry.update_ship_pose(
+            runtimeInstance.registry,
+            shipSnap.accountKey,
+            shipSnap.position,
+            shipSnap.headingDeg
+          )
+        end
       end
     end
     if type(self.onAfterStep) == "function" then

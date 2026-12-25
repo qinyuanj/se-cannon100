@@ -31,9 +31,40 @@ describe("server.rules.profile_schema 与 profile_store", function()
 
     local playerKey = profile_schema.build_storage_key("10001", constants.ACTOR_KINDS.PLAYER)
     local botKey = profile_schema.build_storage_key("10001", constants.ACTOR_KINDS.LOCAL_BOT)
+    local botPrefixedKey = profile_schema.build_storage_key("bot_10001", constants.ACTOR_KINDS.LOCAL_BOT)
     assert.are.equal("10001", playerKey)
-    assert.are.equal("bot:10001", botKey)
+    assert.are.equal("bot_10001", botKey)
+    assert.are.equal("bot_10001", botPrefixedKey)
+    assert.is_truthy(botKey:match("^[%w_]+$"))
     assert.are_not.equal(playerKey, botKey)
+
+    -- 键名只能含字母、数字与下划线（EggyAPI DataStoreErrorCode.KeyCharsInvalid = 112）
+    assert.has_error(function()
+      profile_schema.build_storage_key("bot:10001", constants.ACTOR_KINDS.LOCAL_BOT)
+    end)
+    assert.has_error(function()
+      profile_schema.build_storage_key("bad-player-key", constants.ACTOR_KINDS.PLAYER)
+    end)
+    assert.has_error(function()
+      profile_schema.build_storage_key("bot_spoof", constants.ACTOR_KINDS.PLAYER)
+    end)
+
+    -- creditedCounts 聚合单一真源（跨版本求和与显式汇总取最大值）
+    assert.are.equal(5, profile_schema.get_credited_count({
+      entitlements = {
+        creditedCounts = {
+          diamond_100 = 2,
+          ["diamond_100:10002"] = 3,
+          ["diamond_100:10002:v2"] = 2,
+        },
+      },
+    }, "diamond_100"))
+    assert.are.equal(1, profile_schema.get_credited_count({
+      entitlements = {
+        autoAimOwned = true,
+        creditedCounts = {},
+      },
+    }, "auto_aim"))
 
     assert.has_error(function()
       profile_schema.build_isolation_metadata({
@@ -406,7 +437,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
     }, 100).ok)
 
     for _ = 1, 4 do
-      backend:queue_update_fault("u_alpha", { kind = "version_conflict", message = "412 version_conflict" })
+      backend:queue_update_fault("u_alpha", { kind = "version_conflict", message = "504 VersionMismatch" })
     end
 
     local okOnFifth = store:record_test_progress({
@@ -422,7 +453,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
 
     -- 连续 5 次冲突：耗尽 5 轮重试后停止（再回读核对发现未提交，不无限循环）
     for _ = 1, 5 do
-      backend:queue_update_fault("u_alpha", { kind = "version_conflict", message = "412 version_conflict" })
+      backend:queue_update_fault("u_alpha", { kind = "version_conflict", message = "504 VersionMismatch" })
     end
     local exhausted = store:record_test_progress({
       accountKey = "u_alpha",
@@ -434,6 +465,22 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.equal("conflict_exhausted", exhausted.reason)
     assert.are.equal(5, exhausted.attempts)
     assert.are.equal(1, store:get_active_lease("u_alpha").profile.testProgress)
+
+    -- 412 是 SE DataStoreServiceNotReady，绝不按版本冲突重试 5 轮
+    backend:queue_update_fault("u_alpha", {
+      kind = "before_transform_error",
+      message = "412 DataStoreServiceNotReady",
+    })
+    backend:queue_get_fault("u_alpha", { message = "412 DataStoreServiceNotReady" })
+    local notReadyRes = store:record_test_progress({
+      accountKey = "u_alpha",
+      entryId = "srv-a:entry:1",
+      opId = "op-412-not-ready",
+      delta = 1,
+    }, 115)
+    assert.is_false(notReadyRes.ok)
+    assert.are.equal("update_error_unknown", notReadyRes.reason)
+    assert.are.equal(1, notReadyRes.attempts)
   end)
 
   it("提交结果未知时用 UseCache=false 且 WithKeyInfo=true 回读核对：已提交恢复原结果，未提交沿用原操作编号重试", function()
@@ -676,6 +723,24 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.equal("op-leave-final-b", rejoinedBeta.unresolvedReadback[1].opId)
     assert.is_false(rejoinedBeta.unresolvedReadback[1].opAppliedInStorage)
     assert.are.equal(0, rejoinedBeta.unresolvedReadback[1].readbackProgress)
+
+    local history = store:get_reconcile_history()
+    assert.are.equal(1, #history)
+    assert.are.equal("op-leave-final-b", history[1].opId)
+
+    -- 关服窗口追踪：异步已完成任务正确计入 completedCount，超时挂起任务只记未决绝不二次同步执行 update
+    local tracker = store:begin_shutdown_tracking(210)
+    assert.are.equal(1, #tracker.taskKeys)
+    local callsBeforeTimeout = #backend.calls
+    local timeoutReport = store:finalize_shutdown_tracking(tracker, {
+      nowSeconds = 240,
+      elapsedSeconds = 30,
+    })
+    assert.is_true(timeoutReport.timedOut)
+    assert.are.equal(0, timeoutReport.completedCount)
+    assert.are.equal(1, #timeoutReport.unresolved)
+    assert.are.equal("shutdown_timeout", timeoutReport.unresolved[1].reason)
+    assert.are.equal(callsBeforeTimeout, #backend.calls)
   end)
 
   it("宿主缺少跨次存储能力时降级为本地快照恢复并明确标注，绝不冒充真实跨次读回且保持两档隔离", function()
@@ -758,7 +823,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
       testAccountAlias = "test_alpha",
     }, 10)
     local bClaim = store:acquire_entry({
-      accountKey = "bot:10001",
+      accountKey = "bot_10001",
       actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
       entryId = "srv-a:entry:2",
       ownerId = "owner-b",
@@ -767,7 +832,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.is_true(pClaim.ok)
     assert.is_true(bClaim.ok)
     assert.are.equal("10001", pClaim.storageKey)
-    assert.are.equal("bot:10001", bClaim.storageKey)
+    assert.are.equal("bot_10001", bClaim.storageKey)
 
     assert.is_true(store:record_test_progress({
       accountKey = "10001",
@@ -776,7 +841,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
       delta = 1,
     }, 12).ok)
     assert.are.equal(1, store:get_active_lease("10001").profile.testProgress)
-    assert.are.equal(0, store:get_active_lease("bot:10001").profile.testProgress)
+    assert.are.equal(0, store:get_active_lease("bot_10001").profile.testProgress)
 
     -- mutator 主动中止：返回 CANCELLED 且不写 processedOps、不递增修订号
     local revBefore = store:get_active_lease("10001").profile.revision

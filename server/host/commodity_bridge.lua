@@ -4,6 +4,7 @@
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local catalog_validator = require("server.rules.catalog_validator")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
@@ -13,35 +14,9 @@ local commodity_bridge = {}
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
-local function safe_call(fn, ...)
-  if type(fn) == "function" then
-    return fn(...)
-  end
-  return nil
-end
-
-local function server_now(world)
-  if world and world.GetServerTime then
-    local ok, now = pcall(world.GetServerTime, world)
-    if ok and type(now) == "number" then
-      return now
-    end
-  end
-  return 0
-end
-
-local function disconnect_list(connections)
-  if not connections then
-    return
-  end
-  for index = #connections, 1, -1 do
-    local conn = connections[index]
-    if conn and conn.Disconnect then
-      conn:Disconnect()
-    end
-    connections[index] = nil
-  end
-end
+local safe_call = host_utils.safe_call
+local server_now = host_utils.server_now
+local disconnect_list = host_utils.disconnect_list
 
 function commodity_bridge.new(profileBridge, config)
   assert(type(profileBridge) == "table" and type(profileBridge.store) == "table", "profileBridge with store required")
@@ -159,11 +134,12 @@ function BridgeMethods:_query_platform_commodity(player, accountKey, actorKind, 
       }
     end
     return {
-      ok = true,
+      ok = false,
       hasCommodity = false,
       count = 0,
+      error = "bot_platform_provider_not_configured",
       isSimulated = true,
-      providerKind = "local_bot_mock_default",
+      providerKind = "local_bot_mock_unconfigured",
     }
   end
 
@@ -507,39 +483,40 @@ end
 
 function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
-  return {
-    requiresRecovery = base.requiresRecovery,
-    onSessionSpawned = base.onSessionSpawned,
-    onCharacterRebind = base.onCharacterRebind,
-    onSessionDisconnected = base.onSessionDisconnected,
-    onControlInput = base.onControlInput,
-    onSessionCleanup = base.onSessionCleanup,
-    onSimulationStep = base.onSimulationStep,
+  local composed = host_utils.shallow_copy_hooks(base)
 
-    onRegisterPlatformCallbacks = function(runtimeInstance)
-      bridge:register_platform_callbacks(runtimeInstance)
-      safe_call(base.onRegisterPlatformCallbacks, runtimeInstance)
-    end,
+  composed.onRegisterPlatformCallbacks = function(runtimeInstance)
+    bridge:register_platform_callbacks(runtimeInstance)
+    safe_call(base.onRegisterPlatformCallbacks, runtimeInstance)
+  end
 
-    onPlayerJoined = function(runtimeInstance, player, session)
-      safe_call(base.onPlayerJoined, runtimeInstance, player, session)
-      if session then
-        bridge:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, false)
-      end
-    end,
+  composed.onPlayerJoined = function(runtimeInstance, player, session)
+    safe_call(base.onPlayerJoined, runtimeInstance, player, session)
+    if session then
+      bridge:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, false)
+    end
+  end
 
-    onRecoveryCompleted = function(runtimeInstance, player, session, acquireResult)
-      safe_call(base.onRecoveryCompleted, runtimeInstance, player, session, acquireResult)
-      bridge:reconcile_on_entry(runtimeInstance, player, session)
-    end,
+  composed.onSyncSnapshotSent = function(runtimeInstance, accountKey, session, snapshotMsg, player)
+    safe_call(base.onSyncSnapshotSent, runtimeInstance, accountKey, session, snapshotMsg, player)
+    if session then
+      bridge:push_shop_state(runtimeInstance, accountKey, session.entryId, session.recoveryStatus, false)
+    end
+  end
 
-    onCustomMessage = function(runtimeInstance, sender, payload, player)
-      if bridge:handle_client_message(runtimeInstance, sender, payload, player) then
-        return true
-      end
-      return safe_call(base.onCustomMessage, runtimeInstance, sender, payload, player)
-    end,
-  }
+  composed.onRecoveryCompleted = function(runtimeInstance, player, session, acquireResult)
+    safe_call(base.onRecoveryCompleted, runtimeInstance, player, session, acquireResult)
+    bridge:reconcile_on_entry(runtimeInstance, player, session)
+  end
+
+  composed.onCustomMessage = function(runtimeInstance, sender, payload, player)
+    if bridge:handle_client_message(runtimeInstance, sender, payload, player) then
+      return true
+    end
+    return safe_call(base.onCustomMessage, runtimeInstance, sender, payload, player)
+  end
+
+  return composed
 end
 
 return commodity_bridge

@@ -10,9 +10,36 @@ PanelMethods.__index = PanelMethods
 
 local PANEL_POS_X = 24
 local PANEL_POS_Y = 120
-local PANEL_WIDTH = 360
-local PANEL_HEIGHT = 176
+local PANEL_WIDTH = 380
+local PANEL_HEIGHT = 224
+local CONTENT_LEFT_X = 8
+local HEADER_POS_Y = 6
+local HEADER_WIDTH = 364
+local HEADER_HEIGHT = 28
+local STATUS_ROW_Y = 38
+local STATUS_LABEL_WIDTH = 204
+local STATUS_ROW_HEIGHT = 36
+local ACTION_BTN_WIDTH = 74
+local ACTION_BTN_HEIGHT = 32
+local RETRY_BTN_X = 218
+local RECONCILE_BTN_X = 298
 local ROW_HEIGHT = 44
+local ROW_GAP_Y = 8
+local AUTO_AIM_ROW_Y = STATUS_ROW_Y + STATUS_ROW_HEIGHT + ROW_GAP_Y
+local AUTO_AIM_LABEL_WIDTH = 186
+local AUTO_AIM_BUY_BTN_X = 200
+local AUTO_AIM_BUY_BTN_WIDTH = 74
+local AUTO_AIM_TOGGLE_BTN_X = 280
+local AUTO_AIM_TOGGLE_BTN_WIDTH = 92
+local DIAMOND_ROW_Y = AUTO_AIM_ROW_Y + ROW_HEIGHT + ROW_GAP_Y
+local DIAMOND_LABEL_WIDTH = 266
+local DIAMOND_BUY_BTN_X = 280
+local DIAMOND_BUY_BTN_WIDTH = 92
+local ROW_BTN_OFFSET_Y = 4
+local ROW_BTN_HEIGHT = 36
+local FONT_SIZE_HEADER = 18
+local FONT_SIZE_BODY = 16
+local FONT_SIZE_BUTTON = 16
 
 local COLOR_TEXT = { r = 1, g = 1, b = 1, a = 1 }
 local COLOR_BTN_ACTIVE = { r = 0.18, g = 0.56, b = 0.88, a = 1 }
@@ -23,6 +50,16 @@ local function safe_call(fn, ...)
     return fn(...)
   end
   return nil
+end
+
+local function shallow_copy_hooks(hooks)
+  local copied = {}
+  if type(hooks) == "table" then
+    for key, value in pairs(hooks) do
+      copied[key] = value
+    end
+  end
+  return copied
 end
 
 local function make_color(c)
@@ -70,6 +107,9 @@ function shop_panel.create()
     rootNode = nil,
     childNodes = {},
     headerLabel = nil,
+    statusLabel = nil,
+    retryButton = nil,
+    reconcileButton = nil,
     itemWidgets = {},
     connections = {},
   }
@@ -100,7 +140,7 @@ function PanelMethods:_create_label(parent, name, x, y, w, h, text, fontSize)
     Size = Vector2.New(w, h),
     Text = text,
     TextColor = make_color(COLOR_TEXT),
-    FontSize = fontSize or 18,
+    FontSize = fontSize or FONT_SIZE_HEADER,
     Visible = true,
   })
   if node then
@@ -119,7 +159,7 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
     ButtonNormalColor = make_color(COLOR_BTN_ACTIVE),
     ButtonDisableColor = make_color(COLOR_BTN_DISABLED),
     ButtonTextColor = make_color(COLOR_TEXT),
-    ButtonTextFontSize = 16,
+    ButtonTextFontSize = FONT_SIZE_BUTTON,
     TouchEnabled = true,
     Disabled = true,
     Visible = true,
@@ -154,17 +194,68 @@ function PanelMethods:_ensure_ui()
   end
 
   self.rootNode = container
-  self.headerLabel = self:_create_label(container, "m0_shop_header", 8, 6, 344, 28, "M0 样品商店 | 钻石: 0", 18)
+  self.headerLabel = self:_create_label(
+    container,
+    "m0_shop_header",
+    CONTENT_LEFT_X,
+    HEADER_POS_Y,
+    HEADER_WIDTH,
+    HEADER_HEIGHT,
+    "M0 样品商店 | 进度: 0 | 钻石: 0",
+    FONT_SIZE_HEADER
+  )
+  self.statusLabel = self:_create_label(
+    container,
+    "m0_recovery_status",
+    CONTENT_LEFT_X,
+    STATUS_ROW_Y,
+    STATUS_LABEL_WIDTH,
+    STATUS_ROW_HEIGHT,
+    "同步状态: 恢复中",
+    FONT_SIZE_BODY
+  )
+  self.retryButton = self:_create_button(
+    container,
+    "m0_retry_sync_btn",
+    RETRY_BTN_X,
+    STATUS_ROW_Y + 2,
+    ACTION_BTN_WIDTH,
+    ACTION_BTN_HEIGHT,
+    "重试",
+    function()
+      self:request_retry_sync()
+    end
+  )
+  self.reconcileButton = self:_create_button(
+    container,
+    "m0_reconcile_btn",
+    RECONCILE_BTN_X,
+    STATUS_ROW_Y + 2,
+    ACTION_BTN_WIDTH,
+    ACTION_BTN_HEIGHT,
+    "核对",
+    function()
+      self:request_reconcile()
+    end
+  )
 
-  local autoAimY = 42
-  local autoAimLabel = self:_create_label(container, "m0_auto_aim_status", 8, autoAimY, 176, ROW_HEIGHT, "自动瞄准: 恢复中", 16)
+  local autoAimLabel = self:_create_label(
+    container,
+    "m0_auto_aim_status",
+    CONTENT_LEFT_X,
+    AUTO_AIM_ROW_Y,
+    AUTO_AIM_LABEL_WIDTH,
+    ROW_HEIGHT,
+    "自瞄: 恢复中",
+    FONT_SIZE_BODY
+  )
   local autoAimBuyBtn = self:_create_button(
     container,
     "m0_auto_aim_buy_btn",
-    190,
-    autoAimY + 4,
-    72,
-    36,
+    AUTO_AIM_BUY_BTN_X,
+    AUTO_AIM_ROW_Y + ROW_BTN_OFFSET_Y,
+    AUTO_AIM_BUY_BTN_WIDTH,
+    ROW_BTN_HEIGHT,
     "购买",
     function()
       self:request_open_purchase_panel(catalog.BUSINESS_IDS.AUTO_AIM)
@@ -173,10 +264,10 @@ function PanelMethods:_ensure_ui()
   local autoAimToggleBtn = self:_create_button(
     container,
     "m0_auto_aim_toggle_btn",
-    268,
-    autoAimY + 4,
-    84,
-    36,
+    AUTO_AIM_TOGGLE_BTN_X,
+    AUTO_AIM_ROW_Y + ROW_BTN_OFFSET_Y,
+    AUTO_AIM_TOGGLE_BTN_WIDTH,
+    ROW_BTN_HEIGHT,
     "自瞄: 关",
     function()
       local current = shop_view.get_item_view(self.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
@@ -189,15 +280,23 @@ function PanelMethods:_ensure_ui()
     toggleButton = autoAimToggleBtn,
   }
 
-  local diamondY = autoAimY + ROW_HEIGHT + 10
-  local diamondLabel = self:_create_label(container, "m0_diamond_100_status", 8, diamondY, 250, ROW_HEIGHT, "100钻石: 恢复中", 16)
+  local diamondLabel = self:_create_label(
+    container,
+    "m0_diamond_100_status",
+    CONTENT_LEFT_X,
+    DIAMOND_ROW_Y,
+    DIAMOND_LABEL_WIDTH,
+    ROW_HEIGHT,
+    "100钻石: 恢复中",
+    FONT_SIZE_BODY
+  )
   local diamondBuyBtn = self:_create_button(
     container,
     "m0_diamond_100_buy_btn",
-    268,
-    diamondY + 4,
-    84,
-    36,
+    DIAMOND_BUY_BTN_X,
+    DIAMOND_ROW_Y + ROW_BTN_OFFSET_Y,
+    DIAMOND_BUY_BTN_WIDTH,
+    ROW_BTN_HEIGHT,
     "购买",
     function()
       self:request_open_purchase_panel(catalog.BUSINESS_IDS.DIAMOND_100)
@@ -217,15 +316,34 @@ function PanelMethods:render()
   if not self.uiBuilt then
     return
   end
+  local summary = shop_view.get_status_summary(self.viewState)
   if self.headerLabel then
-    self.headerLabel.Text = string.format("M0 样品商店 | 钻石: %d", tonumber(self.viewState.diamondBalance) or 0)
+    self.headerLabel.Text = string.format(
+      "M0 样品商店 | 进度: %d | 钻石: %d",
+      tonumber(summary.confirmedProgress) or 0,
+      tonumber(summary.diamondBalance) or 0
+    )
+  end
+  if self.statusLabel then
+    local reason = summary.lastRejectReason or summary.lastBlockReason
+    if type(reason) == "string" and #reason > 0 then
+      self.statusLabel.Text = string.format("同步状态: %s (%s)", summary.recoveryLabel, reason)
+    else
+      self.statusLabel.Text = string.format("同步状态: %s", summary.recoveryLabel)
+    end
+  end
+  if self.retryButton then
+    self.retryButton.Disabled = not summary.canRetrySync
+  end
+  if self.reconcileButton then
+    self.reconcileButton.Disabled = not summary.canReconcile
   end
 
   local autoAimView = shop_view.get_item_view(self.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
   local autoAimWidgets = self.itemWidgets[catalog.BUSINESS_IDS.AUTO_AIM]
   if autoAimWidgets then
     if autoAimWidgets.label then
-      autoAimWidgets.label.Text = string.format("自动瞄准: %s", autoAimView.statusLabel)
+      autoAimWidgets.label.Text = string.format("自瞄: %s", autoAimView.statusLabel)
     end
     if autoAimWidgets.buyButton then
       autoAimWidgets.buyButton.Disabled = not autoAimView.canOpenPanel
@@ -253,11 +371,33 @@ function PanelMethods:render()
   end
 end
 
+function PanelMethods:request_retry_sync()
+  if self.runtimeInstance and type(self.runtimeInstance.retry_sync) == "function" then
+    return self.runtimeInstance:retry_sync()
+  end
+  return nil
+end
+
+function PanelMethods:request_reconcile(businessId)
+  local res = shop_view.request_reconcile(self.viewState, businessId, "manual_refresh")
+  if res.action == "send_reconcile_request" and self.runtimeInstance and self.runtimeInstance.send_message then
+    self.runtimeInstance:send_message(res.message)
+  end
+  return res
+end
+
+function PanelMethods:notify_panel_cancelled(businessId)
+  local res = shop_view.handle_panel_cancelled(self.viewState, businessId)
+  self:render()
+  return res
+end
+
 function PanelMethods:request_open_purchase_panel(businessId)
   local res = shop_view.request_open_panel(self.viewState, businessId)
   if res.action == "send_open_panel_request" and self.runtimeInstance and self.runtimeInstance.send_message then
     self.runtimeInstance:send_message(res.message)
   end
+  self:render()
   return res
 end
 
@@ -286,14 +426,18 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
     local action = shop_view.handle_open_panel_result(self.viewState, payload)
     if action.action == "show_purchase_panel" then
       local localPlayer = self:_get_local_player()
+      local opened = false
       if localPlayer and self.commodityService and self.commodityService.ShowGoodsPurchasePanel then
-        pcall(
+        opened = pcall(
           self.commodityService.ShowGoodsPurchasePanel,
           self.commodityService,
           localPlayer,
           action.rawId,
           action.showTimeSeconds
         )
+      end
+      if not opened then
+        shop_view.handle_panel_cancelled(self.viewState, action.businessId)
       end
     end
     self:render()
@@ -312,48 +456,51 @@ function PanelMethods:stop()
   destroy_eui_node(self.rootNode)
   self.rootNode = nil
   self.headerLabel = nil
+  self.statusLabel = nil
+  self.retryButton = nil
+  self.reconcileButton = nil
   self.itemWidgets = {}
   self.uiBuilt = false
 end
 
 function shop_panel.compose_runtime_hooks(panel, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
-  return {
-    onBindPresentation = base.onBindPresentation,
+  local composed = shallow_copy_hooks(base)
 
-    onSnapshotApplied = function(runtimeInstance, snapshot)
-      panel.runtimeInstance = runtimeInstance
-      if snapshot then
-        shop_view.apply_recovery_status(panel.viewState, snapshot.recoveryStatus, snapshot)
-        panel:_ensure_ui()
-        panel:render()
-      end
-      safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
-    end,
-
-    onSyncStatusChanged = function(runtimeInstance, recoveryStatus, detail)
-      panel.runtimeInstance = runtimeInstance
-      shop_view.apply_recovery_status(panel.viewState, recoveryStatus, detail)
+  composed.onSnapshotApplied = function(runtimeInstance, snapshot)
+    panel.runtimeInstance = runtimeInstance
+    if snapshot then
+      shop_view.apply_recovery_status(panel.viewState, snapshot.recoveryStatus, snapshot)
       panel:_ensure_ui()
       panel:render()
-      safe_call(base.onSyncStatusChanged, runtimeInstance, recoveryStatus, detail)
-    end,
+    end
+    safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
+  end
 
-    onCustomMessage = function(runtimeInstance, payload)
-      if panel:handle_server_message(runtimeInstance, payload) then
-        return true
-      end
-      return safe_call(base.onCustomMessage, runtimeInstance, payload)
-    end,
+  composed.onSyncStatusChanged = function(runtimeInstance, recoveryStatus, detail)
+    panel.runtimeInstance = runtimeInstance
+    shop_view.apply_recovery_status(panel.viewState, recoveryStatus, detail)
+    panel:_ensure_ui()
+    panel:render()
+    safe_call(base.onSyncStatusChanged, runtimeInstance, recoveryStatus, detail)
+  end
 
-    onHeartbeat = function(runtimeInstance, deltaTime, elapsedSeconds)
-      panel.runtimeInstance = runtimeInstance
-      if not panel.uiBuilt then
-        panel:_ensure_ui()
-      end
-      safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
-    end,
-  }
+  composed.onCustomMessage = function(runtimeInstance, payload)
+    if panel:handle_server_message(runtimeInstance, payload) then
+      return true
+    end
+    return safe_call(base.onCustomMessage, runtimeInstance, payload)
+  end
+
+  composed.onHeartbeat = function(runtimeInstance, deltaTime, elapsedSeconds)
+    panel.runtimeInstance = runtimeInstance
+    if not panel.uiBuilt then
+      panel:_ensure_ui()
+    end
+    safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
+  end
+
+  return composed
 end
 
 return shop_panel

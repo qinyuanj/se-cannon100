@@ -48,6 +48,7 @@ local DEFAULT_ITEMS = {
     price = 20,
     consumptionMode = catalog.CONSUMPTION_MODES.PERMANENT,
     permanentLimit = 1,
+    purchaseLimitType = nil,
     batchLimit = 1,
     quantity = 1,
     visible = true,
@@ -55,7 +56,6 @@ local DEFAULT_ITEMS = {
     productId = nil,
     commodityId = nil,
     commodityInfos = {},
-    goodsIdMapping = nil,
   },
   [catalog.BUSINESS_IDS.DIAMOND_100] = {
     businessId = catalog.BUSINESS_IDS.DIAMOND_100,
@@ -65,6 +65,7 @@ local DEFAULT_ITEMS = {
     diamondPerUnit = 100,
     consumptionMode = catalog.CONSUMPTION_MODES.AMOUNT,
     permanentLimit = 5,
+    purchaseLimitType = nil,
     batchLimit = 1,
     quantity = 1,
     visible = true,
@@ -72,23 +73,22 @@ local DEFAULT_ITEMS = {
     productId = nil,
     commodityId = nil,
     commodityInfos = {},
-    goodsIdMapping = nil,
   },
 }
 
 -- 按环境登记的本图绑定表；正式编号未分配前显式留 nil 待核。
 catalog.ENVIRONMENT_BINDINGS = {
   studio_test = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
+    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
+    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
   },
   server_test = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
+    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
+    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
   },
   production = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {}, goodsIdMapping = nil },
+    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
+    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
   },
 }
 
@@ -137,6 +137,7 @@ local function clone_item(base, envBinding, overrideBinding)
     diamondPerUnit = base.diamondPerUnit,
     consumptionMode = base.consumptionMode,
     permanentLimit = base.permanentLimit,
+    purchaseLimitType = base.purchaseLimitType,
     batchLimit = base.batchLimit,
     quantity = base.quantity,
     visible = base.visible,
@@ -144,7 +145,6 @@ local function clone_item(base, envBinding, overrideBinding)
     productId = normalize_optional_string(base.productId),
     commodityId = is_positive_integer(base.commodityId) and base.commodityId or nil,
     commodityInfos = clone_commodity_infos(base.commodityInfos),
-    goodsIdMapping = normalize_optional_string(base.goodsIdMapping),
   }
 
   local function apply_binding(binding)
@@ -163,8 +163,8 @@ local function clone_item(base, envBinding, overrideBinding)
     if binding.commodityInfos ~= nil then
       merged.commodityInfos = clone_commodity_infos(binding.commodityInfos)
     end
-    if binding.goodsIdMapping ~= nil then
-      merged.goodsIdMapping = normalize_optional_string(binding.goodsIdMapping)
+    if binding.purchaseLimitType ~= nil and math.type(binding.purchaseLimitType) == "integer" then
+      merged.purchaseLimitType = binding.purchaseLimitType
     end
     if binding.visible ~= nil then
       merged.visible = binding.visible == true
@@ -188,6 +188,14 @@ end
 
 function catalog.is_valid_business_id(businessId)
   return DEFAULT_ITEMS[businessId] ~= nil
+end
+
+function catalog.get_default_item(businessId)
+  local base = DEFAULT_ITEMS[businessId]
+  if not base then
+    return nil
+  end
+  return clone_item(base, nil, nil)
 end
 
 function catalog.build_environment_catalog(environment, overrideBindings)

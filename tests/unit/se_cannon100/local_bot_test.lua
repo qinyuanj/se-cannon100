@@ -75,7 +75,8 @@ describe("server.rules.local_bot", function()
     })
     assert.are.equal("alpha", identity.botId)
     assert.are.equal("bot_alpha", identity.accountKey)
-    assert.are.equal("bot:bot_alpha", identity.storageKey)
+    assert.are.equal("bot_alpha", identity.storageKey)
+    assert.is_truthy(identity.storageKey:match("^[%w_]+$"))
     assert.are.equal(constants.ACTOR_KINDS.LOCAL_BOT, identity.actorKind)
     assert.are.equal("演练艇甲", identity.displayName)
     assert.are.equal("local_bot_alpha", identity.testAccountAlias)
@@ -167,15 +168,15 @@ describe("server.rules.local_bot", function()
     }, 15)
     assert.is_true(entered.ok)
     assert.are.equal("bot_drill_1", entered.identity.accountKey)
-    assert.are.equal("bot:bot_drill_1", entered.identity.storageKey)
+    assert.are.equal("bot_drill_1", entered.identity.storageKey)
     assert.are.equal("spawn_east", entered.session.spawnPointId)
     assert.are.equal(1, entered.session.slotIndex)
     assert.are.equal(3, session_registry.get_occupied_capacity(registry))
     assert.is_table(ship_control.get_ship(ctrl, "bot_drill_1"))
     assert.are.equal(entered.session.voyageId, ship_control.get_ship(ctrl, "bot_drill_1").voyageId)
 
-    -- 主档存储键完全隔离：机器人落盘在 bot:bot_drill_1，甲乙未受任何影响
-    local botRaw = backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "bot:bot_drill_1")
+    -- 主档存储键完全隔离：机器人落盘在 bot_drill_1，甲乙未受任何影响
+    local botRaw = backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "bot_drill_1")
     local alphaRaw = backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "u_alpha")
     local betaRaw = backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "u_beta")
     assert.is_table(botRaw)
@@ -210,7 +211,7 @@ describe("server.rules.local_bot", function()
     assert.are.equal("u_alpha", roster.enginePlayers[1].accountKey)
     assert.are.equal("u_beta", roster.enginePlayers[2].accountKey)
     assert.are.equal("bot_drill_1", roster.localBots[1].accountKey)
-    assert.are.equal("bot:bot_drill_1", roster.localBots[1].storageKey)
+    assert.are.equal("bot_drill_1", roster.localBots[1].storageKey)
     assert.are.equal(entered.session.entryId, roster.localBots[1].entryId)
     assert.are.equal(entered.session.voyageId, roster.localBots[1].voyageId)
 
@@ -224,7 +225,7 @@ describe("server.rules.local_bot", function()
 
   it("主档读取失败时本地机器人保持恢复失败态、不建空档、不出船也不占泊位", function()
     local backend = datastore_fixture.new()
-    backend:queue_get_fault("bot:bot_fail", { message = "simulated_datastore_down" })
+    backend:queue_get_fault("bot_fail", { message = "simulated_datastore_down" })
     local store = profile_store.new({
       storage = backend:open_handle("se_cannon100_m0_bot_test", "m0_bot_scope", "srv-studio-fail"),
       isolation = make_isolation("local_bot_fail"),
@@ -253,7 +254,7 @@ describe("server.rules.local_bot", function()
     assert.are.equal("read_failed", res.reason)
     assert.are.equal(0, session_registry.get_occupied_capacity(registry))
     assert.is_nil(ship_control.get_ship(ctrl, "bot_fail"))
-    assert.is_nil(backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "bot:bot_fail"))
+    assert.is_nil(backend:peek_raw("se_cannon100_m0_bot_test", "m0_bot_scope", "bot_fail"))
   end)
 
   it("全链路复用真实操控序号/转向/停船/移动碰撞与绕岛航线结算，并完成销毁清理旧船旧消息泊位后重新入场无残留", function()
@@ -721,6 +722,92 @@ describe("server.rules.local_bot", function()
     assert.is_truthy(formatted:find("session=studio-dedup-session", 1, true))
     assert.is_truthy(formatted:find("run=srv-studio-dedup", 1, true))
     assert.is_truthy(formatted:find("acct=bot_solo", 1, true))
-    assert.is_truthy(formatted:find("key=bot:bot_solo", 1, true))
+    assert.is_truthy(formatted:find("key=bot_solo", 1, true))
+  end)
+
+  it("提供分步宿主状态同步接口，支持恢复失败重置、销毁残留核对与完整日志记录", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_bot_test", "m0_bot_scope", "srv-host-step"),
+      isolation = make_isolation("local_bot_step"),
+      leaseTtlSeconds = 60,
+    })
+    local registry = session_registry.new({
+      runId = "srv-host-step",
+      spawnPoints = make_spawn_points(),
+    })
+    local ctrl = ship_control.new()
+    local botState = local_bot.new({
+      isStudio = true,
+      testEnabled = true,
+      playSessionId = "studio-step-session",
+      runId = "srv-host-step",
+    })
+    local deps = {
+      registry = registry,
+      shipControl = ctrl,
+      profileStore = store,
+    }
+
+    local began = local_bot.begin_host_entry(botState, { botId = "step_1" }, 10)
+    assert.is_true(began.ok)
+    local botKey = began.identity.accountKey
+    assert.are.equal("bot_step_1", botKey)
+    assert.are.equal("bot_step_1", began.identity.storageKey)
+
+    local reg = session_registry.register_player(registry, {
+      accountKey = botKey,
+      displayName = began.identity.displayName,
+      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+      connectionId = began.identity.connectionId,
+      requiresRecovery = true,
+    }, 10)
+    local regRec = local_bot.record_host_register_result(botState, botKey, reg, 10)
+    assert.is_true(regRec.ok)
+    assert.are.equal(local_bot.PHASES.ENTERING, local_bot.get_bot(botState, botKey).phase)
+
+    -- 模拟读档失败：sync_host_session 必须把机器人从 ENTERING 恢复为 IDLE 并记录失败日志
+    local failed = session_registry.fail_recovery(registry, botKey, 11)
+    local failedSync = local_bot.sync_host_session(botState, botKey, failed.session, 11)
+    assert.are.equal("recovery_failed", failedSync.transition)
+    assert.are.equal(local_bot.PHASES.IDLE, local_bot.get_bot(botState, botKey).phase)
+
+    -- 再次恢复并出船成功：sync_host_session 切为 SAILING 并记录出船日志
+    local completed = session_registry.complete_recovery(registry, botKey, { confirmedProgress = 0 }, 12)
+    assert.are.equal("spawned", completed.action)
+    ship_control.register_ship(ctrl, {
+      accountKey = botKey,
+      entryId = completed.session.entryId,
+      voyageId = completed.session.voyageId,
+      position = completed.session.shipPosition,
+      headingDeg = completed.session.shipHeadingDeg,
+    }, 12)
+    local spawnedSync = local_bot.sync_host_session(botState, botKey, completed.session, 12)
+    assert.are.equal("spawned", spawnedSync.transition)
+    assert.are.equal(local_bot.PHASES.SAILING, local_bot.get_bot(botState, botKey).phase)
+    assert.are.equal(1, local_bot.get_bot(botState, botKey).cycleCount)
+
+    -- 标记销毁中并在离场清理后完成核对
+    local leaving = local_bot.begin_host_destroy(botState, botKey, 15)
+    assert.is_true(leaving.ok)
+    assert.are.equal(local_bot.PHASES.DESTROYING, local_bot.get_bot(botState, botKey).phase)
+    assert.are.equal("wait", local_bot.plan_drill_action(local_bot.get_bot(botState, botKey), 16).action)
+
+    local cleanup = session_registry.leave_session(registry, botKey, 15)
+    ship_control.unregister_ship(ctrl, botKey, cleanup.entryId, cleanup.voyageId)
+    local doneDestroy = local_bot.complete_host_destroy(botState, deps, botKey, cleanup, 16)
+    assert.is_true(doneDestroy.ok)
+    assert.is_true(doneDestroy.residual.isClean)
+    assert.are.equal(local_bot.PHASES.DESTROYED, local_bot.get_bot(botState, botKey).phase)
+
+    local logs = local_bot.get_logs(botState)
+    local events = {}
+    for _, entry in ipairs(logs) do
+      events[entry.event] = true
+    end
+    assert.is_true(events.bot_entered)
+    assert.is_true(events.bot_recovery_failed)
+    assert.is_true(events.bot_spawned)
+    assert.is_true(events.bot_destroyed)
   end)
 end)

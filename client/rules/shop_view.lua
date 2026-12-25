@@ -17,8 +17,15 @@ local STATUS_LABELS = {
   [constants.SHOP_ITEM_STATUS.UNAVAILABLE] = "不可购",
 }
 
+local RECOVERY_LABELS = {
+  [constants.RECOVERY_STATUS.RECOVERING] = "恢复中",
+  [constants.RECOVERY_STATUS.READY] = "已就绪",
+  [constants.RECOVERY_STATUS.TIMED_OUT] = "同步超时",
+  [constants.RECOVERY_STATUS.FAILED] = "恢复失败",
+}
+
 local ITEM_TITLES = {
-  [catalog.BUSINESS_IDS.AUTO_AIM] = "自动瞄准 (20金豆)",
+  [catalog.BUSINESS_IDS.AUTO_AIM] = "自瞄 (20金豆)",
   [catalog.BUSINESS_IDS.DIAMOND_100] = "100钻石 (100乐园币)",
 }
 
@@ -41,6 +48,10 @@ local function make_default_raw_item(businessId)
 end
 
 local function compute_item_status(state, rawItem)
+  if state.recoveryStatus == constants.RECOVERY_STATUS.TIMED_OUT
+    or state.recoveryStatus == constants.RECOVERY_STATUS.FAILED then
+    return constants.SHOP_ITEM_STATUS.UNAVAILABLE
+  end
   if state.recoveryStatus ~= constants.RECOVERY_STATUS.READY or not state.hasShopSync then
     return constants.SHOP_ITEM_STATUS.RECOVERING
   end
@@ -65,12 +76,23 @@ local function compute_item_status(state, rawItem)
   return constants.SHOP_ITEM_STATUS.AVAILABLE
 end
 
+local function compute_status_label(state, status)
+  if state.recoveryStatus == constants.RECOVERY_STATUS.TIMED_OUT then
+    return RECOVERY_LABELS[constants.RECOVERY_STATUS.TIMED_OUT]
+  end
+  if state.recoveryStatus == constants.RECOVERY_STATUS.FAILED then
+    return RECOVERY_LABELS[constants.RECOVERY_STATUS.FAILED]
+  end
+  return STATUS_LABELS[status] or status
+end
+
 local function project_item_view(state, businessId)
   local raw = state.rawItems[businessId] or make_default_raw_item(businessId)
   local status = compute_item_status(state, raw)
   local isRecoveringOrVerifying = status == constants.SHOP_ITEM_STATUS.RECOVERING
     or status == constants.SHOP_ITEM_STATUS.VERIFYING
     or status == constants.SHOP_ITEM_STATUS.PENDING_VERIFICATION
+    or state.recoveryStatus ~= constants.RECOVERY_STATUS.READY
   local limitReached = (raw.permanentLimit > 0 and raw.creditedCount >= raw.permanentLimit)
     or (businessId == catalog.BUSINESS_IDS.AUTO_AIM and raw.owned)
   local canOpenPanel = (not isRecoveringOrVerifying)
@@ -83,7 +105,7 @@ local function project_item_view(state, businessId)
     businessId = businessId,
     title = ITEM_TITLES[businessId] or businessId,
     status = status,
-    statusLabel = STATUS_LABELS[status] or status,
+    statusLabel = compute_status_label(state, status),
     rawId = raw.rawId,
     catalogValid = raw.catalogValid == true,
     owned = raw.owned == true,
@@ -108,8 +130,10 @@ function shop_view.new()
     recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
     reconciling = false,
     pendingReconcile = false,
+    confirmedProgress = 0,
     diamondBalance = 0,
     activePanel = nil,
+    lastRejectReason = nil,
     lastBlockReason = nil,
     rawItems = {
       [catalog.BUSINESS_IDS.AUTO_AIM] = make_default_raw_item(catalog.BUSINESS_IDS.AUTO_AIM),
@@ -120,6 +144,10 @@ end
 
 function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
   state.recoveryStatus = recoveryStatus or constants.RECOVERY_STATUS.RECOVERING
+  if state.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
+    or state.recoveryStatus == constants.RECOVERY_STATUS.READY then
+    state.lastRejectReason = nil
+  end
   if type(snapshot) == "table" then
     if type(snapshot.entryId) == "string" and #snapshot.entryId > 0 then
       if state.entryId ~= snapshot.entryId then
@@ -127,6 +155,13 @@ function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
         state.lastShopSyncVersion = 0
         state.activePanel = nil
       end
+    end
+    if type(snapshot.confirmedProgress) == "number" then
+      state.confirmedProgress = snapshot.confirmedProgress
+    end
+    if type(snapshot.reason) == "string" and #snapshot.reason > 0
+      and state.recoveryStatus == constants.RECOVERY_STATUS.FAILED then
+      state.lastRejectReason = snapshot.reason
     end
     if type(snapshot.entitlements) == "table" then
       state.diamondBalance = snapshot.entitlements.diamondBalance or state.diamondBalance
@@ -136,6 +171,24 @@ function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
     end
   end
   return { action = "updated" }
+end
+
+function shop_view.get_status_summary(state)
+  local canRetrySync = state.recoveryStatus == constants.RECOVERY_STATUS.TIMED_OUT
+    or state.recoveryStatus == constants.RECOVERY_STATUS.FAILED
+  local canReconcile = state.recoveryStatus == constants.RECOVERY_STATUS.READY
+    and type(state.entryId) == "string"
+    and #state.entryId > 0
+  return {
+    recoveryStatus = state.recoveryStatus,
+    recoveryLabel = RECOVERY_LABELS[state.recoveryStatus] or tostring(state.recoveryStatus),
+    canRetrySync = canRetrySync,
+    canReconcile = canReconcile,
+    confirmedProgress = state.confirmedProgress or 0,
+    diamondBalance = state.diamondBalance or 0,
+    lastRejectReason = state.lastRejectReason,
+    lastBlockReason = state.lastBlockReason,
+  }
 end
 
 function shop_view.apply_shop_state_sync(state, payload)

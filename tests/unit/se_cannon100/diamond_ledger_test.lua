@@ -130,7 +130,7 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
       cFixture = cFixture,
       writerTag = "srv-2",
     })
-    acquire_account(store2, "account_a", "entry-a-2", "owner-2", 130, "account_a")
+    local acq2 = acquire_account(store2, "account_a", "entry-a-2", "owner-2", 130, "account_a")
     local entryRes = ledger2:reconcile_on_entry({
       accountKey = "account_a",
       entryId = "entry-a-2",
@@ -148,11 +148,18 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     assert.are.equal(2, entryRes.profile.entitlements.creditedCounts["diamond_100:10002"])
     assert.are.equal(200, entryRes.sessionProfileData.entitlements.diamondBalance)
 
-    -- 乙账号全程不受影响，余额与已入账份数仍为 0
+    -- 乙账号全程不受影响，余额与已入账份数仍为 0；甲账号重进后的商店同步处于 READY 态
     local profileB = store:get_active_lease("account_b").profile
     assert.are.equal(0, profileB.wallet.diamondBalance)
     assert.are.equal(0, profileB.entitlements.creditedCounts.diamond_100 or 0)
-    assert.are.equal(constants.RECOVERY_STATUS.READY, constants.RECOVERY_STATUS.READY)
+    assert.are.equal("ready", acq2.state)
+    local shopAfterEntry = ledger2:build_account_shop_state({
+      accountKey = "account_a",
+      entryId = "entry-a-2",
+      snapshotVersion = 1,
+      runtimeGoods = cFixture:get_goods(),
+    })
+    assert.are.equal(constants.RECOVERY_STATUS.READY, shopAfterEntry.recoveryStatus)
   end)
 
   it("累计份数观察序列 0、1、1、2、1、2 依次仅入账 0、100、0、100、0、0，倒退绝不下调已入账份数，且按道具版本独立计数", function()
@@ -720,6 +727,48 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     assert.are.equal(0, dupPending.deltaDiamonds)
     assert.are.equal("pending_verification_exists", dupPending.grantOutcome)
     assert.are.equal(1, #store:get_active_lease("account_a").profile.entitlements.pendingVerifications)
+
+    -- 未显式传 verificationId 时按稳定特征去重：跨不同时间戳多次重查同一未变可变库存只保留 1 条待核对记录
+    acquire_account(store, "account_c", "entry-c-1", "owner-1", 600, "account_c")
+    local autoId1 = ledger:reconcile_business_item({
+      accountKey = "account_c",
+      entryId = "entry-c-1",
+      businessId = "diamond_100",
+      trigger = "GoodsPurchaseCompleted",
+      platformQuery = {
+        ok = true,
+        hasCommodity = true,
+        count = 1,
+        sourceKey = "mutable_inventory_source",
+        deliveryBasis = diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY,
+        isSimulated = true,
+      },
+      nowSeconds = 605,
+    })
+    assert.is_true(autoId1.ok)
+    assert.is_true(autoId1.mutated)
+    assert.are.equal("pending_verification_recorded", autoId1.grantOutcome)
+
+    local autoId2 = ledger:reconcile_business_item({
+      accountKey = "account_c",
+      entryId = "entry-c-1",
+      businessId = "diamond_100",
+      trigger = "EntryReconcile",
+      platformQuery = {
+        ok = true,
+        hasCommodity = true,
+        count = 1,
+        sourceKey = "mutable_inventory_source",
+        deliveryBasis = diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY,
+        isSimulated = true,
+      },
+      nowSeconds = 625,
+    })
+    assert.is_true(autoId2.ok)
+    assert.is_false(autoId2.mutated)
+    assert.are.equal("pending_verification_exists", autoId2.grantOutcome)
+    assert.are.equal(autoId1.verificationId, autoId2.verificationId)
+    assert.are.equal(1, #store:get_active_lease("account_c").profile.entitlements.pendingVerifications)
 
     -- 客户端同步显示「待核对」且暂停重复购买
     local viewA = shop_view.new()

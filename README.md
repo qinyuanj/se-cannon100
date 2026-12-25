@@ -2,7 +2,7 @@
 
 蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 工程仓库。
 
-**现状：M0 进行中（已脱离零玩法占位）。** 已实现双端入口（`client/main.lua`、`server/main.lua`）、共享协议校验、服务端唯一入场/出船/泊位分配规则与客户端快照补发/版本筛选链路；船体操控与外观挂接、账号主档、绕岛航线、两件样品商品与本地机器人仍在后续 M0 子工单中陆续接入。语法、lint、离线测试和 EmmyLua 诊断都是静态 / 离线门禁：通过不等于做过编辑器试玩，也不等于地图可运行、玩法或平台回调已验收。
+**现状：M0 核心工程链路已离线落地（尚未做编辑器试玩与线上平台验收）。** 已实现双端入口（`client/main.lua`、`server/main.lua`）、共享协议与商品目录配置、服务端唯一入场/出船/泊位分配、客户端快照补发与最小样品 UI、简化船体操控与外观挂接、账号主档持久化与租约控制、绕「海岛2」航线测试记账、两件样品商品目录校验与 `auto_aim` 永久权益、`diamond_100` 累计份数记账与永久限购，以及 Studio 本地机器人演练链路。语法、lint、离线测试和 EmmyLua 诊断都是静态 / 离线门禁：通过不等于做过编辑器试玩，也不等于地图可运行、玩法或平台回调已验收。
 
 ## 环境与依赖（Windows）
 
@@ -129,7 +129,7 @@ lua tools/cli.lua worktree-init
 ## 目录
 
 - `client/`、`server/`：客户端与服务端入口及分层代码——`rules/` 存放零引擎依赖的纯 Lua 确定性规则，`host/` 与 `main.lua` 为轻薄的 SE 引擎装配层。
-- `common/`：三端共享纯 Lua（仓库身份、`common/m0/` 共享常量与协议校验）；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
+- `common/`：三端共享纯 Lua（仓库身份、`common/m0/` 共享常量、协议校验、两件样品商品目录与绕岛航线配置）；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
 - `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
 - `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。
 - 评审规约见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。

@@ -1,5 +1,6 @@
 -- 服务端绕「海岛2」测试航线薄装配层：衔接 ship_body 步进回调、datastore_bridge 串行记账与交付检查表日志输出。
 local route_config = require("common.m0.route_config")
+local host_utils = require("server.host.host_utils")
 local island_route = require("server.rules.island_route")
 local session_registry = require("server.rules.session_registry")
 
@@ -7,22 +8,8 @@ local route_tracker = {}
 local TrackerMethods = {}
 TrackerMethods.__index = TrackerMethods
 
-local function safe_call(fn, ...)
-  if type(fn) == "function" then
-    return fn(...)
-  end
-  return nil
-end
-
-local function read_server_now(world)
-  if world and world.GetServerTime then
-    local ok, now = pcall(world.GetServerTime, world)
-    if ok and type(now) == "number" then
-      return now
-    end
-  end
-  return 0
-end
+local safe_call = host_utils.safe_call
+local read_server_now = host_utils.server_now
 
 function route_tracker.new(options)
   local opts = type(options) == "table" and options or {}
@@ -42,6 +29,10 @@ end
 
 function TrackerMethods:get_progress(accountKey)
   return island_route.get_progress(self.state, accountKey)
+end
+
+function TrackerMethods:get_last_audit_log()
+  return self.lastAuditLog
 end
 
 function TrackerMethods:handle_session_cleanup(cleanup)
@@ -103,12 +94,7 @@ function TrackerMethods:handle_after_step(stepResult, runtimeInstance)
 end
 
 function TrackerMethods:compose_hooks(baseHooks)
-  local composed = {}
-  if type(baseHooks) == "table" then
-    for k, v in pairs(baseHooks) do
-      composed[k] = v
-    end
-  end
+  local composed = host_utils.shallow_copy_hooks(baseHooks)
   local origCleanup = composed.onSessionCleanup
   composed.onSessionCleanup = function(runtimeInstance, cleanup, player)
     safe_call(origCleanup, runtimeInstance, cleanup, player)

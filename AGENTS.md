@@ -1,6 +1,6 @@
 # se-cannon100
 
-蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。现在只有工程底座：没有玩法逻辑、素材或可玩地图；`client/main.lua`、`server/main.lua` 是占位入口。环境、宿主绑定与 9 个命令见 `README.md`。
+蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。当前处于 M0 阶段：已落地双端入口（`client/main.lua`、`server/main.lua`）、共享协议与目录配置、船体操控与外观挂接、账号主档与租约、绕岛测试航线、两件样品商品（`auto_aim` 与 `diamond_100`）账本与最小入口、以及 Studio 本地机器人演练链路；尚未执行编辑器试玩、地图可运行或平台回调实测验收。环境、宿主绑定与 9 个命令见 `README.md`。
 
 ## 验证
 
@@ -35,7 +35,7 @@ Single-context. `GLOSSARY.md` and `docs/adr/` are created lazily only when a rea
 
 ## 编辑器与 UI 开发补充约定
 
-以下是 SE 的通用踩坑（2026-12-16 本地实践记录）。本仓尚无编辑器/UI 代码，也还没做过试玩；首次接入编辑器、试玩或 UI 时按此执行。`$CLI` 指 editor-cli。
+以下是 SE 的通用踩坑（2026-12-16 本地实践记录）。本仓已包含 M0 最小 EUI 面板与双端宿主接线，但尚未做过编辑器试玩；首次接入编辑器试玩或扩展 UI 时按此执行。`$CLI` 指 editor-cli。
 
 ### 试玩、截图与分辨率
 
