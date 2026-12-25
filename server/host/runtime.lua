@@ -243,6 +243,13 @@ function runtime.start(hooks)
           return
         end
 
+        if type(payload) == "table" and payload.type ~= constants.MESSAGE_TYPES.SYNC_REQUEST then
+          local handled = safe_call(instance.hooks.onCustomMessage, instance, sender, payload, player)
+          if handled == true then
+            return
+          end
+        end
+
         local hadSession = session_registry.get_session(registry, accountKey) ~= nil
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if not hadSession and result.action == "snapshot" and result.session then
@@ -310,6 +317,14 @@ function runtime.start(hooks)
       fire_to_account(accountKey, msg)
     end
     return msg
+  end
+
+  function instance:send_message(accountKey, message)
+    local player = self.playersByAccount[accountKey]
+    if player and self.remoteEvent and message then
+      self.remoteEvent:FireClient(player, message)
+    end
+    return message
   end
 
   function instance:register_bot(botParams)

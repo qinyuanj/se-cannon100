@@ -68,6 +68,15 @@ function runtime.start(hooks)
   instance.remoteEvent = remote
   if remote then
     instance.connections[#instance.connections + 1] = remote.OnClientEvent:Connect(function(payload)
+      if type(payload) == "table"
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
+        local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
+        if handled == true then
+          return
+        end
+      end
+
       local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
       if res.action == "applied" then
         safe_call(instance.hooks.onSnapshotApplied, instance, res.snapshot)
@@ -168,6 +177,13 @@ function runtime.start(hooks)
       self.remoteEvent:FireServer(msg)
     end
     return msg
+  end
+
+  function instance:send_message(message)
+    if self.remoteEvent and message then
+      self.remoteEvent:FireServer(message)
+    end
+    return message
   end
 
   function instance:stop()

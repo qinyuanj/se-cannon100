@@ -222,6 +222,13 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
         ))
       end
       runtimeInstance:complete_recovery(accountKey, result.sessionProfileData)
+      safe_call(
+        runtimeInstance.hooks and runtimeInstance.hooks.onRecoveryCompleted,
+        runtimeInstance,
+        player,
+        session_registry.get_session(runtimeInstance.registry, accountKey),
+        result
+      )
     else
       print(string.format(
         "[se-cannon100] account=%s entry=%s recovery_failed reason=%s",
@@ -365,6 +372,8 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
     onCharacterRebind = extra.onCharacterRebind,
     onSessionDisconnected = extra.onSessionDisconnected,
     onControlInput = extra.onControlInput,
+    onCustomMessage = extra.onCustomMessage,
+    onRecoveryCompleted = extra.onRecoveryCompleted,
 
     onPlayerJoined = function(runtimeInstance, player, session)
       if session and session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then

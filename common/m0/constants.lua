@@ -17,6 +17,7 @@ local constants = {
   SHIP_INPUT_DEADZONE = 0.05,
   SHIP_MAX_STEP_SECONDS = 0.25,
   SHIP_UNIT_NAME_PREFIX = "m0_ship_",
+  SHOP_DEFAULT_PANEL_SHOW_TIME_SECONDS = 0,
 
   SIDES = {
     CLIENT = "client",
@@ -33,6 +34,22 @@ local constants = {
     SYNC_SNAPSHOT = "sync_snapshot",
     SYNC_REJECTED = "sync_rejected",
     CONTROL_INPUT = "control_input",
+    SHOP_STATE_SYNC = "shop_state_sync",
+    SHOP_OPEN_PANEL_REQUEST = "shop_open_panel_request",
+    SHOP_OPEN_PANEL_RESULT = "shop_open_panel_result",
+    SHOP_RECONCILE_REQUEST = "shop_reconcile_request",
+    AUTO_AIM_TOGGLE_REQUEST = "auto_aim_toggle_request",
+  },
+
+  SHOP_ITEM_STATUS = {
+    RECOVERING = "recovering",
+    VERIFYING = "verifying",
+    AVAILABLE = "available",
+    OWNED = "owned",
+    DELIVERED = "delivered",
+    PENDING_VERIFICATION = "pending_verification",
+    LIMIT_REACHED = "limit_reached",
+    UNAVAILABLE = "unavailable",
   },
 
   RECOVERY_STATUS = {
@@ -59,6 +76,10 @@ local constants = {
     SHIP_NOT_FOUND = "ship_not_found",
     SESSION_NOT_ACTIVE = "session_not_active",
     SPAWN_CAPACITY_FULL = "spawn_capacity_full",
+    CATALOG_INVALID = "catalog_invalid",
+    PURCHASE_LIMIT_REACHED = "purchase_limit_reached",
+    SHOP_VERIFYING = "shop_verifying",
+    ENTITLEMENT_NOT_OWNED = "entitlement_not_owned",
   },
 }
 
