@@ -129,7 +129,7 @@ lua tools/cli.lua worktree-init
 ## 目录
 
 - `client/`、`server/`：客户端、服务端入口占位；目前不调用宿主 API，没有玩法。
-- `common/`：三端共享纯 Lua；`common/packages/spoke/` 是上游 `spoke` 提交 `a665942afaeba7ac1d798d5c250c548f67d9b5c9`（短写 `a665942`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
+- `common/`：三端共享纯 Lua；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
 - `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
 - `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。
 - 评审规约见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。
