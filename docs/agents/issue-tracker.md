@@ -1,10 +1,10 @@
 # Issue tracker: GitHub
 
-本仓的 issue 与规格放在 GitHub Issues：`qinyuanj/se-cannon`（公开仓库）。所有操作走 `gh` CLI。
+本仓的 issue 与规格放在 GitHub Issues：`qinyuanj/se-cannon100`（公开仓库）。所有操作走 `gh` CLI。
 
 ## 约定
 
-- **确认目标仓库**：`gh` 会从 `git remote -v` 推断仓库；每个会话第一次 `gh issue create` 前，先 `gh repo view --json nameWithOwner` 确认是 `qinyuanj/se-cannon`。不要往其他仓库建本仓的 issue。
+- **确认目标仓库**：`gh` 会从 `git remote -v` 推断仓库；每个会话第一次 `gh issue create` 前，先 `gh repo view --json nameWithOwner` 确认是 `qinyuanj/se-cannon100`。不要往其他仓库建本仓的 issue。
 - **公开仓库**：不要把本机绝对路径、用户名、凭据或私有 workspace 细节写进 issue、评论或 PR 正文；占位路径用 `D:/path/to/LuaSource_<你的地图名>`。
 - **创建**：`gh issue create --title "..." --body "..."`。多行正文用 heredoc。
 - **阅读**：`gh issue view <number> --json number,title,body,labels,comments`。
@@ -23,7 +23,7 @@
 
 ## When a skill says "publish to the issue tracker"
 
-Create a GitHub issue in `qinyuanj/se-cannon`.
+Create a GitHub issue in `qinyuanj/se-cannon100`.
 
 ## When a skill says "fetch the relevant ticket"
 

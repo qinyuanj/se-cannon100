@@ -117,7 +117,7 @@ describe("仓库机械契约", function()
     for _, realm in ipairs(REALMS) do
       assert.is_truthy(policy:find(':root "' .. realm .. '"', 1, true))
     end
-    assert.is_truthy(policy:find(':out "docs/uml/se-cannon.edn"', 1, true))
+    assert.is_truthy(policy:find(':out "docs/uml/se-cannon100.edn"', 1, true))
     local quality = assert(json.decode(read("uml-quality.json"))).standardTools
     assert.are.same(REALMS, quality.sourceRoots)
     assert.is_truthy(table.concat(quality.mutatorOptions, " "):find("--busted-task mutate", 1, true))
@@ -125,10 +125,10 @@ describe("仓库机械契约", function()
     assert.is_false(cfg._all.recursive)
     assert.is_truthy(fs.exists(ROOT .. "/" .. cfg._all.helper))
     for _, lane in ipairs({ "fast", "mutate" }) do
-      assert.are.same({ "tests/native", "tests/unit/cannon" }, cfg[lane].ROOT)
+      assert.are.same({ "tests/native", "tests/unit/se_cannon100" }, cfg[lane].ROOT)
     end
     for _, lane in ipairs({ "default", "full" }) do
-      assert.are.same({ "tests/native", "tests/native/slow", "tests/unit/cannon" }, cfg[lane].ROOT)
+      assert.are.same({ "tests/native", "tests/native/slow", "tests/unit/se_cannon100" }, cfg[lane].ROOT)
     end
     local emmy = assert(json.decode(read(".emmyrc.json")))
     assert.are.equal("Lua5.4", emmy.runtime.version)

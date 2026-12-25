@@ -269,6 +269,38 @@ describe("deploy_core 计划与执行", function()
     assert_converged(ctx)
   end)
 
+  it("三端顶层 _trigger 归编辑器所有，镜像与 --clean 均不复制、不删除", function()
+    local fs = new_fs()
+    fs.file(ROOT .. "/server/main.lua", "repo main")
+    fs.file(ROOT .. "/server/_trigger/local.lua", "repo trigger")
+    for _, realm in ipairs({ "client", "common", "server" }) do
+      fs.file(WS .. "/" .. realm .. "/_trigger/keep.lua", "editor trigger " .. realm)
+      fs.file(WS .. "/" .. realm .. "/_trigger/notes.txt", "editor note")
+    end
+    local ctx = new_ctx(fs)
+
+    local p = assert(core.plan(ctx))
+    assert.same({ "server/main.lua" }, p.changes.add)
+    assert.same({}, p.changes.delete)
+    local res = core.apply(p, ctx, {})
+    assert.are.equal("ok", res.status, res.error)
+    for _, realm in ipairs({ "client", "common", "server" }) do
+      assert.are.equal("editor trigger " .. realm, fs.read_file(WS .. "/" .. realm .. "/_trigger/keep.lua"))
+      assert.is_true(fs.exists(WS .. "/" .. realm .. "/_trigger/notes.txt"))
+    end
+    assert.is_false(fs.exists(WS .. "/server/_trigger/local.lua"))
+    assert_converged(ctx)
+
+    local clean_plan = assert(core.plan(ctx, { clean = true }))
+    assert.same({ "server/main.lua" }, clean_plan.changes.delete)
+    local clean_res = core.apply(clean_plan, ctx, { allow_delete = true })
+    assert.are.equal("ok", clean_res.status, clean_res.error)
+    for _, realm in ipairs({ "client", "common", "server" }) do
+      assert.are.equal("editor trigger " .. realm, fs.read_file(WS .. "/" .. realm .. "/_trigger/keep.lua"))
+      assert.is_true(fs.exists(WS .. "/" .. realm .. "/_trigger/notes.txt"))
+    end
+  end)
+
   it("文件与目录同名互换时替换宿主条目，且执行不修改计划", function()
     local fs = new_fs()
     fs.file(ROOT .. "/client/Mod/a.lua", "mod a")

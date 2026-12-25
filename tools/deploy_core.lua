@@ -2,6 +2,8 @@ local M = {}
 
 M.REALMS = { "client", "common", "server" }
 
+local PROTECTED_REALM_CHILDREN = { _trigger = true }
+
 local LOG_NAME = "log.txt"
 local LOG_MAX_BYTES = 512 * 1024
 local LOG_MAX_AGE_SEC = 4 * 3600
@@ -46,7 +48,7 @@ local function collect(fs, root, ws)
   for _, realm in ipairs(M.REALMS) do
     local names = {}
     for _, child in ipairs(fs.list_entries(root .. "/" .. realm)) do
-      if owned(child) then
+      if not PROTECTED_REALM_CHILDREN[child.name] and owned(child) then
         local rel = realm .. "/" .. child.name
         names[child.name] = true
         targets[#targets + 1] = {
@@ -58,7 +60,7 @@ local function collect(fs, root, ws)
       end
     end
     for _, child in ipairs(fs.list_entries(ws .. "/" .. realm)) do
-      if not names[child.name] then
+      if not PROTECTED_REALM_CHILDREN[child.name] and not names[child.name] then
         local rel = realm .. "/" .. child.name
         stale[#stale + 1] = { rel = rel, dir = child.dir == true, dst = ws .. "/" .. rel }
       end

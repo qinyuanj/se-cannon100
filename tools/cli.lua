@@ -1,4 +1,4 @@
--- tools/cli.lua —— se-cannon 仓库日常检查的唯一公开工具入口。
+-- tools/cli.lua —— se-cannon100 仓库日常检查的唯一公开工具入口。
 --
 -- 用法（仓库任意子目录均可执行）：
 --   lua tools/cli.lua <子命令> [args...]
@@ -60,7 +60,7 @@ local ROOT = repo_root()
 package.path = ROOT .. "/?.lua;" .. ROOT .. "/?/init.lua;" .. package.path
 
 local function usage()
-  local lines = { "用法: lua tools/cli.lua <子命令> [args...]", "", "必须在 se-cannon 仓库根运行。子命令：" }
+  local lines = { "用法: lua tools/cli.lua <子命令> [args...]", "", "必须在 se-cannon100 仓库根运行。子命令：" }
   for _, c in ipairs(M.commands) do
     lines[#lines + 1] = string.format("  %-15s %s", c.name, c.summary)
   end

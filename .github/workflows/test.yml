@@ -28,8 +28,8 @@ jobs:
         id: lua-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/se-cannon-hererocks
-          key: se-cannon-hererocks-${{ runner.os }}-${{ runner.arch }}-ec31d070ae0076415c0175a2006b29496494d37a-lua-5.4.6-luarocks-3.12.2-busted-2.3.0-1-lfs-1.9.0-1-dkjson-2.11-1-luacheck-1.2.0-1
+          path: ${{ runner.temp }}/se-cannon100-hererocks
+          key: se-cannon100-hererocks-${{ runner.os }}-${{ runner.arch }}-ec31d070ae0076415c0175a2006b29496494d37a-lua-5.4.6-luarocks-3.12.2-busted-2.3.0-1-lfs-1.9.0-1-dkjson-2.11-1-luacheck-1.2.0-1
 
       - name: 配置 MSVC
         if: steps.lua-cache.outputs.cache-hit != 'true'
@@ -41,7 +41,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python -m pip install "hererocks @ https://github.com/luarocks/hererocks/archive/ec31d070ae0076415c0175a2006b29496494d37a.zip"
-          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-hererocks"
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon100-hererocks"
           python -m hererocks $dest --lua 5.4.6 --luarocks 3.12.2 --target vs
           $bin = Join-Path $dest "bin"
           $env:PATH = "$bin;$env:PATH"
@@ -54,15 +54,15 @@ jobs:
         id: emmylua-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/se-cannon-emmylua-0.25.1
-          key: se-cannon-emmylua-${{ runner.os }}-${{ runner.arch }}-0.25.1-577982e68d925972
+          path: ${{ runner.temp }}/se-cannon100-emmylua-0.25.1
+          key: se-cannon100-emmylua-${{ runner.os }}-${{ runner.arch }}-0.25.1-577982e68d925972
 
       - name: 安装固定 EmmyLua 诊断器
         if: steps.emmylua-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-emmylua-0.25.1"
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon100-emmylua-0.25.1"
           $zip = Join-Path $env:RUNNER_TEMP "emmylua_check-0.25.1.zip"
           $url = "https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_check-win32-x64.zip"
           $expected = "577982e68d925972d8ae35f54b5f384ad77a84a2e31e340bd663d1efd2ef5983"
@@ -77,9 +77,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:RUNNER_TEMP "se-cannon-hererocks"
+          $dest = Join-Path $env:RUNNER_TEMP "se-cannon100-hererocks"
           $bin = Join-Path $dest "bin"
-          $emmy = Join-Path $env:RUNNER_TEMP "se-cannon-emmylua-0.25.1"
+          $emmy = Join-Path $env:RUNNER_TEMP "se-cannon100-emmylua-0.25.1"
           $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           $emmy | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

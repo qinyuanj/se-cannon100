@@ -14,6 +14,7 @@
 ---**适用范围**: 客户端和服务端
 ---@class Animation
 ---@field AnimationId String 动画资源标识，asset URI 格式
+---@field AnimationIdContent Content Content 形态的动画资源标识：读写 Content；旧 AnimationId 字符串保留为兼容别名，底层落盘仍是 URI 字符串。
 ---@field Name String 动画显示名称（解析后的短名）
 Animation = {}
 
@@ -448,12 +449,39 @@ local Connection = {}
 ---**适用范围**: 客户端和服务端
 function Connection:Disconnect() end
 
+---资产引用值类型。由 Content.FromUri(uri) / Content.FromAssetId(assetType, id) / Content.FromObject(value) 构造；Content.none 表示空值。序列化时压回 URI 字符串，旧字符串/旧数字资产 ID 会自动升级。
+---**适用范围**: 客户端和服务端
+---@class Content
+---@field Object? Any SourceType 为 Object 时的对象引用（table / userdata）；其余情况为 nil。
+---@field SourceType Enums.ContentSourceType Content 内部承载的来源类型（None / Uri / Object / Opaque）。
+---@field Uri? String SourceType 为 Uri 时的资源 URI；其余情况为 nil。
+Content = {}
+
+---由资产 ID 构造 Content（生成 official://{assetType}/{id}）
+---**适用范围**: 客户端和服务端
+---@param assetType String
+---@param assetId Int
+---@return Content
+function Content.FromAssetId(assetType, assetId) end
+
+---由对象引用构造 Content
+---**适用范围**: 客户端和服务端
+---@param value Any 任意非 nil 对象引用（table / userdata），不能为 nil
+---@return Content
+function Content.FromObject(value) end
+
+---由 URI 构造 Content；空串返回 Content.none
+---**适用范围**: 客户端和服务端
+---@param uri String
+---@return Content
+function Content.FromUri(uri) end
+
 ---自定义外观数据，由用户通过「合并外观」功能或自定义外观管理面板创建的可复用外观预设；由一个主模型和若干个子模型（SubCustomAppearance）组成，记录模型资源、皮肤、染色区域、材质参数、透明度、阴影投射等外观属性。创建后可在资源管理器的「自定义」分类中查看与管理，并通过属性面板的外观下拉应用到组件；外观保存后，已使用它的组件会自动更新为新外观。
 ---@class CustomAppearance
 ---@field CastShadow Bool 主模型是否投射阴影。
 ---@field Id String 自定义外观ID，由系统生成，只读。
 ---@field MainModelVisible Bool 是否显示主模型；关闭后仅显示子模型。
----@field MaterialParam MaterialParam 主模型的材质参数，用于调整模型的材质表现。
+---@field MaterialParam? MaterialParam 主模型的材质参数，用于调整模型的材质表现。
 ---@field MaterialParamList MaterialParam[] 与 SkinSlots 按索引平行对应的逐槽位材质参数；槽位元素为空时回落该槽位皮肤自带的材质参数。
 ---@field ModelAlpha Float 主模型的透明度，取值 0（完全透明）~ 1（不透明）。
 ---@field ModelColor1 Color3 主模型染色区域 1 的颜色；仅当模型支持该染色区域时生效。
@@ -568,10 +596,10 @@ function DataStore:UpdateAsync(key, transformFunction) end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreGetOptions
----@field ExcludeDeleted Bool 是否排除已删除的条目 (可选)
----@field UpdateTimeAsc Bool 是否按更新时间升序排列 (可选)
----@field UseCache Bool 是否使用缓存 (可选)
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
+---@field ExcludeDeleted? Bool 是否排除已删除的条目 (可选)
+---@field UpdateTimeAsc? Bool 是否按更新时间升序排列 (可选)
+---@field UseCache? Bool 是否使用缓存 (可选)
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
 DataStoreGetOptions = {}
 
 ---创建一个新的 DataStoreGetOptions 实例
@@ -583,7 +611,7 @@ function DataStoreGetOptions.New() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreGetVersionOptions
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
 DataStoreGetVersionOptions = {}
 
 ---创建一个新的 DataStoreGetVersionOptions 实例
@@ -595,10 +623,10 @@ function DataStoreGetVersionOptions.New() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreIncrementOptions
----@field DefaultInitValue Int 当 key 不存在时的默认初始化值, 自增将在此基础上进行 (可选)
----@field DependPrevVersion String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许自增 (可选)
----@field KeepOldMetas Bool 更新时是否保留旧元数据 (可选)
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
+---@field DefaultInitValue? Int 当 key 不存在时的默认初始化值, 自增将在此基础上进行 (可选)
+---@field DependPrevVersion? String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许自增 (可选)
+---@field KeepOldMetas? Bool 更新时是否保留旧元数据 (可选)
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
 DataStoreIncrementOptions = {}
 
 ---添加单个用户ID
@@ -704,7 +732,7 @@ function DataStoreKeyInfo:GetUserIds() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreListKeyOptions
----@field ExcludeDeleted Bool 是否排除已删除的条目 (可选)
+---@field ExcludeDeleted? Bool 是否排除已删除的条目 (可选)
 DataStoreListKeyOptions = {}
 
 ---创建一个新的 DataStoreListKeyOptions 实例
@@ -715,7 +743,7 @@ function DataStoreListKeyOptions.New() end
 ---DataStoreService:ListDataStoresAsync / ListOrderedDataStoresAsync 的可选参数。
 ---**适用范围**: 仅服务端
 ---@class DataStoreListOptions
----@field ExcludeDeleted Bool 是否排除已删除的 DataStore 集合 (可选)
+---@field ExcludeDeleted? Bool 是否排除已删除的 DataStore 集合 (可选)
 DataStoreListOptions = {}
 
 ---创建一个新的 DataStoreListOptions 实例
@@ -745,9 +773,9 @@ function DataStoreOptions.New() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreRemoveOptions
----@field DependPrevVersion String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许删除 (可选)
----@field PermanentlyRemove Bool 是否永久删除 (而非软删除) (可选)
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选), 为 true 时若 key 不存在，则返回nil
+---@field DependPrevVersion? String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许删除 (可选)
+---@field PermanentlyRemove? Bool 是否永久删除 (而非软删除) (可选)
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选), 为 true 时若 key 不存在，则返回nil
 DataStoreRemoveOptions = {}
 
 ---创建一个新的 DataStoreRemoveOptions 实例
@@ -759,7 +787,7 @@ function DataStoreRemoveOptions.New() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreRemoveVersionOptions
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选), 为 true 时若版本不存在，则返回nil
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选), 为 true 时若版本不存在，则返回nil
 DataStoreRemoveVersionOptions = {}
 
 ---创建一个新的 DataStoreRemoveVersionOptions 实例
@@ -771,9 +799,9 @@ function DataStoreRemoveVersionOptions.New() end
 ---优先级高于 DataStore 初始化时的 DataStoreOptions，nil 字段表示继承实例默认值。
 ---**适用范围**: 仅服务端
 ---@class DataStoreSetOptions
----@field DependPrevVersion String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许更新 (可选)
----@field KeepOldMetas Bool 更新时是否保留旧元数据 (可选)
----@field WithKeyInfo Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
+---@field DependPrevVersion? String 依赖的前置版本号, 只有数据的当前版本与此版本一致时才允许更新 (可选)
+---@field KeepOldMetas? Bool 更新时是否保留旧元数据 (可选)
+---@field WithKeyInfo? Bool 是否返回包含版本号、创建和修改日期、UserIds和Metas的类型为DataStoreKeyInfo 实例(可选)
 DataStoreSetOptions = {}
 
 ---添加单个用户ID
@@ -973,8 +1001,7 @@ function EditableImage:PaintBrushWorld(unit, worldPoint, radius, color) end
 ---@field BindOffset Vector3 绑定位置偏移
 ---@field BindSocket String 绑定点（socket）
 ---@field BindType Enums.EffectBindType 绑定类型
----@field BindUnitId Int 绑定单位
-local EffectBindData = {}
+EffectBindData = {}
 
 ---创建特效绑定数据实例
 ---**适用范围**: 客户端和服务端
@@ -1130,7 +1157,7 @@ local GoodsInfo = {}
 ---@field Delta Vector3 相对上一帧的输入变化量
 ---@field KeyCode Enums.KeyCode 本次输入对应的键盘按键代码
 ---@field Position Vector3 输入位置（屏幕坐标系）
----@field Processed Bool 该输入是否已被引擎/UI 层处理
+---@field Processed Bool 已废弃，恒为 false。判断输入是否被 UI 消费，请使用 InputBegan/InputEnded/TouchStarted 等事件的第二个参数 gameProcessedEvent，并需先调用 UserInputService:SetGameProcessedEventEnabled(true)。
 ---@field UserInputState Enums.UserInputState 本次输入的状态（开始、变化、结束等）
 ---@field UserInputType Enums.UserInputType 本次输入的来源类型（键盘、鼠标、触摸等）
 local InputObject = {}
@@ -1144,7 +1171,7 @@ local JoinData = {}
 
 ---LogService:GetLogHistory 返回的单条历史日志记录
 ---@class LogRecord
----@field Context Table 结构化上下文数据
+---@field Context? Table 结构化上下文数据
 ---@field Message String 日志消息内容
 ---@field MessageType Enums.MessageType 日志类型枚举值
 ---@field Timestamp Float 写入历史时的服务器时间，单位秒。此值为服务器时区时间。
@@ -1152,106 +1179,106 @@ local LogRecord = {}
 
 ---材质参数用于控制单位表面材质的各项表现属性，涵盖粗糙度、金属度、自发光、水体、贴花、细节纹理、边缘光等模块。
 ---@class MaterialParam
----@field MaterialAlpha Float 材质整体不透明度，0 为完全透明、1 为完全不透明。
----@field MaterialBorderColor Color3 边缘光的颜色。仅在“开启边缘光”开启时生效。
----@field MaterialBorderIntensity Float 边缘光的亮度倍率。仅在“开启边缘光”开启时生效。
----@field MaterialBorderScale Float 边缘光的覆盖范围（菲涅尔角度）。仅在“开启边缘光”开启时生效。
+---@field MaterialAlpha? Float 材质整体不透明度，0 为完全透明、1 为完全不透明。
+---@field MaterialBorderColor? Color3 边缘光的颜色。仅在“开启边缘光”开启时生效。
+---@field MaterialBorderIntensity? Float 边缘光的亮度倍率。仅在“开启边缘光”开启时生效。
+---@field MaterialBorderScale? Float 边缘光的覆盖范围（菲涅尔角度）。仅在“开启边缘光”开启时生效。
 ---@field MaterialCullMode Int 材质的面剔除模式。未配置时保持材质组原始设置。
----@field MaterialDecalAngle Float 纹理的旋转角度（度）。
----@field MaterialDecalIsFreeScaling Bool 开启后可对纹理 X/Y 轴单独设置缩放，关闭时使用整体缩放。
----@field MaterialDecalOffsetX Float 纹理沿 X 轴方向的偏移量。
----@field MaterialDecalOffsetY Float 纹理沿 Y 轴方向的偏移量。
----@field MaterialDecalRepeatX Float 纹理沿 X 轴的单独缩放比例。仅在“纹理自由缩放”开启时生效。
----@field MaterialDecalRepeatY Float 纹理沿 Y 轴的单独缩放比例。仅在“纹理自由缩放”开启时生效。
----@field MaterialDepthContrast Float 水体深浅区域颜色的过渡平滑度。
----@field MaterialDepthScale Float 水体的视觉深度，影响深浅区域的过渡与颜色变化。
----@field MaterialDisturbanceParmW Float 第二组波纹的朝向。
----@field MaterialDisturbanceParmX Float 第二组波纹的起伏幅度。
----@field MaterialDisturbanceParmY Float 第二组波纹的密度。
----@field MaterialDisturbanceParmZ Float 第二组波纹的动画播放速度。
----@field MaterialEdgeWeaken Float 靠近岸边时波浪起伏的弱化程度。
----@field MaterialEdgeWidth Float 岸边波浪弱化效果的影响范围。
----@field MaterialEmissiveColor Color3 材质整体自发光的颜色。
----@field MaterialEmissiveIntensity1 Float 染色区域1的自发光亮度倍率。
----@field MaterialEmissiveIntensity2 Float 染色区域2的自发光亮度倍率。
----@field MaterialEmissiveIntensity3 Float 染色区域3的自发光亮度倍率。
----@field MaterialEmissiveIntensity4 Float 染色区域4的自发光亮度倍率。
----@field MaterialEnableBorder Bool 是否开启轮廓边缘发光效果（菲涅尔效果）。
----@field MaterialEnableRipples Bool 是否开启水面涟漪效果。
----@field MaterialEnableTiling Bool 开启后，采用三面映射纹理；关闭时，采用模型本身的UV。
----@field MaterialFlowSpeed Float 表面波纹纹理沿 UV 方向的流动速度。
----@field MaterialFoamEmis Float 岸边浮沫的自发光亮度。
----@field MaterialFoamSpeed Float 水面浮沫扰动的动画播放速度。
----@field MaterialFoamStep Float 岸边浮沫与水面的过渡平滑度。
----@field MaterialFoamStrength Float 岸边浮沫的扰动幅度。
----@field MaterialFoamWidth Float 岸边浮沫的覆盖宽度。
----@field MaterialGradientAxis Float 颜色渐变所沿的坐标轴方向，0 为 X 轴、1 为 Y 轴、2 为 Z 轴。
----@field MaterialGradientCenter Float 渐变在所选轴向上的中心位置。
----@field MaterialGradientContrast Float 两种颜色间渐变的过渡对比度，0 为完全混为一种颜色，1 为不过渡有一条直线边界。
----@field MaterialIconColor Color3 附带贴花的整体染色颜色，需要材质上带有附带贴花。
----@field MaterialIntensityA Float 材质整体自发光的亮度倍率，0 表示不发光。
----@field MaterialIntensityB Float 材质整体金属度。0 表示非金属（绝缘体），1 表示完全金属。仅在“金属度局部调整”关闭时生效。
----@field MaterialIntensityG Float 材质整体表面粗糙度。值越小表面越光滑、反射越聚集；值越大越粗糙、反射越发散。仅在“粗糙度局部调整”关闭时生效。
----@field MaterialMetalness1 Float 染色区域1的局部金属度。仅在“金属度局部调整”开启时生效。
----@field MaterialMetalness2 Float 染色区域2的局部金属度。仅在“金属度局部调整”开启时生效。
----@field MaterialMetalness3 Float 染色区域3的局部金属度。仅在“金属度局部调整”开启时生效。
----@field MaterialMetalness4 Float 染色区域4的局部金属度。仅在“金属度局部调整”开启时生效。
----@field MaterialNoiseSpeed Float 噪声波形的动画播放速度。
----@field MaterialOffsetScale Float 云层扰动的密度，控制云表面扰动发生的细致程度。
----@field MaterialOffsetSpeed Float 云层扰动的动画播放速度。
----@field MaterialOffsetStrength Float 云层扰动的幅度，0 表示无扰动。
----@field MaterialOpacityMax Float 水体的最大不透明度，值越大水体越浑浊，值越小越清澈。
----@field MaterialPatternAngle Float 细节纹理的旋转角度（度）。
----@field MaterialPatternColor Color3 细节纹理的颜色。
----@field MaterialPatternColorKey Float 细节纹理被细节颜色染色的程度，0 表示完全去色；部分或完全去色可更大程度使用细节纹理的法线效果，可以叠加出有特色的质感。
----@field MaterialPatternDepth Float 细节纹理的视差/凹凸深度，0 表示无凹凸。
----@field MaterialPatternEmissive Float 细节纹理的自发光亮度倍率。
----@field MaterialPatternMetalness Float 细节纹理区域的金属度。
----@field MaterialPatternOffsetX Float 细节纹理沿 X 轴方向的偏移量。
----@field MaterialPatternOffsetY Float 细节纹理沿 Y 轴方向的偏移量。
----@field MaterialPatternOp Float 细节纹理的透明度，0 表示细节纹理完全透光。
----@field MaterialPatternRepeatX Float 细节纹理沿 X 轴方向的缩放程度。
----@field MaterialPatternRepeatY Float 细节纹理沿 Y 轴方向的缩放程度。
----@field MaterialPatternRoughness Float 细节纹理区域的粗糙度。
----@field MaterialPatternTexture String 细节纹理使用的贴图资源。
----@field MaterialPatternUV Bool 开启后细节纹理使用世界坐标 UV，移动模型时，纹理维持在世界空间中的位置不变，从而看起来在模型表面的位置有变化，而非模型局部 UV。只读属性。
----@field MaterialReflectScope Float 水面反射的范围/模糊程度。
----@field MaterialReflectStrength Float 水面环境反射的强度。
----@field MaterialRepeatScale Float 纹理的整体缩放比例。仅在“纹理自由缩放”关闭时生效。
----@field MaterialRippleDensity Float 水面波浪的整体密集程度。
----@field MaterialRipplesIntensity Float 涟漪的起伏幅度。
----@field MaterialRipplesScale Float 涟漪的密集程度。
----@field MaterialRipplesScope Float 涟漪效果的影响范围。
----@field MaterialRoughness1 Float 染色区域1的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
----@field MaterialRoughness2 Float 染色区域2的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
----@field MaterialRoughness3 Float 染色区域3的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
----@field MaterialRoughness4 Float 染色区域4的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
----@field MaterialSFoamBrightness Float 水面浮沫的覆盖范围。
----@field MaterialSFoamContrast Float 水面浮沫的过渡对比度。
----@field MaterialSFoamTiling Float 水面浮沫纹理的密度。
----@field MaterialSFoamType Float 水面浮沫的形状类型。
+---@field MaterialDecalAngle? Float 纹理的旋转角度（度）。
+---@field MaterialDecalIsFreeScaling? Bool 开启后可对纹理 X/Y 轴单独设置缩放，关闭时使用整体缩放。
+---@field MaterialDecalOffsetX? Float 纹理沿 X 轴方向的偏移量。
+---@field MaterialDecalOffsetY? Float 纹理沿 Y 轴方向的偏移量。
+---@field MaterialDecalRepeatX? Float 纹理沿 X 轴的单独缩放比例。仅在“纹理自由缩放”开启时生效。
+---@field MaterialDecalRepeatY? Float 纹理沿 Y 轴的单独缩放比例。仅在“纹理自由缩放”开启时生效。
+---@field MaterialDepthContrast? Float 水体深浅区域颜色的过渡平滑度。
+---@field MaterialDepthScale? Float 水体的视觉深度，影响深浅区域的过渡与颜色变化。
+---@field MaterialDisturbanceParmW? Float 第二组波纹的朝向。
+---@field MaterialDisturbanceParmX? Float 第二组波纹的起伏幅度。
+---@field MaterialDisturbanceParmY? Float 第二组波纹的密度。
+---@field MaterialDisturbanceParmZ? Float 第二组波纹的动画播放速度。
+---@field MaterialEdgeWeaken? Float 靠近岸边时波浪起伏的弱化程度。
+---@field MaterialEdgeWidth? Float 岸边波浪弱化效果的影响范围。
+---@field MaterialEmissiveColor? Color3 材质整体自发光的颜色。
+---@field MaterialEmissiveIntensity1? Float 染色区域1的自发光亮度倍率。
+---@field MaterialEmissiveIntensity2? Float 染色区域2的自发光亮度倍率。
+---@field MaterialEmissiveIntensity3? Float 染色区域3的自发光亮度倍率。
+---@field MaterialEmissiveIntensity4? Float 染色区域4的自发光亮度倍率。
+---@field MaterialEnableBorder? Bool 是否开启轮廓边缘发光效果（菲涅尔效果）。
+---@field MaterialEnableRipples? Bool 是否开启水面涟漪效果。
+---@field MaterialEnableTiling? Bool 开启后，采用三面映射纹理；关闭时，采用模型本身的UV。
+---@field MaterialFlowSpeed? Float 表面波纹纹理沿 UV 方向的流动速度。
+---@field MaterialFoamEmis? Float 岸边浮沫的自发光亮度。
+---@field MaterialFoamSpeed? Float 水面浮沫扰动的动画播放速度。
+---@field MaterialFoamStep? Float 岸边浮沫与水面的过渡平滑度。
+---@field MaterialFoamStrength? Float 岸边浮沫的扰动幅度。
+---@field MaterialFoamWidth? Float 岸边浮沫的覆盖宽度。
+---@field MaterialGradientAxis? Float 颜色渐变所沿的坐标轴方向，0 为 X 轴、1 为 Y 轴、2 为 Z 轴。
+---@field MaterialGradientCenter? Float 渐变在所选轴向上的中心位置。
+---@field MaterialGradientContrast? Float 两种颜色间渐变的过渡对比度，0 为完全混为一种颜色，1 为不过渡有一条直线边界。
+---@field MaterialIconColor? Color3 附带贴花的整体染色颜色，需要材质上带有附带贴花。
+---@field MaterialIntensityA? Float 材质整体自发光的亮度倍率，0 表示不发光。
+---@field MaterialIntensityB? Float 材质整体金属度。0 表示非金属（绝缘体），1 表示完全金属。仅在“金属度局部调整”关闭时生效。
+---@field MaterialIntensityG? Float 材质整体表面粗糙度。值越小表面越光滑、反射越聚集；值越大越粗糙、反射越发散。仅在“粗糙度局部调整”关闭时生效。
+---@field MaterialMetalness1? Float 染色区域1的局部金属度。仅在“金属度局部调整”开启时生效。
+---@field MaterialMetalness2? Float 染色区域2的局部金属度。仅在“金属度局部调整”开启时生效。
+---@field MaterialMetalness3? Float 染色区域3的局部金属度。仅在“金属度局部调整”开启时生效。
+---@field MaterialMetalness4? Float 染色区域4的局部金属度。仅在“金属度局部调整”开启时生效。
+---@field MaterialNoiseSpeed? Float 噪声波形的动画播放速度。
+---@field MaterialOffsetScale? Float 云层扰动的密度，控制云表面扰动发生的细致程度。
+---@field MaterialOffsetSpeed? Float 云层扰动的动画播放速度。
+---@field MaterialOffsetStrength? Float 云层扰动的幅度，0 表示无扰动。
+---@field MaterialOpacityMax? Float 水体的最大不透明度，值越大水体越浑浊，值越小越清澈。
+---@field MaterialPatternAngle? Float 细节纹理的旋转角度（度）。
+---@field MaterialPatternColor? Color3 细节纹理的颜色。
+---@field MaterialPatternColorKey? Float 细节纹理被细节颜色染色的程度，0 表示完全去色；部分或完全去色可更大程度使用细节纹理的法线效果，可以叠加出有特色的质感。
+---@field MaterialPatternDepth? Float 细节纹理的视差/凹凸深度，0 表示无凹凸。
+---@field MaterialPatternEmissive? Float 细节纹理的自发光亮度倍率。
+---@field MaterialPatternMetalness? Float 细节纹理区域的金属度。
+---@field MaterialPatternOffsetX? Float 细节纹理沿 X 轴方向的偏移量。
+---@field MaterialPatternOffsetY? Float 细节纹理沿 Y 轴方向的偏移量。
+---@field MaterialPatternOp? Float 细节纹理的透明度，0 表示细节纹理完全透光。
+---@field MaterialPatternRepeatX? Float 细节纹理沿 X 轴方向的缩放程度。
+---@field MaterialPatternRepeatY? Float 细节纹理沿 Y 轴方向的缩放程度。
+---@field MaterialPatternRoughness? Float 细节纹理区域的粗糙度。
+---@field MaterialPatternTexture? String 细节纹理使用的贴图资源。
+---@field MaterialPatternUV? Bool 开启后细节纹理使用世界坐标 UV，移动模型时，纹理维持在世界空间中的位置不变，从而看起来在模型表面的位置有变化，而非模型局部 UV。只读属性。
+---@field MaterialReflectScope? Float 水面反射的范围/模糊程度。
+---@field MaterialReflectStrength? Float 水面环境反射的强度。
+---@field MaterialRepeatScale? Float 纹理的整体缩放比例。仅在“纹理自由缩放”关闭时生效。
+---@field MaterialRippleDensity? Float 水面波浪的整体密集程度。
+---@field MaterialRipplesIntensity? Float 涟漪的起伏幅度。
+---@field MaterialRipplesScale? Float 涟漪的密集程度。
+---@field MaterialRipplesScope? Float 涟漪效果的影响范围。
+---@field MaterialRoughness1? Float 染色区域1的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
+---@field MaterialRoughness2? Float 染色区域2的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
+---@field MaterialRoughness3? Float 染色区域3的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
+---@field MaterialRoughness4? Float 染色区域4的局部粗糙度。仅在“粗糙度局部调整”开启时生效。
+---@field MaterialSFoamBrightness? Float 水面浮沫的覆盖范围。
+---@field MaterialSFoamContrast? Float 水面浮沫的过渡对比度。
+---@field MaterialSFoamTiling? Float 水面浮沫纹理的密度。
+---@field MaterialSFoamType? Float 水面浮沫的形状类型。
 ---@field MaterialTransparentMode Int 材质的透明/贴图渲染模式。未配置时保持材质组原始设置。
----@field MaterialUVtilingX Float 波纹沿表面 X 轴方向的纹理重复次数。
----@field MaterialUVtilingY Float 波纹沿表面 Y 轴方向的纹理重复次数。
----@field MaterialUseMetalness4 Bool 开启后可对4个染色区域分别设置金属度，关闭时使用整体金属度。
----@field MaterialUseRoughness4 Bool 开启后可对4个染色区域分别设置粗糙度，关闭时使用整体粗糙度。
----@field MaterialWaterIntensityW Float 水体的自发光强度。
----@field MaterialWaterIntensityX Float 水面波浪整体的起伏幅度。
----@field MaterialWaterIntensityY Float 水面波浪整体的朝向角度（度）。
----@field MaterialWaterIntensityZ Float 水体的金属度。
----@field MaterialWaveIntensity Float 顶点扰动的幅度，0 表示无顶点偏移。
----@field MaterialWaveLightDensity Float 水面波光的密集程度。
----@field MaterialWaveLightScale Float 水面波光的大小。
----@field MaterialWaveLightScope Float 水面波光的覆盖范围。
----@field MaterialWaveLightSpeed Float 水面波光的动画播放速度。
----@field MaterialWaveLightStrength Float 水面波光的发光亮度倍率。
----@field MaterialWaveSpeed Float 顶点扰动动画的播放速度，值越大波动越快。
----@field MaterialWaveformParmW Float 第一组波纹的朝向。
----@field MaterialWaveformParmX Float 第一组波纹的起伏幅度。
----@field MaterialWaveformParmY Float 第一组波纹的密度。
----@field MaterialWaveformParmZ Float 第一组波纹的动画播放速度。
----@field PatternAlpha Float 花纹纹理的透明度，取值为 0-1。
----@field PatternColor Color3 花纹纹理的颜色。
+---@field MaterialUVtilingX? Float 波纹沿表面 X 轴方向的纹理重复次数。
+---@field MaterialUVtilingY? Float 波纹沿表面 Y 轴方向的纹理重复次数。
+---@field MaterialUseMetalness4? Bool 开启后可对4个染色区域分别设置金属度，关闭时使用整体金属度。
+---@field MaterialUseRoughness4? Bool 开启后可对4个染色区域分别设置粗糙度，关闭时使用整体粗糙度。
+---@field MaterialWaterIntensityW? Float 水体的自发光强度。
+---@field MaterialWaterIntensityX? Float 水面波浪整体的起伏幅度。
+---@field MaterialWaterIntensityY? Float 水面波浪整体的朝向角度（度）。
+---@field MaterialWaterIntensityZ? Float 水体的金属度。
+---@field MaterialWaveIntensity? Float 顶点扰动的幅度，0 表示无顶点偏移。
+---@field MaterialWaveLightDensity? Float 水面波光的密集程度。
+---@field MaterialWaveLightScale? Float 水面波光的大小。
+---@field MaterialWaveLightScope? Float 水面波光的覆盖范围。
+---@field MaterialWaveLightSpeed? Float 水面波光的动画播放速度。
+---@field MaterialWaveLightStrength? Float 水面波光的发光亮度倍率。
+---@field MaterialWaveSpeed? Float 顶点扰动动画的播放速度，值越大波动越快。
+---@field MaterialWaveformParmW? Float 第一组波纹的朝向。
+---@field MaterialWaveformParmX? Float 第一组波纹的起伏幅度。
+---@field MaterialWaveformParmY? Float 第一组波纹的密度。
+---@field MaterialWaveformParmZ? Float 第一组波纹的动画播放速度。
+---@field PatternAlpha? Float 花纹纹理的透明度，取值为 0-1。
+---@field PatternColor? Color3 花纹纹理的颜色。
 MaterialParam = {}
 
 ---创建一个材质参数（MaterialParam）；传入属性表时按属性名初始化各材质属性（与 CreateData('MaterialParam', {...}) 一致），省略时使用默认数据创建。
@@ -1486,24 +1513,24 @@ local MemoryStoreHashMapPages = {}
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreHashMapSetOptions
----@field EQT Any 仅当旧 value 等于指定值时更新 (可选)
----@field EX Int 以秒为单位的生存时间 (可选)
----@field EXAT Int 以秒为单位的绝对生存时间 (可选)
----@field GT Bool 仅当新旧 value 都为数值且新值大于当前值时更新 (可选)
----@field GTE Bool 仅当新旧 value 都为数值且新值大于等于当前值时更新 (可选)
----@field GTET Float 仅当旧 value 大于等于指定值时更新 (可选)
----@field GTT Float 仅当旧 value 大于指定值时更新 (可选)
----@field INCR Bool 累加而非覆盖 value, 要求新旧值均为数值 (可选)
----@field KEEPTTL Bool 保留现有键的生存时间 (可选)
----@field LT Bool 仅当新旧 value 都为数值且新值小于当前值时更新 (可选)
----@field LTE Bool 仅当新旧 value 都为数值且新值小于等于当前值时更新 (可选)
----@field LTET Float 仅当旧 value 小于等于指定值时更新 (可选)
----@field LTT Float 仅当旧 value 小于指定值时更新 (可选)
----@field NEQT Any 仅当旧 value 不等于指定值时更新 (可选)
----@field NX Bool 仅当键不存在时设置 (可选)
----@field PX Int 以毫秒为单位的生存时间 (可选)
----@field PXAT Int 以毫秒为单位的绝对生存时间 (可选)
----@field XX Bool 仅当键存在时设置 (可选)
+---@field EQT? Any 仅当旧 value 等于指定值时更新 (可选)
+---@field EX? Int 以秒为单位的生存时间 (可选)
+---@field EXAT? Int 以秒为单位的绝对生存时间 (可选)
+---@field GT? Bool 仅当新旧 value 都为数值且新值大于当前值时更新 (可选)
+---@field GTE? Bool 仅当新旧 value 都为数值且新值大于等于当前值时更新 (可选)
+---@field GTET? Float 仅当旧 value 大于等于指定值时更新 (可选)
+---@field GTT? Float 仅当旧 value 大于指定值时更新 (可选)
+---@field INCR? Bool 累加而非覆盖 value, 要求新旧值均为数值 (可选)
+---@field KEEPTTL? Bool 保留现有键的生存时间 (可选)
+---@field LT? Bool 仅当新旧 value 都为数值且新值小于当前值时更新 (可选)
+---@field LTE? Bool 仅当新旧 value 都为数值且新值小于等于当前值时更新 (可选)
+---@field LTET? Float 仅当旧 value 小于等于指定值时更新 (可选)
+---@field LTT? Float 仅当旧 value 小于指定值时更新 (可选)
+---@field NEQT? Any 仅当旧 value 不等于指定值时更新 (可选)
+---@field NX? Bool 仅当键不存在时设置 (可选)
+---@field PX? Int 以毫秒为单位的生存时间 (可选)
+---@field PXAT? Int 以毫秒为单位的绝对生存时间 (可选)
+---@field XX? Bool 仅当键存在时设置 (可选)
 MemoryStoreHashMapSetOptions = {}
 
 ---创建一个新的 MemoryStoreHashMapSetOptions 实例
@@ -1515,17 +1542,17 @@ function MemoryStoreHashMapSetOptions.New() end
 ---只接受不影响原子更新正确性的字段：value 阈值比较和 TTL 控制。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreHashMapUpdateOptions
----@field EQT Any 仅当旧 value 等于指定值时更新 (可选)
----@field EX Int 以秒为单位的生存时间 (可选)
----@field EXAT Int 以秒为单位的绝对生存时间 (可选)
----@field GTET Float 仅当旧 value 大于等于指定值时更新 (可选)
----@field GTT Float 仅当旧 value 大于指定值时更新 (可选)
----@field KEEPTTL Bool 保留现有键的生存时间 (可选)
----@field LTET Float 仅当旧 value 小于等于指定值时更新 (可选)
----@field LTT Float 仅当旧 value 小于指定值时更新 (可选)
----@field NEQT Any 仅当旧 value 不等于指定值时更新 (可选)
----@field PX Int 以毫秒为单位的生存时间 (可选)
----@field PXAT Int 以毫秒为单位的绝对生存时间 (可选)
+---@field EQT? Any 仅当旧 value 等于指定值时更新 (可选)
+---@field EX? Int 以秒为单位的生存时间 (可选)
+---@field EXAT? Int 以秒为单位的绝对生存时间 (可选)
+---@field GTET? Float 仅当旧 value 大于等于指定值时更新 (可选)
+---@field GTT? Float 仅当旧 value 大于指定值时更新 (可选)
+---@field KEEPTTL? Bool 保留现有键的生存时间 (可选)
+---@field LTET? Float 仅当旧 value 小于等于指定值时更新 (可选)
+---@field LTT? Float 仅当旧 value 小于指定值时更新 (可选)
+---@field NEQT? Any 仅当旧 value 不等于指定值时更新 (可选)
+---@field PX? Int 以毫秒为单位的生存时间 (可选)
+---@field PXAT? Int 以毫秒为单位的绝对生存时间 (可选)
 MemoryStoreHashMapUpdateOptions = {}
 
 ---创建一个新的 MemoryStoreHashMapUpdateOptions 实例
@@ -1579,12 +1606,12 @@ function MemoryStoreQueue:RemoveByItemIdAsync(itemId) end
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreQueueAddOptions
----@field EX Int 以秒为单位的生存时间 (可选)
----@field EXAT Int 以秒为单位的绝对生存时间 (可选)
----@field MSNX Bool 仅当整个 MemoryStore 不存在时设置 (可选)
----@field MSXX Bool 仅当整个 MemoryStore 存在时设置 (可选)
----@field PX Int 以毫秒为单位的生存时间 (可选)
----@field PXAT Int 以毫秒为单位的绝对生存时间 (可选)
+---@field EX? Int 以秒为单位的生存时间 (可选)
+---@field EXAT? Int 以秒为单位的绝对生存时间 (可选)
+---@field MSNX? Bool 仅当整个 MemoryStore 不存在时设置 (可选)
+---@field MSXX? Bool 仅当整个 MemoryStore 存在时设置 (可选)
+---@field PX? Int 以毫秒为单位的生存时间 (可选)
+---@field PXAT? Int 以毫秒为单位的绝对生存时间 (可选)
 MemoryStoreQueueAddOptions = {}
 
 ---创建一个新的 MemoryStoreQueueAddOptions 实例
@@ -1596,7 +1623,7 @@ function MemoryStoreQueueAddOptions.New() end
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreQueueGetSizeOptions
----@field ExcludeInvisible Bool 排除不可见的元素 (可选)
+---@field ExcludeInvisible? Bool 排除不可见的元素 (可选)
 MemoryStoreQueueGetSizeOptions = {}
 
 ---创建一个新的 MemoryStoreQueueGetSizeOptions 实例
@@ -1608,9 +1635,9 @@ function MemoryStoreQueueGetSizeOptions.New() end
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreQueueReadOptions
----@field AllOrNothing Bool 所有操作要么全部成功要么全部失败, 默认 false (可选)
----@field QueueInvisibleExpireSecs Int 队列不可见元素过期时间 单位秒, 默认 30 (可选)
----@field WaitTimeout Int 等待超时时间 单位秒, -1 表示无限等待, 默认 -1 (可选)
+---@field AllOrNothing? Bool 所有操作要么全部成功要么全部失败, 默认 false (可选)
+---@field QueueInvisibleExpireSecs? Int 队列不可见元素过期时间 单位秒, 默认 30 (可选)
+---@field WaitTimeout? Int 等待超时时间 单位秒, -1 表示无限等待, 默认 -1 (可选)
 MemoryStoreQueueReadOptions = {}
 
 ---创建一个新的 MemoryStoreQueueReadOptions 实例
@@ -1676,10 +1703,10 @@ function MemoryStoreSortedMap:UpdateAsync(key, transformFunction, sortKey) end
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreSortedMapGetRangeOptions
----@field LowerBoundKey String 返回键的下限, 排除自身在外 (可选)
----@field LowerBoundSortKey String 返回排序键的下限, 排除自身在外 (可选)
----@field UpperBoundKey String 返回键的上限, 排除自身在外 (可选)
----@field UpperBoundSortKey String 返回排序键的上限, 排除自身在外 (可选)
+---@field LowerBoundKey? String 返回键的下限, 排除自身在外 (可选)
+---@field LowerBoundSortKey? String 返回排序键的下限, 排除自身在外 (可选)
+---@field UpperBoundKey? String 返回键的上限, 排除自身在外 (可选)
+---@field UpperBoundSortKey? String 返回排序键的上限, 排除自身在外 (可选)
 MemoryStoreSortedMapGetRangeOptions = {}
 
 ---创建一个新的 MemoryStoreSortedMapGetRangeOptions 实例
@@ -1697,26 +1724,26 @@ local MemoryStoreSortedMapPages = {}
 ---所有字段默认 nil，表示未显式设置则采用默认行为。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreSortedMapSetOptions
----@field EQT Float 仅当旧 sortKey 等于指定值时更新 (可选)
----@field EX Int 以秒为单位的生存时间 (可选)
----@field EXAT Int 以秒为单位的绝对生存时间 (可选)
----@field GT Bool 仅当新旧 sortKey 都为数值且新值大于当前值时更新 (可选)
----@field GTE Bool 仅当新旧 sortKey 都为数值且新值大于等于当前值时更新 (可选)
----@field GTET Float 仅当旧 sortKey 大于等于指定值时更新 (可选)
----@field GTT Float 仅当旧 sortKey 大于指定值时更新 (可选)
----@field INCR Bool 累加而非覆盖 sortKey, 要求新旧值均为数值 (可选)
----@field KEEPTTL Bool 保留现有键的生存时间 (可选)
----@field LT Bool 仅当新旧 sortKey 都为数值且新值小于当前值时更新 (可选)
----@field LTE Bool 仅当新旧 sortKey 都为数值且新值小于等于当前值时更新 (可选)
----@field LTET Float 仅当旧 sortKey 小于等于指定值时更新 (可选)
----@field LTT Float 仅当旧 sortKey 小于指定值时更新 (可选)
----@field MSNX Bool 仅当整个 MemoryStore 不存在时设置 (可选)
----@field MSXX Bool 仅当整个 MemoryStore 存在时设置 (可选)
----@field NEQT Float 仅当旧 sortKey 不等于指定值时更新 (可选)
----@field NX Bool 仅当键不存在时设置 (可选)
----@field PX Int 以毫秒为单位的生存时间 (可选)
----@field PXAT Int 以毫秒为单位的绝对生存时间 (可选)
----@field XX Bool 仅当键存在时设置 (可选)
+---@field EQT? Float 仅当旧 sortKey 等于指定值时更新 (可选)
+---@field EX? Int 以秒为单位的生存时间 (可选)
+---@field EXAT? Int 以秒为单位的绝对生存时间 (可选)
+---@field GT? Bool 仅当新旧 sortKey 都为数值且新值大于当前值时更新 (可选)
+---@field GTE? Bool 仅当新旧 sortKey 都为数值且新值大于等于当前值时更新 (可选)
+---@field GTET? Float 仅当旧 sortKey 大于等于指定值时更新 (可选)
+---@field GTT? Float 仅当旧 sortKey 大于指定值时更新 (可选)
+---@field INCR? Bool 累加而非覆盖 sortKey, 要求新旧值均为数值 (可选)
+---@field KEEPTTL? Bool 保留现有键的生存时间 (可选)
+---@field LT? Bool 仅当新旧 sortKey 都为数值且新值小于当前值时更新 (可选)
+---@field LTE? Bool 仅当新旧 sortKey 都为数值且新值小于等于当前值时更新 (可选)
+---@field LTET? Float 仅当旧 sortKey 小于等于指定值时更新 (可选)
+---@field LTT? Float 仅当旧 sortKey 小于指定值时更新 (可选)
+---@field MSNX? Bool 仅当整个 MemoryStore 不存在时设置 (可选)
+---@field MSXX? Bool 仅当整个 MemoryStore 存在时设置 (可选)
+---@field NEQT? Float 仅当旧 sortKey 不等于指定值时更新 (可选)
+---@field NX? Bool 仅当键不存在时设置 (可选)
+---@field PX? Int 以毫秒为单位的生存时间 (可选)
+---@field PXAT? Int 以毫秒为单位的绝对生存时间 (可选)
+---@field XX? Bool 仅当键存在时设置 (可选)
 MemoryStoreSortedMapSetOptions = {}
 
 ---创建一个新的 MemoryStoreSortedMapSetOptions 实例
@@ -1728,17 +1755,17 @@ function MemoryStoreSortedMapSetOptions.New() end
 ---只接受不影响原子更新正确性的字段：sortKey 阈值比较和 TTL 控制。
 ---**适用范围**: 仅服务端
 ---@class MemoryStoreSortedMapUpdateOptions
----@field EQT Float 仅当旧 sortKey 等于指定值时更新 (可选)
----@field EX Int 以秒为单位的生存时间 (可选)
----@field EXAT Int 以秒为单位的绝对生存时间 (可选)
----@field GTET Float 仅当旧 sortKey 大于等于指定值时更新 (可选)
----@field GTT Float 仅当旧 sortKey 大于指定值时更新 (可选)
----@field KEEPTTL Bool 保留现有键的生存时间 (可选)
----@field LTET Float 仅当旧 sortKey 小于等于指定值时更新 (可选)
----@field LTT Float 仅当旧 sortKey 小于指定值时更新 (可选)
----@field NEQT Float 仅当旧 sortKey 不等于指定值时更新 (可选)
----@field PX Int 以毫秒为单位的生存时间 (可选)
----@field PXAT Int 以毫秒为单位的绝对生存时间 (可选)
+---@field EQT? Float 仅当旧 sortKey 等于指定值时更新 (可选)
+---@field EX? Int 以秒为单位的生存时间 (可选)
+---@field EXAT? Int 以秒为单位的绝对生存时间 (可选)
+---@field GTET? Float 仅当旧 sortKey 大于等于指定值时更新 (可选)
+---@field GTT? Float 仅当旧 sortKey 大于指定值时更新 (可选)
+---@field KEEPTTL? Bool 保留现有键的生存时间 (可选)
+---@field LTET? Float 仅当旧 sortKey 小于等于指定值时更新 (可选)
+---@field LTT? Float 仅当旧 sortKey 小于指定值时更新 (可选)
+---@field NEQT? Float 仅当旧 sortKey 不等于指定值时更新 (可选)
+---@field PX? Int 以毫秒为单位的生存时间 (可选)
+---@field PXAT? Int 以毫秒为单位的绝对生存时间 (可选)
 MemoryStoreSortedMapUpdateOptions = {}
 
 ---创建一个新的 MemoryStoreSortedMapUpdateOptions 实例
@@ -1819,7 +1846,7 @@ local OrderedDataStoreKeyValueInfoPages = {}
 
 ---PhysicsService 空间重叠查询 (GetPartBoundsInBox / GetPartBoundsInRadius / GetPartsInPart) 的过滤参数
 ---@class OverlapParams
----@field CollisionGroup String 碰撞组名称, 不设置则使用默认碰撞组(不过滤)
+---@field CollisionGroup? String 碰撞组名称, 不设置则使用默认碰撞组(不过滤)
 ---@field FilterDescendantsInstances Unit[] 与 FilterType 配合的 Unit 数组, 默认空数组
 ---@field FilterType Int Exclude (默认, 跳过 FilterDescendantsInstances 列表中的 Unit), Include (仅返回列表中的 Unit)
 ---@field MaxParts Int 0 表示无限制 (默认), 否则限制返回 Unit 数量
@@ -1881,8 +1908,8 @@ function PhysicalProperties.New(values) end
 
 ---PlayerGui 管理玩家的 ScreenGui/EuiManager 等，并支持注册/解注册本地自定义事件，通过 player.PlayerGui 获取
 ---@class PlayerGui
----@field EuiManager EUIManager EUI 管理器
----@field ScreenGui ScreenGui 玩家屏幕 Gui，提供飘字提示、游戏结果/结束面板、观战控件显隐、个人/团队积分面板等显隐控制
+---@field EuiManager? EUIManager EUI 管理器
+---@field ScreenGui? ScreenGui 玩家屏幕 Gui，提供飘字提示、游戏结果/结束面板、观战控件显隐、个人/团队积分面板等显隐控制
 local PlayerGui = {}
 
 ---四元数，用于表示旋转
@@ -1914,13 +1941,14 @@ function Quaternion:Dot(rhs) end
 ---@return Quaternion
 function Quaternion.FromAxisAngle(axis, angle) end
 
----固定使用 ZXY 旋转顺序，与 CFrame.FromEulerAnglesZXY 的旋转顺序一致（同为 ZXY），两者结果可直接互转。注意：CFrame.FromEulerAngles / FromEulerAnglesXYZ 省略 order 时默认 XYZ，顺序不同，不可直接互换。
+---按指定旋转顺序从欧拉角（弧度）创建四元数，order 省略时默认使用 Enums.RotationOrder.ZXY（4），与 CFrame.FromEulerAnglesZXY 及编辑器属性面板旋转顺序一致，两者结果可直接互转。注意：CFrame.FromEulerAngles 省略 order 时默认 XYZ，顺序不同，互转时需显式对齐 order。
 ---**适用范围**: 客户端和服务端
 ---@param x Float Pitch（弧度）
 ---@param y Float Yaw（弧度）
 ---@param z Float Roll（弧度）
+---@param order? Enums.RotationOrder 旋转顺序（缺省 ZXY）
 ---@return Quaternion
-function Quaternion.FromEulerAngles(x, y, z) end
+function Quaternion.FromEulerAngles(x, y, z, order) end
 
 ---返回共轭四元数
 ---@return Quaternion
@@ -2055,7 +2083,7 @@ function Ray.New(origin, direction) end
 
 ---PhysicsService:Raycast/Spherecast/Blockcast/Shapecast 的过滤参数
 ---@class RaycastParams
----@field CollisionGroup String 碰撞组名称, 用于按碰撞关系过滤, nil 表示不过滤
+---@field CollisionGroup? String 碰撞组名称, 用于按碰撞关系过滤, nil 表示不过滤
 ---@field FilterDescendantsInstances Unit[] 与 FilterType 配合的 Unit 数组, 默认空数组
 ---@field FilterType Int Exclude (默认, 跳过 FilterDescendantsInstances 列表中的 Unit), Include (仅返回列表中的 Unit)
 ---@field TargetCollisionGroupList String[] 显式指定射线命中的目标碰撞组列表, 优先级高于 CollisionGroup。非空时直接 OR 各组的 category 位作为目标掩码; 空列表回退到 CollisionGroup 自身组关系掩码
@@ -2069,7 +2097,7 @@ function RaycastParams.New() end
 ---PhysicsService 射线/形状投射返回的命中结果。未命中时返回 nil。
 ---@class RaycastResult
 ---@field Distance Float 从射线/形状起点到命中点的距离
----@field Instance Unit 被射线/形状投射命中的 Unit 实例
+---@field Instance? Unit 被射线/形状投射命中的 Unit 实例；命中开启静态优化（IsStaticOptimization）的单位或无对应 Unit 的物理体时可能为 nil
 ---@field Normal Vector3 命中点处表面的法线方向
 ---@field Position Vector3 射线/形状与物体表面的交点世界坐标
 local RaycastResult = {}
@@ -2190,6 +2218,7 @@ function ScreenGui:SimulateTap(position) end
 
 ---截取当前屏幕并保存为 PNG 图片
 ---**适用范围**: 仅客户端
+---@return String 截图保存路径
 function ScreenGui:TakeScreenshot() end
 
 ---更新个人积分显示
@@ -2244,7 +2273,7 @@ local SkinSlot = {}
 ---子自定义外观数据，自定义外观（CustomAppearance）中一个子模型的外观描述；记录子模型的模型资源、皮肤、染色区域、挂点、相对主模型的位置/旋转/缩放、材质参数、透明度与阴影投射等属性。仅作为 CustomAppearance 的 SubAppearance（子模型）数组元素使用。
 ---@class SubCustomAppearance : SubCustomAppearanceBase
 ---@field CastShadow Bool 子模型是否投射阴影。
----@field MaterialParam MaterialParam 子模型的材质参数，用于调整模型的材质表现。
+---@field MaterialParam? MaterialParam 子模型的材质参数，用于调整模型的材质表现。
 ---@field MaterialParamList MaterialParam[] 与 SkinSlots 按索引平行对应的逐槽位材质参数；槽位元素为空时回落该槽位皮肤自带的材质参数。
 ---@field ModelAlpha Float 子模型的透明度，取值 0（完全透明）~ 1（不透明）。
 ---@field ModelColor1 Color3 子模型染色区域 1 的颜色；仅当模型支持该染色区域时生效。
@@ -3025,6 +3054,15 @@ Enums.ConsumptionMode = {
 	TIME = 2,  ---消费模式：时间
 }
 
+---Content 来源类型
+---@enum Enums.ContentSourceType 
+Enums.ContentSourceType = {
+	None = 0,  ---空值，不引用任何内容
+	Uri = 1,  ---Uri 字段承载 URI 字符串
+	Object = 2,  ---Object 字段承载对象引用
+	Opaque = 3,  ---不透明来源（预留，暂不支持构造）
+}
+
 ---ControlMode 控制模式
 ---@enum Enums.ControlMode 
 Enums.ControlMode = {
@@ -3521,6 +3559,33 @@ Enums.HumanMeshColor = {
 	COLOR2 = "paint_area2",  ---区域2
 	COLOR3 = "paint_area3",  ---区域3
 	COLOR4 = "paint_area4",  ---区域4
+}
+
+---人形生物可自定义偏移与缩放的骨骼。
+---@enum Enums.HumanSkeletalBone 
+Enums.HumanSkeletalBone = {
+	Root = "biped",  ---根骨骼
+	Head = "biped_head",  ---头部
+	LCalf = "biped_l_calf",  ---左小腿
+	LClavicle = "biped_l_clavicle",  ---左肩
+	LFoot = "biped_l_foot",  ---左脚
+	LForearm = "biped_l_forearm",  ---左小臂
+	LHand = "biped_l_hand",  ---左手
+	LThigh = "biped_l_thigh",  ---左大腿
+	LToe = "biped_l_toe0",  ---左脚趾
+	LUpperArm = "biped_l_upperarm",  ---左大臂
+	Neck = "biped_neck",  ---颈部
+	Pelvis = "biped_pelvis",  ---盆骨
+	RCalf = "biped_r_calf",  ---右小腿
+	RClavicle = "biped_r_clavicle",  ---右肩
+	RFoot = "biped_r_foot",  ---右脚
+	RForearm = "biped_r_forearm",  ---右小臂
+	RHand = "biped_r_hand",  ---右手
+	RThigh = "biped_r_thigh",  ---右大腿
+	RToe = "biped_r_toe0",  ---右脚趾
+	RUpperArm = "biped_r_upperarm",  ---右大臂
+	Waist = "biped_spine",  ---腰部
+	Chest = "biped_spine1",  ---胸部
 }
 
 ---ImageAlphaType 图像 Alpha 类型枚举
@@ -4196,10 +4261,12 @@ Enums.WindShapeType = {
 --========================== 服务 Service ==========================
 
 ---广告服务
+---**适用范围**: 仅服务端
 ---@class AdvertisementService : Unit
 local AdvertisementService = {}
 
 ---播放激励视频广告
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@param successEvent String 成功事件
 ---@param failEvent String 失败事件
@@ -4209,6 +4276,7 @@ local AdvertisementService = {}
 function AdvertisementService:PlayAdvertisementWithEvent(player, successEvent, failEvent, adTag, successData, failData) end
 
 ---播放激励视频广告并发放商品奖励
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@param goodsId String 商品ID
 ---@param successEvent String 成功事件
@@ -4459,7 +4527,7 @@ function AssetService:PreloadAsync(uriList, callback) end
 ---@field MainCamera CameraUnit 主控相机，默认指向当前展示相机(CurrentCamera)，可以手动设置为其他方便标记获取
 ---@field ResetPitch Bool 相机跟随重置时是否重置俯仰角(pitch)，默认true
 ---@field ResetYaw Bool 相机跟随重置时是否重置水平朝向(yaw)，默认true
----@field ViewportSize Vector2 当前视口尺寸（像素）。服务器端或取不到渲染分辨率时为 nil。
+---@field ViewportSize? Vector2 当前视口尺寸（像素）。服务器端或取不到渲染分辨率时为 nil。
 ---@field AfterCameraUpdate Signal<fun(deltaTime: Float)> 客户端常规帧的场景相机更新与遮挡后处理完成后触发，可在回调中读取当帧 RenderCameraInfo。回调参数：deltaTime 相机更新的帧间隔，单位为秒
 local CameraService = {}
 
@@ -4545,14 +4613,14 @@ local CommodityService = {}
 function CommodityService:ConsumeCommodity(player, commodityId, num) end
 
 ---玩家拥有道具数量
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@param commodityId Int 道具Id
 ---@return Int 拥有道具数量
 function CommodityService:GetCommodityCount(player, commodityId) end
 
 ---获取玩家对当前地图创作者的粉丝团等级
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@return Int 粉丝团等级（0=未加入，1/2/3=各级粉丝团）
 function CommodityService:GetFanClubLevel(player) end
@@ -4569,31 +4637,31 @@ function CommodityService:GetGoods() end
 function CommodityService:GetGoodsInfo(goodsId) end
 
 ---玩家是否拥有道具
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@param commodityId Int 道具Id
 ---@return Bool 是否拥有道具
 function CommodityService:HasCommodity(player, commodityId) end
 
 ---查询玩家是否为当前地图作者的粉丝
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@return Bool 是否为粉丝
 function CommodityService:IsAuthorFans(player) end
 
 ---查询当前地图是否开启了粉丝团权益功能
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@return Bool 是否开启
 function CommodityService:IsFansRightsActive() end
 
 ---查询玩家是否为乐园会员
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@param player Player 玩家对象
 ---@return Bool 是否为乐园会员
 function CommodityService:IsVip(player) end
 
 ---查询当前地图是否开启了乐园会员权益功能
----**适用范围**: 客户端和服务端
+---**适用范围**: 仅服务端
 ---@return Bool 是否开启
 function CommodityService:IsVipRightsActive() end
 
@@ -4772,7 +4840,7 @@ function Game:BindToClose(callback) end
 
 ---按类型创建一个新的单位实例，并可通过 values 参数指定初始属性。这是全局唯一的单位创建入口，承载真正的创建逻辑：World:CreateUnit 等接口本质上都是对本方法的封装（语法糖），最终都会调用 game:CreateUnit(unitType, values) 完成创建。与 World:CreateUnit 不同，本方法不会自动为单位设置 Parent，需在 values 中显式指定，否则新单位不会挂载到对象树上。
 ---@param unitType String 要创建的单位类型名称，如 "WorldUnit"、"ModelUnit"、"EffectUnit" 等
----@param values? Table 初始化属性键值表。可填写的属性键来自对应 unitType 的 API 文档（即该类型及其继承链上声明的属性），例如 { Name = "box", Position = Vector3.new(0, 10, 0), Parent = world }。注意：UnitId 为系统保留键，传入会被忽略；本方法不会自动设置 Parent，需显式指定。具体支持哪些属性以该单位类型 API 文档中列出的属性为准。
+---@param values? Table 初始化属性键值表。可填写的属性键来自对应 unitType 的 API 文档（即该类型及其继承链上声明的属性），例如 { Name = "box", Position = Vector3.new(0, 10, 0), Parent = world }。本方法不会自动设置 Parent，需显式指定。具体支持哪些属性以该单位类型 API 文档中列出的属性为准。
 ---@return Unit? 新创建的单位实例，创建失败时返回 nil
 function Game:CreateUnit(unitType, values) end
 
@@ -4805,6 +4873,7 @@ function Game:GenerateGUID() end
 ---@overload fun(self: Game, serviceName: "PrimitiveService"): PrimitiveService
 ---@overload fun(self: Game, serviceName: "ProfileService"): ProfileService
 ---@overload fun(self: Game, serviceName: "ProximityPromptService"): ProximityPromptService
+---@overload fun(self: Game, serviceName: "RankService"): RankService
 ---@overload fun(self: Game, serviceName: "ReplicatedFirst"): ReplicatedFirst
 ---@overload fun(self: Game, serviceName: "ReplicatedStorage"): ReplicatedStorage
 ---@overload fun(self: Game, serviceName: "RunService"): RunService
@@ -5051,7 +5120,7 @@ function PhysicsService:Spherecast(position, radius, direction, raycastParams) e
 ---**适用范围**: 客户端和服务端
 ---@class Players : Unit
 ---@field CharacterAutoLoads Bool 控制游戏是否自动加载玩家单位
----@field LocalPlayer Player 仅客户端，获取本地玩家对象
+---@field LocalPlayer? Player 仅客户端，获取本地玩家对象
 ---@field PlayerAdded Signal<fun(player: Player)> 当有新玩家加入时触发。回调参数：player 玩家
 ---@field PlayerRemoving Signal<fun(player: Player)> 当有玩家即将离开时触发。回调参数：player 玩家
 local Players = {}
@@ -5210,6 +5279,52 @@ function ProfileService:Warn(msg) end
 ---@field PromptTriggered Signal<fun(prompt: ProximityPrompt, player: Player)> 交互提示触发时触发。回调参数：prompt 交互提示, player 玩家
 local ProximityPromptService = {}
 
+---排行榜服务，提供自定义排行榜的读写与变更通知。
+---提供两种榜单：
+---1. 单局榜：UpdateRankScoreAsync / GetRankListAsync，仅在当前局内有效，场景重建后清空。
+---2. 跨局榜：GetEmbedRankListAsync，跨局保留，本接口只读。
+---三个读写方法均为异步方法，必须在协程中调用（Task:Spawn / Task:Defer / Task:Delay 内），且仅服务端可用。
+---客户端可通过 OnRankChanged 信号接收单局榜的变更通知：服务端写入成功后，变更榜单的名称会被广播给场景内全部客户端（不带榜单数据）；短时间内对同一榜单的多次写入可能合并为一次通知。
+---仅由 game:GetService("RankService") 返回，不可实例化。
+---**适用范围**: 客户端和服务端
+---@class RankService : Unit
+---@field OnRankChanged Signal<fun(rankName: String)> 仅客户端触发。服务端 UpdateRankScoreAsync 写入成功后，变更榜单的名称会广播给场景内全部客户端，客户端逐个榜单触发本信号。
+通知不是严格实时的：短时间内对同一榜单的多次写入可能合并为一次通知，不保证每次写入各触发一次；同一批次内有多个榜单变更时，每个榜单各触发一次。请勿依赖触发的具体时机与次数，需要最新榜单时以 GetRankListAsync 的数据为准（仅服务端可查询，由服务端脚本读取后下发）。
+未写入成功的更新（如 CompareScore 未刷新纪录、容量超限）不会触发。
+信号只携带榜名，不携带榜单数据：客户端需要榜单数据时，应由服务端脚本在写入成功后调用 GetRankListAsync 读取，再通过作者自己的 RemoteEvent 下发给客户端。回调参数：rankName 发生变更的榜单名称，与 UpdateRankScoreAsync 写入时使用的 rankName 一致；同一批次内有多个榜单变更时，每个榜单各触发一次。不包含榜单数据，需要数据时请在服务端脚本中调用 GetRankListAsync 读取后自行下发。
+local RankService = {}
+
+---查询跨局内嵌排行榜。榜单由系统自动更新，本接口只读。仅服务端可用，必须在协程中调用。查询结果最多约有 10 分钟延迟。
+---异常：客户端调用、rankType 格式非法，或查询 achievement、archive 时 key 或 reverse 不符合参数要求，都会直接调用 error() 抛错。
+---空结果：rankType 格式合法但不受支持，或参数合法但未匹配到榜单配置、榜不存在或无数据时，返回空表 {}，不抛错。
+---有数据时按名次升序返回，ranking 从 1 开始连续递增。
+---**适用范围**: 仅服务端
+---@param rankType String 榜单类型，需与编辑器内嵌排行榜配置中的类型一致。支持的取值：recommend（推荐）、achievement（成就记录）、archive（存档/关卡记录）、fans_club_level（粉丝团等级）、paid_map（地图付费）、coin（投币）。约束：必须是非空、长度不超过 128 字节、不含控制字符的合法 UTF-8 字符串，否则直接调用 error() 抛错。格式合法但不在上述六种类型中时，返回空表 {}。
+---@param key? String rankType 为 achievement 或 archive 时，key 必填，分别传入编辑器中配置的成就 ID 或存档 ID。数字 ID 请先转为字符串，例如 "101"。缺省、非字符串、空字符串、超过 1024 字节、UTF-8 非法或含控制字符时，Lua 直接调用 error() 抛错。ID 格式合法但未匹配到配置时返回空表 {}。其他类型忽略 key，可省略。
+---@param reverse? Bool 仅适用于 achievement 和 archive。true 查询高分在前的榜，false 查询低分在前的榜。省略或传 nil 时使用该 ID 匹配的第一条榜单配置。传入非 nil 且非布尔值时，直接调用 error() 抛错。指定方向的榜单不存在时，返回空表 {}。其他类型忽略 reverse。
+---@return Table[] 按名次升序排列的榜单数组，默认最多 50 条；rankType 格式合法但不受支持、未匹配到子榜配置、榜不存在或无数据时返回空表 {}。每个条目是 table { rank_key = String， score = Number， ranking = Int }：rank_key 为榜单记录的键（通常是玩家标识），score 为已还原成真实分数的分数值，ranking 为名次（从 1 开始连续递增，跳过非法记录时不跳号）。
+function RankService:GetEmbedRankListAsync(rankType, key, reverse) end
+
+---读取 UpdateRankScoreAsync 写入的单局榜，按分数降序返回，最多 100 条。仅服务端可用，必须在协程中调用。
+---异常：客户端调用或 rankName 格式非法时，直接调用 error() 抛错。
+---空结果：rankName 格式合法，但榜不存在或榜内无数据时，返回空表 {}，不抛错。
+---**适用范围**: 仅服务端
+---@param rankName String 要查询的榜单名称，必须是非空、长度不超过 128 字节、不含控制字符的合法 UTF-8 字符串，否则直接调用 error() 抛错。名称格式合法但与任何已写入的 rankName 都不匹配时，返回空表 {}。
+---@return Table[] 按分数降序排列的榜单数组，最多 100 条；榜不存在或为空时返回空表 {}。每个条目是 table { rank_key = String， score = Number }：rank_key 为写入时传入的榜单键，score 为写入时传入的分数。
+function RankService:GetRankListAsync(rankName) end
+
+---写入单局榜的一条记录，仅在当前局内有效，场景重建后清空。仅服务端可用，必须在协程中调用。
+---异常：客户端调用、rankName 或 rankKey 格式非法、score 不是数字、extra 既不是 table 也不是 nil 时，直接调用 error() 抛错，不会返回 false。
+---返回值：写入成功返回 true。默认直接覆盖历史分数；extra.CompareScore 为 true 时仅在首次写入或分数更高时更新。未刷新纪录或因容量限制被拒绝时返回 false。
+---读取时按分数降序排列，同分按 rankKey 字典序稳定排序。写入成功后客户端会收到 OnRankChanged 通知，短时间内对同一榜单的多次写入可能合并为一次通知；返回 false 的调用不会触发通知。
+---**适用范围**: 仅服务端
+---@param rankName String 榜单名称，同一个 rankName 对应同一个榜。约束：非空字符串，长度不超过 128 字节，必须是合法 UTF-8 且不含控制字符（换行、制表符、\0 等），否则直接调用 error() 抛错。同一局内最多 64 个不同榜名，超出后新榜名的写入被拒绝并返回 false（已有榜名的写入不受限）。
+---@param rankKey String 榜单内一条记录的唯一标识，通常是玩家标识；同一 rankName + rankKey 重复调用会覆盖其分数。约束：非空字符串，长度不超过 1024 字节，必须是合法 UTF-8 且不含控制字符，否则直接调用 error() 抛错。容量约束：单个榜的记录数达到榜单容量 100 的 10 倍后再写入新的 rankKey 会被拒绝并返回 false；已有 rankKey 的更新不受限，读取时仍只返回分数最高的前 100 条。
+---@param score Float 该记录在榜中的分数，支持整数或小数，榜单按分数从大到小排序。传入任何非 number 类型的值（包括 nil、数字字符串或布尔值）都会直接调用 error() 抛错。
+---@param extra? Table 可省略或传 nil（等价于空表）。传入非 nil 且非 table 的值时，直接调用 error() 抛错。当前只识别一个字段：CompareScore(Bool)。为 true 时开启分数取优，只有 score 大于该 rankKey 的历史分数才写入，历史分数不存在或新分更大返回 true；分数相等或更小视为未刷新纪录返回 false。为 false 或省略时直接覆盖历史分数。其余字段会被忽略。
+---@return Bool true 表示分数已写入；false 表示本次未更新，可能原因：开启了 CompareScore 且新分未超过历史分数；新榜名数量已达单局上限 64；该榜记录数已达容量 10 倍且 rankKey 是新键。
+function RankService:UpdateRankScoreAsync(rankName, rankKey, score, extra) end
+
 ---优先复制服务容器。其下的子单位会在客户端加入时最先被复制，适用于存放需要在游戏加载初期就可用的关键资源（如加载界面脚本、初始化配置等）。通过 game:GetService('ReplicatedFirst') 访问。
 ---@class ReplicatedFirst : Unit
 local ReplicatedFirst = {}
@@ -5245,14 +5360,14 @@ function RunService:WaitForDebugger() end
 ---SceneGui 用于管理场景UI系统，在3D世界坐标中创建和管理UI元素
 ---**适用范围**: 客户端和服务端
 ---@class SceneGui : Unit
----@field EuiManager EUIManager EUI 管理器
+---@field EuiManager? EUIManager EUI 管理器
 local SceneGui = {}
 
 ---在指定世界坐标创建场景UI节点
 ---**适用范围**: 客户端和服务端
 ---@param position Vector3 3D世界坐标位置
 ---@param nodeInfo? Table 可选的节点配置信息
----@return EUISceneNode 创建的场景UI节点；EuiManager不存在时返回nil
+---@return EUISceneNode? 创建的场景UI节点；EuiManager不存在时返回nil
 function SceneGui:CreateSceneNodeAtPosition(position, nodeInfo) end
 
 ---在指定单位的挂点创建场景UI节点
@@ -5262,7 +5377,7 @@ function SceneGui:CreateSceneNodeAtPosition(position, nodeInfo) end
 ---@param Offset Vector3 相对挂点的偏移
 ---@param InheritVisible Bool 是否跟随单位可见性
 ---@param nodeInfo? Table 可选的节点配置信息
----@return EUISceneNode 创建的场景UI节点；EuiManager不存在时返回nil
+---@return EUISceneNode? 创建的场景UI节点；EuiManager不存在时返回nil
 function SceneGui:CreateSceneNodeAttachUnit(Unit, Socket, Offset, InheritVisible, nodeInfo) end
 
 ---社交服务，好友邀请面板、分享面板，以及基于 PartyId 的队伍信息查询能力。
@@ -5563,9 +5678,19 @@ function TextChatService:RemoveCustomTextChannel(channelName) end
 ---@param message String 消息内容
 function TextChatService:SendMessage(player, channelName, message) end
 
+---设置聊天区可见性
+---**适用范围**: 客户端和服务端
+---@param visible Bool 是否可见
+function TextChatService:SetChatAreaVisible(visible) end
+
 ---设置聊天按钮可见性
 ---@param visible Bool 是否可见
 function TextChatService:SetChatButtonVisible(visible) end
+
+---设置玩家进入/离开频道提示是否显示
+---**适用范围**: 仅服务端
+---@param enabled Bool 是否显示
+function TextChatService:SetJoinLeaveNotifyEnabled(enabled) end
 
 ---设置官方聊天频道可见性
 ---@param channelName String 频道名称
@@ -5827,7 +5952,7 @@ function VibrationService:StartVibration(player, vibrateType, vibrateCount, vibr
 ---World的核心职责是容纳存在于3D世界中的所有对象，主要是各类Unit如 WorldUnit、ModelUnit、EffectUnit 等）。当这些对象作为World的后代时，它们将处于活跃状态。对于具有物理属性的Unit（如 WorldUnit），这意味着它们将被渲染，并与其他Unit及世界进行物理交互。脱离World层级的对象不会被渲染也不会参与物理计算，直至被重新挂载到World树中。
 ---@class World : WorldRoot
 ---@field AOIType Int 此字段无法运行时修改。本 World 的同步范围策略，决定单位如何按玩家位置同步到客户端。None：不启用 AOI/Streaming，全部单位对所有玩家可见；OnlyStreaming：启用流式加载。
----@field CurrentCamera CameraUnit 当前相机
+---@field CurrentCamera? CameraUnit 当前相机
 ---@field StreamingMinRadius Float 此字段无法运行时修改，游戏初始化的时候读取该字段，后续脚本动态修改不会产生效果。OnlyStreaming 模式下的流式加载半径。以每个玩家为圆心，半径内的单位会在游戏开始前在客户端中优先加载，半径范围外的单位会在角色进入游戏之后按照客户端性能以一定速度由近到远逐渐加载, 客户端会尽量保证在开始游戏之前范围内的单位是存在的, 最终整个服务端世界都会在客户端加载。目前客户端可使用定时器循环等待未创建单位，后续会上线等待单位创建的函数。比较重要的单位，譬如出生点下面的大地板请包裹在ModelUnit(ModelStreamingMode=Persistent)下, 否则可能会出现角色进入游戏之后，地板不存在从而跌落下去的情况。
 local World = {}
 
@@ -6296,7 +6421,7 @@ function BasePart:IsWeldConstraintChild() end
 function BasePart:IsWeldConstraintRoot() end
 
 ---将物体的物理模拟权限转给指定玩家：player 传 nil 表示改由服务端模拟，传 Player 表示交给该玩家的客户端模拟。只有服务端调用生效，客户端调用会被忽略。调用后 owner 从引擎自动分配变为手动固定 。切换会作用到整个物理组，焊接/装配在同一组内的其他部件会跟着一起换 owner。当前 owner 用 GetNetworkOwner 查，判断本端是否在模拟用 IsNetworkOwnerSide
----@param player Player 要转移权限的玩家对象；传 nil 或省略表示由服务端模拟
+---@param player? Player 要转移权限的玩家对象；传 nil 或省略表示由服务端模拟
 function BasePart:SetNetworkOwner(player) end
 
 ---设置物体的物理拥有者是否由引擎自动分配。一旦调用将owner的切换交给引擎，引擎会自动根据角色距离等信息来切换owner
@@ -6382,7 +6507,7 @@ local BloomEffect = {}
 ---@field ScriptableBehaviour Table 相机脚本行为
 ---@field TrackingUnit Unit 标记当前相机跟随目标, 供行为参考
 ---@field UserRotateEnabled Bool 相机是否响应用户旋转输入，默认 true。设为 false 后，右键拖动等用户旋转输入不会改变相机朝向。
----@field ViewportSize Vector2 当前视口尺寸（像素）。取不到渲染分辨率时为 nil。
+---@field ViewportSize? Vector2 当前视口尺寸（像素）。取不到渲染分辨率时为 nil。
 ---@field Yaw Float 相机偏航角(degree), 改变视角的左右方向
 ---@field AfterUpdateState Signal<fun(delta: Float)> 回调参数：delta 帧间隔时间
 local CameraUnit = {}
@@ -6527,7 +6652,7 @@ local DepthOfFieldEffect = {}
 ---@field MinDragTranslation Vector3 参考系内各轴位移下限。仅当 Max 分量大于 Min 分量时该分量才被限制。
 ---@field Orientation Vector3 朝向帧的 YXZ 欧拉角视图（R = Ry·Rx·Rz）：由 Axis + SecondaryAxis 现算，写入时反解成这两个轴。派生值，不复制、不落盘；面板与运行时使用同一份换算公式。
 ---@field PermissionPolicy Int 1 任何人不可拖（Nobody）、2 任何人可拖（Everybody）、3 脚本判定（Scriptable）。Scriptable 需要在服务端通过 SetPermissionPolicyFunction 注册权限回调；客户端可注册回调提前拒绝。权限在开始拖拽时检查，回调状态变化不会自动中断已批准的拖拽。
----@field ReferenceInstance SpaceUnit 拖拽参考系：取其 CFrame 的旋转作为 Axis / SecondaryAxis 的坐标基准。为 Attachment 时用其世界 CFrame；为空间单位时取其 pivot；为空时使用 Parent 的 pivot。
+---@field ReferenceInstance? SpaceUnit 拖拽参考系：取其 CFrame 的旋转作为 Axis / SecondaryAxis 的坐标基准。为 Attachment 时用其世界 CFrame；为空间单位时取其 pivot；为空时使用 Parent 的 pivot。
 ---@field ResponseStyle Int 1 几何跟随（Geometric，直接写位姿）、2 物理力（Physical，需 Parent 为动态刚体）、3 自定义（Custom，物体不动只更新 DragFrame）
 ---@field Responsiveness Float 物理响应时的速度增益（1/s），越大跟随越硬。
 ---@field RunLocally Bool true 时由客户端本地解算并写位姿；false 时客户端只上报光标射线，由服务端解算并复制位姿（客户端不写位姿）。
@@ -6655,6 +6780,7 @@ function EUIGridLayout:ApplyLayout() end
 ---@field StretchAreaPercentEnabled Bool 拉伸区域按百分比计算
 local EUIImage = {}
 
+---设置图片节点的动态位图（EditableImage 显式绑定入口），用于运行时将可变位图绑定到该图片节点。设置动态图前会清空静态 Image 属性；传入 nil 时清除动态图，并按当前静态 Image 重新走统一设图路径。参数不是 EditableImage 且不为 nil 时抛出错误；传入已销毁的 EditableImage 会被忽略并记录日志。动态图仅在客户端应用到节点，服务端调用不会渲染。
 ---@param image? EditableImage 动态位图；nil 清除动态图并回落到静态图片
 function EUIImage:SetEditableImage(image) end
 
@@ -6742,9 +6868,9 @@ local EUILoadingBar = {}
 ---@class EUINodeBase : Unit
 ---@field Anchor Vector2 锚点
 ---@field AnchorXAdaptMode Enums.EUIAnchorAdaptMode 锚点X自适应模式
----@field AnchorXAdaption Float 锚点X自适应
+---@field AnchorXAdaption? Float 锚点X自适应
 ---@field AnchorYAdaptMode Enums.EUIAnchorAdaptMode 锚点Y自适应模式
----@field AnchorYAdaption Float 锚点Y自适应
+---@field AnchorYAdaption? Float 锚点Y自适应
 ---@field BottomAdaptMode Enums.EUIAdaptMode 底部自适应模式
 ---@field BottomAdaption Float 底部自适应
 ---@field ClickEvent String 点击事件
@@ -6876,7 +7002,7 @@ local EUIProgressTimer = {}
 ---@field GradientColors Color[] 渐变颜色
 ---@field GradientEnabled Bool 开启渐变色
 ---@field ItalicEnabled Bool 开启斜体
----@field LineSpacing Int 行间距
+---@field LineSpacing? Int 行间距
 ---@field MinFontSize Int 最小字号
 ---@field OutlineColor Color 描边颜色
 ---@field OutlineEnabled Bool 开启描边
@@ -6887,16 +7013,16 @@ local EUIProgressTimer = {}
 ---@field ShadowEnabled Bool 开启阴影
 ---@field ShadowOffset Vector2 阴影偏移
 ---@field ShrinkFontSizeStep Float 字体缩小步长
----@field SingleLineMaxWidth Int 单行最大宽度
----@field SingleLineMinWidth Int 单行最小宽度
+---@field SingleLineMaxWidth? Int 单行最大宽度
+---@field SingleLineMinWidth? Int 单行最小宽度
 ---@field Text String 文本
 ---@field TextColor Color 文本颜色
 ---@field TextHorizontalAlignment Enums.EUITextHorizontalAlignment 水平对齐方式
 ---@field TextSpacing Int 字间距
 ---@field TextVerticalAlignment Enums.EUITextVerticalAlignment 垂直对齐方式
----@field WrapMaxHeight Int 换行最大高度
----@field WrapMinHeight Int 换行最小高度
----@field WrapWidth Int 换行宽度
+---@field WrapMaxHeight? Int 换行最大高度
+---@field WrapMinHeight? Int 换行最小高度
+---@field WrapWidth? Int 换行宽度
 local EUIRichTextLabel = {}
 
 ---UI根节点
@@ -6926,7 +7052,7 @@ function EUISceneNode:AttachUnit(unit, socket) end
 ---@field GradientColors Color[] 渐变颜色
 ---@field GradientEnabled Bool 开启渐变色
 ---@field ItalicEnabled Bool 开启斜体
----@field LineSpacing Int 行间距
+---@field LineSpacing? Int 行间距
 ---@field MinFontSize Int 最小字号
 ---@field OutlineColor Color 描边颜色
 ---@field OutlineEnabled Bool 开启描边
@@ -7027,8 +7153,8 @@ local EUITextSizeConstraint = {}
 ---@field EnemyEffectId String 敌方视角使用的特效资源。仅在 EnemyEffectEnable 为 true 且 Owner 与当前玩家为敌对关系时生效，且在创建期完成替换——特效创建后再修改本字段不会切换已播放的特效。
 ---@field ForceLoop Bool 开启后强制特效循环播放；关闭时不额外干预，按特效资源自带的播放方式执行（资源本身是循环的仍会循环）。对 efx 与 sfx 特效均生效。运行期由 true 改为 false 不会恢复资源原始 loop，已播放完毕的实例改本字段无效。
 ---@field IsMute Bool 是否静音。只能运行时设置，等价于调用 SetMute：写入 true 会把音效音量置 0；写回 false 不会自动恢复音量（需用 Volume 恢复）。
----@field PivotLocalOffset Vector3 轴心偏移的位置分量。父跟随模式下 Position/Rotation 恒等于父位姿且不可写，需调整特效相对父的位置时改写本字段。渲染位置 = Position + ParentRotation * PivotLocalOffset。零值（默认）时渲染结果与旧版本完全一致。
----@field PivotLocalRotation Quaternion 轴心偏移的旋转分量（四元数）。父跟随模式下 Rotation 恒等于父位姿且不可写，需调整特效相对父的朝向时改写本字段。渲染旋转 = ParentRotation * PivotLocalRotation。单位四元数（默认）时渲染结果与旧版本完全一致。
+---@field PivotLocalOffset Vector3 轴心偏移的位置分量。父跟随模式下（Parent 为 BasePart/Attachment 子类）特效位置由 Parent 驱动，需调整特效相对父的位置时改写本字段：渲染位置 = 父世界位置 + 父世界旋转 * PivotLocalOffset（BasePart 取 Parent.Position / Parent.Rotation，Attachment 取 Parent.WorldPosition / Parent.WorldRotation）；非父跟随模式下同样生效：渲染位置 = Position + Rotation * PivotLocalOffset。零值（默认）时不产生偏移。
+---@field PivotLocalRotation Quaternion 轴心偏移的旋转分量（四元数）。父跟随模式下（Parent 为 BasePart/Attachment 子类）特效旋转由 Parent 驱动，需调整特效相对父的朝向时改写本字段：渲染旋转 = 父世界旋转 * PivotLocalRotation（BasePart 取 Parent.Rotation，Attachment 取 Parent.WorldRotation）；非父跟随模式下同样生效：渲染旋转 = Rotation * PivotLocalRotation。单位四元数（默认）时不产生偏转。
 ---@field PlayRate Float 特效播放速率，有效范围 [0.1, 50]，越界值会被截断到边界
 ---@field Position Vector3 单位位置。父跟随模式下（Parent 为 BasePart/Attachment 子类）位置完全由 Parent 驱动，运行期不会被回写更新（服务端初始化时会用 Parent 变换回写一次），读取得到的通常是旧值；该模式下 SetPosition / MoveTo 会被静默忽略，拦截判定只看 Parent、与是否设置绑定无关。调用 SetBindData 绑定后以绑定为第一优先级：特效被挂到目标挂点，由引擎按挂点持续驱动特效变换（不回写本字段），本字段的值等于传入的 offset 偏移量（缺省为 (0,0,0)），不再表示世界坐标。
 ---@field Rotation Quaternion 单位旋转（四元数）。父跟随模式下（Parent 为 BasePart/Attachment 子类）旋转由 Parent 驱动，本字段不会被回写更新；该模式下 SetRotation 会被静默忽略。
@@ -7114,7 +7240,7 @@ function EffectUnit:StartposAttach(otherUnit, socket, offset, bindType) end
 ---@field RollChargeTime Float 滚动充能时长
 ---@field RollSpeed Float 滚动速度
 ---@field RollTime Float 滚动持续时长
----@field SeatPart Unit 当前正在乘坐的座椅 Unit 引用，未坐下时为 nil
+---@field SeatPart? Unit 当前正在乘坐的座椅 Unit 引用，未坐下时为 nil
 ---@field Sit Bool 是否处于坐下状态；写入 true 尝试坐入，写入 false 起身
 ---@field OnLiftBegin Signal<fun(liftedUnit: SpaceUnit)> 开始抓举其他单位时触发。回调参数：liftedUnit 举起的单位
 ---@field OnLiftEnd Signal<fun()> 结束抓举（扔出/打断）时触发
@@ -7138,8 +7264,8 @@ function EggyController:Throw() end
 
 ---蛋形生物，玩家在游戏中操控的蛋仔角色，也可作为怪物/NPC等存在。具备空间位置、姿态、外观等生命体属性。EggyUnit.Controller获取控制器实现移动、跳跃等行为状态，EggyUnit.Animator获取动画组件，EggyUnit.EggyAppearance获取外观组件进行使用
 ---@class EggyUnit : SpaceUnit
----@field Animator Animator 关联的动画控制器组件引用，运行时自动从子节点中查找
----@field Controller EggyController 蛋形生物控制器
+---@field Animator? Animator 关联的动画控制器组件引用，运行时自动从子节点中查找
+---@field Controller? EggyController 蛋形生物控制器
 ---@field CustomAppearanceId String 自定义外观ID
 ---@field EggyAppearance EggyAppearance 蛋形生物外观
 ---@field EnableAppearance Bool 使用蛋形外观
@@ -7203,7 +7329,7 @@ function EggyUnit:RemoveCollisionWithGroup(groupName) end
 function EggyUnit:SetFaceTexture(assetId) end
 
 ---设置{#0}的网络拥有者
----@param player Player 玩家
+---@param player? Player 玩家
 function EggyUnit:SetNetworkOwner(player) end
 
 ---设置位置
@@ -7352,6 +7478,36 @@ local Folder = {}
 ---@field StartColor Color 起始颜色
 local GradientSky = {}
 
+---3D 界面装饰对象的抽象基类，不可直接创建。
+---**适用范围**: 客户端和服务端
+---@class GuiBase : Unit
+local GuiBase = {}
+
+---3D 空间装饰与界面对象的抽象基类，提供通用的可见性、颜色与透明度属性，不可直接创建。
+---**适用范围**: 客户端和服务端
+---@class GuiBase3d : GuiBase
+---@field Color3 Color3 3D 装饰对象自身颜色，不影响目标对象的材质。
+---@field Transparency Float 3D 装饰对象自身透明度，0 不透明，1 全透明。
+---@field Visible Bool 控制 3D 装饰对象自身的显示与拾取，不影响目标对象。
+local GuiBase3d = {}
+
+---绑定 BasePart 的可持久化六面操作柄。
+---**适用范围**: 客户端和服务端
+---@class Handles : HandlesBase
+---@field Faces Faces 操作柄显示并接受拾取的面集合。
+---@field Style Enums.HandlesStyle Resize=0 为方块柄，Movement=1 为轴向箭头。
+---@field MouseButton1Down Signal<fun(face: Enums.NormalId)> 按下操作柄
+---@field MouseButton1Up Signal<fun(face: Enums.NormalId)> 松开操作柄
+---@field MouseDrag Signal<fun(face: Enums.NormalId, distance: Float)> 拖动过程中持续触发，distance 为本次世界距离。
+---@field MouseEnter Signal<fun(face: Enums.NormalId)> 指针进入操作柄面
+---@field MouseLeave Signal<fun(face: Enums.NormalId)> 指针离开操作柄面
+local Handles = {}
+
+---Handles 等操作柄对象的抽象基类，不可直接创建。
+---**适用范围**: 客户端和服务端
+---@class HandlesBase : PartAdornment
+local HandlesBase = {}
+
 ---挂在单位下，为其自身及后代中支持高亮的单位增加描边和内部填充。支持挂载的单位类型：ModelUnit / WorldUnit / RenderUnit / HumanUnit / EggyUnit（含其子类），挂在 Folder、TriggerUnit、EffectUnit 等其它类型下不生效；ModelUnit 只作为容器，自身不显示高亮，仅作用于其子单位。不支持挂在场景根（World）下，避免覆盖整张图。多个高亮重叠时以层级更靠外的那个为准。DepthMode 控制始终显示在最上层或只显示未被遮挡部分。
 ---**适用范围**: 客户端和服务端
 ---@class HighlightUnit : Unit
@@ -7390,7 +7546,8 @@ local HingeConstraint = {}
 ---@field EvaluateStateMachine Bool 是否启用内置状态机评估（移动、跳跃、下落等）。关闭后状态机副作用暂停，但脚本驱动 ChangeState 仍可用
 ---@field InertiaEnabled Bool 是否启用引擎层惯性位移。设为 false 时，人物在 Move / MoveTo 停止后立即静止，不再因惯性继续向前滑动；恢复为 true 时还原原有反向加速度
 ---@field NameBarOffset Float 名称标签在头顶上方的垂直偏移高度（m）
----@field SeatPart Unit 当前正在乘坐的座椅 Unit 引用，未坐下时为 nil
+---@field PunchEnabled Bool 默认开启；关闭后角色不会受到任何普通或大力碰撞受击（无对应逻辑层表现及动画表现）
+---@field SeatPart? Unit 当前正在乘坐的座椅 Unit 引用，未坐下时为 nil
 ---@field Sit Bool 运行时只读标记，表示单位当前是否处于坐下状态
 ---@field TargetPoint Vector3 AI 寻路或玩家点击移动的目标世界坐标
 ---@field Climbing Signal<fun(speed: Float)> 单位处于攀爬状态时每帧触发，携带当前攀爬速度。回调参数：speed 当前攀爬速度
@@ -7414,12 +7571,12 @@ function HumanController:GetRelativeVelocityAtFloor() end
 ---人形生物
 ---@class HumanUnit : SpaceUnit
 ---@field AngularVelocity Vector3 当前角速度（弧度/秒），运行时只读，反映单位绕各轴的旋转速率
----@field Animator Animator 关联的动画控制器组件引用，运行时自动从子节点中查找
+---@field Animator? Animator 关联的动画控制器组件引用，运行时自动从子节点中查找
 ---@field BodyType Int 刚体类型：Static(静态，不受力)、Kinematic(运动学，仅脚本控制移动)、Dynamic(动态，受物理模拟)
 ---@field CanCollide Bool 是否启用碰撞检测，关闭后该单位将穿过其他物理对象
 ---@field CenterOfMass Vector3 相对于模型原点的质心偏移，影响旋转和受力行为
 ---@field CollisionGroup String 单位所属的碰撞预设组名称，决定默认的碰撞过滤规则
----@field Controller HumanController 人形生物控制器
+---@field Controller? HumanController 人形生物控制器
 ---@field CustomAppearanceId String 自定义外观ID
 ---@field EnableAnimScript Bool 单位创建时是否自动挂载动画蓝图脚本
 ---@field EnableAnimator Bool 单位创建时是否自动挂载Animator
@@ -7559,7 +7716,7 @@ function HumanUnit:SetModelColor(colorKey, color, materialIndex) end
 function HumanUnit:SetModelTexture(assetId, materialIndex) end
 
 ---将该单位的网络所有权转移给指定玩家，拥有者负责物理模拟和状态同步
----@param player Player 玩家
+---@param player? Player 玩家
 function HumanUnit:SetNetworkOwner(player) end
 
 ---设置单位物理位置的世界坐标，会触发碰撞检测和受力计算
@@ -7574,6 +7731,22 @@ function HumanUnit:SetRotation(rotation) end
 ---@param scale Vector3 缩放
 function HumanUnit:SetScale(scale) end
 
+---修改人形生物指定骨骼的偏移量。骨骼名取自 Enums.HumanSkeletalBone。
+---生效条件：需在服务端调用才会同步到其他客户端，客户端本地调用只写本端数据。
+---取值约束：每轴偏移会被客户端按配表区间夹取（-10~10），超出部分静默截断。
+---多次设置整体覆盖：只改目标骨骼的偏移，其余骨骼与其缩放值保留。
+---@param skeletonName Enums.HumanSkeletalBone 骨骼名称，须为 Enums.HumanSkeletalBone 中的值
+---@param offset Vector3 偏移量
+function HumanUnit:SetSkeletonOffset(skeletonName, offset) end
+
+---修改人形生物指定骨骼的缩放比例。骨骼名取自 Enums.HumanSkeletalBone。
+---生效条件：需在服务端调用才会同步到其他客户端，客户端本地调用只写本端数据。
+---取值约束：每轴缩放会被客户端按配表区间夹取（0.3~3），超出部分静默截断，0 或负值会被抬到 0.3。
+---多次设置整体覆盖：只改目标骨骼的缩放，其余骨骼与其偏移值保留。
+---@param skeletonName Enums.HumanSkeletalBone 骨骼名称，须为 Enums.HumanSkeletalBone 中的值
+---@param scale Vector3 缩放比例
+function HumanUnit:SetSkeletonScale(skeletonName, scale) end
+
 ---单链反向动力学控制。挂在 HumanUnit 下，客户端生效。
 ---**适用范围**: 客户端和服务端
 ---@class IKControl : Unit
@@ -7582,10 +7755,10 @@ function HumanUnit:SetScale(scale) end
 ---@field EndEffector String 链末端（要送到目标的那一节）。slot 或 DCC 骨名均可。 人形 35d 完整可用骨名：root、biped_pelvis、biped_spine、biped_spine1、biped_neck、biped_head、biped_l_clavicle、biped_r_clavicle、biped_l_upperarm、biped_l_forearm、biped_l_hand、biped_r_upperarm、biped_r_forearm、biped_r_hand、biped_l_thigh、biped_l_calf、biped_l_foot、biped_r_thigh、biped_r_calf、biped_r_foot。 对应 slot：root、pelvis、spine.0、spine.1、neck.0、head、left_clav、right_clav、left_arm.0~2、right_arm.0~2、left_leg.0~2、right_leg.0~2。
 ---@field EndEffectorOffset CFrame 预留：引擎以链末端关节原点为目标点，没有末端局部偏移概念，当前不参与求解
 ---@field Offset CFrame 附加偏移：取平移分量，按世界空间叠加在目标位置上；旋转分量当前不参与。每次赋值都会同步
----@field Pole Unit 预留；引擎当前无 pole 支持，赋值为空操作
+---@field Pole? Unit 预留；引擎当前无 pole 支持，赋值为空操作
 ---@field Priority Int 预留；引擎无优先级排序，同角色的多条链按创建顺序求解
 ---@field SmoothTime Float 目标平滑时间常数（秒），0 表示不平滑
----@field Target Unit 目标单位，为空时改用 TargetPosition
+---@field Target? Unit 目标单位，为空时改用 TargetPosition
 ---@field TargetBone String 目标单位上的骨骼名（DCC 骨名，如 biped_head）；为空表示取目标单位模型原点。目标单位也是人形时，可用 EndEffector 说明里的完整骨名清单
 ---@field TargetPosition Vector3 世界空间目标点：Target 为空时使用；每次赋值都会同步，跟随场景物体请优先用 Target
 ---@field Type Int 控制类型（IKControlType）：0=Transform、1=Position 生效且都按位置目标求解；2=Rotation、3=LookAt 暂按 Position 处理
@@ -7607,7 +7780,7 @@ local InkWashEffect = {}
 ---@class InputAction : Unit
 ---@field DisplayName String 显示名称
 ---@field Enabled Bool 是否启用
----@field PreferredBinding InputBinding 首选输入绑定
+---@field PreferredBinding? InputBinding 首选输入绑定
 ---@field Type Enums.InputActionType 动作类型
 ---@field Pressed Signal<fun()> 按下
 ---@field Released Signal<fun()> 释放
@@ -7638,8 +7811,8 @@ function InputAction:GetState() end
 ---@field Scale Float 统一缩放
 ---@field SecondaryModifier Enums.KeyCode 次修饰键
 ---@field Type Enums.InputBindingType 绑定类型
----@field UIButton EUIButton 屏幕按钮（输入源）
----@field UIModifier EUIButton UI 修饰按钮（按住门控）
+---@field UIButton? EUIButton 屏幕按钮（输入源）
+---@field UIModifier? EUIButton UI 修饰按钮（按住门控）
 ---@field Up Enums.KeyCode 正 Y 方向
 ---@field Vector2Scale Vector2 二维分轴缩放
 ---@field Vector3Scale Vector3 三维分轴缩放
@@ -7656,6 +7829,12 @@ function InputBinding:Fire(state) end
 ---@field Priority Int 输入优先级
 ---@field Sink Bool 拦截低优先级的同源输入
 local InputContext = {}
+
+---绑定到任意 Unit 实例的 3D 装饰对象抽象基类，不可直接创建。
+---**适用范围**: 客户端和服务端
+---@class InstanceAdornment : GuiBase3d
+---@field Adornee? Unit 装饰对象绑定的 Unit 实例；nil 表示不绑定。只能引用同一世界中的有效目标。
+local InstanceAdornment = {}
 
 ---镜头雨水效果
 ---**适用范围**: 客户端和服务端
@@ -7678,7 +7857,7 @@ local LinearMotorUnit = {}
 
 ---连线特效
 ---@class LinkEffectUnit : EffectUnit
----@field EndBindUnit Unit 终点绑定单位
+---@field EndBindUnit? Unit 终点绑定单位
 ---@field EndPosition Vector3 终点坐标
 ---@field UseEndBindUnit Bool 终点绑定单位
 local LinkEffectUnit = {}
@@ -7713,7 +7892,7 @@ function MeshAddonUnit:SetSlotSkinId(slotIndex, skinId) end
 ---@class ModelUnit : SpaceUnit
 ---@field ModelStreamingMode Enums.ModelStreamingMode 参见枚举ModelStreamingMode描述
 ---@field Position Vector3 容器在世界空间中的位置坐标，该属性为语法糖，实际使用PivotTo
----@field PrimaryPart SpaceUnit 模型的核心部件，作为模型整体移动和物理模拟的参考基准。设置后，模型的枢轴（Pivot）将跟随该部件。未设置时，模型枢轴由 WorldPivot 决定。未设置 PrimaryPart 时，在首次设置 WorldPivot 之前，模型枢轴默认为 (0,0,0)，PivotTo 将以该默认值计算位移。建议在使用 PivotTo 前先主动设置 WorldPivot 或 PrimaryPart。
+---@field PrimaryPart? SpaceUnit 模型的核心部件，作为模型整体移动和物理模拟的参考基准。设置后，模型的枢轴（Pivot）将跟随该部件。未设置时，模型枢轴由 WorldPivot 决定。未设置 PrimaryPart 时，在首次设置 WorldPivot 之前，模型枢轴默认为 (0,0,0)，PivotTo 将以该默认值计算位移。建议在使用 PivotTo 前先主动设置 WorldPivot 或 PrimaryPart。
 ---@field Rotation Quaternion 容器在世界空间中的旋转，以四元数表示，该属性为语法糖，实际使用PivotTo
 ---@field Scale Float 模型的整体缩放比例，该属性为语法糖，写入等价于调用 ScaleTo()。绝对语义：Scale=2 后再写 2 尺寸不变，写 1 还原；以枢轴为原点缩放全部合格后代（静态子物体不缩放；焊接从动件位姿不缩放、尺寸仍缩放）。1.0 为原始大小
 ---@field WorldPivot CFrame 模型在世界空间中的枢轴位置。仅用于更新 ModelUnit 自身的枢轴，不会移动子对象。当未设置 PrimaryPart 时，PivotTo、MoveTo 等轴心操作以该值为参考基准计算位移增量。设置 PrimaryPart 后，该属性被忽略，模型枢轴改为跟随 PrimaryPart。新创建模型的枢轴在首次设置 WorldPivot 之前默认位于原点 (0,0,0)。设置方式：通过 unit.WorldPivot = cf 赋值，或在 world:CreateUnit("ModelUnit", { WorldPivot = cf }) 参数中指定。
@@ -7745,6 +7924,12 @@ function ModelUnit:ScaleTo(scaleFactor) end
 ---模块脚本，可被其他脚本代码require
 ---@class ModuleScript : BaseScript
 local ModuleScript = {}
+
+---绑定到 BasePart 的 3D 装饰对象抽象基类，不可直接创建。
+---**适用范围**: 客户端和服务端
+---@class PartAdornment : GuiBase3d
+---@field Adornee? BasePart 装饰对象绑定的 BasePart；nil 表示不绑定。只能引用同一世界中的有效目标。
+local PartAdornment = {}
 
 ---Path 对象用于保存一次寻路计算结果。建议复用同一个 Path 对象多次调用 ComputeAsync 获取新路径；不再使用时必须显式调用 Destroy() 释放。ComputeAsync 当前是同步执行接口，不会挂起协程；未来实现可能调整为协程接口，请不要依赖其始终同步返回。
 ---**适用范围**: 客户端和服务端
@@ -7828,7 +8013,7 @@ local PendulumMotorUnit = {}
 ---@field CenterOfMass Vector3 物体在局部空间中的质心偏移位置
 ---@field Climbable Bool 玩家角色是否可以攀爬此物体，对静态(Static)和运动学(Kinematic)物体生效
 ---@field CollisionGroup String 物体所属的碰撞组名称，用于按碰撞组规则过滤碰撞关系
----@field CustomPhysicalProperties PhysicalProperties 自定义物理材质参数（摩擦力、弹性、密度等），为空时使用默认值
+---@field CustomPhysicalProperties? PhysicalProperties 自定义物理材质参数（摩擦力、弹性、密度等），为空时使用默认值
 ---@field GravityEnabled Bool 是否受重力影响，仅对动态(Dynamic)物体生效
 ---@field IndividualGravityValue Vector3 自定义重力的方向和大小，默认为 (0, -9.8, 0)
 ---@field LinearDamping Float 线速度的阻尼系数，值越大减速越快，仅对动态(Dynamic)物体生效
@@ -7918,9 +8103,9 @@ local PixelateEffect = {}
 ---玩家对象，代表当前局内的一名玩家，具有唯一标识，通过player.Character可以获取和切换玩家对应的操控单位如EggyUnit。客户端通过 Players.LocalPlayer 获取本地玩家对象，服务端可通过 Players:GetPlayerByUserId(userId) 获取指定玩家对象。玩家对象包含玩家的基本信息属性、玩家角色相关事件以及与玩家交互的函数接口，也是 RemoteEvent 网络消息通信的唯一标识
 ---**适用范围**: 客户端和服务端
 ---@class Player : Unit
----@field Camp Camp 阵营
----@field Character EggyUnit 玩家当前操控的角色，该属性可为 nil，角色尚未创建或同步完成、重新加载或切换角色期间，以及角色移除后，可能暂时没有可用角色，可结合 CharacterAdded 和 CharacterRemoving 管理角色相关逻辑
----@field PlayerGui PlayerGui 玩家的 PlayerGui 对象
+---@field Camp? Camp 阵营
+---@field Character? EggyUnit 玩家当前操控的角色，该属性可为 nil，角色尚未创建或同步完成、重新加载或切换角色期间，以及角色移除后，可能暂时没有可用角色，可结合 CharacterAdded 和 CharacterRemoving 管理角色相关逻辑
+---@field PlayerGui? PlayerGui 玩家的 PlayerGui 对象
 ---@field UserId String 玩家唯一标识
 ---@field AuthorSubscribeChanged Signal<fun(oldValue: Int, newValue: Int)> 当玩家对当前地图作者的订阅状态变更时触发。回调参数：oldValue 变更前状态（0=未订阅，1=已订阅）, newValue 变更后状态（0=未订阅，1=已订阅）
 ---@field CharacterAdded Signal<fun(character: EggyUnit)> 当玩家角色创建时触发。回调参数：character 玩家角色
@@ -8000,6 +8185,11 @@ function Player:Kick(reason) end
 ---在出生点重新创建玩家角色，原玩家角色会删除，加载完会变成操控新角色
 ---**适用范围**: 客户端和服务端
 function Player:LoadCharacterAsync() end
+
+---上报本地图已完成乐园活动。仅服务端可调用；地图身份取当前对局，不由调用方指定，非活动地图由服务端忽略。
+---**适用范围**: 客户端和服务端
+---@return Bool 是否已发起上报
+function Player:ReportCompleteActivityMapTask() end
 
 ---将角色复位到出生点
 ---**适用范围**: 客户端和服务端
@@ -8256,6 +8446,14 @@ local SeatUnit = {}
 ---@param slotIndex? Enums.SkinSlotIndex 皮肤槽位（SkinSlotIndex.SLOT_1~4）；缺省或 SkinSlotIndex.ALL 时：多槽位模式作用于全部槽位、单皮肤模式作用于当前皮肤
 function SeatUnit:SetTexture(textureAssetId, texIndex, slotIndex) end
 
+---绑定 BasePart 或 ModelUnit 的 3D 粗线框与半透明面包围盒装饰对象。
+---**适用范围**: 客户端和服务端
+---@class SelectionBox : InstanceAdornment
+---@field LineThickness Float 3D 包围盒边框的世界空间粗细，0 或负数不绘制边框。
+---@field SurfaceColor3 Color3 包围盒六个填充面的颜色。
+---@field SurfaceTransparency Float 包围盒六个填充面的透明度，0 不透明，1 全透明（隐藏填充面）。
+local SelectionBox = {}
+
 ---从一个矩形平面发光，像一个发光的面板。适合做电视屏幕、LED广告牌、窗户透光等。
 ---**适用范围**: 客户端和服务端
 ---@class SimpleAreaLight : SimpleLight
@@ -8371,7 +8569,7 @@ local SketchEffect = {}
 ---@class SkinUnit : Unit
 ---@field MRETexture String 模型混合贴图覆盖值。仅当皮肤为自定义皮肤且支持混合贴图通道时生效。
 ---@field MainTexture String 模型换色贴图覆盖值。仅当皮肤为自定义皮肤且支持主贴图通道时生效。
----@field MaterialParam MaterialParam 皮肤的材质参数覆盖，用于修改模型的材质渲染属性（如金属度、粗糙度、自发光等）。设置后会覆盖父单位的默认材质表现。
+---@field MaterialParam? MaterialParam 皮肤的材质参数覆盖，用于修改模型的材质渲染属性（如金属度、粗糙度、自发光等）。设置后会覆盖父单位的默认材质表现。
 ---@field MaterialParamList MaterialParam[] 材质参数列表
 ---@field ModelColor1 Color3 模型第1染色区域的颜色覆盖值。仅当皮肤模型的color_mask包含第1位（值为1）时生效，用于自定义该区域的渲染颜色。
 ---@field ModelColor2 Color3 模型第2染色区域的颜色覆盖值。仅当皮肤模型的color_mask包含第2位（值为2）时生效，用于自定义该区域的渲染颜色。
@@ -8644,7 +8842,7 @@ function TriggerUnit:RemoveNoCollisionPairWithUnit(targetUnit) end
 
 ---Tween 补间动画对象，由 TweenService:Create() 创建，用于驱动目标对象的属性随时间变化
 ---@class Tween : Unit
----@field Instance Unit 被动画的目标对象
+---@field Instance? Unit 被动画的目标对象
 ---@field PlaybackState Enums.TweenPlayState 播放状态
 ---@field Completed Signal<fun(playbackState: Enums.TweenPlayState)> 播放结束事件（Completed/Cancelled）。回调参数：playbackState 结束时的播放状态
 local Tween = {}
@@ -8663,7 +8861,7 @@ function Tween:Play() end
 ---@field AssetId String 单位所属的资产预设ID，标识创建时使用的预设资源
 ---@field Desc String 单位的文字描述信息
 ---@field Name String 单位的显示名称，可通过 FindFirstChild 等方法按名称查找
----@field Parent Unit 单位在层级树中的父节点，设置后成为该父节点的子节点
+---@field Parent? Unit 单位在层级树中的父节点，设置后成为该父节点的子节点
 ---@field Tags String[] 单位拥有的标签集合
 ---@field AncestryChanged Signal<fun(child: Unit, newParent: Unit)> 当单位在层级树中的父节点发生变化时触发。回调参数：child 变更的节点, newParent 新的父节点
 ---@field ChildAdded Signal<fun(child: Unit)> 当新的子节点被添加时触发。回调参数：child 新增的子节点
@@ -8814,7 +9012,7 @@ function Unit:WaitForChild(Name, Timeout) end
 ---@field Ambient Color3 环境光颜色
 ---@field BackgroundColor3 Color3 视口背景的颜色，不影响 3D 图像的染色。
 ---@field BackgroundTransparency Float 仅控制视口背景，0 为不透明，1 为完全透明。
----@field CurrentCamera CameraUnit 当前相机；nil 时不渲染。由调用方创建 CameraUnit 后赋值，画面朝向与视野取自该相机。
+---@field CurrentCamera? CameraUnit 当前相机；nil 时不渲染。由调用方创建 CameraUnit 后赋值，画面朝向与视野取自该相机。
 ---@field ImageColor3 Color3 图像染色
 ---@field ImageTransparency Float 图像透明度
 ---@field LightColor Color3 平行光颜色
@@ -8879,7 +9077,7 @@ local WaypointMotorUnit = {}
 ---@field Active Bool 只读派生状态：Enabled 且自身+所有连接单元都处于 World 且已接入装配体时为 true。不可写。
 ---@field ConnectUnitList BasePart[] 服务端创建 WeldConstraint 的构造参数：SpaceUnit 或其继承类的列表。仅服务端初始化使用；单元对象无法序列化跨网络，客户端仍通过 ConnectUnitIdDict 同步接收。
 ---@field Enabled Bool 用户持久意图（默认 true）。false 时行为等同本约束被销毁：所属装配体移除该组件（按剩余约束拆分，最后一个约束时销毁整个装配体）；true 时若自身+所有连接单元都在 World 下则重新接入。真实生效状态以只读 Active 为准。
----@field ExpectRootUnit BasePart 服务端创建 WeldConstraint 的构造参数：期望作为装配体 Root 的 SpaceUnit。仅服务端初始化使用；客户端仍通过 RootUnitId 同步接收。
+---@field ExpectRootUnit? BasePart 服务端创建 WeldConstraint 的构造参数：期望作为装配体 Root 的 SpaceUnit。仅服务端初始化使用；客户端仍通过 RootUnitId 同步接收。
 local WeldConstraint = {}
 
 ---返回该 WeldConstraint 所属装配体的 RootUnit
@@ -8919,7 +9117,7 @@ local WorldRoot = {}
 ---@field CenterOfMass Vector3 物体在局部空间中的质心偏移位置
 ---@field Climbable Bool 玩家角色是否可以攀爬此物体，对静态(Static)和运动学(Kinematic)物体生效
 ---@field CollisionGroup String 物体所属的碰撞组名称，用于按碰撞组规则过滤碰撞关系
----@field CustomPhysicalProperties PhysicalProperties 自定义物理材质参数（摩擦力、弹性、密度等），为空时使用默认值
+---@field CustomPhysicalProperties? PhysicalProperties 自定义物理材质参数（摩擦力、弹性、密度等），为空时使用默认值
 ---@field CustomThrownAngle Float 自定义的投掷角度，正值向上抛，负值向下抛
 ---@field CustomThrownForce Float 自定义的投掷力度
 ---@field GravityEnabled Bool 是否受重力影响，仅对动态(Dynamic)物体生效

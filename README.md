@@ -1,6 +1,6 @@
-# se-cannon
+# se-cannon100
 
-蛋仔派对世界版（SE）《代号：大炮》的地图 Lua 工程仓库。
+蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 工程仓库。
 
 **现状：工程底座，零玩法。** 没有玩法逻辑、素材、地图配置或可运行流程；`client/main.lua`、`server/main.lua` 是占位入口，`common/identity.lua` 只标识仓库。语法、lint、测试和 EmmyLua 诊断都是静态 / 离线门禁：通过不等于做过编辑器试玩，也不等于地图或玩法已验收。
 
@@ -77,7 +77,7 @@ lua tools/cli.lua emmylua
 
 - **语法**：CI 对 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的 `.lua` 逐个运行 `luac -p`。
 - **lint**：`luacheck . --no-color --codes` 零告警；配置在 `.luacheckrc`。
-- **fast / full**：fast 跑 `tests/native` 与 `tests/unit/cannon`；full 再加 `tests/native/slow` 的临时目录 transport 测试。`--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
+- **fast / full**：fast 跑 `tests/native` 与 `tests/unit/se_cannon100`；full 再加 `tests/native/slow` 的临时目录 transport 测试。`--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
 - **emmy**：`emmylua` 用 `emmylua_check` 0.25.1 扫描 `client/`、`common/`、`server/`（排除 tests 与 packages），超出 `tools/emmylua_baseline.txt` 基线的诊断即失败；`--update-baseline` 只在没有超额诊断时收窄基线。
 - CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行：语法检查 → Luacheck → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
@@ -96,6 +96,7 @@ lua tools/cli.lua sync --apply --allow-delete
 - 不加 `--apply` 一律 dry-run、零写入。计划里有删除时，必须同时给 `--apply` 与 `--allow-delete`，否则预检失败且零写入。
 - `deploy --apply` 按计划先删后写，写完逐字节复核宿主与仓库一致，再做编辑器收尾，并输出 `editor_verified=true`，或 `editor_verified=false reason=<原因>`（例如 editor-cli 缺失、地图未打开）。`editor_verified=false` 不是试玩通过。
 - `deploy --clean` 只清理仓库拥有的宿主三端条目，不复制、不做编辑器收尾，同样受 `--apply` / `--allow-delete` 保护。
+- 三端顶层的 `_trigger/` 视为编辑器触发生成目录：普通 `deploy` 不复制、不覆盖、不删除，`deploy --clean` 也不清理它。
 - `sync` 把文本的 CRLF / CR 归一为 LF，二进制不变；内容未变的文件不重写；全部源读取成功后才落盘；`data/.gitkeep` 是仓库元数据，不参与比较或删除；`eggy.json` 与三端 `packages/` 不回灌。
 
 ### docs、editor、screenshot

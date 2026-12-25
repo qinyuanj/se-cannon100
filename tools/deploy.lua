@@ -9,7 +9,7 @@ function M.usage()
   return table.concat({
     "用法: lua tools/cli.lua deploy [--clean] [--apply] [--allow-delete]",
     "",
-    "把仓库 client/common/server 三端根下的 .lua 文件与目录精确同步到编辑器宿主目录（自动排除非 .lua 文件）。",
+    "把仓库 client/common/server 三端根下的 .lua 文件与目录同步到编辑器宿主目录（排除非 .lua 文件与顶层 _trigger/）。",
     "默认只显示新增、修改、删除与未变计划，不写宿主，也不连接编辑器。",
     "--apply 按计划先删后写，写完逐字节复核宿主与仓库一致，再做编辑器收尾；",
     "计划含删除时必须同时给 --allow-delete，否则预检失败且零写入。",
