@@ -75,3 +75,7 @@ files["client/host"] = {
 files["client/main.lua"] = {
   read_globals = se_engine_globals,
 }
+
+files["tools/e2e"] = {
+  read_globals = { "game" },
+}
