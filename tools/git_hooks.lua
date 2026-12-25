@@ -11,6 +11,7 @@ M.HOOK_BODY = table.concat({
   M.MANAGED_HEADER .. '；不同内容的既有 hook 不会被覆盖。',
   'repo_root=$(git rev-parse --show-toplevel) || exit 1',
   'cd "$repo_root" || exit 1',
+  'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
   'lua tools/cli.lua test fast --compact || exit $?',
   'exec lua tools/cli.lua emmylua',
   '',
