@@ -1,0 +1,481 @@
+-- 服务端唯一入场、出船、身份去重与泊位分配规则（纯 Lua，零引擎依赖）。
+-- 不变式：同一 accountKey 始终最多拥有一个有效入场与一艘船；所有泊位容量均来自本图出生点配置，不硬编码上限。
+local constants = require("common.m0.constants")
+local protocol = require("common.m0.protocol")
+
+local session_registry = {}
+
+local function copy_position(pos)
+  if type(pos) ~= "table" then
+    return nil
+  end
+  return { x = pos.x, y = pos.y, z = pos.z }
+end
+
+local function copy_entitlements(entitlements)
+  local src = type(entitlements) == "table" and entitlements or {}
+  return {
+    autoAimOwned = src.autoAimOwned == true,
+    autoAimEnabled = src.autoAimEnabled == true,
+    diamondBalance = src.diamondBalance or 0,
+  }
+end
+
+local function clone_session_view(session)
+  if not session then
+    return nil
+  end
+  return {
+    accountKey = session.accountKey,
+    displayName = session.displayName,
+    actorKind = session.actorKind,
+    connectionId = session.connectionId,
+    entryId = session.entryId,
+    entrySeq = session.entrySeq,
+    voyageId = session.voyageId,
+    state = session.state,
+    recoveryStatus = session.recoveryStatus,
+    snapshotVersion = session.snapshotVersion,
+    spawnPointId = session.spawnPointId,
+    slotIndex = session.slotIndex,
+    shipPosition = copy_position(session.shipPosition),
+    shipHeadingDeg = session.shipHeadingDeg,
+    characterId = session.characterId,
+    confirmedProgress = session.confirmedProgress,
+    entitlements = copy_entitlements(session.entitlements),
+    lastRequestId = session.lastRequestId,
+    runId = session.runId,
+  }
+end
+
+local function allocate_berth(state)
+  for _, spawn in ipairs(state.spawnPoints) do
+    for slotIndex = 1, spawn.capacity do
+      if spawn.occupants[slotIndex] == nil then
+        return spawn, slotIndex
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function release_berth(state, spawnPointId, slotIndex)
+  if not spawnPointId or not slotIndex then
+    return
+  end
+  for _, spawn in ipairs(state.spawnPoints) do
+    if spawn.id == spawnPointId then
+      if spawn.occupants[slotIndex] ~= nil then
+        spawn.occupants[slotIndex] = nil
+        state.occupiedCapacity = state.occupiedCapacity - 1
+      end
+      return
+    end
+  end
+end
+
+local function next_entry_id(state)
+  state.entrySeq = state.entrySeq + 1
+  return string.format("%s:entry:%d", state.runId, state.entrySeq), state.entrySeq
+end
+
+local function next_voyage_id(state)
+  state.voyageSeq = state.voyageSeq + 1
+  return string.format("%s:voyage:%d", state.runId, state.voyageSeq)
+end
+
+local function build_snapshot_message(session, requestId)
+  local effectiveRequestId = (type(requestId) == "string" and #requestId > 0)
+    and requestId
+    or (session.lastRequestId or "server-push")
+  return protocol.build_sync_snapshot({
+    requestId = effectiveRequestId,
+    recoveryStatus = session.recoveryStatus,
+    entryId = session.entryId,
+    voyageId = session.voyageId,
+    snapshotVersion = session.snapshotVersion,
+    shipPosition = session.shipPosition,
+    shipHeadingDeg = session.shipHeadingDeg,
+    confirmedProgress = session.confirmedProgress,
+    entitlements = session.entitlements,
+    controllable = session.state == constants.SESSION_STATE.ACTIVE
+      and session.recoveryStatus == constants.RECOVERY_STATUS.READY
+      and session.voyageId ~= nil,
+  })
+end
+
+local function spawn_ship_for_session(state, session, nowSeconds)
+  local spawn, slotIndex = allocate_berth(state)
+  if not spawn then
+    return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
+  end
+  spawn.occupants[slotIndex] = session.accountKey
+  state.occupiedCapacity = state.occupiedCapacity + 1
+
+  session.voyageId = next_voyage_id(state)
+  session.spawnPointId = spawn.id
+  session.slotIndex = slotIndex
+  session.shipPosition = copy_position(spawn.position)
+  session.shipHeadingDeg = spawn.headingDeg
+  session.state = constants.SESSION_STATE.ACTIVE
+  session.recoveryStatus = constants.RECOVERY_STATUS.READY
+  session.snapshotVersion = session.snapshotVersion + 1
+  session.updatedAtSeconds = nowSeconds
+  return true, nil
+end
+
+function session_registry.new(config)
+  assert(type(config) == "table", "config must be a table")
+  assert(type(config.runId) == "string" and #config.runId > 0, "runId must be a non-empty string")
+
+  local spawns = {}
+  local totalCapacity = 0
+  for index, item in ipairs(config.spawnPoints or {}) do
+    local cap = math.max(0, math.floor(tonumber(item.capacity) or 0))
+    local pos = item.position or { x = 0, y = 0, z = 0 }
+    spawns[index] = {
+      id = tostring(item.id or ("spawn_" .. tostring(index))),
+      position = { x = pos.x or 0, y = pos.y or 0, z = pos.z or 0 },
+      headingDeg = tonumber(item.headingDeg) or 0,
+      capacity = cap,
+      occupants = {},
+    }
+    totalCapacity = totalCapacity + cap
+  end
+
+  return {
+    runId = config.runId,
+    spawnPoints = spawns,
+    totalCapacity = totalCapacity,
+    occupiedCapacity = 0,
+    entrySeq = 0,
+    voyageSeq = 0,
+    sessionsByAccount = {},
+    closedEntryIds = {},
+  }
+end
+
+function session_registry.get_total_capacity(state)
+  return state.totalCapacity
+end
+
+function session_registry.get_occupied_capacity(state)
+  return state.occupiedCapacity
+end
+
+function session_registry.get_session(state, accountKey)
+  return clone_session_view(state.sessionsByAccount[accountKey])
+end
+
+function session_registry.list_active_sessions(state)
+  local list = {}
+  for _, session in pairs(state.sessionsByAccount) do
+    list[#list + 1] = clone_session_view(session)
+  end
+  table.sort(list, function(a, b)
+    return a.entrySeq < b.entrySeq
+  end)
+  return list
+end
+
+function session_registry.register_player(state, params, nowSeconds)
+  assert(type(params) == "table", "params must be a table")
+  assert(type(params.accountKey) == "string" and #params.accountKey > 0, "accountKey required")
+
+  local accountKey = params.accountKey
+  local existing = state.sessionsByAccount[accountKey]
+  if existing then
+    if existing.state == constants.SESSION_STATE.DISCONNECTED then
+      existing.connectionId = params.connectionId or existing.connectionId
+      existing.state = existing.voyageId ~= nil
+        and constants.SESSION_STATE.ACTIVE
+        or constants.SESSION_STATE.RECOVERING
+      existing.snapshotVersion = existing.snapshotVersion + 1
+      existing.updatedAtSeconds = nowSeconds
+      return {
+        action = "reconnected",
+        session = clone_session_view(existing),
+        message = build_snapshot_message(existing, existing.lastRequestId),
+      }
+    end
+    if params.connectionId ~= nil then
+      existing.connectionId = params.connectionId
+    end
+    return {
+      action = "deduplicated",
+      session = clone_session_view(existing),
+    }
+  end
+
+  local entryId, entrySeq = next_entry_id(state)
+  local session = {
+    accountKey = accountKey,
+    displayName = params.displayName or accountKey,
+    actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER,
+    connectionId = params.connectionId,
+    entryId = entryId,
+    entrySeq = entrySeq,
+    voyageId = nil,
+    state = constants.SESSION_STATE.RECOVERING,
+    recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
+    snapshotVersion = 1,
+    spawnPointId = nil,
+    slotIndex = nil,
+    shipPosition = nil,
+    shipHeadingDeg = nil,
+    characterId = nil,
+    confirmedProgress = 0,
+    entitlements = copy_entitlements(params.entitlements),
+    lastRequestId = nil,
+    runId = state.runId,
+    updatedAtSeconds = nowSeconds,
+  }
+
+  if params.requiresRecovery == true then
+    state.sessionsByAccount[accountKey] = session
+    return {
+      action = "recovering",
+      session = clone_session_view(session),
+    }
+  end
+
+  local spawned, reason = spawn_ship_for_session(state, session, nowSeconds)
+  if not spawned then
+    return {
+      action = "capacity_full",
+      reason = reason,
+    }
+  end
+
+  state.sessionsByAccount[accountKey] = session
+  return {
+    action = "spawned",
+    session = clone_session_view(session),
+    message = build_snapshot_message(session, session.lastRequestId),
+  }
+end
+
+function session_registry.complete_recovery(state, accountKey, profileData, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "missing_session", reason = constants.REJECT_REASON.STALE_ENTRY }
+  end
+
+  if type(profileData) == "table" then
+    if profileData.confirmedProgress ~= nil then
+      session.confirmedProgress = profileData.confirmedProgress
+    end
+    if profileData.entitlements ~= nil then
+      session.entitlements = copy_entitlements(profileData.entitlements)
+    end
+  end
+
+  if session.voyageId ~= nil then
+    session.recoveryStatus = constants.RECOVERY_STATUS.READY
+    session.state = constants.SESSION_STATE.ACTIVE
+    session.snapshotVersion = session.snapshotVersion + 1
+    session.updatedAtSeconds = nowSeconds
+    return {
+      action = "updated",
+      session = clone_session_view(session),
+      message = build_snapshot_message(session, session.lastRequestId),
+    }
+  end
+
+  local spawned, reason = spawn_ship_for_session(state, session, nowSeconds)
+  if not spawned then
+    session.recoveryStatus = constants.RECOVERY_STATUS.FAILED
+    return { action = "capacity_full", reason = reason }
+  end
+
+  return {
+    action = "spawned",
+    session = clone_session_view(session),
+    message = build_snapshot_message(session, session.lastRequestId),
+  }
+end
+
+function session_registry.fail_recovery(state, accountKey, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "missing_session", reason = constants.REJECT_REASON.STALE_ENTRY }
+  end
+  session.recoveryStatus = constants.RECOVERY_STATUS.FAILED
+  session.state = constants.SESSION_STATE.RECOVERING
+  session.snapshotVersion = session.snapshotVersion + 1
+  session.updatedAtSeconds = nowSeconds
+  return {
+    action = "recovery_failed",
+    session = clone_session_view(session),
+    message = build_snapshot_message(session, session.lastRequestId),
+  }
+end
+
+function session_registry.handle_sync_request(state, sender, payload, nowSeconds)
+  local accountKey = type(sender) == "table" and sender.accountKey or nil
+  local actorKind = type(sender) == "table" and sender.actorKind or constants.ACTOR_KINDS.PLAYER
+  local ok, reason = protocol.validate_sync_request(payload, accountKey, actorKind)
+  if not ok then
+    local reqId = type(payload) == "table" and payload.requestId or ""
+    return {
+      action = "reject",
+      reason = reason,
+      message = protocol.build_sync_rejected(reqId, reason),
+    }
+  end
+
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    local joined = session_registry.register_player(state, {
+      accountKey = accountKey,
+      displayName = sender.displayName or accountKey,
+      actorKind = actorKind,
+      connectionId = sender.connectionId,
+      requiresRecovery = sender.requiresRecovery == true,
+    }, nowSeconds)
+    if joined.action == "capacity_full" then
+      return {
+        action = "reject",
+        reason = joined.reason,
+        message = protocol.build_sync_rejected(payload.requestId, joined.reason),
+      }
+    end
+    session = state.sessionsByAccount[accountKey]
+  elseif session.state == constants.SESSION_STATE.DISCONNECTED then
+    session.connectionId = sender.connectionId or session.connectionId
+    session.state = session.voyageId ~= nil
+      and constants.SESSION_STATE.ACTIVE
+      or constants.SESSION_STATE.RECOVERING
+    session.snapshotVersion = session.snapshotVersion + 1
+    session.updatedAtSeconds = nowSeconds
+  end
+
+  session.lastRequestId = payload.requestId
+  return {
+    action = "snapshot",
+    session = clone_session_view(session),
+    message = build_snapshot_message(session, payload.requestId),
+  }
+end
+
+function session_registry.handle_character_rebind(state, accountKey, characterId)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "ignored", reason = constants.REJECT_REASON.STALE_ENTRY }
+  end
+  session.characterId = characterId
+  return {
+    action = "rebind_visual",
+    accountKey = accountKey,
+    entryId = session.entryId,
+    voyageId = session.voyageId,
+    characterId = characterId,
+    shipPosition = copy_position(session.shipPosition),
+    shipHeadingDeg = session.shipHeadingDeg,
+  }
+end
+
+function session_registry.mark_disconnected(state, accountKey, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "ignored", reason = constants.REJECT_REASON.STALE_ENTRY }
+  end
+  session.state = constants.SESSION_STATE.DISCONNECTED
+  session.snapshotVersion = session.snapshotVersion + 1
+  session.updatedAtSeconds = nowSeconds
+  return {
+    action = "disconnected",
+    accountKey = accountKey,
+    entryId = session.entryId,
+    voyageId = session.voyageId,
+    stopShip = true,
+    pauseAutoAim = true,
+    session = clone_session_view(session),
+  }
+end
+
+function session_registry.leave_session(state, accountKey, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "ignored" }
+  end
+  local entryId = session.entryId
+  local voyageId = session.voyageId
+  local spawnPointId = session.spawnPointId
+  local slotIndex = session.slotIndex
+
+  release_berth(state, spawnPointId, slotIndex)
+  state.closedEntryIds[entryId] = true
+  state.sessionsByAccount[accountKey] = nil
+  session.state = constants.SESSION_STATE.LEFT
+  session.updatedAtSeconds = nowSeconds
+
+  return {
+    action = "cleanup_ship",
+    accountKey = accountKey,
+    entryId = entryId,
+    voyageId = voyageId,
+    spawnPointId = spawnPointId,
+    slotIndex = slotIndex,
+  }
+end
+
+function session_registry.validate_action_authority(state, sender, entryId, voyageId)
+  local accountKey = type(sender) == "table" and sender.accountKey or nil
+  if type(accountKey) ~= "string" or #accountKey == 0 then
+    return false, constants.REJECT_REASON.IDENTITY_MISMATCH
+  end
+  if state.closedEntryIds[entryId] then
+    return false, constants.REJECT_REASON.STALE_ENTRY
+  end
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return false, constants.REJECT_REASON.STALE_ENTRY
+  end
+  if session.entryId ~= entryId then
+    return false, constants.REJECT_REASON.STALE_ENTRY
+  end
+  if session.voyageId == nil or session.voyageId ~= voyageId then
+    return false, constants.REJECT_REASON.STALE_VOYAGE
+  end
+  if session.state ~= constants.SESSION_STATE.ACTIVE then
+    return false, constants.REJECT_REASON.SESSION_NOT_ACTIVE
+  end
+  return true, nil
+end
+
+function session_registry.update_ship_pose(state, accountKey, position, headingDeg)
+  local session = state.sessionsByAccount[accountKey]
+  if not session or session.voyageId == nil then
+    return nil
+  end
+  session.shipPosition = copy_position(position)
+  session.shipHeadingDeg = headingDeg
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session, session.lastRequestId)
+end
+
+function session_registry.update_progress_and_entitlements(state, accountKey, confirmedProgress, entitlements)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return nil
+  end
+  if confirmedProgress ~= nil then
+    session.confirmedProgress = confirmedProgress
+  end
+  if entitlements ~= nil then
+    session.entitlements = copy_entitlements(entitlements)
+  end
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session, session.lastRequestId)
+end
+
+function session_registry.build_snapshot_for(state, accountKey, requestId)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return nil
+  end
+  return build_snapshot_message(session, requestId)
+end
+
+return session_registry

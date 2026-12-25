@@ -43,3 +43,35 @@ ignore = {
 files["tests"] = {
   std = "+busted",
 }
+
+local se_engine_globals = {
+  "game",
+  "Vector2",
+  "Vector3",
+  "CFrame",
+  "Color",
+  "Color3",
+  "Enums",
+  "RemoteEvent",
+  "DataStoreGetOptions",
+  "DataStoreSetOptions",
+  "DataStoreOptions",
+  "RaycastParams",
+  "OverlapParams",
+}
+
+files["server/host"] = {
+  read_globals = se_engine_globals,
+}
+
+files["server/main.lua"] = {
+  read_globals = se_engine_globals,
+}
+
+files["client/host"] = {
+  read_globals = se_engine_globals,
+}
+
+files["client/main.lua"] = {
+  read_globals = se_engine_globals,
+}

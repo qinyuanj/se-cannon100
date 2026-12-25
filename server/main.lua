@@ -1,4 +1,11 @@
--- 服务端入口占位：接入宿主时再在此装配；当前不调用任何宿主 API。
+-- 服务端正常入口：自动启动 M0 同步与唯一入场出船运行时。
+local constants = require("common.m0.constants")
+local runtime = require("server.host.runtime")
+
+local instance = runtime.start()
+
 return {
-  side = "server",
+  side = constants.SIDES.SERVER,
+  banner = instance.banner,
+  runtime = instance,
 }
