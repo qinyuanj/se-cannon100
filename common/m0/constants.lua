@@ -7,6 +7,16 @@ local constants = {
   SYNC_RETRY_INTERVAL_SECONDS = 1,
   SYNC_MAX_RETRY_COUNT = 10,
   CONTROL_INPUT_TIMEOUT_SECONDS = 0.5,
+  CONTROL_INPUT_KEEPALIVE_SECONDS = 0.15,
+
+  SHIP_BASE_SPEED = 10,
+  SHIP_COLLISION_RADIUS = 2.5,
+  SHIP_MIN_THROTTLE = 0,
+  SHIP_MAX_THROTTLE = 1,
+  SHIP_DIRECTION_EPSILON = 1e-4,
+  SHIP_INPUT_DEADZONE = 0.05,
+  SHIP_MAX_STEP_SECONDS = 0.25,
+  SHIP_UNIT_NAME_PREFIX = "m0_ship_",
 
   SIDES = {
     CLIENT = "client",
@@ -45,6 +55,8 @@ local constants = {
     IDENTITY_MISMATCH = "identity_mismatch",
     STALE_ENTRY = "stale_entry",
     STALE_VOYAGE = "stale_voyage",
+    STALE_INPUT_SEQ = "stale_input_seq",
+    SHIP_NOT_FOUND = "ship_not_found",
     SESSION_NOT_ACTIVE = "session_not_active",
     SPAWN_CAPACITY_FULL = "spawn_capacity_full",
   },
