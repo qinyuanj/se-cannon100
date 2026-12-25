@@ -1,4 +1,11 @@
--- 客户端入口占位：接入宿主时再在此装配；当前不调用任何宿主 API。
+-- 客户端正常入口：自动启动 M0 同步与表现挂接运行时。
+local constants = require("common.m0.constants")
+local runtime = require("client.host.runtime")
+
+local instance = runtime.start()
+
 return {
-  side = "client",
+  side = constants.SIDES.CLIENT,
+  banner = instance.banner,
+  runtime = instance,
 }
