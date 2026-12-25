@@ -90,6 +90,11 @@ function Get-WindowTitle([IntPtr]$h) {
   return ($sb.ToString() -replace "[\r\n]+", " ")
 }
 
+function Test-TitleMatch([string]$title, [string]$pattern) {
+  if (-not $pattern) { return $false }
+  return $title.IndexOf($pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
 function Get-CurrentDesktopName {
   try {
     $hd = [Sc]::GetThreadDesktop([Sc]::GetCurrentThreadId())
@@ -152,7 +157,7 @@ function Get-VisibleWindows {
 # 返回顺序固定：pid 升序（编辑器与各客户端按启动先后）、面积降序、句柄升序。
 function Get-Candidates($wins, [string]$Pattern, [bool]$Auto) {
   if ($Pattern) {
-    $hits = @($wins | Where-Object { $_.title -like ("*" + $Pattern + "*") })
+    $hits = @($wins | Where-Object { Test-TitleMatch $_.title $Pattern })
   } elseif ($Auto) {
     $hits = @($wins | Where-Object { $_.proc -eq $EDITOR_PROCESS })
   } else {
@@ -168,7 +173,7 @@ function Get-Candidates($wins, [string]$Pattern, [bool]$Auto) {
 # $wins 已按面积降序，过滤后取第一条即面积最大。
 function Select-Target($wins, [string]$Pattern, [bool]$Auto) {
   if ($Pattern) {
-    $hits = @($wins | Where-Object { $_.title -like ("*" + $Pattern + "*") })
+    $hits = @($wins | Where-Object { Test-TitleMatch $_.title $Pattern })
     if ($hits.Count -eq 0) { return $null }
     return $hits[0]
   }
@@ -184,6 +189,8 @@ function Get-WindowByHandle([string]$text) {
   if (-not [int64]::TryParse($text, [ref]$value) -or $value -le 0) { throw ("-Hwnd 需要正的十进制句柄: " + $text) }
   $h = [IntPtr]::new($value)
   if (-not [Sc]::IsWindow($h)) { throw ("句柄 " + $text + " 不是现存窗口（窗口可能已关闭，先用 --list 重新枚举）") }
+  if (-not [Sc]::IsWindowVisible($h)) { throw ("句柄 " + $text + " 的窗口不可见，不参与抓屏") }
+  if (Test-Layered $h) { throw ("句柄 " + $text + " 是 WS_EX_LAYERED 辅助表面，不参与抓屏") }
   if ([Sc]::IsIconic($h)) { throw ("句柄 " + $text + " 的窗口已最小化，PrintWindow 取不到画面；先还原窗口") }
   $title = Get-WindowTitle $h
   $rec = New-WindowRecord $h $title
@@ -380,7 +387,7 @@ if ($Info) {
     }
 
     if ($target) {
-      Write-Output "INFO 通道 缺省后台抓屏（PrintWindow），窗口被遮挡也能取到当前帧；判帧新旧仍要连拍比 md5（先锁尺寸）"
+      Write-Output "INFO 通道 缺省后台抓屏（PrintWindow），窗口被遮挡也能取到当前帧；判帧新旧仍要连拍比对 SHA-256（先锁尺寸）"
     } elseif ($wins.Count -eq 0 -and $verdict -eq "虚拟屏") {
       $procNote = if ($procCount -gt 0) {
         "检测到 " + $procCount + " 个 " + $EDITOR_PROCESS + ".exe 进程，但当前桌面无匹配可见表面"

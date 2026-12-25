@@ -148,7 +148,8 @@ function M.parse(args)
       opts[SWITCHES[a]] = true
     elseif VALUED[a] then
       local value = args[i + 1]
-      if value == nil or value:match("^%-") then
+      if value == nil or SWITCHES[value] or VALUED[value]
+        or value == "--help" or value == "-h" then
         return nil, a .. " 需要一个值"
       end
       opts[VALUED[a]] = value
