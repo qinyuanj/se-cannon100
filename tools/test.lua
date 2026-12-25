@@ -5,7 +5,7 @@ local exit_code = require("tools.exit_code")
 local M = {}
 
 M.LANES = {
-  { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/cannon" },
+  { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/se_cannon100" },
   { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 测试" },
 }
 M.DEFAULT_LANE = "fast"

@@ -2,7 +2,7 @@
 
 The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in this repo's issue tracker.
 
-| Label in mattpocock/skills | Label in our tracker (`qinyuanj/se-cannon`) | Meaning |
+| Label in mattpocock/skills | Label in our tracker (`qinyuanj/se-cannon100`) | Meaning |
 | -------------------------- | ------------------------------------------- | ------- |
 | `needs-triage`             | `needs-triage`                              | 维护者需要评估这个 issue |
 | `needs-info`               | `needs-info`                                | 等待报告者补充信息 |
@@ -12,4 +12,4 @@ The skills speak in terms of five canonical triage roles. This file maps those r
 
 When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
 
-`gh label list -R qinyuanj/se-cannon` 可以先看哪些标签已存在；缺的角色标签用 `gh label create <name>` 补建，不要用近似名称替代上表五个名字。
+`gh label list -R qinyuanj/se-cannon100` 可以先看哪些标签已存在；缺的角色标签用 `gh label create <name>` 补建，不要用近似名称替代上表五个名字。

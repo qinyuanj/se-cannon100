@@ -1,6 +1,7 @@
 ---AUTTO EXPORT BY EGGITOR PLUGIN, PLEASE DO NOT EDIT
 
 return {
+	["喵呜手写体"] = 10,
 	["宋体"] = 5,
 	["手写体"] = 8,
 	["粗圆体"] = 2,

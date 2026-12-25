@@ -1,6 +1,6 @@
-# se-cannon
+# se-cannon100
 
-蛋仔派对世界版（SE）《代号：大炮》的地图 Lua 仓库。现在只有工程底座：没有玩法逻辑、素材或可玩地图；`client/main.lua`、`server/main.lua` 是占位入口。环境、宿主绑定与 9 个命令见 `README.md`。
+蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。现在只有工程底座：没有玩法逻辑、素材或可玩地图；`client/main.lua`、`server/main.lua` 是占位入口。环境、宿主绑定与 9 个命令见 `README.md`。
 
 ## 验证
 
@@ -15,6 +15,7 @@
 - `common/packages/spoke/` 是上游 `spoke` 提交 `a665942afaeba7ac1d798d5c250c548f67d9b5c9`（短写 `a665942`）的 35 文件只读镜像。只经 `common.packages.spoke.api` 导入，不深层引用内部模块；升级只能整体替换镜像并同步 `docs/spoke_vendor_manifest.json`。
 - `EggyAPI.lua` 与 `data/` 只来自本仓当前绑定的这张地图宿主（`lua tools/cli.lua sync`），不带入其他地图的配置、内部路径或历史。`EggyEditorAPI.lua` 是可选宿主产物，被 gitignore，lint 与 EmmyLua 都忽略它。
 - 宿主路径按 `EGGY_WORKSPACE` 环境变量 > 仓库根 `.eggy-workspace` 解析，必须是绝对路径，没有隐式默认宿主。`.eggy-workspace` 已被 gitignore；文档、issue 与提交只用占位路径 `D:/path/to/LuaSource_<你的地图名>`，不写本机真实路径。
+- 三端顶层的 `_trigger/` 是编辑器触发生成目录，归编辑器所有：`deploy` 不复制、不覆盖、不删除，`deploy --clean` 也不清理它。
 - `deploy` / `sync` 缺省 dry-run、零写入；落盘要 `--apply`；计划含删除时必须同时给 `--allow-delete`。不要放宽这些默认值。
 - 思考、回复、注释与文档用中文；标识符、路径与命令保留英文。
 
@@ -22,7 +23,7 @@
 
 ### Issue tracker
 
-GitHub Issues on `qinyuanj/se-cannon` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
+GitHub Issues on `qinyuanj/se-cannon100` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
