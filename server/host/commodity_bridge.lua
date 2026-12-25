@@ -7,6 +7,7 @@ local protocol = require("common.m0.protocol")
 local session_registry = require("server.rules.session_registry")
 local catalog_validator = require("server.rules.catalog_validator")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
+local diamond_ledger = require("server.rules.diamond_ledger")
 
 local commodity_bridge = {}
 local BridgeMethods = {}
@@ -62,6 +63,18 @@ function commodity_bridge.new(profileBridge, config)
     profileStore = profileBridge.store,
     handlers = cfg.handlers,
   })
+  local diamondLedger = diamond_ledger.new({
+    envCatalog = envCatalog,
+    profileStore = profileBridge.store,
+    entitlementLedger = ledger,
+    defaultBasis = cfg.diamondDeliveryBasis,
+  })
+  if type(cfg.handlers) ~= "table" or cfg.handlers[catalog.BUSINESS_IDS.DIAMOND_100] == nil then
+    ledger:register_reconcile_handler(
+      catalog.BUSINESS_IDS.DIAMOND_100,
+      diamondLedger:create_reconcile_handler()
+    )
+  end
 
   local bridge = {
     world = world,
@@ -70,6 +83,7 @@ function commodity_bridge.new(profileBridge, config)
     profileBridge = profileBridge,
     envCatalog = envCatalog,
     ledger = ledger,
+    diamondLedger = diamondLedger,
     validatorOptions = {
       allowDraftStatus = cfg.allowDraftStatus == true or isStudio,
     },
