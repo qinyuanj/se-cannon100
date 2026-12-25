@@ -1,0 +1,229 @@
+-- 客户端引擎薄装配层：先注册 RemoteEvent 监听再请求本人快照，场景/角色/网络独立就绪。
+local constants = require("common.m0.constants")
+local protocol = require("common.m0.protocol")
+local sync_client = require("client.rules.sync_client")
+
+local runtime = {}
+
+local REMOTE_WAIT_TIMEOUT_SECONDS = 2
+
+local function safe_call(fn, ...)
+  if type(fn) == "function" then
+    return fn(...)
+  end
+  return nil
+end
+
+local function resolve_client_remote_event(eventName)
+  local okSvc, replicatedStorage = pcall(function()
+    return game:GetService("ReplicatedStorage")
+  end)
+  if okSvc and replicatedStorage then
+    if type(replicatedStorage.FindFirstChild) == "function" then
+      local existing = replicatedStorage:FindFirstChild(eventName)
+      if existing then
+        return existing
+      end
+    end
+    if type(replicatedStorage.WaitForChild) == "function" then
+      local okWait, waited = pcall(replicatedStorage.WaitForChild, replicatedStorage, eventName, REMOTE_WAIT_TIMEOUT_SECONDS)
+      if okWait and waited then
+        return waited
+      end
+    end
+    local created = game:CreateUnit("RemoteEvent", {
+      Name = eventName,
+      Parent = replicatedStorage,
+    })
+    if created then
+      return created
+    end
+  end
+  if type(RemoteEvent) == "table" and type(RemoteEvent.New) == "function" then
+    return RemoteEvent.New(eventName)
+  end
+  return nil
+end
+
+local function disconnect_list(connections)
+  if not connections then
+    return
+  end
+  for i = #connections, 1, -1 do
+    local conn = connections[i]
+    if conn and conn.Disconnect then
+      conn:Disconnect()
+    end
+    connections[i] = nil
+  end
+end
+
+function runtime.start(hooks)
+  local activeHooks = type(hooks) == "table" and hooks or {}
+  local playersService = game:GetService("Players")
+  local runService = game:GetService("RunService")
+
+  local playSessionId = game:GenerateGUID()
+  local runId = "cli-" .. game:GenerateGUID()
+  local banner = protocol.build_runtime_banner({
+    side = constants.SIDES.CLIENT,
+    playSessionId = playSessionId,
+    runId = runId,
+  })
+  print(protocol.format_runtime_banner(banner))
+
+  local syncState = sync_client.new({ runId = runId })
+  local instance = {
+    side = constants.SIDES.CLIENT,
+    banner = banner,
+    syncState = syncState,
+    hooks = activeHooks,
+    remoteEvent = nil,
+    currentCharacter = nil,
+    elapsedSeconds = 0,
+    connections = {},
+  }
+
+  local function send_message(message)
+    if instance.remoteEvent and message then
+      instance.remoteEvent:FireServer(message)
+    end
+  end
+
+  local function dispatch_presentation_if_needed(bindInfo)
+    if bindInfo and bindInfo.action == "bind_presentation" then
+      safe_call(instance.hooks.onBindPresentation, instance, bindInfo, instance.currentCharacter)
+    end
+  end
+
+  -- 1) 先从 ReplicatedStorage 获取或挂载同名 RemoteEvent 并注册接收监听
+  local remote = resolve_client_remote_event(constants.REMOTE_EVENT_NAME)
+  instance.remoteEvent = remote
+  if remote then
+    instance.connections[#instance.connections + 1] = remote.OnClientEvent:Connect(function(payload)
+      if type(payload) == "table"
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
+        local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
+        if handled == true then
+          return
+        end
+      end
+
+      local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      if res.action == "applied" then
+        safe_call(instance.hooks.onSnapshotApplied, instance, res.snapshot)
+        safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, res.snapshot)
+        if res.shouldBindPresentation then
+          dispatch_presentation_if_needed({
+            action = "bind_presentation",
+            entryId = res.snapshot.entryId,
+            voyageId = res.snapshot.voyageId,
+            characterId = syncState.characterId,
+            shipPosition = res.snapshot.shipPosition,
+            shipHeadingDeg = res.snapshot.shipHeadingDeg,
+          })
+        end
+      elseif res.action == "version_gap_resync" then
+        send_message(res.message)
+      elseif res.action == "rejected" then
+        print(string.format(
+          "[%s] client sync_rejected reason=%s",
+          banner.repository,
+          tostring(res.reason)
+        ))
+        safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, res)
+      end
+    end)
+
+    -- 2) 监听就绪后再发送本人快照请求（不阻塞于场景或角色）
+    sync_client.set_network_ready(syncState, true)
+    local started = sync_client.start_sync(syncState, instance.elapsedSeconds)
+    if started.action == "send_sync_request" then
+      send_message(started.message)
+      safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, started)
+    end
+  end
+
+  -- 3) 独立判定场景就绪
+  if game.IsLoaded and game:IsLoaded() then
+    dispatch_presentation_if_needed(sync_client.set_scene_ready(syncState, true))
+  elseif game.Loaded then
+    instance.connections[#instance.connections + 1] = game.Loaded:Connect(function()
+      dispatch_presentation_if_needed(sync_client.set_scene_ready(syncState, true))
+    end)
+  end
+
+  -- 4) 独立判定角色就绪与重建（仅重挂角色、外观与相机，不重建船）
+  local localPlayer = playersService and playersService.LocalPlayer or nil
+  if localPlayer then
+    if localPlayer.Character then
+      instance.currentCharacter = localPlayer.Character
+      dispatch_presentation_if_needed(
+        sync_client.set_character_ready(syncState, true, tostring(localPlayer.Character))
+      )
+    end
+    instance.connections[#instance.connections + 1] = localPlayer.CharacterAdded:Connect(function(character)
+      instance.currentCharacter = character
+      dispatch_presentation_if_needed(
+        sync_client.set_character_ready(syncState, true, tostring(character))
+      )
+    end)
+    instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function()
+      instance.currentCharacter = nil
+      sync_client.set_character_ready(syncState, false, nil)
+    end)
+  end
+
+  -- 5) 心跳驱动首包补发与超时判定
+  if runService and runService.Heartbeat then
+    instance.connections[#instance.connections + 1] = runService.Heartbeat:Connect(function(deltaTime)
+      instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
+      local step = sync_client.tick(syncState, instance.elapsedSeconds)
+      if step.action == "send_sync_request" then
+        send_message(step.message)
+      elseif step.action == "sync_timed_out" then
+        print(string.format(
+          "[%s] client sync_timed_out request=%s retries=%d",
+          banner.repository,
+          tostring(step.requestId),
+          tonumber(step.retriesUsed) or 0
+        ))
+        safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, step)
+      end
+      safe_call(instance.hooks.onHeartbeat, instance, deltaTime, instance.elapsedSeconds)
+    end)
+  end
+
+  function instance:retry_sync()
+    local res = sync_client.retry_sync(self.syncState, self.elapsedSeconds)
+    if res.action == "send_sync_request" then
+      send_message(res.message)
+      safe_call(self.hooks.onSyncStatusChanged, self, self.syncState.recoveryStatus, res)
+    end
+    return res
+  end
+
+  function instance:send_control_input(inputFields)
+    local msg = protocol.build_control_input(inputFields)
+    if self.remoteEvent then
+      self.remoteEvent:FireServer(msg)
+    end
+    return msg
+  end
+
+  function instance:send_message(message)
+    if self.remoteEvent and message then
+      self.remoteEvent:FireServer(message)
+    end
+    return message
+  end
+
+  function instance:stop()
+    disconnect_list(self.connections)
+  end
+
+  return instance
+end
+
+return runtime

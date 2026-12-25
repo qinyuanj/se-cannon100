@@ -1,0 +1,410 @@
+-- 客户端船体外观挂接、角色/相机绑定与操控输入采集薄装配层。
+-- 不变式：客户端仅观察服务端权威船体位姿，不修改权威船体；外观与权威碰撞完全解耦；
+-- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
+local constants = require("common.m0.constants")
+local input_mapper = require("client.rules.input_mapper")
+
+local ship_presentation = {}
+
+local DECK_CHARACTER_OFFSET_Y_METERS = 1.6
+local CAMERA_FOLLOW_DISTANCE_METERS = 24
+local CAMERA_FOLLOW_OFFSET_Y_METERS = 6
+
+local function disable_visual_collision(unit)
+  if not unit then
+    return
+  end
+  if unit.CanCollide ~= nil then
+    unit.CanCollide = false
+  end
+  if unit.CanQuery ~= nil then
+    unit.CanQuery = false
+  end
+  if unit.CanTouch ~= nil then
+    unit.CanTouch = false
+  end
+  if unit.PhysicsActive ~= nil then
+    unit.PhysicsActive = false
+  end
+  if unit.GetDescendants then
+    local descendants = unit:GetDescendants() or {}
+    for index = 1, #descendants do
+      local child = descendants[index]
+      if child then
+        if child.CanCollide ~= nil then
+          child.CanCollide = false
+        end
+        if child.CanQuery ~= nil then
+          child.CanQuery = false
+        end
+        if child.CanTouch ~= nil then
+          child.CanTouch = false
+        end
+        if child.PhysicsActive ~= nil then
+          child.PhysicsActive = false
+        end
+      end
+    end
+  end
+end
+
+local function destroy_unit_safely(unit)
+  if unit and unit.Destroy then
+    unit:Destroy()
+  end
+end
+
+local function find_authoritative_ship(world, voyageId)
+  if not world or type(voyageId) ~= "string" or #voyageId == 0 then
+    return nil
+  end
+  local targetName = constants.SHIP_UNIT_NAME_PREFIX .. voyageId
+  if world.FindFirstChild then
+    local direct = world:FindFirstChild(targetName)
+    if direct then
+      return direct
+    end
+  end
+  if world.GetDescendants then
+    local descendants = world:GetDescendants() or {}
+    for index = 1, #descendants do
+      local unit = descendants[index]
+      if unit and unit.Name == targetName then
+        return unit
+      end
+    end
+  end
+  return nil
+end
+
+local function read_active_camera(cameraService, world)
+  if cameraService then
+    if cameraService.LiveCamera then
+      return cameraService.LiveCamera
+    end
+    if cameraService.MainCamera then
+      return cameraService.MainCamera
+    end
+  end
+  if world and world.CurrentCamera then
+    return world.CurrentCamera
+  end
+  return nil
+end
+
+function ship_presentation.create_simplified_hull_adapter()
+  return {
+    id = "m0_simplified_hull",
+    attach = function(shipRootUnit, context)
+      return {
+        adapterId = "m0_simplified_hull",
+        shipRootUnit = shipRootUnit,
+        voyageId = context and context.voyageId or nil,
+      }
+    end,
+    detach = function(_handle, _shipRootUnit)
+      -- 简化船体直接复用了服务端权威船体网格，解绑时不得销毁 shipRootUnit
+    end,
+  }
+end
+
+function ship_presentation.create_preset_appearance_adapter(presetUri, options)
+  local opts = type(options) == "table" and options or {}
+  local offset = opts.localOffset or { x = 0, y = 0, z = 0 }
+  local localYawDeg = tonumber(opts.localYawDeg) or 0
+  local uniformScale = tonumber(opts.scale)
+
+  return {
+    id = opts.id or ("preset:" .. tostring(presetUri)),
+    presetUri = presetUri,
+    attach = function(shipRootUnit, context)
+      if not shipRootUnit or type(presetUri) ~= "string" or #presetUri == 0 then
+        return nil
+      end
+      local assetService = game:GetService("AssetService")
+      if not assetService or not assetService.LoadUnitAsset then
+        return nil
+      end
+
+      local units = assetService:LoadUnitAsset(presetUri)
+      if type(units) ~= "table" or #units == 0 then
+        return nil
+      end
+
+      local root = units[1]
+      disable_visual_collision(root)
+      if uniformScale and uniformScale > 0 then
+        if root.ScaleTo then
+          root:ScaleTo(uniformScale)
+        elseif root.SetScale then
+          -- AGENTS.md 实测硬约束：SetScale 必须传 Vector3.New(s, s, s)
+          root:SetScale(Vector3.New(uniformScale, uniformScale, uniformScale))
+        end
+      end
+
+      if root.ModelBindParent ~= nil then
+        root.ModelBindParent = true
+      end
+      root.Parent = shipRootUnit
+
+      if shipRootUnit.GetPivot and root.PivotTo then
+        local basePivot = shipRootUnit:GetPivot()
+        local relOffset = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
+        local relRot = CFrame.FromEulerAnglesYXZ(0, math.rad(localYawDeg), 0)
+        root:PivotTo(basePivot * relOffset * relRot)
+      end
+
+      return {
+        adapterId = opts.id or ("preset:" .. tostring(presetUri)),
+        presetUri = presetUri,
+        rootUnit = root,
+        units = units,
+        voyageId = context and context.voyageId or nil,
+      }
+    end,
+    detach = function(handle, _shipRootUnit)
+      if type(handle) ~= "table" then
+        return
+      end
+      if handle.rootUnit then
+        destroy_unit_safely(handle.rootUnit)
+      elseif type(handle.units) == "table" then
+        for index = #handle.units, 1, -1 do
+          destroy_unit_safely(handle.units[index])
+        end
+      end
+    end,
+  }
+end
+
+function ship_presentation.create(options)
+  local opts = type(options) == "table" and options or {}
+  local world = game:GetService("World")
+  local cameraService = game:GetService("CameraService")
+  local userInputService = game:GetService("UserInputService")
+
+  local mapper = input_mapper.new({
+    deadzone = opts.deadzone,
+    keepAliveSeconds = opts.keepAliveSeconds,
+  })
+
+  local state = {
+    mapper = mapper,
+    appearanceAdapter = opts.appearanceAdapter or ship_presentation.create_simplified_hull_adapter(),
+    appearanceHandle = nil,
+    boundEntryId = nil,
+    boundVoyageId = nil,
+    targetEntryId = nil,
+    targetVoyageId = nil,
+    shipUnit = nil,
+    character = nil,
+    controllable = false,
+    pendingShipLookup = false,
+  }
+
+  local function detach_current_appearance()
+    if state.appearanceHandle and state.appearanceAdapter and state.appearanceAdapter.detach then
+      state.appearanceAdapter.detach(state.appearanceHandle, state.shipUnit)
+    end
+    state.appearanceHandle = nil
+  end
+
+  local function attach_current_appearance()
+    if not state.shipUnit or not state.appearanceAdapter or not state.appearanceAdapter.attach then
+      return
+    end
+    state.appearanceHandle = state.appearanceAdapter.attach(state.shipUnit, {
+      entryId = state.boundEntryId,
+      voyageId = state.boundVoyageId,
+      appearanceId = state.appearanceAdapter.id,
+    })
+  end
+
+  local function attach_camera_to_ship(shipUnit)
+    local camera = read_active_camera(cameraService, world)
+    if not camera or not shipUnit then
+      return
+    end
+    if Enums and Enums.CameraMode and Enums.CameraMode.FOLLOW then
+      camera.Mode = Enums.CameraMode.FOLLOW
+    end
+    camera.TrackingUnit = shipUnit
+    camera.Distance = CAMERA_FOLLOW_DISTANCE_METERS
+    if camera.FollowBehaviour then
+      camera.FollowBehaviour.WorldOffset = Vector3.New(0, CAMERA_FOLLOW_OFFSET_Y_METERS, 0)
+    end
+  end
+
+  local function sync_character_on_deck(character, shipUnit)
+    if not character or not shipUnit or not shipUnit.GetPivot then
+      return
+    end
+    if character.EnableController ~= nil then
+      character.EnableController = false
+    end
+    local shipPivot = shipUnit:GetPivot()
+    local deckPivot = shipPivot * CFrame.New(0, DECK_CHARACTER_OFFSET_Y_METERS, 0)
+    if character.PivotTo then
+      character:PivotTo(deckPivot)
+    else
+      character.Position = deckPivot.Position
+    end
+  end
+
+  local function try_resolve_and_attach_ship()
+    if not state.targetVoyageId then
+      return false
+    end
+    local shipUnit = find_authoritative_ship(world, state.targetVoyageId)
+    if not shipUnit then
+      state.pendingShipLookup = true
+      return false
+    end
+
+    local isNewShip = state.boundVoyageId ~= state.targetVoyageId or state.shipUnit ~= shipUnit
+    if isNewShip then
+      detach_current_appearance()
+      state.shipUnit = shipUnit
+      state.boundEntryId = state.targetEntryId
+      state.boundVoyageId = state.targetVoyageId
+      attach_current_appearance()
+    end
+
+    state.pendingShipLookup = false
+    attach_camera_to_ship(state.shipUnit)
+    sync_character_on_deck(state.character, state.shipUnit)
+    return true
+  end
+
+  local function sample_raw_input()
+    local raw = {}
+    if userInputService then
+      if userInputService.GetJoystickMoveVector and userInputService.GetJoystickMoveLength then
+        local joyVec = userInputService:GetJoystickMoveVector()
+        local joyLen = userInputService:GetJoystickMoveLength()
+        if joyVec then
+          raw.joystick = {
+            x = joyVec.x or 0,
+            y = joyVec.y or 0,
+            length = joyLen or 0,
+          }
+        end
+      end
+      if userInputService.IsKeyDown and Enums and Enums.KeyCode then
+        local kc = Enums.KeyCode
+        raw.keys = {
+          forward = userInputService:IsKeyDown(kc.W) or userInputService:IsKeyDown(kc.Up),
+          backward = userInputService:IsKeyDown(kc.S) or userInputService:IsKeyDown(kc.Down),
+          left = userInputService:IsKeyDown(kc.A) or userInputService:IsKeyDown(kc.Left),
+          right = userInputService:IsKeyDown(kc.D) or userInputService:IsKeyDown(kc.Right),
+        }
+      end
+    end
+
+    local camera = read_active_camera(cameraService, world)
+    if camera and camera.CFrame then
+      local look = camera.CFrame.LookVector
+      local right = camera.CFrame.RightVector
+      if look then
+        raw.cameraForward = { x = look.x, z = look.z }
+      end
+      if right then
+        raw.cameraRight = { x = right.x, z = right.z }
+      end
+    elseif camera and type(camera.Yaw) == "number" then
+      raw.cameraYawDeg = camera.Yaw
+    end
+
+    return raw
+  end
+
+  local instance = {
+    state = state,
+  }
+
+  function instance:set_appearance_adapter(adapter)
+    assert(type(adapter) == "table" and type(adapter.attach) == "function", "appearance adapter must define attach")
+    detach_current_appearance()
+    self.state.appearanceAdapter = adapter
+    if self.state.shipUnit then
+      attach_current_appearance()
+    end
+  end
+
+  function instance:get_bound_ship_unit()
+    return self.state.shipUnit
+  end
+
+  function instance:get_appearance_adapter()
+    return self.state.appearanceAdapter
+  end
+
+  function instance:stop()
+    detach_current_appearance()
+    input_mapper.unbind_ship(self.state.mapper)
+    self.state.shipUnit = nil
+    self.state.character = nil
+    self.state.boundEntryId = nil
+    self.state.boundVoyageId = nil
+    self.state.targetEntryId = nil
+    self.state.targetVoyageId = nil
+    self.state.controllable = false
+    self.state.pendingShipLookup = false
+  end
+
+  instance.hooks = {
+    onSnapshotApplied = function(runtimeInstance, snapshot)
+      if not snapshot then
+        return
+      end
+      local wasControllable = state.controllable
+      state.controllable = snapshot.controllable == true
+      if snapshot.entryId and snapshot.voyageId then
+        if state.boundVoyageId ~= snapshot.voyageId then
+          state.pendingShipLookup = true
+        end
+        state.targetEntryId = snapshot.entryId
+        state.targetVoyageId = snapshot.voyageId
+        input_mapper.bind_ship(state.mapper, snapshot.entryId, snapshot.voyageId)
+      end
+      if wasControllable and not state.controllable then
+        local stopRes = input_mapper.submit_stop(state.mapper, runtimeInstance.elapsedSeconds)
+        if stopRes.action == "send_control_input" and runtimeInstance.send_control_input then
+          runtimeInstance:send_control_input(stopRes.message)
+        end
+      end
+    end,
+
+    onBindPresentation = function(_runtimeInstance, bindInfo, character)
+      if not bindInfo then
+        return
+      end
+      state.character = character
+      state.targetEntryId = bindInfo.entryId
+      state.targetVoyageId = bindInfo.voyageId
+      input_mapper.bind_ship(state.mapper, bindInfo.entryId, bindInfo.voyageId)
+      try_resolve_and_attach_ship()
+    end,
+
+    onHeartbeat = function(runtimeInstance, _deltaTime, elapsedSeconds)
+      if state.pendingShipLookup or (state.targetVoyageId and state.boundVoyageId ~= state.targetVoyageId) then
+        try_resolve_and_attach_ship()
+      end
+      if state.shipUnit and state.character then
+        sync_character_on_deck(state.character, state.shipUnit)
+      end
+      if not state.controllable then
+        return
+      end
+      local rawInput = sample_raw_input()
+      local res = input_mapper.sample(state.mapper, rawInput, elapsedSeconds)
+      if res.action == "send_control_input" and runtimeInstance and runtimeInstance.send_control_input then
+        runtimeInstance:send_control_input(res.message)
+      end
+    end,
+  }
+
+  return instance
+end
+
+return ship_presentation
