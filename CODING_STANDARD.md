@@ -42,7 +42,7 @@
 
 ### JUD-6 只读边界与零测试后门
 
-- `common/packages/spoke/` 是上游 `a665942` 的只读镜像：唯一允许的变更是按新提交整体替换镜像并同步 `docs/spoke_vendor_manifest.json`；不得本地修补，不得深层 require 其内部模块（只经 `common.packages.spoke.api`）。
+- `common/packages/spoke/` 是上游 `0538aeb` 的只读镜像：唯一允许的变更是按新提交整体替换镜像并同步 `docs/spoke_vendor_manifest.json`；不得本地修补，不得深层 require 其内部模块（只经 `common.packages.spoke.api`）。
 - `EggyAPI.lua` 与 `data/` 只从本图绑定宿主 `sync` 得到；不混入别的地图或手编的、冒充实测 API 的内容。`EggyEditorAPI.lua` 可选且被忽略，不是依赖。
 - 测试优先经公开接口或只读快照观察行为；只为测试生产分支、开关或后门属于违规。测试夹具与替身集中在 `tests/support/`。
 
