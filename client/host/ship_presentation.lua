@@ -3,10 +3,10 @@
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
 local input_mapper = require("client.rules.input_mapper")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 
 local ship_presentation = {}
 
-local DECK_CHARACTER_OFFSET_Y_METERS = 1.6
 local CAMERA_FOLLOW_DISTANCE_METERS = 24
 local CAMERA_FOLLOW_OFFSET_Y_METERS = 6
 
@@ -92,12 +92,17 @@ local function read_active_camera(cameraService, world)
   return nil
 end
 
-function ship_presentation.create_simplified_hull_adapter()
+function ship_presentation.create_simplified_hull_adapter(options)
+  local opts = type(options) == "table" and options or {}
+  local deckOffset = ship_appearance_resolver.resolve_deck_offset(opts)
   return {
-    id = "m0_simplified_hull",
+    id = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
+    deckOffset = deckOffset,
+    muzzleOffset = opts.muzzleOffset,
+    resolutionPlan = opts.resolutionPlan,
     attach = function(shipRootUnit, context)
       return {
-        adapterId = "m0_simplified_hull",
+        adapterId = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
         shipRootUnit = shipRootUnit,
         voyageId = context and context.voyageId or nil,
       }
@@ -113,10 +118,14 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
   local offset = opts.localOffset or { x = 0, y = 0, z = 0 }
   local localYawDeg = tonumber(opts.localYawDeg) or 0
   local uniformScale = tonumber(opts.scale)
+  local deckOffset = ship_appearance_resolver.resolve_deck_offset(opts)
 
   return {
     id = opts.id or ("preset:" .. tostring(presetUri)),
     presetUri = presetUri,
+    deckOffset = deckOffset,
+    muzzleOffset = opts.muzzleOffset,
+    resolutionPlan = opts.resolutionPlan,
     attach = function(shipRootUnit, context)
       if not shipRootUnit or type(presetUri) ~= "string" or #presetUri == 0 then
         return nil
@@ -177,6 +186,35 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
   }
 end
 
+function ship_presentation.create_adapter_from_plan(plan)
+  if type(plan) == "table"
+    and plan.adapterKind == ship_appearance_resolver.ADAPTER_KINDS.PRESET
+    and type(plan.presetUri) == "string"
+    and #plan.presetUri > 0 then
+    return ship_presentation.create_preset_appearance_adapter(plan.presetUri, {
+      id = plan.adapterId,
+      localOffset = plan.localOffset,
+      localYawDeg = plan.localYawDeg,
+      scale = plan.scale,
+      deckOffset = plan.deckOffset,
+      muzzleOffset = plan.muzzleOffset,
+      resolutionPlan = plan,
+    })
+  end
+
+  return ship_presentation.create_simplified_hull_adapter({
+    id = type(plan) == "table" and plan.adapterId or nil,
+    deckOffset = type(plan) == "table" and plan.deckOffset or nil,
+    muzzleOffset = type(plan) == "table" and plan.muzzleOffset or nil,
+    resolutionPlan = plan,
+  })
+end
+
+function ship_presentation.create_manifest_appearance_adapter(options)
+  local plan = ship_appearance_resolver.resolve(options)
+  return ship_presentation.create_adapter_from_plan(plan), plan
+end
+
 function ship_presentation.create(options)
   local opts = type(options) == "table" and options or {}
   local world = game:GetService("World")
@@ -188,9 +226,23 @@ function ship_presentation.create(options)
     keepAliveSeconds = opts.keepAliveSeconds,
   })
 
+  local initialAdapter = opts.appearanceAdapter
+  if not initialAdapter then
+    if type(opts.appearancePlan) == "table" then
+      initialAdapter = ship_presentation.create_adapter_from_plan(opts.appearancePlan)
+    else
+      initialAdapter = ship_presentation.create_manifest_appearance_adapter({
+        shipKey = opts.shipKey,
+        fallbackShipKey = opts.fallbackShipKey,
+        tenKillScaled = opts.tenKillScaled,
+        manifest = opts.manifest,
+      })
+    end
+  end
+
   local state = {
     mapper = mapper,
-    appearanceAdapter = opts.appearanceAdapter or ship_presentation.create_simplified_hull_adapter(),
+    appearanceAdapter = initialAdapter,
     appearanceHandle = nil,
     boundEntryId = nil,
     boundVoyageId = nil,
@@ -242,8 +294,9 @@ function ship_presentation.create(options)
     if character.EnableController ~= nil then
       character.EnableController = false
     end
+    local deckOffset = ship_appearance_resolver.resolve_deck_offset(state.appearanceAdapter)
     local shipPivot = shipUnit:GetPivot()
-    local deckPivot = shipPivot * CFrame.New(0, DECK_CHARACTER_OFFSET_Y_METERS, 0)
+    local deckPivot = shipPivot * CFrame.New(deckOffset.x, deckOffset.y, deckOffset.z)
     if character.PivotTo then
       character:PivotTo(deckPivot)
     else

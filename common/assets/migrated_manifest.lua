@@ -1,0 +1,838 @@
+-- 手工维护的 3D 迁移资产与标定清单（纯 Lua，零引擎依赖；与宿主回同步的 data/Prefab.lua 解耦）。
+-- 不变式：未迁入资产的 prefabId 与 prefabUri 显式留 nil，绝不捏造 URI；查询 API 均返回独立深拷贝。
+local migrated_manifest = {}
+
+migrated_manifest.SCHEMA_VERSION = 1
+
+migrated_manifest.CATEGORIES = {
+  SHIP = "ship",
+  PROJECTILE = "projectile",
+  ISLAND = "island",
+}
+
+migrated_manifest.BATCHES = {
+  PILOT = "pilot",
+  BATCH1_REST = "batch1_rest",
+  BATCH2 = "batch2",
+  BATCH3 = "batch3",
+}
+
+migrated_manifest.STATUSES = {
+  PENDING = "pending",
+  MIGRATED = "migrated",
+  MIGRATED_WITH_GAPS = "migrated_with_gaps",
+  FALLBACK_REBUILT = "fallback_rebuilt",
+}
+
+migrated_manifest.GAP_SEVERITIES = {
+  MINOR = "minor",
+  MAJOR = "major",
+  BLOCKING = "blocking",
+}
+
+migrated_manifest.APPEARANCE_MODES = {
+  PRESET = "preset",
+  FALLBACK_SIMPLIFIED = "fallback_simplified",
+}
+
+migrated_manifest.DEFAULT_SHIP_KEY = "ship_lv1"
+migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS = 1.6
+migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER = 1.5
+migrated_manifest.TEN_KILL_LINEAR_SCALE = 1.5 ^ (1 / 3)
+
+local function copy_vec3(vec, defaultY)
+  if type(vec) ~= "table" then
+    return { x = 0, y = defaultY or 0, z = 0 }
+  end
+  return {
+    x = vec.x,
+    y = vec.y,
+    z = vec.z,
+  }
+end
+
+local function clone_array_of_numbers(list)
+  local out = {}
+  if type(list) ~= "table" then
+    return out
+  end
+  for index = 1, #list do
+    out[index] = list[index]
+  end
+  return out
+end
+
+local function clone_gap(gap)
+  if type(gap) ~= "table" then
+    return nil
+  end
+  return {
+    partName = gap.partName,
+    meshId = gap.meshId,
+    recordCount = gap.recordCount,
+    severity = gap.severity,
+    note = gap.note,
+    resolved = gap.resolved,
+  }
+end
+
+local function clone_gaps(gaps)
+  local out = {}
+  if type(gaps) ~= "table" then
+    return out
+  end
+  for index = 1, #gaps do
+    local cloned = clone_gap(gaps[index])
+    if cloned then
+      out[#out + 1] = cloned
+    end
+  end
+  return out
+end
+
+local function clone_calibration(category, calibration)
+  local cal = type(calibration) == "table" and calibration or {}
+  local out = {
+    localOffset = copy_vec3(cal.localOffset, 0),
+    forwardYawDeg = cal.forwardYawDeg,
+    uniformScale = cal.uniformScale,
+  }
+  if category == migrated_manifest.CATEGORIES.SHIP then
+    out.waterlineOffsetY = cal.waterlineOffsetY
+    out.deckOffset = copy_vec3(cal.deckOffset, migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS)
+    out.muzzleOffset = copy_vec3(cal.muzzleOffset, 0)
+  elseif category == migrated_manifest.CATEGORIES.ISLAND then
+    out.groundOffsetY = cal.groundOffsetY
+  end
+  return out
+end
+
+local function clone_source_baseline(baseline)
+  if type(baseline) ~= "table" then
+    return {}
+  end
+  local out = {
+    childCount = baseline.childCount,
+    meshKindCount = baseline.meshKindCount,
+    unmatchedMeshRecordCount = baseline.unmatchedMeshRecordCount,
+    splineRecordCount = baseline.splineRecordCount,
+    negativeScaleRecordCount = baseline.negativeScaleRecordCount,
+    instanceCount = baseline.instanceCount,
+  }
+  if baseline.unmatchedMeshIds ~= nil then
+    out.unmatchedMeshIds = clone_array_of_numbers(baseline.unmatchedMeshIds)
+  end
+  return out
+end
+
+local function clone_entry(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  return {
+    key = entry.key,
+    category = entry.category,
+    shipKind = entry.shipKind,
+    tier = entry.tier,
+    skinNumber = entry.skinNumber,
+    sourceName = entry.sourceName,
+    batch = entry.batch,
+    status = entry.status,
+    prefabId = entry.prefabId,
+    prefabUri = entry.prefabUri,
+    collisionCleaned = entry.collisionCleaned,
+    sourceBaseline = clone_source_baseline(entry.sourceBaseline),
+    calibration = clone_calibration(entry.category, entry.calibration),
+    appearanceGaps = clone_gaps(entry.appearanceGaps),
+  }
+end
+
+local function make_ship_entry(spec)
+  return {
+    key = spec.key,
+    category = migrated_manifest.CATEGORIES.SHIP,
+    shipKind = spec.shipKind,
+    tier = spec.tier,
+    skinNumber = spec.skinNumber,
+    sourceName = spec.sourceName,
+    batch = spec.batch,
+    status = migrated_manifest.STATUSES.PENDING,
+    prefabId = nil,
+    prefabUri = nil,
+    collisionCleaned = false,
+    sourceBaseline = {
+      childCount = spec.childCount,
+      meshKindCount = spec.meshKindCount,
+      unmatchedMeshRecordCount = spec.unmatchedMeshRecordCount or 0,
+      splineRecordCount = spec.splineRecordCount or 0,
+      negativeScaleRecordCount = spec.negativeScaleRecordCount or 0,
+      unmatchedMeshIds = spec.unmatchedMeshIds,
+    },
+    calibration = {
+      waterlineOffsetY = 0,
+      localOffset = { x = 0, y = 0, z = 0 },
+      forwardYawDeg = 0,
+      uniformScale = 1,
+      deckOffset = { x = 0, y = migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS, z = 0 },
+      muzzleOffset = { x = 0, y = 0, z = 0 },
+    },
+    appearanceGaps = {},
+  }
+end
+
+local function make_projectile_entry(spec)
+  return {
+    key = spec.key,
+    category = migrated_manifest.CATEGORIES.PROJECTILE,
+    sourceName = spec.sourceName,
+    batch = spec.batch,
+    status = migrated_manifest.STATUSES.PENDING,
+    prefabId = nil,
+    prefabUri = nil,
+    collisionCleaned = false,
+    sourceBaseline = {},
+    calibration = {
+      localOffset = { x = 0, y = 0, z = 0 },
+      forwardYawDeg = 0,
+      uniformScale = 1,
+    },
+    appearanceGaps = {},
+  }
+end
+
+local function make_island_entry(spec)
+  return {
+    key = spec.key,
+    category = migrated_manifest.CATEGORIES.ISLAND,
+    sourceName = spec.sourceName,
+    batch = spec.batch,
+    status = migrated_manifest.STATUSES.PENDING,
+    prefabId = nil,
+    prefabUri = nil,
+    collisionCleaned = false,
+    sourceBaseline = {
+      instanceCount = spec.instanceCount,
+      childCount = spec.childCount,
+    },
+    calibration = {
+      groundOffsetY = 0,
+      localOffset = { x = 0, y = 0, z = 0 },
+      forwardYawDeg = 0,
+      uniformScale = 1,
+    },
+    appearanceGaps = {},
+  }
+end
+
+local DEFAULT_ENTRIES = {
+  -- 7 艘基础舰
+  make_ship_entry({
+    key = "ship_lv1",
+    shipKind = "base",
+    tier = 1,
+    sourceName = "战舰Lv1",
+    batch = migrated_manifest.BATCHES.PILOT,
+    childCount = 62,
+    meshKindCount = 10,
+  }),
+  make_ship_entry({
+    key = "ship_lv2",
+    shipKind = "base",
+    tier = 2,
+    sourceName = "战舰Lv2",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 71,
+    meshKindCount = 10,
+  }),
+  make_ship_entry({
+    key = "ship_lv3",
+    shipKind = "base",
+    tier = 3,
+    sourceName = "战舰Lv3",
+    batch = migrated_manifest.BATCHES.BATCH1_REST,
+    childCount = 98,
+    meshKindCount = 14,
+  }),
+  make_ship_entry({
+    key = "ship_lv4",
+    shipKind = "base",
+    tier = 4,
+    sourceName = "战舰Lv4",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 103,
+    meshKindCount = 14,
+  }),
+  make_ship_entry({
+    key = "ship_lv5",
+    shipKind = "base",
+    tier = 5,
+    sourceName = "战舰Lv5",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 106,
+    meshKindCount = 14,
+  }),
+  make_ship_entry({
+    key = "ship_lv6",
+    shipKind = "base",
+    tier = 6,
+    sourceName = "战舰Lv6",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 103,
+    meshKindCount = 14,
+  }),
+  make_ship_entry({
+    key = "ship_lv7",
+    shipKind = "base",
+    tier = 7,
+    sourceName = "战舰Lv7",
+    batch = migrated_manifest.BATCHES.BATCH1_REST,
+    childCount = 121,
+    meshKindCount = 14,
+  }),
+  -- 10 款战舰皮肤
+  make_ship_entry({
+    key = "skin_01",
+    shipKind = "skin",
+    skinNumber = "01",
+    sourceName = "前进梅丽号",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 174,
+    meshKindCount = 22,
+    negativeScaleRecordCount = 54,
+  }),
+  make_ship_entry({
+    key = "skin_02",
+    shipKind = "skin",
+    skinNumber = "02",
+    sourceName = "千里阳光号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 242,
+    meshKindCount = 28,
+    negativeScaleRecordCount = 37,
+  }),
+  make_ship_entry({
+    key = "skin_03",
+    shipKind = "skin",
+    skinNumber = "03",
+    sourceName = "奥罗·杰克逊号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 308,
+    meshKindCount = 16,
+    splineRecordCount = 56,
+    negativeScaleRecordCount = 64,
+  }),
+  make_ship_entry({
+    key = "skin_04",
+    shipKind = "skin",
+    skinNumber = "04",
+    sourceName = "莫比迪克号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 260,
+    meshKindCount = 15,
+    unmatchedMeshRecordCount = 9,
+    splineRecordCount = 110,
+    negativeScaleRecordCount = 30,
+    unmatchedMeshIds = { 7000611 },
+  }),
+  make_ship_entry({
+    key = "skin_05",
+    shipKind = "skin",
+    skinNumber = "05",
+    sourceName = "红色势力号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 491,
+    meshKindCount = 23,
+    splineRecordCount = 87,
+    negativeScaleRecordCount = 120,
+  }),
+  make_ship_entry({
+    key = "skin_06",
+    shipKind = "skin",
+    skinNumber = "06",
+    sourceName = "黑珍珠号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 390,
+    meshKindCount = 19,
+    splineRecordCount = 82,
+    negativeScaleRecordCount = 132,
+  }),
+  make_ship_entry({
+    key = "skin_07",
+    shipKind = "skin",
+    skinNumber = "07",
+    sourceName = "飞翔的荷兰人号",
+    batch = migrated_manifest.BATCHES.BATCH1_REST,
+    childCount = 437,
+    meshKindCount = 28,
+    unmatchedMeshRecordCount = 10,
+    splineRecordCount = 102,
+    negativeScaleRecordCount = 96,
+    unmatchedMeshIds = { 7000611, 7000612, 6000025 },
+  }),
+  make_ship_entry({
+    key = "skin_08",
+    shipKind = "skin",
+    skinNumber = "08",
+    sourceName = "安妮女王复仇号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 759,
+    meshKindCount = 27,
+    splineRecordCount = 92,
+    negativeScaleRecordCount = 216,
+  }),
+  make_ship_entry({
+    key = "skin_09",
+    shipKind = "skin",
+    skinNumber = "09",
+    sourceName = "沉默玛丽号",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    childCount = 221,
+    meshKindCount = 14,
+    unmatchedMeshRecordCount = 4,
+    splineRecordCount = 17,
+    negativeScaleRecordCount = 74,
+    unmatchedMeshIds = { 7000609 },
+  }),
+  make_ship_entry({
+    key = "skin_10",
+    shipKind = "skin",
+    skinNumber = "10",
+    sourceName = "努力号",
+    batch = migrated_manifest.BATCHES.BATCH2,
+    childCount = 1102,
+    meshKindCount = 23,
+    splineRecordCount = 92,
+    negativeScaleRecordCount = 467,
+  }),
+  -- 3 种弹体
+  make_projectile_entry({
+    key = "projectile_normal",
+    sourceName = "普通弹",
+    batch = migrated_manifest.BATCHES.PILOT,
+  }),
+  make_projectile_entry({
+    key = "projectile_rocket",
+    sourceName = "火箭弹",
+    batch = migrated_manifest.BATCHES.PILOT,
+  }),
+  make_projectile_entry({
+    key = "projectile_torpedo",
+    sourceName = "鱼雷",
+    batch = migrated_manifest.BATCHES.PILOT,
+  }),
+  -- 3 套岛礁模板
+  make_island_entry({
+    key = "island_2",
+    sourceName = "海岛2（组件组421）",
+    batch = migrated_manifest.BATCHES.PILOT,
+    instanceCount = 16,
+    childCount = 12,
+  }),
+  make_island_entry({
+    key = "island_460",
+    sourceName = "组件组460",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    instanceCount = 14,
+    childCount = 16,
+  }),
+  make_island_entry({
+    key = "island_431",
+    sourceName = "组件组431",
+    batch = migrated_manifest.BATCHES.BATCH3,
+    instanceCount = 5,
+    childCount = 17,
+  }),
+}
+
+local function extract_entries(manifest)
+  if manifest == nil then
+    return DEFAULT_ENTRIES
+  end
+  if type(manifest) ~= "table" then
+    return nil
+  end
+  if type(manifest.entries) == "table" then
+    return manifest.entries
+  end
+  return manifest
+end
+
+function migrated_manifest.get_manifest()
+  local entries = {}
+  for index = 1, #DEFAULT_ENTRIES do
+    entries[index] = clone_entry(DEFAULT_ENTRIES[index])
+  end
+  return {
+    schemaVersion = migrated_manifest.SCHEMA_VERSION,
+    entries = entries,
+  }
+end
+
+function migrated_manifest.get_entry(key, manifest)
+  if type(key) ~= "string" or #key == 0 then
+    return nil
+  end
+  local entries = extract_entries(manifest)
+  if type(entries) ~= "table" then
+    return nil
+  end
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) == "table" and entry.key == key then
+      return clone_entry(entry)
+    end
+  end
+  return nil
+end
+
+local MIGRATED_READY_STATUSES = {
+  [migrated_manifest.STATUSES.MIGRATED] = true,
+  [migrated_manifest.STATUSES.MIGRATED_WITH_GAPS] = true,
+  [migrated_manifest.STATUSES.FALLBACK_REBUILT] = true,
+}
+
+local function is_non_empty_string(value)
+  return type(value) == "string" and #value > 0
+end
+
+local function is_valid_prefab_uri(value)
+  if not is_non_empty_string(value) then
+    return false
+  end
+  return value:match("^map://.+") ~= nil
+    or value:match("^custom://.+") ~= nil
+    or value:match("^official://.+") ~= nil
+end
+
+local function scale_vec3(vec, factor)
+  return {
+    x = (vec.x or 0) * factor,
+    y = (vec.y or 0) * factor,
+    z = (vec.z or 0) * factor,
+  }
+end
+
+local function scale_ship_calibration(calibration, factor)
+  local cloned = clone_calibration(migrated_manifest.CATEGORIES.SHIP, calibration)
+  if factor == 1 then
+    return cloned
+  end
+  return {
+    waterlineOffsetY = (cloned.waterlineOffsetY or 0) * factor,
+    localOffset = scale_vec3(cloned.localOffset, factor),
+    forwardYawDeg = cloned.forwardYawDeg or 0,
+    uniformScale = (cloned.uniformScale or 1) * factor,
+    deckOffset = scale_vec3(cloned.deckOffset, factor),
+    muzzleOffset = scale_vec3(cloned.muzzleOffset, factor),
+  }
+end
+
+local function default_ship_calibration(factor)
+  return scale_ship_calibration({
+    waterlineOffsetY = 0,
+    localOffset = { x = 0, y = 0, z = 0 },
+    forwardYawDeg = 0,
+    uniformScale = 1,
+    deckOffset = { x = 0, y = migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS, z = 0 },
+    muzzleOffset = { x = 0, y = 0, z = 0 },
+  }, factor)
+end
+
+local function is_entry_preset_ready(entry)
+  return type(entry) == "table"
+    and entry.category == migrated_manifest.CATEGORIES.SHIP
+    and MIGRATED_READY_STATUSES[entry.status] == true
+    and is_valid_prefab_uri(entry.prefabUri)
+end
+
+function migrated_manifest.list_entries(category, manifest)
+  local entries = extract_entries(manifest)
+  if type(entries) ~= "table" then
+    return {}
+  end
+  local result = {}
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) == "table" and (category == nil or entry.category == category) then
+      result[#result + 1] = clone_entry(entry)
+    end
+  end
+  return result
+end
+
+function migrated_manifest.resolve_ship_appearance(key, options)
+  local opts = type(options) == "table" and options or {}
+  local tenKillScaled = opts.tenKillScaled == true
+  local scaleMultiplier = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+
+  local entry = migrated_manifest.get_entry(key, opts.manifest)
+  if not entry or entry.category ~= migrated_manifest.CATEGORIES.SHIP then
+    return {
+      mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
+      key = key,
+      requestedKey = key,
+      resolvedKey = nil,
+      reason = "unknown_ship_key",
+      presetUri = nil,
+      prefabId = nil,
+      tenKillScaled = tenKillScaled,
+      scaleMultiplier = scaleMultiplier,
+      calibration = default_ship_calibration(scaleMultiplier),
+    }
+  end
+
+  if is_entry_preset_ready(entry) then
+    return {
+      mode = migrated_manifest.APPEARANCE_MODES.PRESET,
+      key = entry.key,
+      requestedKey = key,
+      resolvedKey = entry.key,
+      status = entry.status,
+      presetUri = entry.prefabUri,
+      prefabId = entry.prefabId,
+      tenKillScaled = tenKillScaled,
+      scaleMultiplier = scaleMultiplier,
+      calibration = scale_ship_calibration(entry.calibration, scaleMultiplier),
+    }
+  end
+
+  if entry.shipKind == "skin" and is_non_empty_string(opts.fallbackShipKey) then
+    local fallbackEntry = migrated_manifest.get_entry(opts.fallbackShipKey, opts.manifest)
+    if is_entry_preset_ready(fallbackEntry) then
+      return {
+        mode = migrated_manifest.APPEARANCE_MODES.PRESET,
+        key = fallbackEntry.key,
+        requestedKey = key,
+        resolvedKey = fallbackEntry.key,
+        fallbackFrom = key,
+        fallbackReason = "skin_not_migrated",
+        status = fallbackEntry.status,
+        presetUri = fallbackEntry.prefabUri,
+        prefabId = fallbackEntry.prefabId,
+        tenKillScaled = tenKillScaled,
+        scaleMultiplier = scaleMultiplier,
+        calibration = scale_ship_calibration(fallbackEntry.calibration, scaleMultiplier),
+      }
+    end
+  end
+
+  return {
+    mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
+    key = entry.key,
+    requestedKey = key,
+    resolvedKey = nil,
+    fallbackShipKey = opts.fallbackShipKey,
+    reason = "not_migrated",
+    presetUri = nil,
+    prefabId = nil,
+    tenKillScaled = tenKillScaled,
+    scaleMultiplier = scaleMultiplier,
+    calibration = default_ship_calibration(scaleMultiplier),
+  }
+end
+
+function migrated_manifest.list_appearance_gaps(manifest)
+  local entries = extract_entries(manifest)
+  if type(entries) ~= "table" then
+    return {}
+  end
+  local result = {}
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) == "table" and type(entry.appearanceGaps) == "table" and #entry.appearanceGaps > 0 then
+      local clonedGaps = clone_gaps(entry.appearanceGaps)
+      result[#result + 1] = {
+        key = entry.key,
+        category = entry.category,
+        sourceName = entry.sourceName,
+        batch = entry.batch,
+        status = entry.status,
+        gapCount = #clonedGaps,
+        gaps = clonedGaps,
+      }
+    end
+  end
+  return result
+end
+
+local VALID_CATEGORIES = {
+  [migrated_manifest.CATEGORIES.SHIP] = true,
+  [migrated_manifest.CATEGORIES.PROJECTILE] = true,
+  [migrated_manifest.CATEGORIES.ISLAND] = true,
+}
+
+local VALID_BATCHES = {
+  [migrated_manifest.BATCHES.PILOT] = true,
+  [migrated_manifest.BATCHES.BATCH1_REST] = true,
+  [migrated_manifest.BATCHES.BATCH2] = true,
+  [migrated_manifest.BATCHES.BATCH3] = true,
+}
+
+local VALID_STATUSES = {
+  [migrated_manifest.STATUSES.PENDING] = true,
+  [migrated_manifest.STATUSES.MIGRATED] = true,
+  [migrated_manifest.STATUSES.MIGRATED_WITH_GAPS] = true,
+  [migrated_manifest.STATUSES.FALLBACK_REBUILT] = true,
+}
+
+local VALID_GAP_SEVERITIES = {
+  [migrated_manifest.GAP_SEVERITIES.MINOR] = true,
+  [migrated_manifest.GAP_SEVERITIES.MAJOR] = true,
+  [migrated_manifest.GAP_SEVERITIES.BLOCKING] = true,
+}
+
+local MIN_FORWARD_YAW_DEG = -360
+local MAX_FORWARD_YAW_DEG = 360
+
+local function is_finite_number(value)
+  return type(value) == "number"
+    and value == value
+    and value ~= math.huge
+    and value ~= -math.huge
+end
+
+local function is_positive_integer(value)
+  return is_finite_number(value) and math.type(value) == "integer" and value >= 1
+end
+
+local function is_valid_vec3(vec)
+  return type(vec) == "table"
+    and is_finite_number(vec.x)
+    and is_finite_number(vec.y)
+    and is_finite_number(vec.z)
+end
+
+local function push_error(errors, code, key, message)
+  errors[#errors + 1] = {
+    code = code,
+    key = key,
+    message = message,
+  }
+end
+
+local function validate_gap_record(errors, key, index, gap)
+  if type(gap) ~= "table" then
+    push_error(errors, "invalid_gap_record", key, "appearanceGaps[" .. index .. "] 必须是表")
+    return
+  end
+  if not is_non_empty_string(gap.partName)
+    or not is_positive_integer(gap.recordCount)
+    or not VALID_GAP_SEVERITIES[gap.severity]
+    or not is_non_empty_string(gap.note)
+    or (gap.meshId ~= nil and not is_positive_integer(gap.meshId))
+    or (gap.resolved ~= nil and type(gap.resolved) ~= "boolean") then
+    push_error(errors, "invalid_gap_record", key, "appearanceGaps[" .. index .. "] 字段不合法")
+  end
+end
+
+local function validate_entry_calibration(errors, entry, key)
+  local cal = entry.calibration
+  if type(cal) ~= "table" then
+    push_error(errors, "invalid_calibration", key, "缺少 calibration 表")
+    return
+  end
+  if not is_valid_vec3(cal.localOffset) then
+    push_error(errors, "invalid_local_offset", key, "localOffset 必须是有限三维向量")
+  end
+  if not is_finite_number(cal.uniformScale) or cal.uniformScale <= 0 then
+    push_error(errors, "invalid_uniform_scale", key, "uniformScale 必须是有限正数")
+  end
+  if not is_finite_number(cal.forwardYawDeg)
+    or cal.forwardYawDeg < MIN_FORWARD_YAW_DEG
+    or cal.forwardYawDeg > MAX_FORWARD_YAW_DEG then
+    push_error(errors, "invalid_forward_yaw", key, "forwardYawDeg 必须在 [-360, 360] 范围内")
+  end
+
+  if entry.category == migrated_manifest.CATEGORIES.SHIP then
+    if not is_finite_number(cal.waterlineOffsetY) then
+      push_error(errors, "invalid_waterline_offset", key, "船体 waterlineOffsetY 必须是有限数值")
+    end
+    if not is_valid_vec3(cal.deckOffset) then
+      push_error(errors, "invalid_deck_offset", key, "船体 deckOffset 必须是有限三维向量")
+    end
+    if not is_valid_vec3(cal.muzzleOffset) then
+      push_error(errors, "invalid_muzzle_offset", key, "船体 muzzleOffset 必须是有限三维向量")
+    end
+  elseif entry.category == migrated_manifest.CATEGORIES.ISLAND then
+    if not is_finite_number(cal.groundOffsetY) then
+      push_error(errors, "invalid_ground_offset", key, "岛礁 groundOffsetY 必须是有限数值")
+    end
+  end
+end
+
+function migrated_manifest.validate_manifest(manifest)
+  local errors = {}
+  if type(manifest) ~= "table" then
+    push_error(errors, "invalid_manifest", nil, "manifest 必须是表")
+    return false, errors
+  end
+
+  local entries = type(manifest.entries) == "table" and manifest.entries or manifest
+  if type(entries) ~= "table" or #entries == 0 then
+    push_error(errors, "empty_manifest", nil, "manifest 条目不能为空")
+    return false, errors
+  end
+
+  local seenKeys = {}
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) ~= "table" then
+      push_error(errors, "invalid_entry", nil, "entries[" .. index .. "] 必须是表")
+    else
+      local key = entry.key
+      if not is_non_empty_string(key) then
+        push_error(errors, "invalid_key", nil, "entries[" .. index .. "] 缺少合法业务键")
+      elseif seenKeys[key] then
+        push_error(errors, "duplicate_key", key, "重复的业务键: " .. key)
+      else
+        seenKeys[key] = true
+      end
+
+      if not VALID_CATEGORIES[entry.category] then
+        push_error(errors, "invalid_category", key, "非法资产分类")
+      end
+      if not is_non_empty_string(entry.sourceName) then
+        push_error(errors, "invalid_source_name", key, "缺少原图名称 sourceName")
+      end
+      if not VALID_BATCHES[entry.batch] then
+        push_error(errors, "invalid_batch", key, "非法迁移批次 batch")
+      end
+      if not VALID_STATUSES[entry.status] then
+        push_error(errors, "invalid_status", key, "非法迁移状态 status")
+      end
+      if type(entry.collisionCleaned) ~= "boolean" then
+        push_error(errors, "invalid_collision_cleaned", key, "collisionCleaned 必须是布尔值")
+      end
+
+      if entry.status == migrated_manifest.STATUSES.PENDING then
+        if entry.prefabUri ~= nil or entry.prefabId ~= nil then
+          push_error(errors, "pending_must_not_have_prefab", key, "pending 状态禁止填写 prefabUri 或 prefabId")
+        end
+      elseif MIGRATED_READY_STATUSES[entry.status] then
+        if not is_valid_prefab_uri(entry.prefabUri) then
+          push_error(errors, "invalid_prefab_uri", key, "已迁入状态必须提供合法的 prefabUri")
+        end
+        if entry.prefabId ~= nil and not is_positive_integer(entry.prefabId) then
+          push_error(errors, "invalid_prefab_id", key, "prefabId 若填写则必须是正整数")
+        end
+      end
+
+      validate_entry_calibration(errors, entry, key)
+
+      if type(entry.appearanceGaps) ~= "table" then
+        push_error(errors, "invalid_appearance_gaps", key, "appearanceGaps 必须是数组")
+      else
+        if entry.status == migrated_manifest.STATUSES.MIGRATED_WITH_GAPS and #entry.appearanceGaps == 0 then
+          push_error(errors, "migrated_with_gaps_missing_records", key, "migrated_with_gaps 状态必须至少登记 1 条外观缺口")
+        end
+        for gapIndex = 1, #entry.appearanceGaps do
+          validate_gap_record(errors, key, gapIndex, entry.appearanceGaps[gapIndex])
+        end
+      end
+    end
+  end
+
+  return #errors == 0, errors
+end
+
+return migrated_manifest
