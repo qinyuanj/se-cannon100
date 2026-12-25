@@ -2,6 +2,7 @@
 -- 不变式：所有校验函数均为纯函数，不修改输入载荷；服务端身份绝不采信客户端载荷字段。
 local identity = require("common.identity")
 local constants = require("common.m0.constants")
+local catalog = require("common.m0.catalog")
 
 local protocol = {}
 
@@ -263,6 +264,222 @@ function protocol.validate_control_input(payload, authorityAccountKey, authority
     or not is_finite_number(payload.throttle)
     or type(payload.isStop) ~= "boolean" then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  return true, nil
+end
+
+function protocol.build_shop_open_panel_request(fields)
+  assert(type(fields) == "table", "fields must be a table")
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST,
+    protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId,
+    businessId = fields.businessId,
+  }
+end
+
+function protocol.validate_shop_open_panel_request(payload, authorityAccountKey, authorityActorKind)
+  if type(payload) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
+  if not is_non_empty_string(authorityAccountKey)
+    or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
+    return false, constants.REJECT_REASON.IDENTITY_MISMATCH
+  end
+  if not is_non_empty_string(payload.entryId) or not catalog.is_valid_business_id(payload.businessId) then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  return true, nil
+end
+
+function protocol.build_shop_open_panel_result(fields)
+  assert(type(fields) == "table", "fields must be a table")
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT,
+    protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId,
+    businessId = fields.businessId,
+    allowed = fields.allowed == true,
+    rawId = is_non_empty_string(fields.rawId) and fields.rawId or nil,
+    showTimeSeconds = fields.showTimeSeconds ~= nil
+      and fields.showTimeSeconds
+      or constants.SHOP_DEFAULT_PANEL_SHOW_TIME_SECONDS,
+    reason = fields.reason,
+  }
+end
+
+function protocol.validate_shop_open_panel_result(payload)
+  if type(payload) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
+  if not is_non_empty_string(payload.entryId)
+    or not catalog.is_valid_business_id(payload.businessId)
+    or type(payload.allowed) ~= "boolean"
+    or not is_finite_number(payload.showTimeSeconds)
+    or payload.showTimeSeconds < 0 then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.allowed and not is_non_empty_string(payload.rawId) then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  return true, nil
+end
+
+function protocol.build_shop_reconcile_request(fields)
+  assert(type(fields) == "table", "fields must be a table")
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST,
+    protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId,
+    businessId = fields.businessId,
+    trigger = fields.trigger or "client_report",
+  }
+end
+
+function protocol.validate_shop_reconcile_request(payload, authorityAccountKey, authorityActorKind)
+  if type(payload) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
+  if not is_non_empty_string(authorityAccountKey)
+    or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
+    return false, constants.REJECT_REASON.IDENTITY_MISMATCH
+  end
+  if not is_non_empty_string(payload.entryId) or not is_non_empty_string(payload.trigger) then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.businessId ~= nil and not catalog.is_valid_business_id(payload.businessId) then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  return true, nil
+end
+
+function protocol.build_auto_aim_toggle_request(fields)
+  assert(type(fields) == "table", "fields must be a table")
+  return {
+    type = constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST,
+    protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId,
+    enabled = fields.enabled == true,
+  }
+end
+
+function protocol.validate_auto_aim_toggle_request(payload, authorityAccountKey, authorityActorKind)
+  if type(payload) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.type ~= constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
+  if not is_non_empty_string(authorityAccountKey)
+    or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
+    return false, constants.REJECT_REASON.IDENTITY_MISMATCH
+  end
+  if not is_non_empty_string(payload.entryId) or type(payload.enabled) ~= "boolean" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  return true, nil
+end
+
+local function clone_shop_item_state(item)
+  return {
+    businessId = item.businessId,
+    rawId = is_non_empty_string(item.rawId) and item.rawId or nil,
+    catalogValid = item.catalogValid == true,
+    owned = item.owned == true,
+    autoAimEnabled = item.autoAimEnabled == true,
+    creditedCount = item.creditedCount or 0,
+    permanentLimit = item.permanentLimit or 0,
+    pendingVerificationCount = item.pendingVerificationCount or 0,
+    queryFailed = item.queryFailed == true,
+    canOpenPanel = item.canOpenPanel == true,
+    blockReason = item.blockReason,
+  }
+end
+
+function protocol.build_shop_state_sync(fields)
+  assert(type(fields) == "table", "fields must be a table")
+  local items = {}
+  for index, item in ipairs(fields.items or {}) do
+    items[index] = clone_shop_item_state(item)
+  end
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_STATE_SYNC,
+    protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId,
+    snapshotVersion = fields.snapshotVersion or 1,
+    recoveryStatus = fields.recoveryStatus,
+    reconciling = fields.reconciling == true,
+    pendingReconcile = fields.pendingReconcile == true,
+    diamondBalance = fields.diamondBalance or 0,
+    items = items,
+  }
+end
+
+local function is_valid_shop_item_state(item)
+  if type(item) ~= "table" then
+    return false
+  end
+  if not catalog.is_valid_business_id(item.businessId) then
+    return false
+  end
+  if item.rawId ~= nil and not is_non_empty_string(item.rawId) then
+    return false
+  end
+  return type(item.catalogValid) == "boolean"
+    and type(item.owned) == "boolean"
+    and type(item.autoAimEnabled) == "boolean"
+    and is_non_negative_integer(item.creditedCount)
+    and is_non_negative_integer(item.permanentLimit)
+    and is_non_negative_integer(item.pendingVerificationCount)
+    and type(item.queryFailed) == "boolean"
+    and type(item.canOpenPanel) == "boolean"
+end
+
+function protocol.validate_shop_state_sync(payload)
+  if type(payload) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_STATE_SYNC then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
+  if not is_non_empty_string(payload.entryId)
+    or not is_positive_integer(payload.snapshotVersion)
+    or not VALID_RECOVERY_STATUS[payload.recoveryStatus]
+    or type(payload.reconciling) ~= "boolean"
+    or type(payload.pendingReconcile) ~= "boolean"
+    or not is_finite_number(payload.diamondBalance)
+    or payload.diamondBalance < 0
+    or type(payload.items) ~= "table" then
+    return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  for index = 1, #payload.items do
+    if not is_valid_shop_item_state(payload.items[index]) then
+      return false, constants.REJECT_REASON.INVALID_PAYLOAD
+    end
   end
   return true, nil
 end
