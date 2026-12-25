@@ -245,8 +245,12 @@ function runtime.start(hooks)
 
         local hadSession = session_registry.get_session(registry, accountKey) ~= nil
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
-        if not hadSession and result.action == "snapshot" and result.session and result.session.voyageId then
-          safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+        if not hadSession and result.action == "snapshot" and result.session then
+          if result.session.voyageId then
+            safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+          elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+            safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+          end
         end
         if result.message then
           remote:FireClient(player, result.message)
