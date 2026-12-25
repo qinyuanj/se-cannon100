@@ -56,6 +56,26 @@ local function is_valid_datastore_identifier(value)
     and value:match("^[%w_]+$") ~= nil
 end
 
+local STORAGE_KEY_ENCODED_PREFIX = "enc_"
+
+local function encode_storage_key(value)
+  local needsEncoding = not is_valid_datastore_identifier(value)
+    or value:sub(1, #STORAGE_KEY_ENCODED_PREFIX) == STORAGE_KEY_ENCODED_PREFIX
+  if not needsEncoding then
+    return value
+  end
+  local bytes = {}
+  for index = 1, #value do
+    bytes[index] = string.format("%02x", string.byte(value, index))
+  end
+  local encoded = STORAGE_KEY_ENCODED_PREFIX .. table.concat(bytes)
+  assert(
+    is_valid_datastore_identifier(encoded),
+    "encoded storageKey must contain only letters, digits, underscore and length <= 50"
+  )
+  return encoded
+end
+
 local function is_finite_number(value)
   return type(value) == "number"
     and value == value
@@ -126,11 +146,7 @@ function profile_schema.build_storage_key(accountKey, actorKind)
     )
     storageKey = accountKey
   end
-  assert(
-    is_valid_datastore_identifier(storageKey),
-    "storageKey must contain only letters, digits, underscore and length <= 50"
-  )
-  return storageKey
+  return encode_storage_key(storageKey)
 end
 
 function profile_schema.create_new_profile(params)
