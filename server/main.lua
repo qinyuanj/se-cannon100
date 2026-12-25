@@ -1,14 +1,19 @@
--- 服务端正常入口：自动启动 M0 同步、唯一入场出船与简化船体权威操控运行时。
+-- 服务端正常入口：自动启动 M0 同步、唯一入场出船、简化船体权威操控与账号主档持久化运行时。
 local constants = require("common.m0.constants")
 local runtime = require("server.host.runtime")
 local ship_body = require("server.host.ship_body")
+local datastore_bridge = require("server.host.datastore_bridge")
 
 local shipBody = ship_body.create()
-local instance = runtime.start(shipBody.hooks)
+local profileBridge = datastore_bridge.new()
+local instance = runtime.start(datastore_bridge.create_runtime_hooks(profileBridge, shipBody.hooks))
+profileBridge:bind_to_close(instance)
 
 return {
   side = constants.SIDES.SERVER,
   banner = instance.banner,
   runtime = instance,
   shipBody = shipBody,
+  profileBridge = profileBridge,
+  profileStore = profileBridge.store,
 }

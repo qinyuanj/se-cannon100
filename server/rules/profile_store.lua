@@ -1,0 +1,1301 @@
+-- 服务端账号主档持久化、持有权租约、串行写入队列与幂等恢复规则（纯 Lua，零引擎依赖）。
+-- 不变式：转换函数只做纯计算且无外部副作用；仅在只读确认为新玩家空值时建档；旧持有者迟到写入与释放一律取消。
+local constants = require("common.m0.constants")
+local profile_schema = require("server.rules.profile_schema")
+
+local profile_store = {}
+local StoreMethods = {}
+StoreMethods.__index = StoreMethods
+
+local LOCAL_SNAPSHOT_FALLBACK_NOTICE =
+  "宿主缺少跨次存储能力，已降级为本地隔离快照恢复，不代表真实 DataStore 跨次读回"
+
+local function is_non_empty_string(value)
+  return type(value) == "string" and #value > 0
+end
+
+local function create_local_snapshot_storage(repo, isolation)
+  local namespacePrefix = isolation.dataStoreName .. "/" .. isolation.testScope .. "/"
+  local versionSeq = 0
+  return {
+    capabilities = { persistent = false },
+    get = function(storageKey, getOptions)
+      local fullKey = namespacePrefix .. storageKey
+      local entry = repo[fullKey]
+      if not entry then
+        return nil, nil
+      end
+      local withKeyInfo = type(getOptions) == "table" and getOptions.WithKeyInfo == true
+      return profile_schema.deep_copy(entry.value), withKeyInfo and profile_schema.deep_copy(entry.keyInfo) or nil
+    end,
+    update = function(storageKey, transformFn)
+      local fullKey = namespacePrefix .. storageKey
+      local entry = repo[fullKey]
+      local currentValue = entry and profile_schema.deep_copy(entry.value) or nil
+      local currentKeyInfo = entry and profile_schema.deep_copy(entry.keyInfo) or nil
+      local nextValue = transformFn(currentValue, currentKeyInfo)
+      if nextValue == nil then
+        return nil, nil
+      end
+      versionSeq = versionSeq + 1
+      local keyInfo = {
+        Version = "local-snap-" .. tostring(versionSeq),
+        Key = storageKey,
+        Scope = isolation.testScope,
+      }
+      repo[fullKey] = {
+        value = profile_schema.deep_copy(nextValue),
+        keyInfo = keyInfo,
+      }
+      return profile_schema.deep_copy(nextValue), profile_schema.deep_copy(keyInfo)
+    end,
+  }
+end
+
+local function is_version_conflict_error(err)
+  local msg = string.lower(tostring(err or ""))
+  return msg:find("conflict", 1, true) ~= nil
+    or msg:find("412", 1, true) ~= nil
+    or msg:find("etag", 1, true) ~= nil
+    or msg:find("precondition", 1, true) ~= nil
+end
+
+local function resolve_isolation(baseIsolation, overrideAlias)
+  return profile_schema.build_isolation_metadata({
+    mapId = baseIsolation.mapId,
+    environment = baseIsolation.environment,
+    dataStoreName = baseIsolation.dataStoreName,
+    testScope = baseIsolation.testScope,
+    testAccountAlias = is_non_empty_string(overrideAlias) and overrideAlias or baseIsolation.testAccountAlias,
+  })
+end
+
+local function read_without_cache(store, storageKey)
+  local ok, recordOrErr, keyInfo = pcall(store.storage.get, storageKey, {
+    UseCache = false,
+    WithKeyInfo = true,
+  })
+  if not ok then
+    return false, tostring(recordOrErr), nil
+  end
+  return true, recordOrErr, profile_schema.deep_copy(keyInfo)
+end
+
+local function execute_update_with_retry(store, storageKey, runTransform)
+  local maxAttempts = store.maxConflictRetries
+  local lastErr = nil
+  for attempt = 1, maxAttempts do
+    local lastDecision = nil
+    local ok, updatedOrErr, keyInfo = pcall(store.storage.update, storageKey, function(currentValue, currentKeyInfo)
+      local nextValue, decision = runTransform(currentValue, currentKeyInfo)
+      lastDecision = decision
+      return nextValue
+    end)
+
+    if ok then
+      if updatedOrErr == nil then
+        if lastDecision and lastDecision.status == profile_schema.COMMIT_STATUS.CANCELLED then
+          return {
+            status = profile_schema.COMMIT_STATUS.CANCELLED,
+            decision = lastDecision,
+            attempts = attempt,
+          }
+        end
+        return {
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = "empty_update_result",
+          decision = lastDecision,
+          attempts = attempt,
+        }
+      end
+      return {
+        status = profile_schema.COMMIT_STATUS.COMMITTED,
+        record = profile_schema.clone_profile(updatedOrErr),
+        keyInfo = profile_schema.deep_copy(keyInfo),
+        decision = lastDecision,
+        attempts = attempt,
+      }
+    end
+
+    lastErr = tostring(updatedOrErr)
+    if is_version_conflict_error(lastErr) then
+      if attempt >= maxAttempts then
+        return {
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = "conflict_exhausted",
+          error = lastErr,
+          attempts = attempt,
+          conflictExhausted = true,
+        }
+      end
+    else
+      return {
+        status = profile_schema.COMMIT_STATUS.UNKNOWN,
+        reason = "update_error_unknown",
+        error = lastErr,
+        attempts = attempt,
+        conflictExhausted = false,
+      }
+    end
+  end
+
+  return {
+    status = profile_schema.COMMIT_STATUS.UNKNOWN,
+    reason = "conflict_exhausted",
+    error = lastErr,
+    attempts = maxAttempts,
+    conflictExhausted = true,
+  }
+end
+
+function profile_store.compute_claim_transition(currentRecord, params)
+  assert(type(params) == "table", "claim params required")
+  local nowSeconds = params.nowSeconds
+  local leaseTtlSeconds = params.leaseTtlSeconds or profile_schema.DEFAULT_LEASE_TTL_SECONDS
+
+  if currentRecord == nil then
+    if params.allowCreateNew ~= true then
+      return nil, {
+        status = profile_schema.COMMIT_STATUS.CANCELLED,
+        reason = profile_schema.CANCEL_REASON.CREATE_NOT_ALLOWED,
+      }
+    end
+    local created = profile_schema.create_new_profile({
+      accountKey = params.accountKey,
+      actorKind = params.actorKind,
+      storageKey = params.storageKey,
+      ownerId = params.ownerId,
+      isolation = params.isolation,
+      nowSeconds = nowSeconds,
+      leaseTtlSeconds = leaseTtlSeconds,
+    })
+    return created, {
+      status = profile_schema.COMMIT_STATUS.COMMITTED,
+      createdNew = true,
+      takeover = false,
+      epoch = created.lease.epoch,
+      revision = created.revision,
+    }
+  end
+
+  local draft, invalidReason = profile_schema.upgrade_profile(currentRecord)
+  if not draft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = invalidReason,
+    }
+  end
+
+  local lease = draft.lease
+  if lease.ownerId == params.ownerId then
+    lease.expiresAtSeconds = nowSeconds + leaseTtlSeconds
+    lease.renewedAtSeconds = nowSeconds
+    draft.revision = draft.revision + 1
+    return draft, {
+      status = profile_schema.COMMIT_STATUS.COMMITTED,
+      createdNew = false,
+      takeover = false,
+      epoch = lease.epoch,
+      revision = draft.revision,
+    }
+  end
+
+  if lease.ownerId ~= nil and nowSeconds < lease.expiresAtSeconds then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_HELD_BY_OTHER,
+      holderOwnerId = lease.ownerId,
+      holderEpoch = lease.epoch,
+      expiresAtSeconds = lease.expiresAtSeconds,
+      waitSeconds = lease.expiresAtSeconds - nowSeconds,
+    }
+  end
+
+  local previousOwnerId = lease.ownerId
+  local isTakeover = previousOwnerId ~= nil
+  lease.ownerId = params.ownerId
+  lease.epoch = lease.epoch + 1
+  lease.acquiredAtSeconds = nowSeconds
+  lease.renewedAtSeconds = nowSeconds
+  lease.expiresAtSeconds = nowSeconds + leaseTtlSeconds
+  lease.releasedAtSeconds = nil
+  draft.isolation = profile_schema.deep_copy(params.isolation)
+  draft.revision = draft.revision + 1
+
+  return draft, {
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    createdNew = false,
+    takeover = isTakeover,
+    previousOwnerId = previousOwnerId,
+    epoch = lease.epoch,
+    revision = draft.revision,
+  }
+end
+
+local function check_lease_ownership(draft, ownerId, expectedEpoch, nowSeconds, requireUnexpired)
+  local lease = draft.lease
+  if lease.ownerId ~= ownerId then
+    return false, profile_schema.CANCEL_REASON.LEASE_LOST
+  end
+  if expectedEpoch ~= nil and lease.epoch ~= expectedEpoch then
+    return false, profile_schema.CANCEL_REASON.EPOCH_MISMATCH
+  end
+  if requireUnexpired and nowSeconds >= lease.expiresAtSeconds then
+    return false, profile_schema.CANCEL_REASON.LEASE_EXPIRED
+  end
+  return true, nil
+end
+
+function profile_store.compute_renew_transition(currentRecord, params)
+  assert(type(params) == "table", "renew params required")
+  local draft, invalidReason = profile_schema.upgrade_profile(currentRecord)
+  if not draft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = invalidReason,
+    }
+  end
+
+  local okLease, leaseReason = check_lease_ownership(
+    draft,
+    params.ownerId,
+    params.expectedEpoch,
+    params.nowSeconds,
+    true
+  )
+  if not okLease then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = leaseReason,
+    }
+  end
+
+  local leaseTtlSeconds = params.leaseTtlSeconds or profile_schema.DEFAULT_LEASE_TTL_SECONDS
+  draft.lease.expiresAtSeconds = params.nowSeconds + leaseTtlSeconds
+  draft.lease.renewedAtSeconds = params.nowSeconds
+  draft.revision = draft.revision + 1
+
+  return draft, {
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    epoch = draft.lease.epoch,
+    expiresAtSeconds = draft.lease.expiresAtSeconds,
+    revision = draft.revision,
+  }
+end
+
+function profile_store.compute_mutation_transition(currentRecord, params)
+  assert(type(params) == "table", "mutation params required")
+  local draft, invalidReason = profile_schema.upgrade_profile(currentRecord)
+  if not draft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = invalidReason,
+    }
+  end
+
+  local okLease, leaseReason = check_lease_ownership(
+    draft,
+    params.ownerId,
+    params.expectedEpoch,
+    params.nowSeconds,
+    true
+  )
+  if not okLease then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = leaseReason,
+    }
+  end
+
+  local opId = params.opId
+  if is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then
+    local existingOp = draft.processedOps[opId]
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.DUPLICATE_OP,
+      opId = opId,
+      opResult = profile_schema.deep_copy(existingOp.result),
+      existingRecord = profile_schema.clone_profile(draft),
+    }
+  end
+
+  local okMutate, opResultOrReason = params.mutator(draft)
+  if not okMutate then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR,
+      detail = opResultOrReason,
+    }
+  end
+
+  draft.revision = draft.revision + 1
+  if params.renewLease ~= false then
+    local leaseTtlSeconds = params.leaseTtlSeconds or profile_schema.DEFAULT_LEASE_TTL_SECONDS
+    draft.lease.expiresAtSeconds = params.nowSeconds + leaseTtlSeconds
+    draft.lease.renewedAtSeconds = params.nowSeconds
+  end
+  if is_non_empty_string(opId) then
+    draft.processedOps[opId] = {
+      opId = opId,
+      opType = params.opType or "mutation",
+      appliedAtRevision = draft.revision,
+      appliedAtSeconds = params.nowSeconds,
+      result = profile_schema.deep_copy(opResultOrReason),
+    }
+  end
+
+  return draft, {
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    opId = opId,
+    opResult = profile_schema.deep_copy(opResultOrReason),
+    revision = draft.revision,
+    epoch = draft.lease.epoch,
+    expiresAtSeconds = draft.lease.expiresAtSeconds,
+  }
+end
+
+function profile_store.compute_release_transition(currentRecord, params)
+  assert(type(params) == "table", "release params required")
+  local draft, invalidReason = profile_schema.upgrade_profile(currentRecord)
+  if not draft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = invalidReason,
+    }
+  end
+
+  -- 离场释放允许持有者在租约尚未被他服接管时释放，但必须严格核对 ownerId 与 epoch。
+  local okLease, leaseReason = check_lease_ownership(
+    draft,
+    params.ownerId,
+    params.expectedEpoch,
+    params.nowSeconds,
+    false
+  )
+  if not okLease then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = leaseReason,
+    }
+  end
+
+  local opId = params.opId
+  local opResult = nil
+  local idempotentReplay = false
+  if type(params.finalMutator) == "function" then
+    if is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then
+      opResult = profile_schema.deep_copy(draft.processedOps[opId].result)
+      idempotentReplay = true
+    else
+      local okMutate, resOrReason = params.finalMutator(draft)
+      if not okMutate then
+        return nil, {
+          status = profile_schema.COMMIT_STATUS.CANCELLED,
+          reason = profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR,
+          detail = resOrReason,
+        }
+      end
+      opResult = profile_schema.deep_copy(resOrReason)
+    end
+  end
+
+  draft.revision = draft.revision + 1
+  if is_non_empty_string(opId) and draft.processedOps[opId] == nil and type(params.finalMutator) == "function" then
+    draft.processedOps[opId] = {
+      opId = opId,
+      opType = params.opType or "release_final_save",
+      appliedAtRevision = draft.revision,
+      appliedAtSeconds = params.nowSeconds,
+      result = profile_schema.deep_copy(opResult),
+    }
+  end
+
+  draft.lease.ownerId = nil
+  draft.lease.expiresAtSeconds = 0
+  draft.lease.releasedAtSeconds = params.nowSeconds
+
+  return draft, {
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    released = true,
+    idempotentReplay = idempotentReplay,
+    opId = opId,
+    opResult = opResult,
+    revision = draft.revision,
+    epoch = draft.lease.epoch,
+  }
+end
+
+function profile_store.new(config)
+  assert(type(config) == "table", "config must be a table")
+  local isolation = profile_schema.build_isolation_metadata(config.isolation)
+  local rawStorage = config.storage
+  local hasStorageApi = type(rawStorage) == "table"
+    and type(rawStorage.get) == "function"
+    and type(rawStorage.update) == "function"
+  local persistent = hasStorageApi
+    and (type(rawStorage.capabilities) ~= "table" or rawStorage.capabilities.persistent ~= false)
+
+  local localSnapshotRepo = type(config.localSnapshotRepo) == "table" and config.localSnapshotRepo or {}
+  local storage = hasStorageApi and rawStorage or create_local_snapshot_storage(localSnapshotRepo, isolation)
+
+  local store = {
+    storage = storage,
+    isolation = isolation,
+    persistent = persistent,
+    leaseTtlSeconds = config.leaseTtlSeconds or profile_schema.DEFAULT_LEASE_TTL_SECONDS,
+    leaseRenewIntervalSeconds = config.leaseRenewIntervalSeconds or profile_schema.DEFAULT_LEASE_RENEW_INTERVAL_SECONDS,
+    leaseWaitRetrySeconds = config.leaseWaitRetrySeconds or profile_schema.DEFAULT_LEASE_WAIT_RETRY_SECONDS,
+    maxConflictRetries = config.maxConflictRetries or profile_schema.DEFAULT_MAX_CONFLICT_RETRIES,
+    shutdownWaitTimeoutSeconds = config.shutdownWaitTimeoutSeconds or profile_schema.DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS,
+    activeLeases = {},
+    queuesByAccount = {},
+    taskSeq = 0,
+    pendingSaveTasks = {},
+    unresolvedSaves = {},
+    reconcileHistory = {},
+    localSnapshotRepo = localSnapshotRepo,
+  }
+
+  return setmetatable(store, StoreMethods)
+end
+
+local function reconcile_unresolved_on_readback(store, storageKey, profile, nowSeconds)
+  local remaining = {}
+  local matched = {}
+  for _, item in ipairs(store.unresolvedSaves) do
+    if item.storageKey == storageKey then
+      local opApplied = is_non_empty_string(item.opId)
+        and type(profile.processedOps) == "table"
+        and profile.processedOps[item.opId] ~= nil
+      local entry = {
+        accountKey = item.accountKey,
+        entryId = item.entryId,
+        storageKey = storageKey,
+        opId = item.opId,
+        unresolvedReason = item.reason,
+        opAppliedInStorage = opApplied,
+        readbackRevision = profile.revision,
+        readbackProgress = profile.testProgress,
+        readbackAtSeconds = nowSeconds,
+      }
+      matched[#matched + 1] = entry
+      store.reconcileHistory[#store.reconcileHistory + 1] = entry
+    else
+      remaining[#remaining + 1] = item
+    end
+  end
+  store.unresolvedSaves = remaining
+  return matched
+end
+
+function StoreMethods:acquire_entry(params, nowSeconds)
+  assert(type(params) == "table", "params must be a table")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  assert(is_non_empty_string(params.entryId), "entryId required")
+  assert(is_non_empty_string(params.ownerId), "ownerId required")
+  assert(type(nowSeconds) == "number", "nowSeconds must be a number")
+
+  local actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER
+  local storageKey = profile_schema.build_storage_key(params.accountKey, actorKind)
+  local isolation = resolve_isolation(self.isolation, params.testAccountAlias)
+  local recoverySource = self.persistent
+    and profile_schema.RECOVERY_SOURCE.DATASTORE
+    or profile_schema.RECOVERY_SOURCE.LOCAL_SNAPSHOT_FALLBACK
+
+  local readOk, existingOrErr = pcall(self.storage.get, storageKey, {
+    UseCache = false,
+    WithKeyInfo = true,
+  })
+  if not readOk then
+    return {
+      ok = false,
+      state = "recovering",
+      reason = "read_failed",
+      error = tostring(existingOrErr),
+      allowSpawn = false,
+      recoverySource = recoverySource,
+      isLocalSnapshotFallback = not self.persistent,
+      isolation = isolation,
+    }
+  end
+
+  local allowCreateNew = (existingOrErr == nil)
+  local outcome = execute_update_with_retry(self, storageKey, function(currentValue)
+    return profile_store.compute_claim_transition(currentValue, {
+      accountKey = params.accountKey,
+      actorKind = actorKind,
+      storageKey = storageKey,
+      ownerId = params.ownerId,
+      isolation = isolation,
+      nowSeconds = nowSeconds,
+      leaseTtlSeconds = self.leaseTtlSeconds,
+      allowCreateNew = allowCreateNew,
+    })
+  end)
+
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
+    if not outcome.conflictExhausted then
+      local recOk, latestRecord, latestKeyInfo = read_without_cache(self, storageKey)
+      if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table"
+        and latestRecord.lease.ownerId == params.ownerId then
+        local recovered = profile_schema.clone_profile(latestRecord)
+        self.activeLeases[params.accountKey] = {
+          accountKey = params.accountKey,
+          actorKind = actorKind,
+          storageKey = storageKey,
+          entryId = params.entryId,
+          ownerId = params.ownerId,
+          epoch = recovered.lease.epoch,
+          expiresAtSeconds = recovered.lease.expiresAtSeconds,
+          renewedAtSeconds = recovered.lease.renewedAtSeconds,
+          isolation = isolation,
+          profile = recovered,
+          recoverySource = recoverySource,
+        }
+        local unresolvedReadback = reconcile_unresolved_on_readback(self, storageKey, recovered, nowSeconds)
+        return {
+          ok = true,
+          state = "ready",
+          allowSpawn = true,
+          recoveredFromUnknown = true,
+          createdNew = allowCreateNew and recovered.revision == 1,
+          takeover = not allowCreateNew and recovered.lease.epoch > 1,
+          ownerId = params.ownerId,
+          epoch = recovered.lease.epoch,
+          revision = recovered.revision,
+          attempts = outcome.attempts,
+          keyInfo = latestKeyInfo,
+          storageKey = storageKey,
+          isolation = isolation,
+          recoverySource = recoverySource,
+          isLocalSnapshotFallback = not self.persistent,
+          fallbackNotice = (not self.persistent) and LOCAL_SNAPSHOT_FALLBACK_NOTICE or nil,
+          unresolvedReadback = unresolvedReadback,
+          profile = profile_schema.clone_profile(recovered),
+          sessionProfileData = profile_schema.to_session_profile_data(recovered),
+        }
+      end
+    end
+    return {
+      ok = false,
+      state = "recovering",
+      reason = outcome.reason or "claim_unknown",
+      error = outcome.error,
+      attempts = outcome.attempts,
+      allowSpawn = false,
+      recoverySource = recoverySource,
+      isLocalSnapshotFallback = not self.persistent,
+      fallbackNotice = (not self.persistent) and LOCAL_SNAPSHOT_FALLBACK_NOTICE or nil,
+      isolation = isolation,
+    }
+  end
+
+  if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    local lastDecision = outcome.decision
+    local reason = lastDecision and lastDecision.reason or profile_schema.CANCEL_REASON.LEASE_HELD_BY_OTHER
+    return {
+      ok = false,
+      state = reason == profile_schema.CANCEL_REASON.LEASE_HELD_BY_OTHER and "waiting_lease" or "recovering",
+      reason = reason,
+      holderOwnerId = lastDecision and lastDecision.holderOwnerId or nil,
+      holderEpoch = lastDecision and lastDecision.holderEpoch or nil,
+      expiresAtSeconds = lastDecision and lastDecision.expiresAtSeconds or nil,
+      retryAfterSeconds = self.leaseWaitRetrySeconds,
+      attempts = outcome.attempts,
+      allowSpawn = false,
+      recoverySource = recoverySource,
+      isLocalSnapshotFallback = not self.persistent,
+      fallbackNotice = (not self.persistent) and LOCAL_SNAPSHOT_FALLBACK_NOTICE or nil,
+      isolation = isolation,
+    }
+  end
+
+  local lastDecision = outcome.decision
+  local profile = outcome.record
+  self.activeLeases[params.accountKey] = {
+    accountKey = params.accountKey,
+    actorKind = actorKind,
+    storageKey = storageKey,
+    entryId = params.entryId,
+    ownerId = params.ownerId,
+    epoch = profile.lease.epoch,
+    expiresAtSeconds = profile.lease.expiresAtSeconds,
+    renewedAtSeconds = profile.lease.renewedAtSeconds,
+    isolation = isolation,
+    profile = profile,
+    recoverySource = recoverySource,
+  }
+  local unresolvedReadback = reconcile_unresolved_on_readback(self, storageKey, profile, nowSeconds)
+
+  return {
+    ok = true,
+    state = "ready",
+    allowSpawn = true,
+    createdNew = lastDecision and lastDecision.createdNew == true or false,
+    takeover = lastDecision and lastDecision.takeover == true or false,
+    ownerId = params.ownerId,
+    epoch = profile.lease.epoch,
+    revision = profile.revision,
+    attempts = outcome.attempts,
+    storageKey = storageKey,
+    isolation = isolation,
+    recoverySource = recoverySource,
+    isLocalSnapshotFallback = not self.persistent,
+    fallbackNotice = (not self.persistent) and LOCAL_SNAPSHOT_FALLBACK_NOTICE or nil,
+    unresolvedReadback = unresolvedReadback,
+    profile = profile_schema.clone_profile(profile),
+    sessionProfileData = profile_schema.to_session_profile_data(profile),
+  }
+end
+
+function StoreMethods:get_active_lease(accountKey)
+  local lease = self.activeLeases[accountKey]
+  if not lease then
+    return nil
+  end
+  return {
+    accountKey = lease.accountKey,
+    actorKind = lease.actorKind,
+    storageKey = lease.storageKey,
+    entryId = lease.entryId,
+    ownerId = lease.ownerId,
+    epoch = lease.epoch,
+    expiresAtSeconds = lease.expiresAtSeconds,
+    renewedAtSeconds = lease.renewedAtSeconds,
+    isolation = profile_schema.deep_copy(lease.isolation),
+    profile = profile_schema.clone_profile(lease.profile),
+    recoverySource = lease.recoverySource,
+  }
+end
+
+local function is_lease_lost_reason(reason)
+  return reason == profile_schema.CANCEL_REASON.LEASE_LOST
+    or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
+    or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
+end
+
+function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
+  local active = self.activeLeases[accountKey]
+  if not active or active.entryId ~= entryId then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+    }
+  end
+
+  local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue)
+    return profile_store.compute_renew_transition(currentValue, {
+      ownerId = active.ownerId,
+      expectedEpoch = active.epoch,
+      nowSeconds = nowSeconds,
+      leaseTtlSeconds = self.leaseTtlSeconds,
+    })
+  end)
+
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
+    if not outcome.conflictExhausted then
+      local recOk, latestRecord = read_without_cache(self, active.storageKey)
+      local targetExpiry = nowSeconds + self.leaseTtlSeconds
+      if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table"
+        and latestRecord.lease.ownerId == active.ownerId
+        and latestRecord.lease.epoch == active.epoch
+        and latestRecord.lease.expiresAtSeconds >= targetExpiry then
+        active.profile = profile_schema.clone_profile(latestRecord)
+        active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
+        active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+        return {
+          ok = true,
+          status = profile_schema.COMMIT_STATUS.COMMITTED,
+          recoveredFromUnknown = true,
+          accountKey = accountKey,
+          entryId = entryId,
+          epoch = active.epoch,
+          expiresAtSeconds = active.expiresAtSeconds,
+          revision = active.profile.revision,
+          attempts = outcome.attempts,
+        }
+      end
+    end
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = outcome.reason,
+      error = outcome.error,
+      attempts = outcome.attempts,
+    }
+  end
+
+  if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    local reason = outcome.decision and outcome.decision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
+    if is_lease_lost_reason(reason) and self.activeLeases[accountKey] == active then
+      self.activeLeases[accountKey] = nil
+    end
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = reason,
+      attempts = outcome.attempts,
+    }
+  end
+
+  active.profile = outcome.record
+  active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
+  active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+
+  return {
+    ok = true,
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    accountKey = accountKey,
+    entryId = entryId,
+    epoch = active.epoch,
+    expiresAtSeconds = active.expiresAtSeconds,
+    revision = active.profile.revision,
+    attempts = outcome.attempts,
+  }
+end
+
+function StoreMethods:tick_renewals(nowSeconds)
+  local keys = {}
+  for accountKey in pairs(self.activeLeases) do
+    keys[#keys + 1] = accountKey
+  end
+  table.sort(keys)
+
+  local results = {}
+  for _, accountKey in ipairs(keys) do
+    local active = self.activeLeases[accountKey]
+    if active and (nowSeconds - active.renewedAtSeconds) >= self.leaseRenewIntervalSeconds then
+      results[#results + 1] = self:renew_lease(accountKey, active.entryId, nowSeconds)
+    end
+  end
+  return results
+end
+
+function StoreMethods:apply_account_mutation(params, nowSeconds)
+  assert(type(params) == "table", "mutation params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  assert(is_non_empty_string(params.entryId), "entryId required")
+  assert(type(params.mutator) == "function", "mutator function required")
+  assert(type(nowSeconds) == "number", "nowSeconds required")
+
+  local active = self.activeLeases[params.accountKey]
+  if not active or active.entryId ~= params.entryId then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+    }
+  end
+
+  local function run_mutation_once()
+    return execute_update_with_retry(self, active.storageKey, function(currentValue)
+      return profile_store.compute_mutation_transition(currentValue, {
+        ownerId = active.ownerId,
+        expectedEpoch = active.epoch,
+        nowSeconds = nowSeconds,
+        leaseTtlSeconds = self.leaseTtlSeconds,
+        opId = params.opId,
+        opType = params.opType,
+        mutator = params.mutator,
+        renewLease = params.renewLease,
+      })
+    end)
+  end
+
+  local outcome = run_mutation_once()
+  local retriedAfterReconcile = false
+
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN
+    and not outcome.conflictExhausted
+    and is_non_empty_string(params.opId) then
+    local recOk, latestRecord, latestKeyInfo = read_without_cache(self, active.storageKey)
+    if recOk and type(latestRecord) == "table" and type(latestRecord.processedOps) == "table" then
+      local committedOp = latestRecord.processedOps[params.opId]
+      if committedOp ~= nil then
+        local recovered = profile_schema.clone_profile(latestRecord)
+        if self.activeLeases[params.accountKey] == active then
+          active.profile = recovered
+          active.expiresAtSeconds = recovered.lease.expiresAtSeconds
+          active.renewedAtSeconds = recovered.lease.renewedAtSeconds
+        end
+        return {
+          ok = true,
+          status = profile_schema.COMMIT_STATUS.COMMITTED,
+          recoveredFromUnknown = true,
+          idempotentReplay = false,
+          opId = params.opId,
+          opResult = profile_schema.deep_copy(committedOp.result),
+          revision = recovered.revision,
+          attempts = outcome.attempts,
+          keyInfo = latestKeyInfo,
+          profile = profile_schema.clone_profile(recovered),
+          sessionProfileData = profile_schema.to_session_profile_data(recovered),
+        }
+      end
+      -- 回读确认原操作尚未落盘：沿用原 opId 重试
+      outcome = run_mutation_once()
+      retriedAfterReconcile = true
+    end
+  end
+
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = outcome.reason,
+      error = outcome.error,
+      attempts = outcome.attempts,
+      opId = params.opId,
+    }
+  end
+
+  if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    local lastDecision = outcome.decision
+    local reason = lastDecision and lastDecision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
+    if reason == profile_schema.CANCEL_REASON.DUPLICATE_OP then
+      local existingRecord = profile_schema.clone_profile(lastDecision.existingRecord)
+      active.profile = existingRecord
+      return {
+        ok = true,
+        status = profile_schema.COMMIT_STATUS.COMMITTED,
+        idempotentReplay = true,
+        retriedAfterReconcile = retriedAfterReconcile,
+        opId = params.opId,
+        opResult = profile_schema.deep_copy(lastDecision.opResult),
+        revision = existingRecord.revision,
+        attempts = outcome.attempts,
+        profile = profile_schema.clone_profile(existingRecord),
+        sessionProfileData = profile_schema.to_session_profile_data(existingRecord),
+      }
+    end
+    if is_lease_lost_reason(reason) and self.activeLeases[params.accountKey] == active then
+      self.activeLeases[params.accountKey] = nil
+    end
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = reason,
+      detail = lastDecision and lastDecision.detail or nil,
+      attempts = outcome.attempts,
+      opId = params.opId,
+    }
+  end
+
+  local lastDecision = outcome.decision
+  active.profile = outcome.record
+  active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
+  active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+
+  return {
+    ok = true,
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    idempotentReplay = false,
+    retriedAfterReconcile = retriedAfterReconcile,
+    opId = params.opId,
+    opResult = profile_schema.deep_copy(lastDecision and lastDecision.opResult or nil),
+    revision = active.profile.revision,
+    attempts = outcome.attempts,
+    profile = profile_schema.clone_profile(active.profile),
+    sessionProfileData = profile_schema.to_session_profile_data(active.profile),
+  }
+end
+
+function StoreMethods:record_test_progress(params, nowSeconds)
+  assert(type(params) == "table", "params required")
+  assert(is_non_empty_string(params.opId), "opId required for record_test_progress")
+  local delta = params.delta or 1
+  assert(type(delta) == "number" and delta > 0 and math.floor(delta) == delta, "delta must be a positive integer")
+  local metadata = profile_schema.deep_copy(params.metadata)
+
+  return self:apply_account_mutation({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    opId = params.opId,
+    opType = params.opType or "test_progress",
+    renewLease = params.renewLease,
+    mutator = function(draft)
+      draft.testProgress = draft.testProgress + delta
+      return true, {
+        delta = delta,
+        testProgress = draft.testProgress,
+        metadata = metadata,
+      }
+    end,
+  }, nowSeconds)
+end
+
+function StoreMethods:release_entry(params, nowSeconds)
+  assert(type(params) == "table", "release params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  assert(is_non_empty_string(params.entryId), "entryId required")
+  assert(type(nowSeconds) == "number", "nowSeconds required")
+
+  local active = self.activeLeases[params.accountKey]
+  if not active or active.entryId ~= params.entryId then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+    }
+  end
+
+  local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue)
+    return profile_store.compute_release_transition(currentValue, {
+      ownerId = active.ownerId,
+      expectedEpoch = active.epoch,
+      nowSeconds = nowSeconds,
+      opId = params.opId,
+      opType = params.opType,
+      finalMutator = params.finalMutator,
+    })
+  end)
+
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
+    if not outcome.conflictExhausted then
+      local recOk, latestRecord = read_without_cache(self, active.storageKey)
+      if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table" then
+        local leaseReleased = latestRecord.lease.ownerId ~= active.ownerId
+        local opApplied = (not is_non_empty_string(params.opId))
+          or (type(latestRecord.processedOps) == "table" and latestRecord.processedOps[params.opId] ~= nil)
+        if leaseReleased and opApplied then
+          if self.activeLeases[params.accountKey] == active then
+            self.activeLeases[params.accountKey] = nil
+          end
+          local recovered = profile_schema.clone_profile(latestRecord)
+          return {
+            ok = true,
+            status = profile_schema.COMMIT_STATUS.COMMITTED,
+            recoveredFromUnknown = true,
+            released = true,
+            opId = params.opId,
+            opResult = is_non_empty_string(params.opId)
+              and profile_schema.deep_copy(recovered.processedOps[params.opId].result)
+              or nil,
+            revision = recovered.revision,
+            attempts = outcome.attempts,
+            profile = recovered,
+          }
+        end
+      end
+    end
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = outcome.reason,
+      error = outcome.error,
+      attempts = outcome.attempts,
+      opId = params.opId,
+      storageKey = active.storageKey,
+    }
+  end
+
+  if self.activeLeases[params.accountKey] == active then
+    self.activeLeases[params.accountKey] = nil
+  end
+
+  if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    local lastDecision = outcome.decision
+    local reason = lastDecision and lastDecision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = reason,
+      detail = lastDecision and lastDecision.detail or nil,
+      attempts = outcome.attempts,
+    }
+  end
+
+  local lastDecision = outcome.decision
+  local releasedProfile = outcome.record
+  return {
+    ok = true,
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    released = true,
+    opId = params.opId,
+    opResult = profile_schema.deep_copy(lastDecision and lastDecision.opResult or nil),
+    revision = releasedProfile.revision,
+    attempts = outcome.attempts,
+    profile = releasedProfile,
+  }
+end
+
+function StoreMethods:enqueue_account_task(accountKey, entryId, opId, taskFn)
+  assert(is_non_empty_string(accountKey), "accountKey required")
+  assert(is_non_empty_string(entryId), "entryId required")
+  assert(type(taskFn) == "function", "taskFn required")
+
+  self.taskSeq = self.taskSeq + 1
+  local taskId = string.format("%s:task:%d", accountKey, self.taskSeq)
+  local queue = self.queuesByAccount[accountKey]
+  if not queue then
+    queue = { inFlight = false, items = {} }
+    self.queuesByAccount[accountKey] = queue
+  end
+
+  local task = {
+    taskId = taskId,
+    accountKey = accountKey,
+    entryId = entryId,
+    opId = opId,
+    run = taskFn,
+  }
+  queue.items[#queue.items + 1] = task
+  return {
+    taskId = taskId,
+    accountKey = accountKey,
+    entryId = entryId,
+    opId = opId,
+    queueDepth = #queue.items,
+  }
+end
+
+function StoreMethods:get_pending_queue_depth(accountKey)
+  local queue = self.queuesByAccount[accountKey]
+  if not queue then
+    return 0
+  end
+  return #queue.items
+end
+
+function StoreMethods:step_account_queue(accountKey)
+  local queue = self.queuesByAccount[accountKey]
+  if not queue or queue.inFlight or #queue.items == 0 then
+    return nil
+  end
+  local task = table.remove(queue.items, 1)
+  queue.inFlight = true
+  local ok, resultOrErr = pcall(task.run)
+  queue.inFlight = false
+  if #queue.items == 0 then
+    self.queuesByAccount[accountKey] = nil
+  end
+  if not ok then
+    return {
+      ok = false,
+      taskId = task.taskId,
+      accountKey = task.accountKey,
+      entryId = task.entryId,
+      opId = task.opId,
+      error = tostring(resultOrErr),
+    }
+  end
+  return {
+    ok = true,
+    taskId = task.taskId,
+    accountKey = task.accountKey,
+    entryId = task.entryId,
+    opId = task.opId,
+    result = resultOrErr,
+  }
+end
+
+function StoreMethods:drain_account_queue(accountKey)
+  local completed = {}
+  while self:get_pending_queue_depth(accountKey) > 0 do
+    local stepped = self:step_account_queue(accountKey)
+    if not stepped then
+      break
+    end
+    completed[#completed + 1] = stepped
+  end
+  return completed
+end
+
+function StoreMethods:create_async_guard(accountKey, entryId)
+  assert(is_non_empty_string(accountKey), "accountKey required")
+  assert(is_non_empty_string(entryId), "entryId required")
+  local active = self.activeLeases[accountKey]
+  return {
+    accountKey = accountKey,
+    entryId = entryId,
+    ownerId = active and active.ownerId or nil,
+    epoch = active and active.epoch or nil,
+  }
+end
+
+function StoreMethods:verify_async_guard(guard, accountKey, entryId)
+  if type(guard) ~= "table" then
+    return false, "invalid_guard"
+  end
+  if guard.accountKey ~= accountKey then
+    return false, "account_mismatch"
+  end
+  if guard.entryId ~= entryId then
+    return false, "entry_mismatch"
+  end
+  local active = self.activeLeases[accountKey]
+  if not active or active.entryId ~= guard.entryId then
+    return false, "stale_entry"
+  end
+  if guard.ownerId ~= nil and active.ownerId ~= guard.ownerId then
+    return false, "stale_owner"
+  end
+  return true, nil
+end
+
+local function make_save_task_key(accountKey, entryId)
+  return tostring(accountKey) .. "::" .. tostring(entryId)
+end
+
+local function record_unresolved_save(store, task, reason, nowSeconds)
+  store.unresolvedSaves[#store.unresolvedSaves + 1] = {
+    taskKey = task.taskKey,
+    accountKey = task.accountKey,
+    entryId = task.entryId,
+    storageKey = task.storageKey,
+    opId = task.opId,
+    reason = reason or "unknown",
+    recordedAtSeconds = nowSeconds,
+  }
+end
+
+function StoreMethods:register_leave_save_task(params, nowSeconds)
+  assert(type(params) == "table", "params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  assert(is_non_empty_string(params.entryId), "entryId required")
+
+  local taskKey = make_save_task_key(params.accountKey, params.entryId)
+  local existing = self.pendingSaveTasks[taskKey]
+  if existing then
+    return {
+      taskKey = existing.taskKey,
+      accountKey = existing.accountKey,
+      entryId = existing.entryId,
+      storageKey = existing.storageKey,
+      opId = existing.opId,
+      reused = true,
+    }
+  end
+
+  local active = self.activeLeases[params.accountKey]
+  local storageKey = active and active.storageKey
+    or profile_schema.build_storage_key(params.accountKey, params.actorKind)
+
+  local task = {
+    taskKey = taskKey,
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    storageKey = storageKey,
+    opId = params.opId,
+    opType = params.opType,
+    finalMutator = params.finalMutator,
+    registeredAtSeconds = nowSeconds or 0,
+    completed = false,
+  }
+  self.pendingSaveTasks[taskKey] = task
+
+  return {
+    taskKey = taskKey,
+    accountKey = task.accountKey,
+    entryId = task.entryId,
+    storageKey = task.storageKey,
+    opId = task.opId,
+    reused = false,
+  }
+end
+
+function StoreMethods:list_pending_save_tasks()
+  local keys = {}
+  for taskKey in pairs(self.pendingSaveTasks) do
+    keys[#keys + 1] = taskKey
+  end
+  table.sort(keys)
+  local list = {}
+  for _, taskKey in ipairs(keys) do
+    local task = self.pendingSaveTasks[taskKey]
+    list[#list + 1] = {
+      taskKey = task.taskKey,
+      accountKey = task.accountKey,
+      entryId = task.entryId,
+      storageKey = task.storageKey,
+      opId = task.opId,
+      registeredAtSeconds = task.registeredAtSeconds,
+    }
+  end
+  return list
+end
+
+function StoreMethods:list_unresolved_saves()
+  return profile_schema.deep_copy(self.unresolvedSaves)
+end
+
+function StoreMethods:run_leave_save_task(taskKey, nowSeconds)
+  local task = self.pendingSaveTasks[taskKey]
+  if not task then
+    return nil
+  end
+  local result = self:release_entry({
+    accountKey = task.accountKey,
+    entryId = task.entryId,
+    opId = task.opId,
+    opType = task.opType,
+    finalMutator = task.finalMutator,
+  }, nowSeconds)
+
+  if result.ok or result.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    self.pendingSaveTasks[taskKey] = nil
+    task.completed = true
+  else
+    self.pendingSaveTasks[taskKey] = nil
+    record_unresolved_save(self, task, result.reason or result.error or "unknown", nowSeconds)
+  end
+  return result
+end
+
+function StoreMethods:run_shutdown_flush(params)
+  local cfg = type(params) == "table" and params or {}
+  local nowSeconds = cfg.nowSeconds or 0
+  local elapsedSeconds = cfg.elapsedSeconds or 0
+  local maxWaitSeconds = self.shutdownWaitTimeoutSeconds
+
+  -- 为仍在线的活跃会话补充登记待保存任务（与 PlayerRemoving 已有任务自动去重共用）
+  local activeAccounts = {}
+  for accountKey in pairs(self.activeLeases) do
+    activeAccounts[#activeAccounts + 1] = accountKey
+  end
+  table.sort(activeAccounts)
+  for _, accountKey in ipairs(activeAccounts) do
+    local active = self.activeLeases[accountKey]
+    if active then
+      self:register_leave_save_task({
+        accountKey = active.accountKey,
+        entryId = active.entryId,
+        actorKind = active.actorKind,
+      }, nowSeconds)
+    end
+  end
+
+  local pendingKeys = {}
+  for taskKey in pairs(self.pendingSaveTasks) do
+    pendingKeys[#pendingKeys + 1] = taskKey
+  end
+  table.sort(pendingKeys)
+
+  local completedCount = 0
+  local newUnresolved = {}
+  local startUnresolvedCount = #self.unresolvedSaves
+
+  for _, taskKey in ipairs(pendingKeys) do
+    local result = self:run_leave_save_task(taskKey, nowSeconds)
+    if result and result.ok then
+      completedCount = completedCount + 1
+    end
+  end
+
+  for i = startUnresolvedCount + 1, #self.unresolvedSaves do
+    newUnresolved[#newUnresolved + 1] = profile_schema.deep_copy(self.unresolvedSaves[i])
+  end
+
+  local timedOut = elapsedSeconds >= maxWaitSeconds or #newUnresolved > 0
+  return {
+    maxWaitSeconds = maxWaitSeconds,
+    elapsedSeconds = math.min(elapsedSeconds, maxWaitSeconds),
+    timedOut = timedOut,
+    completedCount = completedCount,
+    unresolved = newUnresolved,
+    remainingPendingCount = #self:list_pending_save_tasks(),
+  }
+end
+
+return profile_store
