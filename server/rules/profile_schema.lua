@@ -163,6 +163,7 @@ function profile_schema.create_new_profile(params)
       creditedCounts = {},
       deliveryEvidence = {},
       pendingVerifications = {},
+      revocationRecords = {},
       pendingReconcile = false,
     },
   }
@@ -224,6 +225,9 @@ function profile_schema.upgrade_profile(record)
   end
   if type(draft.entitlements.pendingVerifications) ~= "table" then
     draft.entitlements.pendingVerifications = {}
+  end
+  if type(draft.entitlements.revocationRecords) ~= "table" then
+    draft.entitlements.revocationRecords = {}
   end
   draft.entitlements.pendingReconcile = draft.entitlements.pendingReconcile == true
   draft.schemaVersion = profile_schema.SCHEMA_VERSION

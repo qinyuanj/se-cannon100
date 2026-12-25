@@ -508,6 +508,8 @@ function LedgerMethods:reconcile_business_item(params)
       item = item,
       profile = active.profile,
       platformQuery = params.platformQuery,
+      countBefore = countBefore,
+      externalEvidence = params.externalEvidence,
       trigger = params.trigger or "Reconcile",
       isBringInto = params.isBringInto,
       nowSeconds = params.nowSeconds or 0,
@@ -776,6 +778,11 @@ function LedgerMethods:build_account_shop_state(params)
     diamondBalance = wallet.diamondBalance or 0,
     items = items,
   })
+end
+
+function LedgerMethods:record_audit_event(entry)
+  assert(type(entry) == "table", "audit entry must be a table")
+  return append_audit(self, entry)
 end
 
 function LedgerMethods:get_audit_log()

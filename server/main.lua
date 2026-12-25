@@ -32,4 +32,5 @@ return {
   routeTracker = routeTracker,
   commodityBridge = commodityBridge,
   entitlementLedger = commodityBridge.ledger,
+  diamondLedger = commodityBridge.diamondLedger,
 }

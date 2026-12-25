@@ -72,6 +72,7 @@ function commodity_fixture.new(config)
   local fixture = {
     runtimeGoods = deep_copy(cfg.runtimeGoods or commodity_fixture.build_default_runtime_goods()),
     inventoryByAccount = {},
+    platformPurchaseCountsByAccount = {},
     queryFaultsByAccount = {},
     purchaseListeners = {},
     obtainListeners = {},
@@ -83,6 +84,24 @@ function commodity_fixture.new(config)
       fixture.inventoryByAccount[accountKey] = {}
     end
     return fixture.inventoryByAccount[accountKey]
+  end
+
+  local function ensure_platform_purchases(accountKey)
+    if not fixture.platformPurchaseCountsByAccount[accountKey] then
+      fixture.platformPurchaseCountsByAccount[accountKey] = {}
+    end
+    return fixture.platformPurchaseCountsByAccount[accountKey]
+  end
+
+  local function find_goods_limit(goodsId)
+    if type(goodsId) ~= "string" then
+      return 0
+    end
+    local info = fixture.runtimeGoods[goodsId]
+    if type(info) == "table" and type(info.PurchaseLimit) == "number" then
+      return info.PurchaseLimit
+    end
+    return 0
   end
 
   local function pop_fault(accountKey, commodityId)
@@ -163,6 +182,11 @@ function commodity_fixture.new(config)
     }
   end
 
+  function fixture:get_platform_purchase_count(accountKey, goodsId)
+    local counts = ensure_platform_purchases(accountKey)
+    return counts[goodsId] or 0
+  end
+
   function fixture:simulate_purchase(accountKey, opts)
     assert(type(opts) == "table", "opts required")
     local commodityId = opts.commodityId
@@ -172,6 +196,24 @@ function commodity_fixture.new(config)
     local isBringInto = opts.isBringInto == true
     local inv = ensure_account(accountKey)
     local countBefore = inv[commodityId] or 0
+
+    if opts.enforcePlatformLimit == true then
+      local limit = find_goods_limit(goodsId)
+      local purchased = self:get_platform_purchase_count(accountKey, goodsId)
+      if limit > 0 and (purchased + goodsNum) > limit then
+        return {
+          allowed = false,
+          reason = "platform_purchase_limit_reached",
+          purchasedCount = purchased,
+          permanentLimit = limit,
+          countBefore = countBefore,
+          countAfter = countBefore,
+        }
+      end
+      local counts = ensure_platform_purchases(accountKey)
+      counts[goodsId] = purchased + goodsNum
+    end
+
     local countAfter = countBefore
     if opts.updateInventory ~= false then
       countAfter = countBefore + delta
@@ -189,6 +231,7 @@ function commodity_fixture.new(config)
       end
     end
     return {
+      allowed = true,
       countBefore = countBefore,
       countAfter = countAfter,
     }
