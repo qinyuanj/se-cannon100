@@ -118,6 +118,10 @@ local function projectile_offset(salvo, index)
   return along * math.sin(yaw), deck * DECK_SPACING * salvo.scale, along * math.cos(yaw)
 end
 
+function ballistics.cannon_arc(fraction)
+  return 4 * weapons.CANNON_ARC_HEIGHT * fraction * (1 - fraction)
+end
+
 -- 按原始弹序号采样，补发时 inFlight 只保留未终止弹，序号仍从前炮开始。
 function ballistics.sample(salvo, index, now)
   local elapsed = now - salvo.firedAt
@@ -128,7 +132,7 @@ function ballistics.sample(salvo, index, now)
     u = elapsed / salvo.duration
   end
   local origin, target = salvo.origin, salvo.target
-  local arc = salvo.weapon == "cannon" and 4 * weapons.CANNON_ARC_HEIGHT * u * (1 - u) or 0
+  local arc = salvo.weapon == "cannon" and ballistics.cannon_arc(u) or 0
   local x, y, z = projectile_offset(salvo, index)
   return {
     x = origin.x + (target.x - origin.x) * u + x,

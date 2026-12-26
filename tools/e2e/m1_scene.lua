@@ -1,8 +1,12 @@
 -- 由 m1_scene.ps1 向当前地图编辑态注入配置。每批重新按父级和名称查找，重开后无需沿用 UnitID。
-return function(editor, vector, quaternion, scene, assets, mode, restore)
+return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
   local world = editor:GetService("World")
   local service = editor:GetService("PrefabService")
   local island, harbor = scene.island, scene.harbor
+  local POSE_TOLERANCE = 0.005
+  local ROTATION_DOT_MIN = 0.999999
+  local MIN_GATE_SIDE_METERS = 4.5
+  local TRUNK_BASE_HEIGHT_METERS = 0.28
   local rows = {}
   local function record(line)
     rows[#rows + 1] = line
@@ -33,7 +37,8 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
   table.sort(spawns, function(a, b) return a:GetPosition().x < b:GetPosition().x end)
 
   local function near(a, b)
-    return math.abs(a.x - b.x) < 0.005 and math.abs(a.y - b.y) < 0.005 and math.abs(a.z - b.z) < 0.005
+    return math.abs(a.x - b.x) < POSE_TOLERANCE and math.abs(a.y - b.y) < POSE_TOLERANCE
+      and math.abs(a.z - b.z) < POSE_TOLERANCE
   end
 
   local function originals(visit)
@@ -70,7 +75,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
   local function rotate(unit, rotation)
     local q = unit:GetRotation()
     local dot = q.x * rotation.x + q.y * rotation.y + q.z * rotation.z + q.w * rotation.w
-    if math.abs(dot) < 0.999999 then unit:SetRotation(rotation) end
+    if math.abs(dot) < ROTATION_DOT_MIN then unit:SetRotation(rotation) end
   end
 
   local function yaw(angle)
@@ -90,24 +95,104 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     return unit
   end
 
-  -- 以最低段树干的底点落位，树冠和五段隐藏碰撞体共用同一次刚体变换。
+  -- AG5 重开回读值。每株依次为树冠、树干 1 至 5 段，相对树底的米制偏移、世界旋转 xyzw、绝对缩放。
+  -- AB36 椰树已朝遮挡射线转向。用绝对位姿修复中途只写入部分属性的子件。
   local trees = {
-    "01_棕榈树33", "05_棕榈树34_1", "10_棕榈树34", "05_棕榈树3205",
-    "10_椰子树77", "12_棕榈树3204", "06_椰子树76", "09_椰子树78",
+    { name = "01_棕榈树33",
+      { -1.734, 0.044, 0.788, 0, 0.7071068, 0, 0.7071067, 0.384, 0.384, 0.384 },
+      { 0, 0, 0, 0.3034047, 0, -0.0494339, 0.9515787, 0.22528, 0.430413, 0.22528 },
+      { 0.133, 0.962, 0.685, 0.2952281, 0, 0.1640115, 0.9412442, 0.19712, 0.284583, 0.19712 },
+      { -0.072, 1.547, 1.12, 0.0957918, 0, 0.4344446, 0.8955901, 0.18176, 0.565498, 0.18176 },
+      { -1.321, 2.495, 1.407, -0.0493212, 0, 0.2843497, 0.9574512, 0.15616, 0.266215, 0.15616 },
+      { -1.72, 3.063, 1.343, -0.0568646, 0, 0.0642774, 0.9963106, 0.13824, 0.555495, 0.13824 },
+    },
+    { name = "05_棕榈树34_1",
+      { -1.734, 0.044, 0.788, 0, 0.7071068, 0, 0.7071067, 0.384, 0.384, 0.384 },
+      { 0, 0, 0, 0.3034048, 0, -0.0494306, 0.9515787, 0.22528, 0.430413, 0.22528 },
+      { 0.133, 0.962, 0.685, 0.2952287, 0, 0.1640067, 0.9412448, 0.19712, 0.284582, 0.19712 },
+      { -0.072, 1.547, 1.12, 0.0957918, 0, 0.4344446, 0.8955901, 0.18176, 0.565498, 0.18176 },
+      { -1.321, 2.495, 1.407, -0.0493212, 0, 0.2843499, 0.9574511, 0.15616, 0.266215, 0.15616 },
+      { -1.72, 3.063, 1.343, -0.0568646, 0, 0.0642774, 0.9963106, 0.13824, 0.555495, 0.13824 },
+    },
+    { name = "10_棕榈树34",
+      { 0.788, 0.044, 1.734, 0, 0.9999999, 0, -1e-7, 0.384, 0.384, 0.384 },
+      { 0, 0, 0, -0.0494336, 0, -0.3034095, 0.9515771, 0.22528, 0.430416, 0.22528 },
+      { 0.685, 0.962, -0.133, 0.1640122, 0, -0.295224, 0.9412453, 0.19712, 0.284581, 0.19712 },
+      { 1.12, 1.547, 0.072, 0.4344445, 0, -0.0957918, 0.8955902, 0.18176, 0.565498, 0.18176 },
+      { 1.407, 2.495, 1.321, 0.2843497, 0, 0.0493267, 0.9574509, 0.15616, 0.266215, 0.15616 },
+      { 1.343, 3.063, 1.72, 0.0642774, 0, 0.0568622, 0.9963107, 0.13824, 0.555494, 0.13824 },
+    },
+    { name = "05_棕榈树3205",
+      { 0.903, 0.05, 1.99, 0, 1, 0, 0, 0.4404, 0.44024, 0.44024 },
+      { 0, 0, 0, -0.04943, 0, -0.30341, 0.95158, 0.25837, 0.49363, 0.25837 },
+      { 0.785, 1.103, -0.152, 0.16401, 0, -0.29522, 0.94124, 0.22607, 0.32638, 0.22607 },
+      { 1.285, 1.774, 0.083, 0.43444, 0, -0.09579, 0.89559, 0.20846, 0.64856, 0.20846 },
+      { 1.613, 2.86, 1.516, 0.28435, 0, 0.04933, 0.95745, 0.1791, 0.30532, 0.1791 },
+      { 1.539, 3.512, 1.973, 0.06428, 0, 0.05686, 0.99631, 0.15854, 0.63709, 0.15854 },
+    },
+    { name = "10_椰子树77",
+      { 0.005, 0.05, -0.001, 0, 0.70711, 0, 0.70711, 0.35776, 0.35776, 0.35776 },
+      { 0, 0, 0, -0.00216, 0, -0.05411, 0.99853, 0.20512, 0.30929, 0.20512 },
+      { 0.09, 0.823, -0.003, -0.00434, 0, -0.04335, 0.99905, 0.15503, 0.30872, 0.15503 },
+      { 0.166, 1.645, -0.011, -0.00217, 0, -0.00652, 0.99998, 0.12402, 0.3077, 0.12402 },
+      { 0.181, 2.468, -0.015, -0.00325, 0, 0.0412, 0.99915, 0.08825, 0.30861, 0.08825 },
+      { 0.115, 3.291, -0.02, -0.00324, 0, 0.06267, 0.99803, 0.06082, 0.30985, 0.06082 },
+    },
+    { name = "12_棕榈树3204",
+      { -1.272, 0.05, 1.777, 0, 0.86603, 0, 0.5, 0.4404, 0.44024, 0.44024 },
+      { 0, 0, 0, 0.23804, 0, -0.19451, 0.95158, 0.25837, 0.49363, 0.25837 },
+      { 0.525, 1.103, 0.604, 0.33768, 0, -0.00557, 0.94124, 0.22607, 0.32638, 0.22607 },
+      { 0.57, 1.774, 1.154, 0.30018, 0, 0.32834, 0.89559, 0.20846, 0.64856, 0.20846 },
+      { -0.506, 2.861, 2.155, 0.09946, 0, 0.27092, 0.95745, 0.1791, 0.30532, 0.1791 },
+      { -0.939, 3.512, 2.32, -0.0171, 0, 0.0841, 0.99631, 0.15854, 0.63709, 0.15854 },
+    },
+    { name = "06_椰子树76",
+      { 0.006, 0.1, 0.01, 0, 0.22975, 0, 0.97325, 0.71552, 0.71552, 0.71552 },
+      { 0, 0, 0, 0.02661, -0.52496, -0.04717, 0.8494, 0.41023, 0.61858, 0.41023 },
+      { 0.087, 1.645, 0.158, 0.0191, -0.52523, -0.03916, 0.84984, 0.31006, 0.61744, 0.31006 },
+      { 0.168, 3.291, 0.287, 0.00158, -0.52572, -0.00669, 0.85063, 0.24805, 0.6154, 0.24805 },
+      { 0.187, 4.936, 0.311, -0.02443, -0.52528, 0.03334, 0.84992, 0.17649, 0.61723, 0.17649 },
+      { 0.138, 6.582, 0.19, -0.03571, -0.52469, 0.05161, 0.84897, 0.12164, 0.6197, 0.12164 },
+    },
+    { name = "09_椰子树78",
+      { 0, 0.075, -0.009, 0, 1, 0, 0, 0.53664, 0.53664, 0.53664 },
+      { 0, 0, 0, -0.05411, 0, 0.00216, 0.99853, 0.30767, 0.46394, 0.30767 },
+      { -0.004, 1.234, -0.136, -0.04335, 0, 0.00434, 0.99905, 0.23254, 0.46308, 0.23254 },
+      { -0.015, 2.468, -0.249, -0.00652, 0, 0.00217, 0.99998, 0.18604, 0.46155, 0.18604 },
+      { -0.021, 3.702, -0.272, 0.0412, 0, 0.00325, 0.99915, 0.13237, 0.46292, 0.13237 },
+      { -0.029, 4.937, -0.173, 0.06267, 0, 0.00324, 0.99803, 0.09123, 0.46478, 0.09123 },
+    },
   }
-  local function plant(parent, name, target, factor, turn)
-    local trunk = assert(parent:FindFirstChild("树干碰撞"))
-    local base = assert(trunk:FindFirstChild(name .. "_树干_1"), name)
-    if near(base:GetPosition(), target) then return end
-    local origin, rotation = base:GetPosition(), yaw(turn)
-    local function transform(unit)
-      move(unit, target + rotation * ((unit:GetPosition() - origin) * factor))
-      scale(unit, unit:GetScale() * factor)
-      rotate(unit, rotation * unit:GetRotation())
+
+  local function tree_parts(parent, name, segment)
+    if segment then
+      parent = segment:GetParent()
+      while parent and not parent:FindFirstChild(name) do parent = parent:GetParent() end
+      assert(parent, "未找到树冠 " .. name)
     end
-    transform(assert(parent:FindFirstChild(name)))
-    -- 最低段最后移动，重跑时用它检查落点。
-    for i = 5, 1, -1 do transform(assert(trunk:FindFirstChild(name .. "_树干_" .. i))) end
+    local trunk = assert(unique(parent, "树干碰撞", "ModelUnit"), name)
+    if segment then assert(segment:GetParent() == trunk, "树干与树冠不属于同一预设 " .. name) end
+    local parts = {}
+    parts[1] = assert(unique(parent, name, "WorldUnit"), name)
+    for i = 1, 5 do
+      parts[i + 1] = assert(unique(trunk, name .. "_树干_" .. i, "WorldUnit"), name)
+    end
+    return parts
+  end
+
+  local function tree_origin(index)
+    return point(island.trees[index]) + vector(0, TRUNK_BASE_HEIGHT_METERS, 0)
+  end
+
+  local function plant(parent, tree, origin)
+    local parts = tree_parts(parent, tree.name)
+    for index, v in ipairs(tree) do
+      local unit = parts[index]
+      local length = math.sqrt(v[4]^2 + v[5]^2 + v[6]^2 + v[7]^2)
+      move(unit, origin + vector(v[1], v[2], v[3]))
+      scale(unit, vector(v[8], v[9], v[10]))
+      rotate(unit, quaternion(v[4] / length, v[5] / length, v[6] / length, v[7] / length))
+    end
   end
 
   local function build_island()
@@ -132,11 +217,8 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     place("08_玫瑰花丛1", 4.6, 0.38, -4.4, 0.48)
     place("11_三叶草0", -4.2, 0.38, -4.5, 0.48)
     place("12_玫瑰花丛0", -2.2, 0.38, 4.7, 0.42)
-    for i, name in ipairs(trees) do
-      -- AB36 椰树的弯曲方向与遮挡射线对齐，甲乙两条射界均从树间穿过。
-      local turn = i == 7 and -math.atan(2) or 0
-      plant(i <= 3 and root or base, name, point(island.trees[i]) + vector(0, 0.28, 0),
-        i <= 3 and 0.48 or 0.86, turn)
+    for i, tree in ipairs(trees) do
+      plant(i <= 3 and root or base, tree, tree_origin(i))
     end
   end
 
@@ -189,7 +271,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
           assert(unit:GetProperty("BodyType") == 1 and debugService:GetUnitCollisionVolume(unit) > 0, unit.Name)
           if stem then
             assert(not unit:GetProperty("ModelVisible"), unit.Name)
-            local crown = assert(unit:GetParent():GetParent():FindFirstChild(stem), stem)
+            local crown = tree_parts(modelRoot, stem, unit)[1]
             assert(not crown:GetProperty("CanQuery") and not crown:GetProperty("CanCollide"), stem)
             trunks[#trunks + 1] = unit
           else
@@ -215,9 +297,9 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
         local size = unit:GetProperty("Size")
         local base = unit:GetPosition()
         local up = unit:GetRotation() * vector(0, 1, 0)
-        for n = 0, 200 do
-          local t = n / 200
-          local p = delta * t + vector(0, 4 * assets.arcHeight * t * (1 - t), 0) + start - base
+        for index, height in ipairs(assets.arc) do
+          local t = (index - 1) / (#assets.arc - 1)
+          local p = delta * t + vector(0, height, 0) + start - base
           local along = p.x * up.x + p.y * up.y + p.z * up.z
           if along >= 0 and along <= size.y then
             local gap = (p - up * along).Magnitude - size.x / 2
@@ -227,7 +309,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
       end
       local result = string.format("shot%d|%.1f,%.1f gap=%.3f %s", i, shot.x, shot.z, clearance, name)
       if i == 3 then
-        assert(clearance < 0 and name:find(trees[7], 1, true), result)
+        assert(clearance < 0 and name:find(trees[7].name, 1, true), result)
       else
         assert(clearance > 0, result)
       end
@@ -260,7 +342,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     end
     local left, right = gap(rocks[(i + 2) % 4 + 1]), gap(rocks[i])
     local line = string.format("%s|span=%.3f left=%.3f right=%.3f width=%.3f", gate.name, s.x * 10, left, right, left + right)
-    assert(math.min(left, right) >= 4.5, line)
+    assert(math.min(left, right) >= MIN_GATE_SIDE_METERS, line)
     record(line)
   end
 
@@ -274,6 +356,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     end
     originals(function(key) assert(poses[key], "缺少回退坐标 " .. key) end)
     local base = unique(root, "AG5", "ModelUnit")
+    assert(owned and owned ~= "", "缺少本批创建清单")
     if base then assert(#base:GetDescendants() == 84, "AG5 子树已变化") end
     if port then
       for _, child in ipairs(port:GetChildren()) do
@@ -298,35 +381,37 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
   end
 
   -- 只读盘点按完整层级路径和属性排序。保留同名记录，分段返回以免 CLI 截断。
-  local function inventory(parent, path)
+  local function inventory(parent, path, filter)
     for _, unit in ipairs(parent:GetChildren()) do
-      local kind = unit:GetUnitType()
-      local fields = { path .. kind, unit.Name }
-      local physical = kind == "WorldUnit" or kind == "SpawnLocationUnit"
-      if physical or kind == "ModelUnit" or kind == "RenderUnit" then
-        local p, q, s = unit:GetPosition(), unit:GetRotation(), unit:GetProperty("Scale")
-        if type(s) == "number" then s = vector(s, s, s) end
-        fields[#fields + 1] = string.format("%.3f,%.3f,%.3f", p.x, p.y, p.z)
-        fields[#fields + 1] = string.format("%.5f,%.5f,%.5f,%.5f", q.x, q.y, q.z, q.w)
-        fields[#fields + 1] = string.format("%.5f,%.5f,%.5f", s.x, s.y, s.z)
-      end
-      local function property(key)
-        fields[#fields + 1] = tostring(unit:GetProperty(key))
-      end
-      if kind == "SpawnLocationUnit" then property("Capacity") end
-      if physical or kind == "RenderUnit" then
-        property("RenderMeshId")
-        if physical then
-          property("PhysicsActive")
-          property("CanCollide")
-          property("CanQuery")
+      if not filter or filter == unit then
+        local kind = unit:GetUnitType()
+        local fields = { path .. kind, unit.Name }
+        local physical = kind == "WorldUnit" or kind == "SpawnLocationUnit"
+        if physical or kind == "ModelUnit" or kind == "RenderUnit" then
+          local p, q, s = unit:GetPosition(), unit:GetRotation(), unit:GetProperty("Scale")
+          if type(s) == "number" then s = vector(s, s, s) end
+          fields[#fields + 1] = string.format("%.3f,%.3f,%.3f", p.x, p.y, p.z)
+          fields[#fields + 1] = string.format("%.5f,%.5f,%.5f,%.5f", q.x, q.y, q.z, q.w)
+          fields[#fields + 1] = string.format("%.5f,%.5f,%.5f", s.x, s.y, s.z)
         end
-        property("ModelVisible")
-        if physical then property("BodyType") end
-        property("SkinId")
+        local function property(key)
+          fields[#fields + 1] = tostring(unit:GetProperty(key))
+        end
+        if kind == "SpawnLocationUnit" then property("Capacity") end
+        if physical or kind == "RenderUnit" then
+          property("RenderMeshId")
+          if physical then
+            property("PhysicsActive")
+            property("CanCollide")
+            property("CanQuery")
+          end
+          property("ModelVisible")
+          if physical then property("BodyType") end
+          property("SkinId")
+        end
+        record(table.concat(fields, "|"))
+        inventory(unit, path .. unit.Name .. "/")
       end
-      record(table.concat(fields, "|"))
-      inventory(unit, path .. unit.Name .. "/")
     end
   end
 
@@ -343,13 +428,17 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     end
   elseif mode == "poses" then
     originals(pose)
-  elseif mode == "island" or mode == "harbor" or mode == "berths" then
+  elseif mode == "prepare" or mode == "island" or mode == "berths" then
     assert(service:GetPrefabValue(assets.island, "Name") == "海岛2")
     assert(service:GetPrefabValue(assets.reef, "Name") == "组件组460")
     assert(service:GetPrefabValue(assets.rock, "Name") == "组件组431")
     editor:GetService("Selection"):Set({})
+    if mode == "prepare" then
+      assert(not port and not unique(root, "AG5", "ModelUnit"), "新增子树在布景前已存在")
+      model(root, "AG5", assets.reef, point(island.center) + vector(0, 0.18, 0), 0.52)
+      build_harbor()
+    end
     if mode == "island" then build_island() end
-    if mode == "harbor" then build_harbor() end
     if mode == "berths" then build_berths() end
     editor:GetService("Selection"):Set({})
     record(mode)
@@ -366,11 +455,11 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     local base = assert(unique(root, "AG5", "ModelUnit"))
     assert(#port:GetChildren() == 8, "港口固定件数量异常")
     local _, trunks = check_terrain(root, 5, 8)
-    for i, name in ipairs(trees) do
+    for i, tree in ipairs(trees) do
       local parent = i <= 3 and root or base
-      local trunk = parent:FindFirstChild("树干碰撞"):FindFirstChild(name .. "_树干_1")
-      assert(near(trunk:GetPosition(), point(island.trees[i]) + vector(0, 0.28, 0)), name)
-      record("tree" .. i .. "|" .. name .. " " .. tostring(trunk:GetPosition()))
+      local trunk = tree_parts(parent, tree.name)[2]
+      assert(near(trunk:GetPosition(), tree_origin(i)), tree.name)
+      record("tree" .. i .. "|" .. tree.name .. " " .. tostring(trunk:GetPosition()))
     end
     record("chest|" .. tostring(point(island.chest)))
     check_shots(trunks)
@@ -383,6 +472,12 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     end
     for i, gate in ipairs(harbor.gates) do check_gate(i, gate, rocks) end
   elseif mode == "rollback" then
+    local base = unique(root, "AG5", "ModelUnit")
+    if base then inventory(root, island.name .. "/", base) end
+    if port then inventory(world, "", port) end
+    table.sort(rows)
+    assert(table.concat(rows, "~") == owned, "本批创建清单与回退子树不符")
+    rows = {}
     rollback()
   else
     error("未知场景操作 " .. mode)

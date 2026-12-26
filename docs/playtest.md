@@ -24,9 +24,11 @@ $sceneDir = "tmp/m1-scene"
 pwsh -NoProfile -File tools/e2e/m1_scene.ps1 -EditorInstance $target -Action Check -OutDir $sceneDir
 ```
 
-1. **首次布景** 在已保存的 M0 原场景执行同一命令，动作换成 `Inspect`，将 `inspect.json` 另存为 `original.json`。用 `Apply` 生成 `before.json`，按岛、港、泊位和水面分批放置。留存 `Apply.json`，核对 `rootDiff` 仅增加 `Folder|harbor_east`、`prefabDiff` 为空。
-2. **幂等与回退** 每次 `Apply` 后用 `Inspect` 另存全图清单，用 `Compare-Object -CaseSensitive` 核对两份 `objects`。需要恢复时，指定原目录执行 `-Action Rollback`。它先检查预设和新增子树，再删除本批 `harbor_east` 与 `海岛2/AG5`，按 `before.json` 恢复原岛、树干、水面和出生点。核对 `Rollback.json`，重做 `Inspect` 与 `original.json` 比较，确认后再保存。若某批中断，先查该批实际对象和回执，再决定回退或重跑。
-3. **保存重开** 布景核对通过后，对已确认的目标执行 `map save`、`map dirty`，记录 `dirty=false` 后执行 `map reopen`。旧进程退出且重开失败时，按[草稿重开流程](assets-and-map.md#混合搬迁流水线与保底重组)从已登录启动器重试。核对新进程、绑定、SE、空闲状态和代码差异，更新 `$target` 再执行 `Check`。同目录有 `Apply.json` 时，`Check.json` 的 `applyDiff` 逐项统计 `roots`、`prefabs`、`poses` 和 `checks` 差集，四项应为 0，且 `dirty=false`。
+1. **首次布景** 在已保存的 M0 原场景执行 `Apply`。脚本确认东港和岛下 AG5 均不存在，再将原图全量清单、位姿和地图编号写入 `before.json`。新增子树后先写 `created.json`，再按每个子件相对树底的标定位姿布景。留存 `Apply.json`，核对 `rootDiff` 仅增加 `Folder|harbor_east`、`prefabDiff` 为空。
+2. **幂等与回退** 植树中断可在原目录重跑 `Apply`。脚本先核对新增子树的层级、名称和类型，再对齐每件的坐标、旋转和缩放。重复布景与上次成功回执有差异时写入 `Apply-mismatch.json`。回退时指定原目录执行 `Rollback`，脚本复查原图基线、创建记录和成功布景的子树全量清单，删除本批 `harbor_east` 与 `海岛2/AG5`，恢复原岛、树干、水面和出生点。核对 `Rollback.json` 和原图全量清单后再保存。
+3. **保存重开** 布景核对通过后，对已确认的目标执行 `map save`、`map dirty`，记录 `dirty=false` 后执行 `map reopen`。旧进程退出且重开失败时，按[草稿重开流程](assets-and-map.md#混合搬迁流水线与保底重组)从已登录启动器重试。核对新进程、绑定、SE、空闲状态和代码差异，更新 `$target` 再执行 `Check`。同目录有 `Apply.json` 时，`Check.json` 的 `applyDiff` 逐项统计 `roots`、`prefabs`、`poses`、`checks` 和 `objects` 差集，五项应为 0，且 `dirty=false`。
+
+历史 `Apply.json` 缺少 `objects` 时，脚本读取同目录保存前的 `built-*.txt` 分页。仅有旧四项时，`Check` 标记 `objectsCompared=false`。历史布景复跑与回退还需要原图 `original.json` 的 `objects` 或 `original.txt`，用于确认新增子树归属。
 
 ### 游戏态射线、门线和绕岛
 
@@ -38,7 +40,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Voyage -Ou
 ```
 
 - [服务端探针](../tools/e2e/m1_scene_probe.lua)按固定炮口投影，以最多 0.25 米的水平步长分段检查基准炮弹道。确认 `sync_eval` 成功、结果完整，`M1_SCENE` 含 `shot1=clear`、`shot2=clear`、`shot3=06_椰子树76_树干_…`、`crowns=8` 和 `ok=true`。北岸和西礁应命中，四门各扫中线与两条偏移一个船体半径的船道，回执应含 `gates=4 lanes=3 radius=2.5`。
-- [绕岛冒烟](../tools/e2e/m0_voyage.ps1)读取[出港折点与四检查点](../common/m0/route_config.lua)。`summary.json` 中 `voyage.samples` 记录入场与航次、双端船位、角色甲板误差和客户端右舷中炮误差。出港段 `passed=0`，四点依次为 1 至 4。回北侧后按球扫测得的船心行程冲岸，停船余量应在 −0.02 至 0.4 米之间。返回北检查点后，记账编号 `op` 应与本次完成时相同，双端进度均为 `initial_progress + 1`。目视复核 `m0_smoke.png`、`voyage_checkpoint_0.png` 和 `voyage_shore.png`。
+- [绕岛冒烟](../tools/e2e/m0_voyage.ps1)读取[出港折点与四检查点](../common/m0/route_config.lua)。`summary.json` 中 `voyage.samples` 记录入场与航次、双端船位、角色甲板误差和客户端右舷中炮与前炮误差（均小于 0.005 米）。出港段 `passed=0`，四点依次为 1 至 4。回北侧后按球扫测得的船心行程冲岸，停船余量应在 −0.02 至 0.4 米之间。返回北检查点后，记账编号 `op` 应与本次完成时相同，双端进度均为 `initial_progress + 1`。目视复核 `m0_smoke.png`、`voyage_checkpoint_0.png` 和 `voyage_shore.png`。
 - **正式重进** 由发起者停止试玩并等到空闲。用同一隔离身份执行 `pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -OutDir tmp/m1-reentry`。核对新会话和新入场、出船编号，以及服务端玩家的 `progress` 与客户端 `snapProgress` 均等于上次绕岛后的进度。
 
 ## 长任务交接
