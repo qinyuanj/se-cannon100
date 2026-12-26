@@ -8,42 +8,37 @@ local shop_panel = {}
 local PanelMethods = {}
 PanelMethods.__index = PanelMethods
 
-local PANEL_POS_X = 24
-local PANEL_POS_Y = 120
-local PANEL_WIDTH = 380
-local PANEL_HEIGHT = 224
-local CONTENT_LEFT_X = 8
-local HEADER_POS_Y = 6
-local HEADER_WIDTH = 364
-local HEADER_HEIGHT = 28
-local STATUS_ROW_Y = 38
-local STATUS_LABEL_WIDTH = 204
-local STATUS_ROW_HEIGHT = 36
-local ACTION_BTN_WIDTH = 74
-local ACTION_BTN_HEIGHT = 32
-local RETRY_BTN_X = 218
-local RECONCILE_BTN_X = 298
+local PANEL_LEFT_X = 32
+local PANEL_TOP_MARGIN = 196
+local PANEL_WIDTH = 560
+local PANEL_HEIGHT = 210
+local CONTENT_LEFT_X = 16
+local HEADER_POS_Y = 10
+local HEADER_WIDTH = 528
+local HEADER_HEIGHT = 32
+local STATUS_ROW_Y = 50
+local STATUS_LABEL_WIDTH = 332
+local STATUS_ROW_HEIGHT = 40
+local ACTION_BTN_WIDTH = 88
+local ACTION_BTN_HEIGHT = 36
+local RECONCILE_BTN_X = PANEL_WIDTH - CONTENT_LEFT_X - ACTION_BTN_WIDTH
+local RETRY_BTN_X = RECONCILE_BTN_X - 8 - ACTION_BTN_WIDTH
 local ROW_HEIGHT = 44
 local ROW_GAP_Y = 8
 local AUTO_AIM_ROW_Y = STATUS_ROW_Y + STATUS_ROW_HEIGHT + ROW_GAP_Y
-local AUTO_AIM_LABEL_WIDTH = 186
-local AUTO_AIM_BUY_BTN_X = 200
-local AUTO_AIM_BUY_BTN_WIDTH = 74
-local AUTO_AIM_TOGGLE_BTN_X = 280
-local AUTO_AIM_TOGGLE_BTN_WIDTH = 92
+local AUTO_AIM_LABEL_WIDTH = 256
+local AUTO_AIM_BUY_BTN_X = 280
+local AUTO_AIM_BUY_BTN_WIDTH = 120
+local AUTO_AIM_TOGGLE_BTN_X = 408
+local AUTO_AIM_TOGGLE_BTN_WIDTH = 136
 local DIAMOND_ROW_Y = AUTO_AIM_ROW_Y + ROW_HEIGHT + ROW_GAP_Y
-local DIAMOND_LABEL_WIDTH = 266
-local DIAMOND_BUY_BTN_X = 280
-local DIAMOND_BUY_BTN_WIDTH = 92
-local ROW_BTN_OFFSET_Y = 4
-local ROW_BTN_HEIGHT = 36
-local FONT_SIZE_HEADER = 18
-local FONT_SIZE_BODY = 16
-local FONT_SIZE_BUTTON = 16
-
-local COLOR_TEXT = { r = 1, g = 1, b = 1, a = 1 }
-local COLOR_BTN_ACTIVE = { r = 0.18, g = 0.56, b = 0.88, a = 1 }
-local COLOR_BTN_DISABLED = { r = 0.4, g = 0.4, b = 0.4, a = 1 }
+local DIAMOND_LABEL_WIDTH = 384
+local DIAMOND_BUY_BTN_X = AUTO_AIM_TOGGLE_BTN_X
+local DIAMOND_BUY_BTN_WIDTH = AUTO_AIM_TOGGLE_BTN_WIDTH
+local ROW_BTN_HEIGHT = 44
+local FONT_SIZE_HEADER = 24
+local FONT_SIZE_BODY = 20
+local FONT_SIZE_BUTTON = 20
 
 local function safe_call(fn, ...)
   if type(fn) == "function" then
@@ -60,10 +55,6 @@ local function shallow_copy_hooks(hooks)
     end
   end
   return copied
-end
-
-local function make_color(c)
-  return Color.New(c.r, c.g, c.b, c.a)
 end
 
 local function disconnect_list(connections)
@@ -136,10 +127,14 @@ function PanelMethods:_create_label(parent, name, x, y, w, h, text, fontSize)
   local node = game:CreateUnit("EUITextLabel", {
     Parent = parent,
     Name = name,
-    Position = Vector2.New(x, y),
+    Anchor = Vector2.New(0, 1),
+    Position = Vector2.New(x, PANEL_HEIGHT - y),
     Size = Vector2.New(w, h),
     Text = text,
-    TextColor = make_color(COLOR_TEXT),
+    TextColor = Color.New(255, 255, 255, 255),
+    TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Left,
+    TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center,
+    TouchEnabled = false,
     FontSize = fontSize or FONT_SIZE_HEADER,
     Visible = true,
   })
@@ -153,12 +148,16 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
   local btn = game:CreateUnit("EUIButton", {
     Parent = parent,
     Name = name,
-    Position = Vector2.New(x, y),
+    Anchor = Vector2.New(0, 1),
+    Position = Vector2.New(x, PANEL_HEIGHT - y),
     Size = Vector2.New(w, h),
     ButtonText = text,
-    ButtonNormalColor = make_color(COLOR_BTN_ACTIVE),
-    ButtonDisableColor = make_color(COLOR_BTN_DISABLED),
-    ButtonTextColor = make_color(COLOR_TEXT),
+    NormalImage = "official://image/10047",
+    PressImage = "official://image/10048",
+    DisableImage = "official://image/10047",
+    ButtonNormalColor = Color.New(255, 255, 255, 255),
+    ButtonDisableColor = Color.New(160, 170, 185, 255),
+    ButtonTextColor = Color.New(13, 34, 54, 255),
     ButtonTextFontSize = FONT_SIZE_BUTTON,
     TouchEnabled = true,
     Disabled = true,
@@ -182,11 +181,15 @@ function PanelMethods:_ensure_ui()
     return false
   end
 
-  local container = game:CreateUnit("EUILayout", {
+  -- EUI 从父节点左下角计位，面板和行统一以左上角为锚点。
+  local container = game:CreateUnit("EUIImage", {
     Parent = parentRoot,
     Name = "m0_sample_shop_panel",
-    Position = Vector2.New(PANEL_POS_X, PANEL_POS_Y),
+    Anchor = Vector2.New(0, 1),
+    Position = Vector2.New(PANEL_LEFT_X, parentRoot.Size.y - PANEL_TOP_MARGIN),
     Size = Vector2.New(PANEL_WIDTH, PANEL_HEIGHT),
+    Image = "official://image/11017",
+    Color = Color.New(15, 38, 62, 210),
     Visible = true,
   })
   if not container then
@@ -253,7 +256,7 @@ function PanelMethods:_ensure_ui()
     container,
     "m0_auto_aim_buy_btn",
     AUTO_AIM_BUY_BTN_X,
-    AUTO_AIM_ROW_Y + ROW_BTN_OFFSET_Y,
+    AUTO_AIM_ROW_Y,
     AUTO_AIM_BUY_BTN_WIDTH,
     ROW_BTN_HEIGHT,
     "购买",
@@ -265,7 +268,7 @@ function PanelMethods:_ensure_ui()
     container,
     "m0_auto_aim_toggle_btn",
     AUTO_AIM_TOGGLE_BTN_X,
-    AUTO_AIM_ROW_Y + ROW_BTN_OFFSET_Y,
+    AUTO_AIM_ROW_Y,
     AUTO_AIM_TOGGLE_BTN_WIDTH,
     ROW_BTN_HEIGHT,
     "自瞄: 关",
@@ -294,7 +297,7 @@ function PanelMethods:_ensure_ui()
     container,
     "m0_diamond_100_buy_btn",
     DIAMOND_BUY_BTN_X,
-    DIAMOND_ROW_Y + ROW_BTN_OFFSET_Y,
+    DIAMOND_ROW_Y,
     DIAMOND_BUY_BTN_WIDTH,
     ROW_BTN_HEIGHT,
     "购买",

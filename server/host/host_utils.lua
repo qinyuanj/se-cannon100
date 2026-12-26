@@ -42,7 +42,8 @@ function host_utils.shallow_copy_hooks(hooks)
 end
 
 local function append_unique_player(list, seen, candidate)
-  if type(candidate) ~= "table" and type(candidate) ~= "userdata" then
+  local kind = type(candidate)
+  if kind ~= "Player" and kind ~= "table" and kind ~= "userdata" then
     return
   end
   local userId = candidate.UserId

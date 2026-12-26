@@ -187,7 +187,8 @@ describe("client.rules.ship_appearance_resolver", function()
             }
           elseif name == "AssetService" then
             return {
-              LoadUnitAsset = function(_svc, uri)
+              LoadUnitAssetByData = function(_svc, uri, overrides)
+                assert.are.same(_G.Vector3.New(0, 0, 0), overrides.Position)
                 return loadedUnits[uri]
               end,
             }
@@ -239,7 +240,6 @@ describe("client.rules.ship_appearance_resolver", function()
         CanQuery = true,
         CanTouch = true,
         PhysicsActive = true,
-        ModelBindParent = false,
         GetDescendants = function()
           return { childVisual }
         end,
@@ -250,15 +250,15 @@ describe("client.rules.ship_appearance_resolver", function()
           self.appliedPivot = cf
         end,
       }
-      local shipPivot90 = make_cframe(10, 0, 20, math.rad(90))
+      local shipPivot = make_cframe(10, 0, 20, math.rad(90))
       local shipUnit = {
         Name = "m0_ship_v1",
+        ModelVisible = true,
         GetPivot = function()
-          return shipPivot90
+          return shipPivot
         end,
       }
       local character = {
-        EnableController = true,
         PivotTo = function(self, cf)
           self.appliedPivot = cf
         end,
@@ -292,10 +292,21 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.is_true(math.abs(presetRoot.appliedPivot.y - 0.25) < 1e-9)
 
       -- 验证甲板站位 (1, 0.7, 2) 随船体 +90° 偏航旋转后落在世界坐标 (10 + 2, 0.7, 20 - 1) = (12, 0.7, 19)
-      assert.is_false(character.EnableController)
       assert.is_true(math.abs(character.appliedPivot.x - 12.0) < 1e-9)
       assert.is_true(math.abs(character.appliedPivot.y - 0.7) < 1e-9)
       assert.is_true(math.abs(character.appliedPivot.z - 19.0) < 1e-9)
+
+      -- ModelUnit 不继承父物体运动，下一帧船体转向时预设和甲板都应跟随。
+      assert.is_false(shipUnit.ModelVisible)
+      shipPivot = make_cframe(4, 0, -6, math.pi)
+      pres.hooks.onHeartbeat(nil, 0.016, 1)
+      assert.are.equal(4, presetRoot.appliedPivot.x)
+      assert.are.equal(-6, presetRoot.appliedPivot.z)
+      assert.is_true(math.abs(presetRoot.appliedPivot.yawRad - math.pi / 2) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.x - 3) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.z + 8) < 1e-9)
+      pres:set_appearance_adapter(ship_presentation.create_simplified_hull_adapter())
+      assert.is_true(shipUnit.ModelVisible)
     end)
   end)
 end)

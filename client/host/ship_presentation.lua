@@ -131,11 +131,12 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
         return nil
       end
       local assetService = game:GetService("AssetService")
-      if not assetService or not assetService.LoadUnitAsset then
+      if not assetService or not assetService.LoadUnitAssetByData then
         return nil
       end
 
-      local units = assetService:LoadUnitAsset(presetUri)
+      -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
+      local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
       if type(units) ~= "table" or #units == 0 then
         return nil
       end
@@ -151,37 +152,35 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
         end
       end
 
-      if root.ModelBindParent ~= nil then
-        root.ModelBindParent = true
-      end
       root.Parent = shipRootUnit
-
-      if shipRootUnit.GetPivot and root.PivotTo then
-        local basePivot = shipRootUnit:GetPivot()
-        local relOffset = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
-        local relRot = CFrame.FromEulerAnglesYXZ(0, math.rad(localYawDeg), 0)
-        root:PivotTo(basePivot * relOffset * relRot)
-      end
+      local localPivot = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
+        * CFrame.FromEulerAnglesYXZ(0, math.rad(localYawDeg), 0)
+      local shipPivot = shipRootUnit:GetPivot()
+      root:PivotTo(shipPivot * localPivot)
+      local hullVisible = shipRootUnit.ModelVisible
+      shipRootUnit.ModelVisible = false
 
       return {
         adapterId = opts.id or ("preset:" .. tostring(presetUri)),
         presetUri = presetUri,
         rootUnit = root,
         units = units,
+        localPivot = localPivot,
+        shipPivot = shipPivot,
+        hullVisible = hullVisible,
         voyageId = context and context.voyageId or nil,
       }
     end,
-    detach = function(handle, _shipRootUnit)
-      if type(handle) ~= "table" then
-        return
+    -- ModelUnit 无 ModelBindParent。父子层级管理销毁，移动时单独更新模型枢轴。
+    follow = function(handle, shipPivot)
+      if handle.shipPivot ~= shipPivot then
+        handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
+        handle.shipPivot = shipPivot
       end
-      if handle.rootUnit then
-        destroy_unit_safely(handle.rootUnit)
-      elseif type(handle.units) == "table" then
-        for index = #handle.units, 1, -1 do
-          destroy_unit_safely(handle.units[index])
-        end
-      end
+    end,
+    detach = function(handle, shipRootUnit)
+      destroy_unit_safely(handle.rootUnit)
+      shipRootUnit.ModelVisible = handle.hullVisible
     end,
   }
 end
@@ -287,15 +286,17 @@ function ship_presentation.create(options)
     end
   end
 
-  local function sync_character_on_deck(character, shipUnit)
-    if not character or not shipUnit or not shipUnit.GetPivot then
+  local function sync_ship_pose(shipUnit)
+    local shipPivot = shipUnit:GetPivot()
+    local adapter = state.appearanceAdapter
+    if state.appearanceHandle and adapter.follow then
+      adapter.follow(state.appearanceHandle, shipPivot)
+    end
+    local character = state.character
+    if not character then
       return
     end
-    if character.EnableController ~= nil then
-      character.EnableController = false
-    end
-    local deckOffset = ship_appearance_resolver.resolve_deck_offset(state.appearanceAdapter)
-    local shipPivot = shipUnit:GetPivot()
+    local deckOffset = ship_appearance_resolver.resolve_deck_offset(adapter)
     local deckPivot = shipPivot * CFrame.New(deckOffset.x, deckOffset.y, deckOffset.z)
     if character.PivotTo then
       character:PivotTo(deckPivot)
@@ -325,7 +326,7 @@ function ship_presentation.create(options)
 
     state.pendingShipLookup = false
     attach_camera_to_ship(state.shipUnit)
-    sync_character_on_deck(state.character, state.shipUnit)
+    sync_ship_pose(shipUnit)
     return true
   end
 
@@ -443,8 +444,8 @@ function ship_presentation.create(options)
       if state.pendingShipLookup or (state.targetVoyageId and state.boundVoyageId ~= state.targetVoyageId) then
         try_resolve_and_attach_ship()
       end
-      if state.shipUnit and state.character then
-        sync_character_on_deck(state.character, state.shipUnit)
+      if state.shipUnit then
+        sync_ship_pose(state.shipUnit)
       end
       if not state.controllable then
         return
