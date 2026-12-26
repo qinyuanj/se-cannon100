@@ -21,7 +21,7 @@ M.commands = {
   { name = "deploy", mod = "tools.deploy", summary = "预览或应用仓库三端到编辑器宿主的镜像部署" },
   { name = "sync", mod = "tools.sync", summary = "预览或应用 API 存根与 data/ 从编辑器宿主到仓库的回同步" },
   { name = "docs", mod = "tools.docs", summary = "同步并离线检索 SE 官方手册与 API 存根：docs sync / docs search <查询> / docs get <条目> / docs stub <类型[.成员]>" },
-  { name = "editor", mod = "tools.editor", summary = "打开、查看、停止编辑器与地图：editor [open|status|stop] [--map <id|目录>]" },
+  { name = "editor", mod = "tools.editor", summary = "管理编辑器与地图：editor [open|status|stop]；editor export-model-prefabs [--apply] 导出模型预设" },
   { name = "screenshot", mod = "tools.screenshot", summary = "抓画面存 PNG（缺省后台 PrintWindow，窗口被遮挡也能取当前帧）；--info 只报显示路径与选中的窗口" },
   { name = "emmylua", mod = "tools.emmylua", summary = "EmmyLua 诊断门禁：emmylua [--update-baseline]（基线外诊断失败）" },
   { name = "git-hook-init", mod = "tools.git_hooks", summary = "安装本地 pre-commit（提交前依次运行 test fast --compact 与 emmylua 门禁；幂等且不覆盖其他 hook）" },

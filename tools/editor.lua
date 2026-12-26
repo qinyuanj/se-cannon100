@@ -10,13 +10,16 @@ local DEFAULT_WAIT = 120
 function M.usage()
   return table.concat({
     "用法: lua tools/cli.lua editor [open|status|stop] [选项]",
+    "      lua tools/cli.lua editor export-model-prefabs [--apply]",
     "",
     "  open              启动编辑器并打开地图（缺省动作）；已打开时直接返回",
     "  status            查看编辑器与地图是否就绪",
     "  stop <target>     停止实例，target 为 pid 或 http port",
+    "  export-model-prefabs  从绑定地图导出模型名称与 URI；默认预览只读，--apply 才写宿主 data/ModelPrefab.lua",
     "  --map <id|目录>   指定地图；省略时取 map_ledger 中最近更新的 SE 地图",
     "  --wait <秒>       open 等待就绪的秒数，默认 " .. DEFAULT_WAIT,
     "示例: lua tools/cli.lua editor open --map 6aab8e60ee615830184f4963",
+    "      lua tools/cli.lua editor export-model-prefabs --apply",
   }, "\n") .. "\n"
 end
 
@@ -136,6 +139,19 @@ end
 
 function M.main(args)
   args = args or {}
+  if args[1] == "export-model-prefabs" then
+    local apply = false
+    for i = 2, #args do
+      local a = args[i]
+      if a == "--help" or a == "-h" then io.write(M.usage()); return exit_code.OK
+      elseif a == "--apply" then apply = true
+      else
+        io.stderr:write("editor: 未知参数 " .. a .. "\n" .. M.usage())
+        return exit_code.USAGE
+      end
+    end
+    return require("tools.export_model_prefabs").run({ apply = apply })
+  end
   local action, target, wait = "open", nil, DEFAULT_WAIT
   local i = 1
   while i <= #args do
