@@ -97,7 +97,7 @@ return function(failOnce)
     services.RunService.Heartbeat:Fire(seconds)
   end
   function scene:bind(voyageId)
-    local snapshot = { entryId = "entry", voyageId = voyageId, controllable = true }
+    local snapshot = { entryId = "entry", voyageId = voyageId, controllable = true, connectionEpoch = 1 }
     hooks.onSnapshotApplied(runtime, snapshot)
     hooks.onBindPresentation(runtime, snapshot, {})
     self:tick(0.03)

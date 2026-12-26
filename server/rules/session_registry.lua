@@ -188,7 +188,10 @@ end
 local function replace_connection(session, connectionId)
   session.connectionId = connectionId or session.connectionId
   session.connectionEpoch = session.connectionEpoch + 1
-  session.weaponReceipts = {}
+  -- 已裁定的操作归本次出船。旧连接尚未提交的裁定在返回时按代次作废。
+  for id, receipt in pairs(session.weaponReceipts or {}) do
+    if receipt == false then session.weaponReceipts[id] = nil end
+  end
 end
 
 function session_registry.register_player(state, params, nowSeconds)
@@ -501,7 +504,11 @@ function session_registry.check_weapon_intent(state, sender, payload)
   if session.connectionEpoch ~= payload.connectionEpoch then return { action = "reject", reason = "stale_connection" } end
   local receipts = session.weaponReceipts
   local id = payload.operationId
-  if receipts[id] then return { action = "replay", message = combat.copy(receipts[id]) } end
+  if receipts[id] then
+    local replay = combat.copy(receipts[id])
+    replay.connectionEpoch = session.connectionEpoch
+    return { action = "replay", message = replay }
+  end
   if receipts[id] == false then return { action = "pending" } end
   return nil
 end

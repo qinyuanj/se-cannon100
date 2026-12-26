@@ -3,6 +3,27 @@ local ship = require("tests.support.ship_probe_fixture")
 local vec = ship.vector
 
 describe("出船后的武器控件", function()
+  it("本人快照更新保留同代次手势，同船切换连接后原触点松手无效", function()
+    local scene = make_scene()
+    local old = scene.nodes["btn_火炮"]
+    local start = { TouchID = 7, BeganPosition = old.Position }
+    local finish = { TouchID = 7, EndedPosition = old.Position }
+    old.OnTouchBegan:Fire(start)
+    local snap = { entryId = "entry", voyageId = "first", controllable = true, connectionEpoch = 1 }
+    scene.hooks.onSnapshotApplied(scene.runtime, snap)
+    assert.is_not_nil(scene.presentation.weaponPreview:now())
+    snap.connectionEpoch = 2
+    scene.hooks.onSnapshotApplied(scene.runtime, snap)
+    assert.is_nil(scene.presentation.weaponPreview:now())
+    scene:tick(0.03)
+    local current = scene.nodes["btn_火炮"]
+    current.OnTouchBegan:Fire(start)
+    old.OnTouchEnded:Fire(finish)
+    assert.are.equal(0, #scene.shots)
+    current.OnTouchEnded:Fire(finish)
+    assert.are.equal(1, #scene.shots)
+  end)
+
   it("持续推摇杆时松开火炮只交一次意图，随后松摇杆立即停船", function()
     local scene = make_scene()
     scene.input.stick = vec(0, 1)

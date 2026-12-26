@@ -5,6 +5,59 @@ local registry = require("server.rules.session_registry")
 local tap = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
 
 describe("SE 同名 RemoteEvent 双端接入", function()
+  it("旧角色延迟移除不打断已绑定的新角色", function()
+    local removed = 0
+    local bus = fixture.start(nil, { onCharacterRemoving = function() removed = removed + 1 end })
+    local first, second = {}, {}
+    bus.player.CharacterAdded:emit(first)
+    bus.player.CharacterAdded:emit(second)
+    bus.player.CharacterRemoving:emit(first)
+    assert.are.equal(second, bus.client.currentCharacter)
+    assert.is_true(bus.client.syncState.readiness.character)
+    assert.are.equal(0, removed)
+    bus.player.CharacterRemoving:emit(second)
+    assert.is_nil(bus.client.currentCharacter)
+    assert.are.equal(1, removed)
+  end)
+
+  it("同船接回后重放已裁定编号，只更新回执代次，齐射只生成一次", function()
+    local calls = 0
+    local applied
+    local bus = fixture.start({ onWeaponIntent = function(_, session, intent, now)
+      calls = calls + 1
+      local ship = require("common.m1.ship_stats").resolve({})
+      local pose = { voyageId = session.voyageId, position = session.shipPosition, headingDeg = 0 }
+      local shot = require("common.m1.ballistics").project(ship, pose, intent, now, "shot:" .. calls)
+      return { accepted = true, cooldownUntil = shot.readyAt, salvo = shot.salvo }
+    end }, { onWeaponReceipt = function(_, msg) applied = msg end })
+    local copy = require("common.m1.combat_protocol").copy
+    -- 旧连接已送达服务端，新连接用相同的操作编号通过正常入口重发。
+    local old = require("client.rules.sync_client").weapon_intent(copy(bus.client.syncState), tap, bus.now).message
+    bus.remote:FireServer(old)
+    bus:step(0)
+    local receipt = bus.received[#bus.received - 1]
+    assert.is_true(receipt.accepted)
+    assert.are.equal("shot:1", receipt.salvo.id)
+    bus.player.LoseClient:emit()
+    bus.client:retry_sync()
+    local current = bus.client.syncState.currentSnapshot
+    local before = #bus.received
+    bus.remote:FireServer(old)
+    assert.is_nil(applied)
+    local replay = bus.client:send_weapon_intent(tap)
+    assert.are.equal(old.operationId, replay.operationId)
+    assert.are_not.equal(old.connectionEpoch, replay.connectionEpoch)
+    bus:step(0.1)
+    assert.are.equal(1, calls)
+    assert.are.equal(before + 1, #bus.received)
+    local expected = copy(receipt)
+    expected.connectionEpoch = current.connectionEpoch
+    assert.are.same(expected, bus.received[before + 1])
+    assert.are.same(expected, applied)
+    assert.are.equal(current.snapshotVersion, registry.get_session(bus.server.registry, "alpha").snapshotVersion)
+    assert.is_nil(bus.server.areaState.objects["shot:2"])
+  end)
+
   it("顶号推送丢失时，心跳修复连接代次，旧回执与旧区域包不能污染新订阅", function()
     local bus = fixture.start()
     local state = bus.client.syncState

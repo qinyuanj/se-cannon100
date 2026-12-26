@@ -190,7 +190,8 @@ function runtime.start(hooks)
         sync_client.set_character_ready(syncState, true, tostring(character))
       )
     end)
-    instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function()
+    instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function(character)
+      if character ~= instance.currentCharacter then return end
       instance.currentCharacter = nil
       sync_client.set_character_ready(syncState, false, nil)
       safe_call(instance.hooks.onCharacterRemoving, instance)
