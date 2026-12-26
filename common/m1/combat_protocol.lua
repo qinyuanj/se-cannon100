@@ -167,4 +167,81 @@ function combat.build_receipt(intent, version, result)
   return copy(receipt)
 end
 
+function combat.valid_object(obj)
+  if type(obj) ~= "table" or not identifier(obj.id) then return false end
+  if obj.kind == "salvo" then return valid_salvo(obj) end
+  if obj.kind == "ship" then
+    return only_fields(obj, { kind = true, id = true, position = true, hp = true, hullTier = true, skin = true })
+      and position(obj.position) and (obj.hp == nil or (finite(obj.hp) and obj.hp >= 0))
+      and (obj.hullTier == nil or (integer(obj.hullTier) and obj.hullTier > 0))
+      and (obj.skin == nil or identifier(obj.skin))
+  end
+  return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })
+    and obj.kind == "pickup" and position(obj.position) and integer(obj.batch)
+    and (obj.item == "chest" or obj.item == "bottle")
+end
+
+function combat.valid_hit(hit)
+  return only_fields(hit, {
+    salvoId = true, voyageId = true, shotIndex = true, targetVoyageId = true, position = true,
+    radius = true, hp = true, deathId = true,
+  }) and identifier(hit.salvoId) and identifier(hit.voyageId)
+    and integer(hit.shotIndex) and hit.shotIndex > 0 and position(hit.position)
+    and (hit.radius == nil or (finite(hit.radius) and hit.radius >= 0))
+    and (hit.targetVoyageId == nil or identifier(hit.targetVoyageId))
+    and (hit.hp == nil or (finite(hit.hp) and hit.hp >= 0))
+    and (hit.deathId == nil or identifier(hit.deathId))
+end
+
+local function area_header(kind, session, requestId)
+  return {
+    type = kind, protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
+    entryId = session.entryId, voyageId = session.voyageId, requestId = requestId,
+  }
+end
+
+local function valid_header(msg)
+  return type(msg) == "table" and msg.protocolVersion == constants.PROTOCOL_VERSION
+    and msg.buildTag == constants.BUILD_TAG and identifier(msg.entryId) and identifier(msg.voyageId)
+end
+
+function combat.build_area_request(snapshot, requestId)
+  return area_header(types.AREA_REQUEST, snapshot, requestId)
+end
+
+function combat.valid_area_request(msg)
+  return valid_header(msg) and msg.type == types.AREA_REQUEST and identifier(msg.requestId)
+    and only_fields(msg, {
+      type = true, protocolVersion = true, buildTag = true, entryId = true, voyageId = true, requestId = true,
+    })
+end
+
+function combat.build_area_message(session, version, request, objects, removed, hit)
+  local kind = request and types.AREA_SNAPSHOT or types.AREA_DELTA
+  local msg = area_header(kind, session, request and request.requestId)
+  msg.areaVersion = version
+  msg.objects = copy(objects)
+  msg.removed = request and {} or removed
+  msg.hit = copy(hit)
+  return msg
+end
+
+function combat.valid_area_message(msg)
+  if not valid_header(msg) or not integer(msg.areaVersion) or type(msg.objects) ~= "table"
+    or type(msg.removed) ~= "table" then return false end
+  if msg.type == types.AREA_SNAPSHOT then
+    if not identifier(msg.requestId) or next(msg.removed) or msg.hit ~= nil then return false end
+  elseif msg.type ~= types.AREA_DELTA or msg.requestId ~= nil then
+    return false
+  end
+  if msg.hit ~= nil and not combat.valid_hit(msg.hit) then return false end
+  for id, object in pairs(msg.objects) do
+    if not combat.valid_object(object) or id ~= object.id then return false end
+  end
+  for i, id in pairs(msg.removed) do
+    if not integer(i) or i < 1 or i > #msg.removed or not identifier(id) or msg.objects[id] then return false end
+  end
+  return true
+end
+
 return combat

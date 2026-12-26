@@ -57,6 +57,7 @@ function sync_client.new(config)
     requestSeq = 0,
     operationSeq = 0,
     pendingWeapons = {},
+    area = { version = 0, objects = {} },
     readiness = {
       scene = false,
       character = false,
@@ -136,7 +137,24 @@ function sync_client.weapon_intent(state, intent, nowSeconds)
   return { action = "send_weapon_intent", message = message }
 end
 
+function sync_client.request_area(state, nowSeconds)
+  if not state.hasAuthorizedShip then return { action = "blocked" } end
+  local msg = combat.build_area_request(state.currentSnapshot, next_request_id(state))
+  state.area.pending = { message = msg, retries = 0, retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS }
+  return { action = "send_area_request", message = msg }
+end
+
 function sync_client.tick(state, nowSeconds)
+  local areaRequest = state.area.pending
+  if areaRequest and nowSeconds >= areaRequest.retryAt then
+    if areaRequest.retries >= constants.SYNC_MAX_RETRY_COUNT then
+      state.area.pending = nil
+      return { action = "area_timed_out" }
+    end
+    areaRequest.retries = areaRequest.retries + 1
+    areaRequest.retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS
+    return { action = "send_area_request", message = areaRequest.message }
+  end
   for id, pending in pairs(state.pendingWeapons) do
     if nowSeconds >= pending.retryAt then
       if pending.retries >= constants.SYNC_MAX_RETRY_COUNT then
@@ -182,6 +200,7 @@ function sync_client.mark_entry_closed(state, entryId)
       state.activeEntryId = nil
       state.lastSnapshotVersion = 0
       state.currentSnapshot = nil
+      state.area = { version = 0, objects = {} }
       state.pendingWeapons = {}
       state.hasAuthorizedShip = false
     end
@@ -208,11 +227,40 @@ local function handle_receipt(state, msg, nowSeconds)
   return { action = "receipt", receipt = msg }
 end
 
+local function handle_area(state, msg, nowSeconds)
+  if not combat.valid_area_message(msg) then return { action = "ignored_invalid" } end
+  local area = state.area
+  if msg.entryId ~= state.activeEntryId or not state.currentSnapshot
+    or msg.voyageId ~= state.currentSnapshot.voyageId then return { action = "ignored_entry" } end
+  if msg.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT then
+    if not area.pending or msg.requestId ~= area.pending.message.requestId
+      or msg.areaVersion < (area.requiredVersion or area.version) then
+      return { action = "ignored_request" }
+    end
+    area.objects = {}
+    area.pending = nil
+    area.requiredVersion = nil
+  elseif msg.areaVersion <= area.version then
+    return { action = "ignored_stale_version" }
+  elseif area.pending or msg.areaVersion > area.version + 1 then
+    area.requiredVersion = math.max(area.requiredVersion or 0, msg.areaVersion)
+    if area.pending then return { action = "awaiting_area" } end
+    return sync_client.request_area(state, nowSeconds)
+  end
+  for id, object in pairs(msg.objects) do area.objects[id] = object end
+  for _, id in pairs(msg.removed) do area.objects[id] = nil end
+  area.version = msg.areaVersion
+  return { action = "area_applied", area = area, hit = msg.hit }
+end
+
 function sync_client.handle_server_message(state, payload, nowSeconds)
   if type(payload) ~= "table" then
     return { action = "ignored_invalid" }
   end
 
+  if payload.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT or payload.type == constants.MESSAGE_TYPES.AREA_DELTA then
+    return handle_area(state, payload, nowSeconds)
+  end
   if payload.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT then
     return handle_receipt(state, payload, nowSeconds)
   end
@@ -276,6 +324,7 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   end
 
   if not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId then
+    state.area = { version = 0, objects = {} }
     state.pendingWeapons = {}
   end
   state.activeEntryId = payload.entryId

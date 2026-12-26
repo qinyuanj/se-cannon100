@@ -168,4 +168,113 @@ describe("本人战斗同步", function()
     status.hp = -1
     assert.is_nil(registry.update_combat_state(server, sender, snapshot.entryId, snapshot.voyageId, status))
   end)
+
+  it("各接收者独立进出视距，补当前拾取批次和仍在途弹，远端变化不占本人或本区版本", function()
+    local area = require("server.rules.area_sync")
+    local server, _, client = join()
+    local field = area.new(10)
+    local observer = registry.get_session(server, "alpha")
+    observer.shipPosition.x = 200
+    local personal = client.lastSnapshotVersion
+    local request = sync.request_area(client, 5).message
+    local initial = area.refresh(field, observer, 5, request)
+    assert.are.equal("area_applied", sync.handle_server_message(client, initial, 5).action)
+    local pickup = { kind = "pickup", id = "island", item = "chest", batch = 2, position = { x = 25, y = 0, z = 0 } }
+    assert.is_true(area.publish(field, pickup))
+    assert.is_true(area.publish(field, salvo()))
+    assert.is_nil(area.refresh(field, observer, 5))
+    assert.is_true(area.finish_shot(field, "burst", 2))
+    observer.shipPosition.x = 25
+    local enter = area.refresh(field, observer, 5.5)
+    assert.are.equal("area_applied", sync.handle_server_message(client, enter, 5.5).action)
+    assert.are.same({ 1, 3 }, client.area.objects.burst.inFlight)
+    assert.are.equal(5, client.area.objects.burst.firedAt)
+    assert.are.equal(2, client.area.objects.island.batch)
+    assert.is_false(client.readiness.character)
+    assert.are.equal(personal, client.lastSnapshotVersion)
+    observer.shipPosition.x = 100
+    local leave = area.refresh(field, observer, 5.6)
+    sync.handle_server_message(client, leave, 5.6)
+    assert.are.same({}, client.area.objects)
+    sync.handle_server_message(client, enter, 5.7)
+    assert.are.same({}, client.area.objects)
+    observer.shipPosition.x = 25
+    local reenter = area.refresh(field, observer, 7)
+    sync.handle_server_message(client, reenter, 7)
+    assert.is_nil(client.area.objects.burst)
+    assert.are.equal(2, client.area.objects.island.batch)
+  end)
+
+  it("区域先丢响应再丢增量，只重请区域，期间本人回执正常到达，旧快照不能覆盖新对象", function()
+    local area = require("server.rules.area_sync")
+    local server, sender, client = join()
+    local field = area.new(8)
+    local observer = registry.get_session(server, "alpha")
+    local request = sync.request_area(client, 0).message
+    local lost = area.refresh(field, observer, 0, request)
+    local retry = sync.tick(client, 1).message
+    assert.are.same(request, retry)
+    sync.handle_server_message(client, area.refresh(field, observer, 1, retry), 1)
+    local bottle = { kind = "pickup", id = "sea", item = "bottle", batch = 1, position = { x = 0, y = 0, z = 0 } }
+    area.publish(field, bottle)
+    local delayed = area.refresh(field, observer, 2)
+    bottle.batch = 2
+    area.publish(field, bottle)
+    local gap = sync.handle_server_message(client, area.refresh(field, observer, 3), 3)
+    assert.are.equal("area_request", gap.message.type)
+    assert.is_false(client.awaitingSnapshot)
+    local fire = sync.weapon_intent(client, { weapon = "torpedo", aimMode = "tap",
+      direction = { x = 1, z = 0 }, rangeFraction = 1 }, 3)
+    local reply = registry.handle_weapon_intent(server, sender, fire.message, 3).message
+    assert.are.equal("receipt", sync.handle_server_message(client, reply, 3).action)
+    local fresh = area.refresh(field, observer, 3, gap.message)
+    sync.handle_server_message(client, fresh, 3)
+    sync.handle_server_message(client, delayed, 4)
+    sync.handle_server_message(client, lost, 4)
+    assert.are.equal(2, client.area.objects.sea.batch)
+    assert.are.equal("noop", sync.tick(client, 5).action)
+  end)
+
+  it("命中只投递给相关玩家，清理最后一弹，晚到的观察者只见舰船当前血量", function()
+    local area = require("server.rules.area_sync")
+    local server, _, client = join()
+    local field = area.new(10)
+    local near = registry.get_session(server, "alpha")
+    local far = registry.register_player(server, { accountKey = "beta" }, 0).session
+    far.shipPosition.x = 500
+    local ship = { id = "other-voyage", kind = "ship", hullTier = 1, skin = "basic", hp = 450,
+      position = { x = 5, y = 0, z = 0 } }
+    assert.is_true(area.publish(field, ship))
+    local volley = salvo()
+    volley.inFlight = { 3 }
+    area.publish(field, volley)
+    local request = sync.request_area(client, 5).message
+    sync.handle_server_message(client, area.refresh(field, near, 5, request), 5)
+    local combat = require("common.m1.combat_protocol")
+    local remote = area.refresh(field, far, 5, combat.build_area_request(far, "far"))
+    assert.are.same({}, remote.objects)
+    ship.hp = 350
+    area.publish(field, ship)
+    local finished, hit = area.finish_shot(field, "burst", 3, {
+      position = ship.position, targetVoyageId = ship.id, hp = 350, radius = 2,
+    })
+    assert.is_true(finished)
+    assert.is_false(area.finish_shot(field, "burst", 3))
+    local delta = area.refresh(field, near, 5.1, nil, hit)
+    local change = sync.handle_server_message(client, delta, 5.1)
+    assert.are.equal(3, change.hit.shotIndex)
+    assert.are.equal("burst", change.hit.salvoId)
+    assert.are.equal(350, client.area.objects[ship.id].hp)
+    assert.is_nil(client.area.objects.burst)
+    assert.is_nil(sync.handle_server_message(client, delta, 5.2).hit)
+    assert.is_nil(area.refresh(field, far, 5.1, nil, hit))
+    far.shipPosition.x = 0
+    local late = area.refresh(field, far, 5.2)
+    assert.are.equal(350, late.objects[ship.id].hp)
+    assert.is_nil(late.hit)
+    assert.is_nil(late.objects.burst)
+    area.remove(field, ship.id)
+    sync.handle_server_message(client, area.refresh(field, near, 6), 6)
+    assert.are.same({}, client.area.objects)
+  end)
 end)
