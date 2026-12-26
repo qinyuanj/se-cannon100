@@ -3,6 +3,7 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
+local area = require("server.rules.area_sync")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -61,6 +62,7 @@ function runtime.start(hooks)
   print(protocol.format_runtime_banner(banner))
 
   local spawnPoints = read_spawn_points(world)
+  local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
   local registry = session_registry.new({
     runId = runId,
     spawnPoints = spawnPoints,
@@ -76,6 +78,7 @@ function runtime.start(hooks)
     side = constants.SIDES.SERVER,
     banner = banner,
     registry = registry,
+    areaState = field,
     hooks = activeHooks,
     playersByAccount = {},
     playerConnections = {},
@@ -93,6 +96,56 @@ function runtime.start(hooks)
     if player and instance.remoteEvent and message then
       instance.remoteEvent:FireClient(player, message)
     end
+  end
+
+  local function flush_area(hit)
+    local now = server_now()
+    if not area.take_changes(field, now) and not hit then return end
+    for accountKey in pairs(instance.playersByAccount) do
+      local session = session_registry.get_session(registry, accountKey)
+      if session and session.state == constants.SESSION_STATE.ACTIVE then
+        fire_to_account(accountKey, area.refresh(field, session, now, nil, hit))
+      end
+    end
+  end
+
+  local function spawned(session, player)
+    area.publish(field, { kind = "ship", id = session.voyageId, position = session.shipPosition })
+    safe_call(instance.hooks.onSessionSpawned, instance, session, player)
+  end
+
+  function instance:publish_area_object(object)
+    return area.publish(self.areaState, object)
+  end
+
+  function instance:remove_area_object(id)
+    area.remove(self.areaState, id)
+  end
+
+  function instance:finish_shot(id, index, impact)
+    local finished, hit = area.finish_shot(self.areaState, id, index, impact)
+    if hit then flush_area(hit) end
+    return finished
+  end
+
+  function instance:update_combat_state(session, value)
+    local message = session_registry.update_combat_state(self.registry, session, session.entryId, session.voyageId, value)
+    if message then fire_to_account(session.accountKey, message) end
+    return message
+  end
+
+  function instance:submit_weapon_intent(sender, payload)
+    local rule = self.hooks.onWeaponIntent
+    local result = session_registry.handle_weapon_intent(
+      registry, sender, payload, server_now(), rule and function(session, intent, nowSeconds)
+        return rule(self, session, intent, nowSeconds)
+      end
+    )
+    if result.action == "receipt" and result.message.accepted then
+      area.publish(field, result.message.salvo)
+    end
+    fire_to_account(sender.accountKey, result.message)
+    return result
   end
 
   local function bind_player_signals(accountKey, player)
@@ -161,7 +214,7 @@ function runtime.start(hooks)
     }, server_now())
 
     if result.action == "spawned" then
-      safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+      spawned(result.session, player)
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     elseif result.action == "recovering" or result.action == "reconnected" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
@@ -180,14 +233,14 @@ function runtime.start(hooks)
       return
     end
     local accountKey = tostring(player.UserId)
+    if instance.playersByAccount[accountKey] ~= player then return end
     disconnect_list(instance.playerConnections[accountKey])
     instance.playerConnections[accountKey] = nil
-    if instance.playersByAccount[accountKey] == player then
-      instance.playersByAccount[accountKey] = nil
-    end
+    instance.playersByAccount[accountKey] = nil
 
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
+      area.leave(field, cleanup.entryId, cleanup.voyageId)
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
     end
   end
@@ -202,6 +255,12 @@ function runtime.start(hooks)
           return
         end
         local accountKey = tostring(player.UserId)
+        local bound = instance.playersByAccount[accountKey]
+        if bound ~= player then
+          -- 首包可以比 PlayerAdded 早，旧连接和已正式离场的玩家不能靠发包重新绑定。
+          if bound or type(payload) ~= "table" or payload.type ~= constants.MESSAGE_TYPES.SYNC_REQUEST
+            or playersService:GetPlayerByUserId(accountKey) ~= player then return end
+        end
         local sender = {
           accountKey = accountKey,
           displayName = player:GetName(),
@@ -209,7 +268,17 @@ function runtime.start(hooks)
           connectionId = "remote:" .. accountKey,
           requiresRecovery = safe_call(instance.hooks.requiresRecovery, accountKey, player) == true,
         }
-        instance.playersByAccount[accountKey] = player
+        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_REQUEST then
+          local session = session_registry.get_session(registry, accountKey)
+          if session and session.state == constants.SESSION_STATE.ACTIVE then
+            fire_to_account(accountKey, area.refresh(field, session, server_now(), payload))
+          end
+          return
+        end
+        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
+          instance:submit_weapon_intent(sender, payload)
+          return
+        end
 
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.CONTROL_INPUT then
           local okMsg = protocol.validate_control_input(payload, accountKey, constants.ACTOR_KINDS.PLAYER)
@@ -236,9 +305,13 @@ function runtime.start(hooks)
         local hadSession = session_registry.get_session(registry, accountKey) ~= nil
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if result.action == "snapshot" and result.session then
+          if not bound then
+            instance.playersByAccount[accountKey] = player
+            bind_player_signals(accountKey, player)
+          end
           if not hadSession then
             if result.session.voyageId then
-              safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+              spawned(result.session, player)
             elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
               safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
             end
@@ -278,6 +351,12 @@ function runtime.start(hooks)
     end
   end
 
+  if runService and runService.Heartbeat then
+    instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
+      flush_area()
+    end)
+  end
+
   if runService and runService.PreSimulation then
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.PreSimulation:Connect(
       function(deltaTimeSim)
@@ -290,7 +369,7 @@ function runtime.start(hooks)
     local result = session_registry.complete_recovery(self.registry, accountKey, profileData, server_now())
     local player = self.playersByAccount[accountKey]
     if result.action == "spawned" then
-      safe_call(self.hooks.onSessionSpawned, self, result.session, player)
+      spawned(result.session, player)
     end
     if result.message then
       fire_to_account(accountKey, result.message)
@@ -323,7 +402,9 @@ function runtime.start(hooks)
   end
 
   function instance:update_ship_pose(accountKey, position, headingDeg)
-    return session_registry.update_ship_pose(self.registry, accountKey, position, headingDeg)
+    local message = session_registry.update_ship_pose(self.registry, accountKey, position, headingDeg)
+    if message then area.move_ship(field, message.voyageId, position) end
+    return message
   end
 
   function instance:register_bot(botParams)
@@ -342,7 +423,7 @@ function runtime.start(hooks)
       entitlements = botParams.entitlements,
     }, server_now())
     if result.action == "spawned" then
-      safe_call(self.hooks.onSessionSpawned, self, result.session, nil)
+      spawned(result.session, nil)
     end
     return result
   end
@@ -350,6 +431,7 @@ function runtime.start(hooks)
   function instance:remove_bot(accountKey)
     local cleanup = session_registry.leave_session(self.registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
+      area.leave(field, cleanup.entryId, cleanup.voyageId)
       safe_call(self.hooks.onSessionCleanup, self, cleanup, nil)
     end
     return cleanup

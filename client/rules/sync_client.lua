@@ -323,7 +323,8 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
     end
   end
 
-  if not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId then
+  local newVoyage = not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId
+  if newVoyage then
     state.area = { version = 0, objects = {} }
     state.pendingWeapons = {}
   end
@@ -340,6 +341,7 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   return {
     action = "applied",
     snapshot = payload,
+    shouldRequestArea = newVoyage and state.hasAuthorizedShip,
     shouldBindPresentation = can_bind_presentation(state),
   }
 end

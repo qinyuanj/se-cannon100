@@ -9,11 +9,55 @@ end
 function area.publish(field, object)
   if not combat.valid_object(object) then return false end
   field.objects[object.id] = combat.copy(object)
+  field.dirty = true
+  if object.kind == "salvo" then
+    field.nextExpiry = math.min(field.nextExpiry or math.huge, object.firedAt + object.duration)
+  end
   return true
 end
 
 function area.remove(field, id)
   field.objects[id] = nil
+  field.dirty = true
+end
+
+function area.move_ship(field, id, position)
+  local ship = field.objects[id]
+  if ship and ship.kind == "ship" then
+    ship.position = combat.copy(position)
+    field.dirty = true
+  end
+end
+
+function area.leave(field, entryId, voyageId)
+  field.views[entryId] = nil
+  if not voyageId then return end
+  area.remove(field, voyageId)
+  for id, object in pairs(field.objects) do
+    if object.voyageId == voyageId then area.remove(field, id) end
+  end
+end
+
+local function expire(field, now)
+  if not field.nextExpiry or now < field.nextExpiry then return end
+  field.nextExpiry = nil
+  for id, obj in pairs(field.objects) do
+    if obj.kind == "salvo" then
+      local deadline = obj.firedAt + obj.duration
+      if now >= deadline then
+        area.remove(field, id)
+      else
+        field.nextExpiry = math.min(field.nextExpiry or math.huge, deadline)
+      end
+    end
+  end
+end
+
+function area.take_changes(field, now)
+  expire(field, now)
+  local changed = field.dirty
+  field.dirty = false
+  return changed
 end
 
 function area.finish_shot(field, id, index, impact)
@@ -33,6 +77,7 @@ function area.finish_shot(field, id, index, impact)
       local remaining = combat.copy(salvo)
       table.remove(remaining.inFlight, i)
       field.objects[id] = #remaining.inFlight > 0 and remaining or nil
+      field.dirty = true
       return true, hit
     end
   end
@@ -67,11 +112,10 @@ function area.refresh(field, session, now, request, hit)
     end
   end
   if not view or view.voyageId ~= session.voyageId then return nil end
+  expire(field, now)
   local visible, changes, removed = {}, {}, {}
   for id, object in pairs(field.objects) do
-    if object.kind == "salvo" and now >= object.firedAt + object.duration then
-      field.objects[id] = nil
-    elseif nearby(session.shipPosition, object, field.distance, now) then
+    if nearby(session.shipPosition, object, field.distance, now) then
       visible[id] = object
       if object ~= view.visible[id] then changes[id] = object end
     end

@@ -103,6 +103,9 @@ function runtime.start(hooks)
     instance.connections[#instance.connections + 1] = remote.OnClientEvent:Connect(function(payload)
       if type(payload) == "table"
         and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.WEAPON_RECEIPT
+        and payload.type ~= constants.MESSAGE_TYPES.AREA_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.AREA_DELTA
         and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
         local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
         if handled == true then
@@ -111,7 +114,13 @@ function runtime.start(hooks)
       end
 
       local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      if res.receipt then
+        safe_call(instance.hooks.onWeaponReceipt, instance, res.receipt)
+      end
       if res.action == "applied" then
+        if res.shouldRequestArea then
+          send_message(sync_client.request_area(syncState, instance.elapsedSeconds).message)
+        end
         safe_call(instance.hooks.onSnapshotApplied, instance, res.snapshot)
         safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, res.snapshot)
         if res.shouldBindPresentation then
@@ -124,7 +133,9 @@ function runtime.start(hooks)
             shipHeadingDeg = res.snapshot.shipHeadingDeg,
           })
         end
-      elseif res.action == "version_gap_resync" then
+      elseif res.action == "area_applied" then
+        safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, res.hit)
+      elseif res.action == "version_gap_resync" or res.action == "send_area_request" then
         send_message(res.message)
       elseif res.action == "rejected" then
         print(string.format(
@@ -172,6 +183,7 @@ function runtime.start(hooks)
     instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function()
       instance.currentCharacter = nil
       sync_client.set_character_ready(syncState, false, nil)
+      safe_call(instance.hooks.onCharacterRemoving, instance)
     end)
   end
 
@@ -180,8 +192,12 @@ function runtime.start(hooks)
     instance.connections[#instance.connections + 1] = runService.Heartbeat:Connect(function(deltaTime)
       instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
       local step = sync_client.tick(syncState, instance.elapsedSeconds)
-      if step.action == "send_sync_request" then
+      if step.message then
         send_message(step.message)
+      elseif step.action == "weapon_timed_out" then
+        safe_call(instance.hooks.onWeaponTimeout, instance, step.operationId)
+      elseif step.action == "area_timed_out" then
+        safe_call(instance.hooks.onAreaTimeout, instance)
       elseif step.action == "sync_timed_out" then
         print(string.format(
           "[%s] client sync_timed_out request=%s retries=%d",
@@ -202,6 +218,12 @@ function runtime.start(hooks)
       safe_call(self.hooks.onSyncStatusChanged, self, self.syncState.recoveryStatus, res)
     end
     return res
+  end
+
+  function instance:send_weapon_intent(intent)
+    local result = sync_client.weapon_intent(self.syncState, intent, self.elapsedSeconds)
+    send_message(result.message)
+    return result.message, result.reason
   end
 
   function instance:send_control_input(inputFields)
