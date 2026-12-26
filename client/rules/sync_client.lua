@@ -203,7 +203,8 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
 
   local sameEntry = state.activeEntryId == payload.entryId
   if sameEntry then
-    if payload.snapshotVersion <= state.lastSnapshotVersion then
+    if payload.snapshotVersion < state.lastSnapshotVersion
+      or (payload.snapshotVersion == state.lastSnapshotVersion and not matchesPending) then
       return { action = "ignored_stale_version" }
     end
     if not matchesPending and state.lastSnapshotVersion > 0

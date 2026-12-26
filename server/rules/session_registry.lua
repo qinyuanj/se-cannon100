@@ -461,7 +461,7 @@ function session_registry.update_ship_pose(state, accountKey, position, headingD
   end
   session.shipPosition = copy_position(position)
   session.shipHeadingDeg = headingDeg
-  session.snapshotVersion = session.snapshotVersion + 1
+  -- 位姿由引擎复制，只刷新下次补发的基准，不消耗本人消息版本。
   return build_snapshot_message(session, session.lastRequestId)
 end
 

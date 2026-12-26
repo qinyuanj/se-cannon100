@@ -116,6 +116,9 @@ function protocol.validate_sync_request(payload, authorityAccountKey, authorityA
   if not is_non_empty_string(payload.requestId) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
+  if payload.buildTag ~= constants.BUILD_TAG then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
   if not is_non_empty_string(authorityAccountKey) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
@@ -157,7 +160,7 @@ function protocol.validate_sync_snapshot(payload)
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION or payload.buildTag ~= constants.BUILD_TAG then
     return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
   end
   if not is_non_empty_string(payload.requestId) then
