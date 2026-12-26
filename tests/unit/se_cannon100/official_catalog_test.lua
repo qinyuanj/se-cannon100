@@ -181,14 +181,12 @@ describe("common.assets.official_catalog", function()
   it("覆盖全部四类业务清单并提供确定性分类、单条与缺口查询", function()
     local c = official_catalog.CATEGORIES
 
-    -- 1. 场景功能物件（3）
     local sceneProps = official_catalog.list_by_category(c.SCENE_PROP)
     assert.are.equal(3, #sceneProps)
     assert.is_not_nil(official_catalog.get_entry("scene_island_chest"))
     assert.is_not_nil(official_catalog.get_entry("scene_drift_bottle"))
     assert.is_not_nil(official_catalog.get_entry("scene_harbor_forcefield_gate"))
 
-    -- 2. 核心战斗特效（8）与音效（5）
     assert.are.equal(8, #official_catalog.list_by_category(c.COMBAT_VFX))
     for _, key in ipairs({
       "vfx_muzzle_flash",
@@ -218,7 +216,6 @@ describe("common.assets.official_catalog", function()
       assert.are.equal(official_catalog.STATUSES.SELECTED, item.status)
     end
 
-    -- 3. 32 项技能（1～32）与 28 件配件（1～28）
     assert.are.equal(32, #official_catalog.list_by_category(c.UI_ICON_SKILL))
     for id = 1, 32 do
       local key = string.format("icon_skill_%02d", id)
@@ -231,7 +228,6 @@ describe("common.assets.official_catalog", function()
       assert.is_not_nil(official_catalog.get_entry(key), "缺少配件图标: " .. key)
     end
 
-    -- 4. 24 项商业化商品（精确业务编号）
     local goodsIds = {
       "berry_50", "berry_200", "berry_600", "berry_2000",
       "diamond_100", "diamond_200", "diamond_500", "diamond_1500", "diamond_3000",
@@ -245,14 +241,12 @@ describe("common.assets.official_catalog", function()
       assert.is_not_nil(item, "缺少商品图标: " .. businessId)
     end
 
-    -- 10 款战舰皮肤预览图显式归入待补缺口（由船体迁移截图生成）
     for i = 1, 10 do
       local skinItem = official_catalog.get_entry(string.format("icon_goods_skin_%02d", i))
       assert.are.equal(official_catalog.STATUSES.GAP, skinItem.status)
       assert.are.equal("hull_migration_preview_capture", skinItem.productionPath)
     end
 
-    -- 5. 五榜与称号（6 项）及免费活动（7 项）
     assert.are.equal(6, #official_catalog.list_by_category(c.UI_ICON_LEADERBOARD_TITLE))
     for _, key in ipairs({
       "icon_title_pirate_king",
@@ -278,7 +272,6 @@ describe("common.assets.official_catalog", function()
       assert.is_not_nil(official_catalog.get_entry(key), "缺少活动图标: " .. key)
     end
 
-    -- 缺口与统计接口校验
     local summary = official_catalog.get_summary()
     local allGaps = official_catalog.list_gaps()
     local m1Gaps = official_catalog.list_gaps("M1")
@@ -296,7 +289,6 @@ describe("common.assets.official_catalog", function()
     assert.are.same({}, official_catalog.list_by_category("nonexistent"))
     assert.is_nil(official_catalog.get_entry("nonexistent_key"))
 
-    -- 单条查询独立深拷贝
     local chest = official_catalog.get_entry("scene_island_chest")
     chest.displayName = "被修改"
     assert.are.equal("海岛宝箱", official_catalog.get_entry("scene_island_chest").displayName)

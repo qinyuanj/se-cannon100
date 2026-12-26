@@ -63,7 +63,7 @@ function Wait-EditorState {
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
     $d = Get-EditorStatus
-    if ($Target -eq "playing" -and $d.in_game_runtime -eq $true) { return $d }
+    if ($Target -eq "playing" -and $d.in_game_runtime -eq $true -and $d.editor_state -eq "playing") { return $d }
     if ($Target -eq "idle" -and $d.edit_mode -eq $true -and $d.in_game_runtime -eq $false -and $d.editor_state -eq "idle") { return $d }
     Start-Sleep -Milliseconds 700
   }
@@ -139,17 +139,18 @@ $report = [ordered]@{
 }
 
 try {
-  $stNow = $stInit
-  if ($stNow.in_game_runtime -ne $true) {
+  if ($stInit.in_game_runtime -ne $true) {
     Write-Host "[M0] starting play session..."
     Invoke-CliJson -CliArgs @("play", "start") | Out-Null
-    $stNow = Wait-EditorState -Target "playing" -TimeoutSec $PlayTimeoutSec
     $startedPlay = $true
   }
+  $stNow = Wait-EditorState -Target "playing" -TimeoutSec $PlayTimeoutSec
   $report.started_play = $startedPlay
   $report.play_session = [string]$stNow.play_session
   Write-Host ("[M0] playing session=" + $report.play_session + " map=" + $stNow.map_name)
-  if ($startedPlay) { Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds)) }
+  if ($startedPlay -or $stInit.editor_state -ne "playing") {
+    Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
+  }
 
   $serverRes = Invoke-Probe -Platform "server" -FilePath $serverProbe
   $report.server_probe = $serverRes.text

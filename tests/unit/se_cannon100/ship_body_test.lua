@@ -1,8 +1,57 @@
+local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local ship_control = require("server.rules.ship_control")
 
 describe("服务端实船扫掠", function()
-  it("排除 SE 玩家和船体，按接触时的球心行程停在岸前", function()
+  local function vector(x, y, z)
+    return { x = x, y = y, z = z }
+  end
+
+  local function plane(normalX, normalZ, centerLimit)
+    return {
+      normal = vector(normalX, 0, normalZ),
+      centerLimit = centerLimit,
+    }
+  end
+
+  local function spherecast_planes(from, radius, direction, planes)
+    local length = math.sqrt(direction.x * direction.x + direction.z * direction.z)
+    if length <= 1e-12 then
+      return nil
+    end
+    local unitX = direction.x / length
+    local unitZ = direction.z / length
+    local bestTravel = nil
+    local bestPlane = nil
+    for _, item in ipairs(planes) do
+      local approach = unitX * item.normal.x + unitZ * item.normal.z
+      if approach > 1e-12 then
+        local signedDistance = item.centerLimit
+          - (from.x * item.normal.x + from.z * item.normal.z)
+        local travel = signedDistance / approach
+        if travel >= 0 and travel <= length and (bestTravel == nil or travel < bestTravel) then
+          bestTravel = travel
+          bestPlane = item
+        end
+      end
+    end
+    if not bestPlane then
+      return nil
+    end
+    local centerX = from.x + unitX * bestTravel
+    local centerZ = from.z + unitZ * bestTravel
+    return {
+      Position = vector(
+        centerX + bestPlane.normal.x * radius,
+        from.y,
+        centerZ + bestPlane.normal.z * radius
+      ),
+      Normal = bestPlane.normal,
+      Distance = bestTravel + radius,
+    }
+  end
+
+  local function create_body(planes)
     local character = {}
     local player = { UserId = 1, Character = character }
     local hull = {}
@@ -11,17 +60,11 @@ describe("服务端实船扫掠", function()
       Players = { GetPlayers = function() return { player } end },
       PhysicsService = {},
     }
-    local function vector(x, y, z)
-      return { x = x, y = y, z = z }
-    end
 
-    function services.PhysicsService:Spherecast(_, radius, _, params)
+    function services.PhysicsService:Spherecast(from, radius, direction, params)
       assert.are.same({ hull, character }, params.FilterDescendantsInstances)
-      return {
-        Position = vector(0, 0, 0.12 + radius),
-        Normal = vector(0, 0, 1),
-        Distance = 0.12 + radius,
-      }
+      assert.is_near(constants.SHIP_COLLISION_RADIUS, radius, 1e-6)
+      return spherecast_planes(from, radius, direction, planes)
     end
 
     local env = setmetatable({
@@ -43,13 +86,47 @@ describe("服务端实船扫掠", function()
     local sender = { accountKey = "1", actorKind = "player", entryId = "e1", voyageId = "v1" }
     ship_control.register_ship(body.controller, sender, 1)
     body.unitsByAccount["1"] = hull
+    return body, sender
+  end
+
+  local function submit_and_step(body, sender, dirX, dirZ)
     local input = protocol.build_control_input({
-      entryId = "e1", voyageId = "v1", inputSeq = 1, dirX = 0, dirZ = 1, throttle = 1, isStop = false,
+      entryId = "e1",
+      voyageId = "v1",
+      inputSeq = 1,
+      dirX = dirX,
+      dirZ = dirZ,
+      throttle = 1,
+      isStop = false,
     })
     assert.is_true(body:submit_input(sender, input, 1).accepted)
     body:step_simulation(1 / 60)
-    local pose = body:get_ship_pose("1")
+    return body:get_ship_pose("1")
+  end
+
+  it("排除 SE 玩家和船体，按接触时的球心行程停在岸前", function()
+    local body, sender = create_body({ plane(0, 1, 0.12) })
+    local pose = submit_and_step(body, sender, 0, 1)
     assert.is_true(pose.collidedShore)
+    assert.is_near(0.04, pose.position.z, 1e-6)
+  end)
+
+  it("斜向撞岸后沿切线滑行", function()
+    local body, sender = create_body({ plane(1, 0, 0.06) })
+    local pose = submit_and_step(body, sender, 0.6, 0.8)
+    assert.is_true(pose.collidedShore)
+    assert.is_near(0.012, pose.position.x, 1e-6)
+    assert.is_near(0.133333333333, pose.position.z, 1e-6)
+  end)
+
+  it("同一帧切线滑行遇第二块礁石时停在岸前", function()
+    local body, sender = create_body({
+      plane(1, 0, 0.06),
+      plane(0, 1, 0.12),
+    })
+    local pose = submit_and_step(body, sender, 0.6, 0.8)
+    assert.is_true(pose.collidedShore)
+    assert.is_near(0.012, pose.position.x, 1e-6)
     assert.is_near(0.04, pose.position.z, 1e-6)
   end)
 end)

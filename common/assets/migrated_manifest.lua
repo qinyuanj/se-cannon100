@@ -1,4 +1,4 @@
--- 业务标定独立于宿主的 data/ModelPrefab.lua。未迁入项的标识留 nil，查询返回独立深拷贝。
+-- 标定偏移以米计，偏航以度计。未迁入项的标识留 nil，查询返回独立深拷贝。
 local migrated_manifest = {}
 
 migrated_manifest.SCHEMA_VERSION = 1
@@ -37,7 +37,7 @@ migrated_manifest.APPEARANCE_MODES = {
 migrated_manifest.DEFAULT_SHIP_KEY = "ship_lv1"
 migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS = 1.6
 migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER = 1.5
-migrated_manifest.TEN_KILL_LINEAR_SCALE = 1.5 ^ (1 / 3)
+migrated_manifest.TEN_KILL_LINEAR_SCALE = migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER ^ (1 / 3)
 
 local function copy_vec3(vec, defaultY)
   if type(vec) ~= "table" then
@@ -174,15 +174,14 @@ local function make_ship_entry(spec)
   entry.sourceBaseline = {
     childCount = spec.childCount,
     meshKindCount = spec.meshKindCount,
-    unmatchedMeshRecordCount = spec.unmatchedMeshRecordCount or 0,
+    unmatchedMeshRecordCount = 0,
     splineRecordCount = spec.splineRecordCount or 0,
     negativeScaleRecordCount = spec.negativeScaleRecordCount or 0,
-    unmatchedMeshIds = spec.unmatchedMeshIds,
   }
   entry.calibration.waterlineOffsetY = 0
   entry.calibration.deckOffset = copy_vec3(spec.deckOffset, migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS)
   entry.calibration.muzzleOffset = copy_vec3(spec.muzzleOffset, 0)
-  if entry.status == migrated_manifest.STATUSES.MIGRATED_WITH_GAPS then
+  if spec.splineRecordCount then
     entry.appearanceGaps[1] = {
       partName = "样条帆面",
       meshId = 19000044,
@@ -191,6 +190,22 @@ local function make_ship_entry(spec)
       note = "SE 原生预设只显示方块。按原图控制点、宽度和染色分三段重组，近看有折痕和接缝。",
       resolved = false,
     }
+  end
+  if spec.recoveredMeshes then
+    local baseline = entry.sourceBaseline
+    baseline.unmatchedMeshIds = {}
+    for index, mesh in ipairs(spec.recoveredMeshes) do
+      baseline.unmatchedMeshIds[index] = mesh.meshId
+      baseline.unmatchedMeshRecordCount = baseline.unmatchedMeshRecordCount + mesh.recordCount
+      entry.appearanceGaps[#entry.appearanceGaps + 1] = {
+        partName = mesh.partName,
+        meshId = mesh.meshId,
+        recordCount = mesh.recordCount,
+        severity = migrated_manifest.GAP_SEVERITIES.MINOR,
+        note = "原图盘点时缺少同号候选。宿主内已找到原网格和皮肤，重开及普通、十杀尺寸试玩均匹配。",
+        resolved = true,
+      }
+    end
   end
   return entry
 end
@@ -304,7 +319,6 @@ local DEFAULT_ENTRIES = {
     childCount = 121,
     meshKindCount = 14,
   }),
-  -- 10 款战舰皮肤
   make_ship_entry({
     key = "skin_01",
     shipKind = "skin",
@@ -364,10 +378,11 @@ local DEFAULT_ENTRIES = {
     muzzleOffset = { x = 1.06, y = 0.785, z = 0.073 },
     childCount = 260,
     meshKindCount = 15,
-    unmatchedMeshRecordCount = 9,
     splineRecordCount = 110,
     negativeScaleRecordCount = 30,
-    unmatchedMeshIds = { 7000611 },
+    recoveredMeshes = {
+      { meshId = 7000611, partName = "哥特栏杆", recordCount = 9 },
+    },
   }),
   make_ship_entry({
     key = "skin_05",
@@ -414,10 +429,13 @@ local DEFAULT_ENTRIES = {
     muzzleOffset = { x = 0.775, y = 0.67, z = 0.338 },
     childCount = 437,
     meshKindCount = 28,
-    unmatchedMeshRecordCount = 10,
     splineRecordCount = 102,
     negativeScaleRecordCount = 96,
-    unmatchedMeshIds = { 7000611, 7000612, 6000025 },
+    recoveredMeshes = {
+      { meshId = 7000611, partName = "哥特栏杆", recordCount = 2 },
+      { meshId = 7000612, partName = "哥特栏柱", recordCount = 6 },
+      { meshId = 6000025, partName = "花园围栏", recordCount = 2 },
+    },
   }),
   make_ship_entry({
     key = "skin_08",
@@ -448,10 +466,11 @@ local DEFAULT_ENTRIES = {
     muzzleOffset = { x = 0.86, y = 0.95, z = 0.33 },
     childCount = 221,
     meshKindCount = 14,
-    unmatchedMeshRecordCount = 4,
     splineRecordCount = 17,
     negativeScaleRecordCount = 74,
-    unmatchedMeshIds = { 7000609 },
+    recoveredMeshes = {
+      { meshId = 7000609, partName = "哥特尖顶", recordCount = 4 },
+    },
   }),
   make_ship_entry({
     key = "skin_10",
@@ -552,7 +571,7 @@ function migrated_manifest.get_manifest()
   }
 end
 
-function migrated_manifest.get_entry(key, manifest)
+local function find_entry(key, manifest)
   if type(key) ~= "string" or #key == 0 then
     return nil
   end
@@ -563,10 +582,14 @@ function migrated_manifest.get_entry(key, manifest)
   for index = 1, #entries do
     local entry = entries[index]
     if type(entry) == "table" and entry.key == key then
-      return clone_entry(entry)
+      return entry
     end
   end
   return nil
+end
+
+function migrated_manifest.get_entry(key, manifest)
+  return clone_entry(find_entry(key, manifest))
 end
 
 local MIGRATED_READY_STATUSES = {
@@ -589,25 +612,17 @@ local function is_valid_prefab_uri(value)
 end
 
 local function scale_vec3(vec, factor)
-  return {
-    x = (vec.x or 0) * factor,
-    y = (vec.y or 0) * factor,
-    z = (vec.z or 0) * factor,
-  }
+  return { x = vec.x * factor, y = vec.y * factor, z = vec.z * factor }
 end
 
 local function scale_ship_calibration(calibration, factor)
-  local cloned = clone_calibration(migrated_manifest.CATEGORIES.SHIP, calibration)
-  if factor == 1 then
-    return cloned
-  end
   return {
-    waterlineOffsetY = (cloned.waterlineOffsetY or 0) * factor,
-    localOffset = scale_vec3(cloned.localOffset, factor),
-    forwardYawDeg = cloned.forwardYawDeg or 0,
-    uniformScale = (cloned.uniformScale or 1) * factor,
-    deckOffset = scale_vec3(cloned.deckOffset, factor),
-    muzzleOffset = scale_vec3(cloned.muzzleOffset, factor),
+    waterlineOffsetY = calibration.waterlineOffsetY * factor,
+    localOffset = scale_vec3(calibration.localOffset, factor),
+    forwardYawDeg = calibration.forwardYawDeg,
+    uniformScale = calibration.uniformScale * factor,
+    deckOffset = scale_vec3(calibration.deckOffset, factor),
+    muzzleOffset = scale_vec3(calibration.muzzleOffset, factor),
   }
 end
 
@@ -620,13 +635,6 @@ local function default_ship_calibration(factor)
     deckOffset = { x = 0, y = migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS, z = 0 },
     muzzleOffset = { x = 0, y = 0, z = 0 },
   }, factor)
-end
-
-local function is_entry_preset_ready(entry)
-  return type(entry) == "table"
-    and entry.category == migrated_manifest.CATEGORIES.SHIP
-    and MIGRATED_READY_STATUSES[entry.status] == true
-    and is_valid_prefab_uri(entry.prefabUri)
 end
 
 function migrated_manifest.list_entries(category, manifest)
@@ -642,77 +650,6 @@ function migrated_manifest.list_entries(category, manifest)
     end
   end
   return result
-end
-
-function migrated_manifest.resolve_ship_appearance(key, options)
-  local opts = type(options) == "table" and options or {}
-  local tenKillScaled = opts.tenKillScaled == true
-  local scaleMultiplier = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
-
-  local entry = migrated_manifest.get_entry(key, opts.manifest)
-  if not entry or entry.category ~= migrated_manifest.CATEGORIES.SHIP then
-    return {
-      mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
-      key = key,
-      requestedKey = key,
-      resolvedKey = nil,
-      reason = "unknown_ship_key",
-      presetUri = nil,
-      prefabId = nil,
-      tenKillScaled = tenKillScaled,
-      scaleMultiplier = scaleMultiplier,
-      calibration = default_ship_calibration(scaleMultiplier),
-    }
-  end
-
-  if is_entry_preset_ready(entry) then
-    return {
-      mode = migrated_manifest.APPEARANCE_MODES.PRESET,
-      key = entry.key,
-      requestedKey = key,
-      resolvedKey = entry.key,
-      status = entry.status,
-      presetUri = entry.prefabUri,
-      prefabId = entry.prefabId,
-      tenKillScaled = tenKillScaled,
-      scaleMultiplier = scaleMultiplier,
-      calibration = scale_ship_calibration(entry.calibration, scaleMultiplier),
-    }
-  end
-
-  if entry.shipKind == "skin" and is_non_empty_string(opts.fallbackShipKey) then
-    local fallbackEntry = migrated_manifest.get_entry(opts.fallbackShipKey, opts.manifest)
-    if is_entry_preset_ready(fallbackEntry) then
-      return {
-        mode = migrated_manifest.APPEARANCE_MODES.PRESET,
-        key = fallbackEntry.key,
-        requestedKey = key,
-        resolvedKey = fallbackEntry.key,
-        fallbackFrom = key,
-        fallbackReason = "skin_not_migrated",
-        status = fallbackEntry.status,
-        presetUri = fallbackEntry.prefabUri,
-        prefabId = fallbackEntry.prefabId,
-        tenKillScaled = tenKillScaled,
-        scaleMultiplier = scaleMultiplier,
-        calibration = scale_ship_calibration(fallbackEntry.calibration, scaleMultiplier),
-      }
-    end
-  end
-
-  return {
-    mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
-    key = entry.key,
-    requestedKey = key,
-    resolvedKey = nil,
-    fallbackShipKey = opts.fallbackShipKey,
-    reason = "not_migrated",
-    presetUri = nil,
-    prefabId = nil,
-    tenKillScaled = tenKillScaled,
-    scaleMultiplier = scaleMultiplier,
-    calibration = default_ship_calibration(scaleMultiplier),
-  }
 end
 
 function migrated_manifest.list_appearance_gaps(manifest)
@@ -842,6 +779,65 @@ local function validate_entry_calibration(errors, entry, key)
       push_error(errors, "invalid_ground_offset", key, "岛礁 groundOffsetY 必须是有限数值")
     end
   end
+end
+
+local function preset_problem(entry)
+  if not entry or entry.category ~= migrated_manifest.CATEGORIES.SHIP then
+    return "unknown_ship_key"
+  end
+  if not MIGRATED_READY_STATUSES[entry.status] or not is_valid_prefab_uri(entry.prefabUri) then
+    return "not_migrated"
+  end
+  local errors = {}
+  validate_entry_calibration(errors, entry, entry.key)
+  if #errors > 0 then
+    return "invalid_calibration"
+  end
+end
+
+function migrated_manifest.resolve_ship_appearance(key, options)
+  local opts = type(options) == "table" and options or {}
+  local tenKillScaled = opts.tenKillScaled == true
+  local factor = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+  local entry = find_entry(key, opts.manifest)
+  local reason = preset_problem(entry)
+  local fallbackReason
+  if reason and entry and entry.shipKind == "skin" and is_non_empty_string(opts.fallbackShipKey) then
+    local base = find_entry(opts.fallbackShipKey, opts.manifest)
+    if base and base.shipKind == "base" and not preset_problem(base) then
+      entry = base
+      fallbackReason = reason == "not_migrated" and "skin_not_migrated" or reason
+      reason = nil
+    end
+  end
+
+  if reason then
+    return {
+      mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
+      key = key,
+      requestedKey = key,
+      fallbackShipKey = opts.fallbackShipKey,
+      reason = reason,
+      tenKillScaled = tenKillScaled,
+      scaleMultiplier = factor,
+      calibration = default_ship_calibration(factor),
+    }
+  end
+
+  return {
+    mode = migrated_manifest.APPEARANCE_MODES.PRESET,
+    key = entry.key,
+    requestedKey = key,
+    resolvedKey = entry.key,
+    fallbackFrom = fallbackReason and key,
+    fallbackReason = fallbackReason,
+    status = entry.status,
+    presetUri = entry.prefabUri,
+    prefabId = entry.prefabId,
+    tenKillScaled = tenKillScaled,
+    scaleMultiplier = factor,
+    calibration = scale_ship_calibration(entry.calibration, factor),
+  }
 end
 
 function migrated_manifest.validate_manifest(manifest)

@@ -84,9 +84,9 @@
 
 | 补齐路径 | 涵盖业务键 | 数量 | 最晚交付里程碑 | 开发期临时占位 URI | 缺口原因与补齐方式 |
 | --- | --- | ---: | --- | --- | --- |
-| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_07`（飞翔的荷兰人号） | 1 | M1 | `official://image/12007` | 随首批船体迁入后按第 6 节 3/4 商店机位出图并上传自定义图片 |
-| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_01`、`icon_goods_skin_10` | 2 | M2 | `official://image/12007` | 随二批（前进梅丽号、努力号）迁入后按第 6 节规范出图 |
-| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_02`～`06`、`08`、`09` | 7 | M3 | `official://image/12007` | 随三批剩余 7 款皮肤迁入后按第 6 节规范出图 |
+| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_07`（飞翔的荷兰人号） | 1 | M1 | `official://image/12007` | 已按第 6 节出图，待上传并登记图片 URI |
+| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_01`、`icon_goods_skin_10` | 2 | M2 | `official://image/12007` | 已按第 6 节出图，待上传并登记图片 URI |
+| 船体迁移截图生成 (`hull_migration_preview_capture`) | `icon_goods_skin_02`～`06`、`08`、`09` | 7 | M3 | `official://image/12007` | 已按第 6 节出图，待上传并登记图片 URI |
 | 定制 2D 图标上传 (`custom_2d_art_upload`) | `icon_skill_28`～`32`（3～7 阶舰体升阶） | 5 | M2 | `12007` / `14116` | 官方库缺分阶帆炮/甲板区分图；可由迁入基础舰 Lv3～Lv7 截剪影或专绘 |
 | 定制 2D 图标上传 (`custom_2d_art_upload`) | `icon_accessory_03`（链弹） | 1 | M2 | `official://image/12002` | 官方库缺双球铁链弹专图（`12002` 外观为手铐） |
 | 定制 2D 图标上传 (`custom_2d_art_upload`) | `icon_accessory_06`～`09`（4 档船帆） | 4 | M2 | `official://image/12007` | 官方库未收录独立横帆/三角帆 2D 图标 |

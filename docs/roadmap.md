@@ -4,7 +4,7 @@
 
 ## 交付原则与现状边界
 
-探路批五个预设已通过重开、三视图审图与 PC 试玩。[正常入口](../client/main.lua)完成首包同步和主档恢复，战舰 Lv1 绕海岛2 通过四个检查点，服务端和客户端进度从 2 增至 3。Studio 中已验证本地机器人入场、停船、销毁与重进。两件样品使用隔离商品配置在 DataStore 中重放，主档租约接管与旧持有者拒写通过。宿主商品目录为空，真实购买面板和平台回调待配置商品后验收。
+探路批五个预设已通过重开、三视图审图与 PC 试玩。[后续三批资产](assets-and-map.md#三批重开与-pc-试玩记录)已迁入，10 款皮肤的[商店预览图](asset-official-selection.md#7-验证记录)已出图，待上传。[正常入口](../client/main.lua)完成首包同步和主档恢复。战舰 Lv1 绕海岛2 通过四个检查点，首测双端进度从 2 增至 3，重开后复测从 3 增至 4，下一次入场读回 4。Studio 中已验证本地机器人入场、停船、销毁与重进。两件样品使用隔离商品配置在 DataStore 中重放，主档租约接管与旧持有者拒写通过。宿主商品目录为空，真实购买面板和平台回调待配置商品后验收。
 
 开发期验收统一在 PC 试玩环境使用本地机器人完成，移动端性能暂缓验证。地图在发布前一次核对并整体提交，24 项付费商品同版开售。原图 3D 美术资产采用 **Computer Use 与 `editor-cli` 混合流水线**直导绑定宿主，按「M0 探路批验证 → 后续三批集中搬迁」两步走推进，2D 图标、特效与音效优先选用 SE 官方资产库（权衡见[资产搬迁决策](adr/0007-computer-use-asset-migration.md)）。M0 探路批允许与 M1 离线规则代码并行开发，但进入 M1 实机联调前必须完成 M0 探路批迁入与 PC 试玩收口。遇到平台暂不可测的数据或字段，记入开发记录并启用既定兜底方案，不阻塞主线开发。决策背景见[PC 试玩与一次发布决策](adr/0006-pc-playtest-and-single-release.md)。
 
@@ -38,7 +38,7 @@
 按以下三步完成首次联调与部署检查。
 
 1. **探路批搬迁与宿主同步。** 按[资产搬迁决策](adr/0007-computer-use-asset-migration.md)采用 Computer Use + `editor-cli` 混合流水线，在原图核对 Lv1（62 条子件）、「海岛2」（12 条子件）与 3 种弹体样件并导出资源包，直导绑定宿主并保存；同时在目标图核对人数配置与两件样品。运行 `editor-cli status --json` 确认绑定宿主处于空闲编辑态、核对预设差集与 `code diff`，导出资源表后执行 `lua tools/cli.lua sync` 预览并应用，并建立 `common/` 纯 Lua 标定清单。转换步骤见[素材与海域](assets-and-map.md)、[官方转换图解](https://u5-creator.s3.game.163.com/manual/se/module/se_fsunitconvert.html)与[预设服务](https://u5-creator.s3.game.163.com/manual/se/editor_api/service/PrefabService.html)。
-2. **审图与首次试玩。** 保存重开后按预设标识重新实例化五个样本，拍摄[带尺三视图](asset-official-selection.md#6-船体三视图与-10-款战舰皮肤商店预览图截取规范)。人工审图通过后，先通过[仓库离线检查](../README.md#L72)，再运行 `lua tools/cli.lua deploy` 预览并加 `--apply` 推送（含删除时单核 `--allow-delete`），确认收尾返回 `editor_verified=true`，见[部署收尾](../tools/editor_finalize.lua#L259)。执行 `play start` 后轮询至 `in_game_runtime=true` 并等待约 3 秒，核对双端构建标记、首包每秒补发最多 10 次、延后角色挂接、唯一出船、转向停船与离场清理。结束时执行 `play stop`，等待 `edit_mode=true`、`in_game_runtime=false` 与 `editor_state=idle` 后再编辑或重启。参考[双端入口](https://ugc.163.com/manual/se/lua/beginner/topics/01-project-setup-and-entrypoints.html)与[远程事件](../EggyAPI.lua#L8286)。
+2. **审图与首次试玩。** 保存重开后按预设标识重新实例化五个样本，拍摄[带尺三视图](asset-official-selection.md#6-船体三视图与-10-款战舰皮肤商店预览图截取规范)。人工审图通过后，先通过[仓库离线检查](../README.md#L72)，再运行 `lua tools/cli.lua deploy` 预览并加 `--apply` 推送（含删除时单独核对 `--allow-delete`），确认收尾返回 `editor_verified=true`，见[部署收尾](../tools/editor_finalize.lua#L259)。执行 `play start` 后轮询至 `in_game_runtime=true` 且 `editor_state=playing`，再等约 3 秒。核对双端构建标记、首包每秒补发最多 10 次、延后角色挂接、唯一出船、转向停船与离场清理。结束时执行 `play stop`，等待 `edit_mode=true`、`in_game_runtime=false` 与 `editor_state=idle` 后再编辑或重启。参考[双端入口](https://ugc.163.com/manual/se/lua/beginner/topics/01-project-setup-and-entrypoints.html)与[远程事件](../EggyAPI.lua#L8286)。
 3. **核对样船、弹体与两件商品。** 确认 Lv1 使用本图预设，按 0°、90°、180°、270° 转向并绕岛试航，检查角色与炮口随船旋转、船体不穿岸、射线穿树冠并撞树干。加载三种弹体并核对位姿。同步在 PC 核对两件样品的可见入口、取消面板与隔离档重放。接口见[加载接口](../EggyAPI.lua#L4504)、[枢轴接口](../EggyAPI.lua#L8703)、[商品事件](../EggyAPI.lua#L4604)与[系统购买面板](../EggyAPI.lua#L4708)。
 
 下表逐项核对 M0 交付证据。
@@ -169,7 +169,7 @@ M3 按以下四步完成完整海域、榜单统计、全量商品活动与 20 �
 
 **M4 交付检查表。** 发布前留存四项记录，包括完整版本与关测后正常入口路线、PC 试玩与 600 秒百船及五类恢复记录、24 项商品配置总账与补发记录、旧档兼容与[LogService](../EggyAPI.lua#L4934)及[AnalyticsService](../EggyAPI.lua#L4298)采集及平台缺口清单。
 
-**离线推演与未实测项声明。** 目前仅在离线模型中复核了技能状态、720 组复活、720 组邀新、240 组净击杀、720 组补发与 10 组机器人时间边界。PC 实机试玩、平台真实扣款与交付、线上同服百人容量、真实跨服接管与移动端性能均未实测，任何交付记录不得将离线推演写为实机验证结论。
+**离线推演与未实测项声明。** 目前仅在离线模型中复核了技能状态、720 组复活、720 组邀新、240 组净击杀、720 组补发与 10 组机器人时间边界。M1 至 M4 的玩法联调、平台真实扣款与交付、线上同服百人容量、真实跨服接管与移动端性能仍待实测。
 
 ## 每次交付的工程验证与留档规范
 

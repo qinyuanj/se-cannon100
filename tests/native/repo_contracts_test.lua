@@ -178,7 +178,7 @@ return require -- 行注释不改变调用
     local hits = {}
     for _, path in ipairs(files) do
       local ext = path:match("%.([^./]+)$")
-      local text = { lua = true, md = true, json = true, yml = true, yaml = true, ps1 = true, txt = true, edn = true }
+      local text = { lua = true, md = true, json = true, yml = true, yaml = true, ps1 = true, txt = true, edn = true, csv = true }
       if text[ext] or path:sub(1, 1) == "." and not path:find("/", 1, true) then
         text_violations(path, read(path), hits)
       end

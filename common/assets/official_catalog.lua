@@ -1,4 +1,3 @@
--- SE 官方表现选配与待补美术缺口清单（纯 Lua，零引擎依赖；不写入宿主回同步的 data/ 目录）。
 -- 不变式：严禁按显示名猜拼 official:// URI，两代编号（data/OfficialAsset.lua 与 .teamai CSV）不混用；
 -- 缺口条目 assetUri 恒为 nil 并显式标明最晚交付里程碑（最晚 M3 前）；全部查询接口返回独立深拷贝。
 local official_catalog = {
@@ -147,10 +146,9 @@ local function gap_entry(spec)
   }
 end
 
+local SKIN_PREVIEW_GAP = "已按迁入船体生成商店预览图，待上传并登记平台返回的图片 URI。"
+
 local ENTRIES = {
-  -- =====================================================================
-  -- 1. 场景功能物件（3 项）
-  -- =====================================================================
   selected_entry({
     key = "scene_island_chest",
     category = C.SCENE_PROP,
@@ -191,9 +189,6 @@ local ENTRIES = {
     notes = "外观核实为浅青色半透明竖直水墙与焦散光影；4 港 16 道门独立命名寻址，表现件关船体碰撞，服务端按门线全高度拦截炮弹与鱼雷。",
   }),
 
-  -- =====================================================================
-  -- 2. 核心战斗特效（8 项）
-  -- =====================================================================
   selected_entry({
     key = "vfx_muzzle_flash",
     category = C.COMBAT_VFX,
@@ -283,9 +278,6 @@ local ENTRIES = {
     notes = "燃烧弹叠层点燃期间挂接于甲板中心，损管清除或到期立即关闭。",
   }),
 
-  -- =====================================================================
-  -- 3. 核心战斗与界面音效（5 项）
-  -- =====================================================================
   selected_entry({
     key = "sfx_cannon_fire",
     category = C.COMBAT_SFX,
@@ -342,9 +334,6 @@ local ENTRIES = {
     notes = "配件商店、战舰商城与金豆商城确认到账后播放。",
   }),
 
-  -- =====================================================================
-  -- 4. 2D UI 图标：32 项技能（1～32）
-  -- =====================================================================
   selected_entry({
     key = "icon_skill_01",
     category = C.UI_ICON_SKILL,
@@ -654,9 +643,6 @@ local ENTRIES = {
     temporaryFallbackUri = "official://image/12007",
   }),
 
-  -- =====================================================================
-  -- 5. 2D UI 图标：28 件配件（1～28）
-  -- =====================================================================
   selected_entry({
     key = "icon_accessory_01",
     category = C.UI_ICON_ACCESSORY,
@@ -902,9 +888,6 @@ local ENTRIES = {
     temporaryFallbackUri = "official://image/14180",
   }),
 
-  -- =====================================================================
-  -- 6. 2D UI 图标：24 项商业化商品（与 docs/monetization.md 业务编号对齐）
-  -- =====================================================================
   selected_entry({
     key = "icon_goods_berry_50",
     category = C.UI_ICON_GOODS,
@@ -1039,7 +1022,7 @@ local ENTRIES = {
     key = "icon_goods_skin_01",
     category = C.UI_ICON_GOODS,
     displayName = "前进梅丽号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由二批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M2,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1048,7 +1031,7 @@ local ENTRIES = {
     key = "icon_goods_skin_02",
     category = C.UI_ICON_GOODS,
     displayName = "千里阳光号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1057,7 +1040,7 @@ local ENTRIES = {
     key = "icon_goods_skin_03",
     category = C.UI_ICON_GOODS,
     displayName = "奥罗·杰克逊号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1066,7 +1049,7 @@ local ENTRIES = {
     key = "icon_goods_skin_04",
     category = C.UI_ICON_GOODS,
     displayName = "莫比迪克号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1075,7 +1058,7 @@ local ENTRIES = {
     key = "icon_goods_skin_05",
     category = C.UI_ICON_GOODS,
     displayName = "红色势力号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1084,7 +1067,7 @@ local ENTRIES = {
     key = "icon_goods_skin_06",
     category = C.UI_ICON_GOODS,
     displayName = "黑珍珠号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1093,7 +1076,7 @@ local ENTRIES = {
     key = "icon_goods_skin_07",
     category = C.UI_ICON_GOODS,
     displayName = "飞翔的荷兰人号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由首批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M1,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1102,7 +1085,7 @@ local ENTRIES = {
     key = "icon_goods_skin_08",
     category = C.UI_ICON_GOODS,
     displayName = "安妮女王复仇号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1111,7 +1094,7 @@ local ENTRIES = {
     key = "icon_goods_skin_09",
     category = C.UI_ICON_GOODS,
     displayName = "沉默玛丽号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由三批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M3,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
@@ -1120,15 +1103,12 @@ local ENTRIES = {
     key = "icon_goods_skin_10",
     category = C.UI_ICON_GOODS,
     displayName = "努力号（皮肤预览图）",
-    gapReason = "按 ADR-0007 由二批迁入后的真实船体按统一商店 3/4 斜视规范截图生成并上传自定义图片。",
+    gapReason = SKIN_PREVIEW_GAP,
     latestMilestone = M.M2,
     temporaryFallbackUri = "official://image/12007",
     productionPath = "hull_migration_preview_capture",
   }),
 
-  -- =====================================================================
-  -- 7. 2D UI 图标：五榜与称号（五榜榜首称号 + 称号终结者，共 6 项）
-  -- =====================================================================
   selected_entry({
     key = "icon_title_pirate_king",
     category = C.UI_ICON_LEADERBOARD_TITLE,
@@ -1191,9 +1171,6 @@ local ENTRIES = {
     csvRef = { file = "image.csv", id = "14012", name = "击败" },
   }),
 
-  -- =====================================================================
-  -- 8. 2D UI 图标：免费活动（7 项）
-  -- =====================================================================
   gap_entry({
     key = "icon_activity_sign_in_7d",
     category = C.UI_ICON_ACTIVITY,

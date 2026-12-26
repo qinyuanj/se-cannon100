@@ -147,7 +147,6 @@ function ship_body.create(options)
     local safeX = startPos.x + dx * safeDist / dist
     local safeZ = startPos.z + dz * safeDist / dist
 
-    -- 把剩余位移投到岸线切向，再扫一次，避免沿岸滑动时穿过第二块岩石。
     local nx, nz = normal.x, normal.z
     local projection = (dx * nx + dz * nz) / (nx * nx + nz * nz)
     local remaining = 1 - safeDist / dist

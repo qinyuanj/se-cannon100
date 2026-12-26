@@ -14,7 +14,6 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal(3, #projectiles)
     assert.are.equal(3, #islands)
 
-    -- 核对十杀体积线性缩放具名常量：∛1.5 ≈ 1.144714
     assert.is_true(math.abs(migrated_manifest.TEN_KILL_LINEAR_SCALE ^ 3 - 1.5) < 1e-9)
 
     local hostModels = require("data.ModelPrefab")
@@ -32,7 +31,7 @@ describe("common.assets.migrated_manifest", function()
       assert.matches("^map://preset/[%w_]+$", uri, name)
       assert.are.equal(uri, entry.prefabUri, name)
       assert.is_nil(seenUris[uri], name)
-      seenUris[uri] = true
+      seenUris[uri] = name
       assert.is_nil(entry.prefabId)
       assert.is_true(entry.collisionCleaned)
       assert.are.equal(1, entry.calibration.uniformScale)
@@ -41,8 +40,14 @@ describe("common.assets.migrated_manifest", function()
       if entry.category == "ship" and entry.sourceBaseline.splineRecordCount > 0 then
         gapEntryCount = gapEntryCount + 1
         assert.are.equal("migrated_with_gaps", entry.status)
-        assert.are.equal(1, #entry.appearanceGaps)
-        assert.are.equal(entry.sourceBaseline.splineRecordCount, entry.appearanceGaps[1].recordCount)
+        local unresolved = 0
+        for _, gap in ipairs(entry.appearanceGaps) do
+          if not gap.resolved then
+            unresolved = unresolved + 1
+            assert.are.equal(entry.sourceBaseline.splineRecordCount, gap.recordCount)
+          end
+        end
+        assert.are.equal(1, unresolved, name)
       else
         assert.are.equal("fallback_rebuilt", entry.status)
         assert.are.same({}, entry.appearanceGaps)
@@ -54,12 +59,14 @@ describe("common.assets.migrated_manifest", function()
       end
     end
 
+    for name, uri in pairs(hostModels) do
+      assert.are.equal(name, seenUris[uri], "宿主模型映射未登记或重名 " .. name)
+    end
     assert.are.equal(5048, totalShipChildren)
     assert.are.equal(23, totalUnmatched)
     assert.are.equal(638, totalSpline)
     assert.are.equal(8, gapEntryCount)
 
-    -- 抽样核对关键业务键、原图名称、批次与未匹配基线
     local lv1 = migrated_manifest.get_entry("ship_lv1")
     assert.is_table(lv1)
     assert.are.equal("战舰Lv1", lv1.sourceName)
@@ -134,12 +141,10 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("not_migrated", pendingRes.reason)
     assert.is_nil(pendingRes.presetUri)
 
-    -- 2) 非法键或非船体键安全回退
     local unknownRes = migrated_manifest.resolve_ship_appearance("island_2")
     assert.are.equal("fallback_simplified", unknownRes.mode)
     assert.are.equal("unknown_ship_key", unknownRes.reason)
 
-    -- 3) 已迁入基础舰返回 preset 模式并携带标定深拷贝
     local custom = migrated_manifest.get_manifest()
     local lv1Entry, lv3Entry
     for _, entry in ipairs(custom.entries) do
@@ -178,7 +183,6 @@ describe("common.assets.migrated_manifest", function()
     assert.are.same({ x = 0.8, y = 0.4, z = 1.2 }, migratedRes.calibration.muzzleOffset)
     assert.are.equal(1, migratedRes.scaleMultiplier)
 
-    -- 4) 未迁入皮肤优先回退同阶已迁入基础舰，同阶未迁入再回退简化船体
     make_pending(custom, "skin_07")
     local skinFallbackToBase = migrated_manifest.resolve_ship_appearance("skin_07", {
       manifest = custom,
@@ -199,7 +203,6 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("skin_07", skinFallbackToSimplified.key)
     assert.are.equal("not_migrated", skinFallbackToSimplified.reason)
 
-    -- 5) 十杀体积缩放同乘 ∛1.5
     local scaledRes = migrated_manifest.resolve_ship_appearance("ship_lv1", {
       manifest = custom,
       tenKillScaled = true,
@@ -211,12 +214,16 @@ describe("common.assets.migrated_manifest", function()
     assert.is_true(math.abs(scaledRes.calibration.waterlineOffsetY - (-0.35 * k)) < 1e-12)
     assert.is_true(math.abs(scaledRes.calibration.deckOffset.x - (1.0 * k)) < 1e-12)
     assert.is_true(math.abs(scaledRes.calibration.muzzleOffset.z - (1.2 * k)) < 1e-12)
-    -- 确认未修改 custom 原值
     assert.are.equal(0.25, lv1Entry.calibration.uniformScale)
   end)
 
-  it("list_appearance_gaps 返回已重组帆面的差异记录与独立深拷贝", function()
+  it("list_appearance_gaps 区分已恢复的 23 件装饰与仍有接缝的帆面", function()
     local gaps = migrated_manifest.list_appearance_gaps()
+    local recovered = {
+      skin_04 = { [7000611] = 9 },
+      skin_07 = { [7000611] = 2, [7000612] = 6, [6000025] = 2 },
+      skin_09 = { [7000609] = 4 },
+    }
     local expected = {
       { key = "skin_03", sourceName = "奥罗·杰克逊号", recordCount = 56 },
       { key = "skin_04", sourceName = "莫比迪克号", recordCount = 110 },
@@ -233,14 +240,22 @@ describe("common.assets.migrated_manifest", function()
       assert.are.equal(expectedEntry.key, record.key)
       assert.are.equal(expectedEntry.sourceName, record.sourceName)
       assert.are.equal("migrated_with_gaps", record.status)
-      assert.are.equal(1, record.gapCount)
-      assert.are.equal(19000044, record.gaps[1].meshId)
-      assert.are.equal(expectedEntry.recordCount, record.gaps[1].recordCount)
-      assert.are.equal("minor", record.gaps[1].severity)
-      assert.is_false(record.gaps[1].resolved)
+      assert.are.equal(#record.gaps, record.gapCount)
+      local matched = {}
+      for _, gap in ipairs(record.gaps) do
+        assert.are.equal("minor", gap.severity)
+        if gap.resolved then
+          assert.is_nil(matched[gap.meshId])
+          matched[gap.meshId] = gap.recordCount
+        else
+          assert.is_false(gap.resolved)
+          assert.are.equal(19000044, gap.meshId)
+          assert.are.equal(expectedEntry.recordCount, gap.recordCount)
+        end
+      end
+      assert.are.same(recovered[record.key] or {}, matched, record.key)
     end
 
-    -- 修改返回值不影响原清单
     local originalPartName = gaps[1].gaps[1].partName
     gaps[1].gaps[1].partName = "tampered"
     gaps[1].gaps[1].severity = "major"
@@ -259,7 +274,6 @@ describe("common.assets.migrated_manifest", function()
       return false
     end
 
-    -- 1) 内置清单零错误
     local okDefault, defaultErrors = migrated_manifest.validate_manifest(migrated_manifest.get_manifest())
     assert.is_true(okDefault)
     assert.are.same({}, defaultErrors)
@@ -269,7 +283,6 @@ describe("common.assets.migrated_manifest", function()
     assert.is_true(okPending)
     assert.are.same({}, pendingErrors)
 
-    -- 2) 非法入参与空清单
     local okNil, nilErrors = migrated_manifest.validate_manifest(nil)
     assert.is_false(okNil)
     assert.is_true(has_error_code(nilErrors, "invalid_manifest"))
@@ -278,14 +291,12 @@ describe("common.assets.migrated_manifest", function()
     assert.is_false(okEmpty)
     assert.is_true(has_error_code(emptyErrors, "empty_manifest"))
 
-    -- 3) 重复业务键
     local dupManifest = migrated_manifest.get_manifest()
     dupManifest.entries[#dupManifest.entries + 1] = migrated_manifest.get_entry("ship_lv1")
     local okDup, dupErrors = migrated_manifest.validate_manifest(dupManifest)
     assert.is_false(okDup)
     assert.is_true(has_error_code(dupErrors, "duplicate_key"))
 
-    -- 4) pending 状态携带 prefabUri / prefabId 必须报错
     local pendingUriManifest = migrated_manifest.get_manifest()
     pendingUriManifest.entries[1].status = "pending"
     pendingUriManifest.entries[1].prefabUri = "map://preset/illegal_pending"
@@ -293,7 +304,6 @@ describe("common.assets.migrated_manifest", function()
     assert.is_false(okPendingUri)
     assert.is_true(has_error_code(pendingUriErrors, "pending_must_not_have_prefab"))
 
-    -- 5) migrated 状态缺少 prefabUri 或前缀非法必须报错
     local migratedMissingUri = migrated_manifest.get_manifest()
     migratedMissingUri.entries[1].status = "migrated"
     migratedMissingUri.entries[1].prefabUri = nil
@@ -308,7 +318,6 @@ describe("common.assets.migrated_manifest", function()
     assert.is_true(has_error_code(badUriErrors, "invalid_prefab_uri"))
     assert.is_true(has_error_code(badUriErrors, "invalid_prefab_id"))
 
-    -- 6) 标定边界：零缩放、负缩放、NaN、Inf、越界偏航与非法向量
     local badScales = { 0, -0.5, 0 / 0, math.huge, -math.huge }
     for _, scaleValue in ipairs(badScales) do
       local badScaleManifest = migrated_manifest.get_manifest()
@@ -337,7 +346,6 @@ describe("common.assets.migrated_manifest", function()
     assert.is_true(has_error_code(vecErrors, "invalid_deck_offset"))
     assert.is_true(has_error_code(vecErrors, "invalid_muzzle_offset"))
 
-    -- 岛礁 groundOffsetY 非法
     local badIslandManifest = migrated_manifest.get_manifest()
     for _, entry in ipairs(badIslandManifest.entries) do
       if entry.key == "island_2" then
@@ -348,7 +356,6 @@ describe("common.assets.migrated_manifest", function()
     assert.is_false(okIsland)
     assert.is_true(has_error_code(islandErrors, "invalid_ground_offset"))
 
-    -- 7) migrated_with_gaps 缺少缺口记录或含非法缺口字段时报错；合法缺口记录通过
     local gapsManifest = migrated_manifest.get_manifest()
     local dutchman
     for _, entry in ipairs(gapsManifest.entries) do

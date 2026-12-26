@@ -39,6 +39,9 @@ local ROW_BTN_HEIGHT = 44
 local FONT_SIZE_HEADER = 24
 local FONT_SIZE_BODY = 20
 local FONT_SIZE_BUTTON = 20
+local PANEL_IMAGE = "official://image/11017"
+local BUTTON_NORMAL_IMAGE = "official://image/10047"
+local BUTTON_PRESSED_IMAGE = "official://image/10048"
 
 local function safe_call(fn, ...)
   if type(fn) == "function" then
@@ -92,6 +95,12 @@ function shop_panel.create()
   local panel = {
     playersService = playersService,
     commodityService = okSvc and commodityService or nil,
+    colors = {
+      white = Color.New(255, 255, 255, 255),
+      disabled = Color.New(160, 170, 185, 255),
+      buttonText = Color.New(13, 34, 54, 255),
+      background = Color.New(15, 38, 62, 210),
+    },
     viewState = shop_view.new(),
     runtimeInstance = nil,
     uiBuilt = false,
@@ -131,7 +140,7 @@ function PanelMethods:_create_label(parent, name, x, y, w, h, text, fontSize)
     Position = Vector2.New(x, PANEL_HEIGHT - y),
     Size = Vector2.New(w, h),
     Text = text,
-    TextColor = Color.New(255, 255, 255, 255),
+    TextColor = self.colors.white,
     TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Left,
     TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center,
     TouchEnabled = false,
@@ -152,12 +161,12 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
     Position = Vector2.New(x, PANEL_HEIGHT - y),
     Size = Vector2.New(w, h),
     ButtonText = text,
-    NormalImage = "official://image/10047",
-    PressImage = "official://image/10048",
-    DisableImage = "official://image/10047",
-    ButtonNormalColor = Color.New(255, 255, 255, 255),
-    ButtonDisableColor = Color.New(160, 170, 185, 255),
-    ButtonTextColor = Color.New(13, 34, 54, 255),
+    NormalImage = BUTTON_NORMAL_IMAGE,
+    PressImage = BUTTON_PRESSED_IMAGE,
+    DisableImage = BUTTON_NORMAL_IMAGE,
+    ButtonNormalColor = self.colors.white,
+    ButtonDisableColor = self.colors.disabled,
+    ButtonTextColor = self.colors.buttonText,
     ButtonTextFontSize = FONT_SIZE_BUTTON,
     TouchEnabled = true,
     Disabled = true,
@@ -188,8 +197,8 @@ function PanelMethods:_ensure_ui()
     Anchor = Vector2.New(0, 1),
     Position = Vector2.New(PANEL_LEFT_X, parentRoot.Size.y - PANEL_TOP_MARGIN),
     Size = Vector2.New(PANEL_WIDTH, PANEL_HEIGHT),
-    Image = "official://image/11017",
-    Color = Color.New(15, 38, 62, 210),
+    Image = PANEL_IMAGE,
+    Color = self.colors.background,
     Visible = true,
   })
   if not container then

@@ -2,7 +2,7 @@
 
 蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 工程仓库。
 
-**现状：M0 核心工程链路已离线落地（尚未做编辑器试玩与线上平台验收）。** 已实现双端入口（`client/main.lua`、`server/main.lua`）、共享协议与商品目录配置、服务端唯一入场/出船/泊位分配、客户端快照补发与最小样品 UI、简化船体操控与外观挂接、账号主档持久化与租约控制、绕「海岛2」航线测试记账、两件样品商品目录校验与 `auto_aim` 永久权益、`diamond_100` 累计份数记账与永久限购，以及 Studio 本地机器人演练链路。语法、lint、离线测试和 EmmyLua 诊断都是静态 / 离线门禁：通过不等于做过编辑器试玩，也不等于地图可运行、玩法或平台回调已验收。
+**M0 探路批已通过绑定宿主 PC 试玩。** 双端入口已接通入场与出船、快照、操控、主档租约、本地机器人和两件样品的隔离记账。战舰 Lv1 已完成绕海岛2 航行。17 艘战舰、3 种弹体和 3 套岛礁已迁入。真实购买和平台回调待配置商品后验收。详见[试玩记录](docs/roadmap.md#交付原则与现状边界)和[资产验收](docs/assets-and-map.md#三批重开与-pc-试玩记录)。
 
 ## 环境与依赖（Windows）
 
@@ -57,7 +57,7 @@ lua tools/cli.lua deploy
 | `deploy` | 预览 / 把仓库 `client/` `common/` `server/` 的 `.lua` 镜像到编辑器宿主。 |
 | `sync` | 预览 / 把本图宿主的 `EggyAPI.lua`、可选的 `EggyEditorAPI.lua` 与 `data/` 回同步进仓库。 |
 | `docs` | 同步并离线检索 SE 官方手册缓存；从 `EggyAPI.lua` 查类型存根。 |
-| `editor` | 经 editor-cli 打开、查看或停止编辑器与地图。 |
+| `editor` | 经 editor-cli 管理编辑器与地图，导出绑定宿主的模型预设映射。 |
 | `screenshot` | 抓编辑器 / 游戏画面存 PNG。 |
 | `emmylua` | `emmylua_check` 0.25.1 诊断门禁。 |
 | `git-hook-init` | 安装 / 升级本地 pre-commit。 |
@@ -109,11 +109,12 @@ lua tools/cli.lua docs get <文档键>
 lua tools/cli.lua docs stub <类型名|类型.成员|类型:成员>
 lua tools/cli.lua editor status
 lua tools/cli.lua editor open --map <id|目录>
+lua tools/cli.lua editor export-model-prefabs
 lua tools/cli.lua screenshot --info
 ```
 
 - `docs` 的缓存位于 gitignored 的 `.toolcache/se-manual/`，只在显式 `docs sync` 时刷新；任一下载或解析失败时保留旧缓存。`docs stub` 离线读仓库根 `EggyAPI.lua`。
-- `editor` 经 editor-cli 操作，缺省动作是 `open`，`--wait <秒>` 控制等待。`--map` 省略时会取 map_ledger 中最近更新的 SE 地图，所以操作本仓地图时请显式带 `--map <id|目录>`。
+- `editor open` 省略 `--map` 时取 map_ledger 中最近更新的 SE 地图。`editor export-model-prefabs` 使用本仓绑定的宿主，默认只预览。加 `--apply` 写入宿主后，再按[重开与回同步步骤](docs/assets-and-map.md#混合搬迁流水线与保底重组)执行 `sync`。
 - `screenshot` 成功时 stdout 只输出 PNG 的绝对路径（缺省 `tmp/screenshot-<时间>.png`）；缺省后台 PrintWindow，`--backend auto|editor-cli` 等选项见 `screenshot --help`。`screenshot game` 要求编辑器窗口在前台且非最小化。
 - 以上只是命令说明，不是已经执行过的编辑器验证。
 
@@ -129,7 +130,7 @@ lua tools/cli.lua worktree-init
 ## 目录
 
 - `client/`、`server/`：客户端与服务端入口及分层代码——`rules/` 存放零引擎依赖的纯 Lua 确定性规则，`host/` 与 `main.lua` 为轻薄的 SE 引擎装配层。
-- `common/`：三端共享纯 Lua（仓库身份、`common/m0/` 共享常量、协议校验、两件样品商品目录与绕岛航线配置）；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
+- `common/`：三端共享纯 Lua（仓库身份、`common/assets/` 资产与标定清单、`common/m0/` 共享常量、协议校验、两件样品商品目录与绕岛航线配置）；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
 - `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
 - `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。
 - 评审规约见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。

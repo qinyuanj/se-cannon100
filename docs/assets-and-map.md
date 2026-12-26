@@ -17,7 +17,7 @@
 
 17 艘战舰共含 5,048 条合并子件记录（排除船根及运行时挂载的旗帜、玩家、血条与特效），引用 85 种网格编号。核对 [OfficialAsset.lua](../data/OfficialAsset.lua) 后，81 种编号存在同号候选，覆盖 5,025 条记录。其余 23 条未匹配记录仅分布于 3 艘皮肤船，即沉默玛丽号 `7000609`（4 条）、莫比迪克号 `7000611`（9 条），以及飞翔的荷兰人号 `7000611`（2 条）、`7000612`（6 条）与 `6000025`（2 条）。
 
-在绑定宿主中按 `RenderMeshId` 和 `SkinId` 核对 `PrefabService`，找到了这 23 件装饰。哥特尖顶、哥特栏杆、哥特栏柱和花园围栏分别对应官方预设 `101735`、`101737`、`101738` 和 `1510660`。重开后按原图网格和皮肤逐件核对，PC 客户端在普通和十杀尺寸下分别验证了莫比迪克号 9 件、飞翔的荷兰人号 10 件和沉默玛丽号 4 件。实测回执见本地 `tmp/spec13-batches/18/decor_mesh_9642903.json`。[资产清单](../common/assets/migrated_manifest.lua)的 `sourceBaseline` 保留原图盘点数。
+在绑定宿主中按 `RenderMeshId` 和 `SkinId` 核对 `PrefabService`，找到了这 23 件装饰。哥特尖顶、哥特栏杆、哥特栏柱和花园围栏分别对应官方预设 `101735`、`101737`、`101738` 和 `1510660`。重开后按原图网格和皮肤逐件核对，PC 客户端在普通和十杀尺寸下分别验证了莫比迪克号 9 件、飞翔的荷兰人号 10 件和沉默玛丽号 4 件。实测回执见本地 `tmp/spec13-batches/18/decor_mesh_9642903.json`。[资产清单](../common/assets/migrated_manifest.lua)的 `sourceBaseline` 保留原图盘点数。`list_appearance_gaps()` 返回的明细中，`resolved = true` 表示已经补齐，按 `resolved = false` 筛选待修项。
 
 探路批在绑定宿主中按原图网格和皮肤重组了三种弹体。普通弹用 `official://preset/300073`（炮弹），火箭弹用 `official://preset/103326`，鱼雷用 `official://preset/102179`（咸鱼）。重组后的模型使用本图预设 URI，见 [ModelPrefab.lua](../data/ModelPrefab.lua)。
 
@@ -62,7 +62,7 @@
 2. **原图导出资源包（Computer Use）。** 在原图《称霸蛋仔海》PC 编辑器选中本批目标组件组预设或场景组合，右键选择 **导出世界版组件组预设资源包**，按来源与预览区分同名项并标记版本号。
 3. **直导绑定宿主。** 当前 `preset import-preset` 接收 SE 的 `.bin` 文件。对跨版本资源包，用 Computer Use 在《百人海战大乱斗》的**资源包管理**中核对预览、数量与依赖后导入。重复导入会保留旧资源，同名冲突保留已有对象。导入后用 `editor-cli map save --json` 保存。
 4. **差集盘点、标定与摆景（`editor-cli`）。** 调用 `PrefabService:GetAllPrefabIds()` 与步骤 1 基线取差集，并用 `GetPrefabValue` 核对名称与实际 SE 预设标识（场景 `UnitID` 仅当前会话有效，见 [SE 预设服务](https://u5-creator.s3.game.163.com/manual/se/editor_api/service/PrefabService.html)）。随后经编辑态脚本关闭装饰件碰撞与查询、按统一原点与前向测量三视图标定参数，并按本文海域坐标脚本化布置场景。
-5. **重开与回同步。** 完成标定和摆景后执行 `map save --json`，确认 `map dirty --json` 返回 `dirty=false`，再执行 `map reopen --json`。重查实例和编辑状态，用 `World:CreateAsset` 按 URI 实例化每个模型。核对 `ModelUnit` 根、子件变换、染色与碰撞设置。Eggitor 的 [Prefab.lua](../data/Prefab.lua) 仅列出场景界面。空闲编辑态下运行 `lua tools/export_model_prefabs.lua` 预览本图 `PrefabService` 的模型映射，核对后加 `--apply` 写到宿主 `data/ModelPrefab.lua`。再运行 `lua tools/cli.lua sync` 预览，核对后加 `--apply` 回同步。将预设 URI、迁移状态与实测标定值写入[资产清单](../common/assets/migrated_manifest.lua)，未迁入项的 URI 留 `nil`。
+5. **重开与回同步。** 完成标定和摆景后执行 `map save --json`，确认 `map dirty --json` 返回 `dirty=false`，再执行 `map reopen --json`。若旧实例已停止且重开失败，用已登录的启动器通过 `map list` 核对目标草稿，再按草稿键执行 `map open`。重查实例和编辑状态，用 `World:CreateAsset` 按 URI 实例化每个模型。核对 `ModelUnit` 根、子件变换、染色与碰撞设置。Eggitor 的 [Prefab.lua](../data/Prefab.lua) 仅列出场景界面。空闲编辑态下运行 `lua tools/cli.lua editor export-model-prefabs` 预览本图 `PrefabService` 的模型映射，核对后加 `--apply` 写到宿主 `data/ModelPrefab.lua`。再运行 `lua tools/cli.lua sync` 预览，核对后加 `--apply` 回同步。将预设 URI、迁移状态与实测标定值写入[资产清单](../common/assets/migrated_manifest.lua)，未迁入项的 URI 留 `nil`。
 6. **审图与试玩。** 按[三视图规范](asset-official-selection.md#6-船体三视图与-10-款战舰皮肤商店预览图截取规范)拍摄。探路批经人眼确认后再启动 PC 试玩。运行时用 `AssetService:LoadUnitAssetByData` 将模型加载到原点，避免子件沿用制作坐标（需下载的 `custom://` 调 `LoadUnitAssetAsync`），校验 `units[1]` 为 `SpaceUnit` 后挂入世界树并调用 `PivotTo` 验证整体移动与转向，详见 [加载接口](../EggyAPI.lua#L4504)、[枢轴接口](../EggyAPI.lua#L8703) 与 [SE 资产加载](https://u5-creator.s3.game.163.com/manual/se/lua/17-asset-loading.html)。
 
 **验收闸门与外观底线。** 探路批完成后必须暂停并经人眼确认三视图截图；后续三批正常通过即自动连续推进（每批均留存三视图证据，皮肤船同步导出统一视角的商店预览图），仅在触发导出不可选、只剩方块或主体严重变形时暂停待人拍板。含 23 条未匹配网格的 3 艘皮肤船（飞翔的荷兰人号、莫比迪克号、沉默玛丽号）只要主体轮廓完整即可先放行入库，缺损细节登记至外观缺口清单后续集中补修。近景修复可见差异，远景按性能实测简化绳索与栏杆。
@@ -93,7 +93,7 @@
 - **战舰Lv1** 的 62 个子件按原图的 `1/4` 比例重组，船头由原图的 `-X` 对齐到 `+Z`。子件整体平移 `(0, 0.15, -0.57)`，使船心落在水线原点。挂接时根缩放为 `1`，偏航和水线偏移均为 `0`。船舵后方的甲板站位为 `(0, 0.60, -1.57)`，右舷中炮的基准炮口为 `(1.10, 0.32, 0)`。
 - **海岛2** 的 12 个美术子件相对原图 `(291, 7, -116)` 按 `0.8` 等比重组。为贴合地面，缩放前将 05 号棕榈树和 06 号灌木分别下移 `2.2` 和 `0.35`。场景岛心与[绕岛航线](../common/m0/route_config.lua)共用 `(0, 0, -60)`，避开两个出生点。4 块岩石与 15 段树干碰撞体开启阻挡和查询，树冠与花草关闭碰撞和查询。PC 试玩中逐段射线均命中树干，3 棵树从冠顶向下的射线均命中最高一段树干。
 
-审图通过后，在 PC 通过正常入口实测了 0°、90°、180° 与 270° 转向。服务端角色与客户端角色、船模和炮口随船转动。绕岛通过全部四个检查点。向北岸持续推进时，服务端按球面接触点与法向反推球心行程，船沿岸滑动，停船时球心距同一方向的首次接触位置约 0.09 米。普通弹、火箭弹和鱼雷各在四个朝向复核过子件相对位置与轴向。
+审图通过后，在 PC 通过正常入口实测了 0°、90°、180° 与 270° 转向。服务端角色与客户端角色、船模和炮口随船转动。绕岛通过全部四个检查点。向北岸持续推进时，服务端按球面接触点与法向反推球心行程，船沿岸滑动。停船时球心距同一方向的首次接触位置，首测约 0.09 米，重开复测约 0.08 米。两次航行的位姿与停船记录见本地 `tmp/spec13-run/voyage_9967bca/` 和 `tmp/spec13-run/voyage_5c43609/`。普通弹、火箭弹和鱼雷各在四个朝向复核过子件相对位置与轴向。
 
 全部船体以船心水线为共同原点，`+Y` 向上，`+Z` 为约定前向。用 `1×1×1` 方块尺与三视图测量船长、船宽、水线与角色高度，旋转至 0°、90°、180°、270° 确认甲板站位、炮口与头顶节点随船转动。同阶同状态战舰共用命中与通行边界。
 

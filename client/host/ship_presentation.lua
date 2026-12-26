@@ -9,6 +9,7 @@ local ship_presentation = {}
 
 local CAMERA_FOLLOW_DISTANCE_METERS = 24
 local CAMERA_FOLLOW_OFFSET_Y_METERS = 6
+local VISUAL_SCALE_EPSILON = 1e-5
 
 local function disable_visual_collision(unit)
   if unit.CanCollide ~= nil then
@@ -28,7 +29,7 @@ end
 local function restore_visual_scale(part, scale)
   local actual = part.Scale
   local errorMax = math.max(math.abs(actual.x - scale.x), math.abs(actual.y - scale.y), math.abs(actual.z - scale.z))
-  if errorMax < 1e-5 then
+  if errorMax < VISUAL_SCALE_EPSILON then
     return
   end
   for _, child in ipairs(part:GetChildren()) do
@@ -73,15 +74,17 @@ local function prepare_visual(root, scale)
       return
     end
     local targetScales = {}
-    for _, part in ipairs(descendants) do
+    for index, part in ipairs(descendants) do
       if part.PhysicsActive ~= nil and part.RenderMeshId and part.SkinId then
         local v = part.Scale
-        targetScales[part] = Vector3.New(v.x * ratio, v.y * ratio, v.z * ratio)
+        targetScales[index] = Vector3.New(v.x * ratio, v.y * ratio, v.z * ratio)
       end
     end
     root:ScaleTo(scale)
-    for part, target in pairs(targetScales) do
-      restore_visual_scale(part, target)
+    for index, part in ipairs(descendants) do
+      if targetScales[index] then
+        restore_visual_scale(part, targetScales[index])
+      end
     end
   elseif root.SetScale then
     root:SetScale(Vector3.New(scale, scale, scale))
@@ -139,7 +142,6 @@ function ship_presentation.create_simplified_hull_adapter(options)
     id = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
     deckOffset = deckOffset,
     muzzleOffset = opts.muzzleOffset,
-    resolutionPlan = opts.resolutionPlan,
     attach = function(shipRootUnit, context)
       return {
         adapterId = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
@@ -165,9 +167,8 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
     presetUri = presetUri,
     deckOffset = deckOffset,
     muzzleOffset = opts.muzzleOffset,
-    resolutionPlan = opts.resolutionPlan,
     attach = function(shipRootUnit, context)
-      if not shipRootUnit or type(presetUri) ~= "string" or #presetUri == 0 then
+      if not shipRootUnit or not shipRootUnit.GetPivot or type(presetUri) ~= "string" or #presetUri == 0 then
         return nil
       end
       local assetService = game:GetService("AssetService")
@@ -182,6 +183,10 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       end
 
       local root = units[1]
+      if not root or not root.PivotTo then
+        destroy_unit_safely(root)
+        return nil
+      end
       prepare_visual(root, uniformScale)
 
       root.Parent = shipRootUnit
@@ -196,7 +201,6 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
         adapterId = opts.id or ("preset:" .. tostring(presetUri)),
         presetUri = presetUri,
         rootUnit = root,
-        units = units,
         localPivot = localPivot,
         shipPivot = shipPivot,
         hullVisible = hullVisible,
@@ -211,8 +215,13 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       end
     end,
     detach = function(handle, shipRootUnit)
+      if not handle then
+        return
+      end
       destroy_unit_safely(handle.rootUnit)
-      shipRootUnit.ModelVisible = handle.hullVisible
+      if shipRootUnit then
+        shipRootUnit.ModelVisible = handle.hullVisible
+      end
     end,
   }
 end
@@ -229,7 +238,6 @@ function ship_presentation.create_adapter_from_plan(plan)
       scale = plan.scale,
       deckOffset = plan.deckOffset,
       muzzleOffset = plan.muzzleOffset,
-      resolutionPlan = plan,
     })
   end
 
@@ -237,7 +245,6 @@ function ship_presentation.create_adapter_from_plan(plan)
     id = type(plan) == "table" and plan.adapterId or nil,
     deckOffset = type(plan) == "table" and plan.deckOffset or nil,
     muzzleOffset = type(plan) == "table" and plan.muzzleOffset or nil,
-    resolutionPlan = plan,
   })
 end
 
