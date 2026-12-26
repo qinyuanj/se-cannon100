@@ -43,6 +43,10 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Voyage -Ou
 - [绕岛冒烟](../tools/e2e/m0_voyage.ps1)读取[出港折点与四检查点](../common/m0/route_config.lua)。`summary.json` 中 `voyage.samples` 记录入场与航次、双端船位、角色甲板误差和客户端右舷中炮与前炮误差（均小于 0.005 米）。出港段 `passed=0`，四点依次为 1 至 4。回北侧后按球扫测得的船心行程冲岸，停船余量应在 −0.02 至 0.4 米之间。返回北检查点后，记账编号 `op` 应与本次完成时相同，双端进度均为 `initial_progress + 1`。目视复核 `m0_smoke.png`、`voyage_checkpoint_0.png` 和 `voyage_shore.png`。
 - **正式重进** 由发起者停止试玩并等到空闲。用同一隔离身份执行 `pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -OutDir tmp/m1-reentry`。核对新会话和新入场、出船编号，以及服务端玩家的 `progress` 与客户端 `snapProgress` 均等于上次绕岛后的进度。
 
+### 双端同步
+
+单人 PC 试玩正常出船并完成首次区域订阅后，执行 `pwsh -NoProfile -File tools/e2e/m1_sync.ps1 -EditorInstance $target`。探针先核对绑定的项目编号和在线代码，随后在同一试玩会话检查两端的协议、构建标记、监听次数、操作回执和区域补发。查看 `tmp/m1-sync` 内本轮 JSON 的 `preflight.projectID`、`preflight.codeDiff`、`samples` 与 `passed`。#27 预期收到一次 `weapon_unhandled` 拒绝，模拟漏发的区域请求应按原编号补发一次。
+
 ## 长任务交接
 
 默认检查点为 `tmp/m0-smoke/summary.json`。分批执行时为各批指定独立 `-OutDir`。每个资产与每个航行采样点完成后更新摘要。
