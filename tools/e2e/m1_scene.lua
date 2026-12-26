@@ -208,7 +208,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
   -- 编辑态按回读的圆柱轴线与半径测净距。游戏态用 PhysicsService 对实际地形复测。
   local function check_shots(trunks)
     for i, shot in ipairs(island.shots) do
-      local start = point(shot) + vector(0, 0.32, 0)
+      local start = point(shot) + vector(0, assets.muzzleY, 0)
       local delta = point(island.chest) - start
       local clearance, name = math.huge, ""
       for _, unit in ipairs(trunks) do
@@ -217,7 +217,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
         local up = unit:GetRotation() * vector(0, 1, 0)
         for n = 0, 200 do
           local t = n / 200
-          local p = delta * t + vector(0, 16 * t * (1 - t), 0) + start - base
+          local p = delta * t + vector(0, 4 * assets.arcHeight * t * (1 - t), 0) + start - base
           local along = p.x * up.x + p.y * up.y + p.z * up.z
           if along >= 0 and along <= size.y then
             local gap = (p - up * along).Magnitude - size.x / 2
@@ -297,7 +297,45 @@ return function(editor, vector, quaternion, scene, assets, mode, restore)
     record("回退完成")
   end
 
-  if mode == "roots" then
+  -- 只读盘点按完整层级路径和属性排序。保留同名记录，分段返回以免 CLI 截断。
+  local function inventory(parent, path)
+    for _, unit in ipairs(parent:GetChildren()) do
+      local kind = unit:GetUnitType()
+      local fields = { path .. kind, unit.Name }
+      local physical = kind == "WorldUnit" or kind == "SpawnLocationUnit"
+      if physical or kind == "ModelUnit" or kind == "RenderUnit" then
+        local p, q, s = unit:GetPosition(), unit:GetRotation(), unit:GetProperty("Scale")
+        if type(s) == "number" then s = vector(s, s, s) end
+        fields[#fields + 1] = string.format("%.3f,%.3f,%.3f", p.x, p.y, p.z)
+        fields[#fields + 1] = string.format("%.5f,%.5f,%.5f,%.5f", q.x, q.y, q.z, q.w)
+        fields[#fields + 1] = string.format("%.5f,%.5f,%.5f", s.x, s.y, s.z)
+      end
+      local function property(key)
+        fields[#fields + 1] = tostring(unit:GetProperty(key))
+      end
+      if kind == "SpawnLocationUnit" then property("Capacity") end
+      if physical or kind == "RenderUnit" then
+        property("RenderMeshId")
+        if physical then
+          property("PhysicsActive")
+          property("CanCollide")
+          property("CanQuery")
+        end
+        property("ModelVisible")
+        if physical then property("BodyType") end
+        property("SkinId")
+      end
+      record(table.concat(fields, "|"))
+      inventory(unit, path .. unit.Name .. "/")
+    end
+  end
+
+  local first = tonumber(mode:match("^objects(%d+)$"))
+  if first then
+    inventory(world, "")
+    table.sort(rows)
+    return #rows .. "~" .. table.concat(rows, "~", first, math.min(#rows, first + 63))
+  elseif mode == "roots" then
     for _, unit in ipairs(world:GetChildren()) do record(unit:GetUnitType() .. "|" .. unit.Name) end
   elseif mode == "prefabs" then
     for _, id in ipairs(service:GetAllPrefabIds()) do

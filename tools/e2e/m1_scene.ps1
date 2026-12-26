@@ -36,8 +36,11 @@ $script = Get-Content -Raw -LiteralPath "$PSScriptRoot/m1_scene.lua"
 $assets = & lua -e '
   local m = require("common.assets.migrated_manifest")
   local gate = require("common.assets.official_catalog").get_entry("scene_harbor_forcefield_gate")
-  print(string.format("{island=%q,reef=%q,rock=%q,gate=%q}",
-    m.get_entry("island_2").prefabUri, m.get_entry("island_460").prefabUri, m.get_entry("island_431").prefabUri, gate.assetUri))'
+  local muzzle = m.get_entry(m.DEFAULT_SHIP_KEY).calibration.muzzleOffset
+  local arc = require("common.m1.weapons").CANNON_ARC_HEIGHT
+  print(string.format("{island=%q,reef=%q,rock=%q,gate=%q,muzzleY=%g,arcHeight=%g}",
+    m.get_entry("island_2").prefabUri, m.get_entry("island_460").prefabUri, m.get_entry("island_431").prefabUri,
+    gate.assetUri, muzzle.y, arc))'
 if ($LASTEXITCODE -ne 0) { throw "读取场景资源清单失败" }
 
 function Invoke-Scene([string]$Mode, [string]$Restore = "") {
@@ -74,15 +77,32 @@ function Read-Scene {
 Assert-Target
 $report = Read-Scene
 if ($Action -eq "Inspect") {
+  $objects = @()
+  $count = 0
+  do {
+    $total, $page = Invoke-Scene "objects$($objects.Count + 1)"
+    if (-not $page -or ($objects.Count -and $count -ne [int]$total)) { throw "盘点过程中对象数量发生变化" }
+    $count = [int]$total
+    $objects += $page
+  } while ($objects.Count -lt $count)
+  if ($objects.Count -ne $count) { throw "盘点记录数与场景对象数不符" }
+  $report.objects = $objects
   $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/inspect.json"
   return $report.roots
 }
+$before = $null
+$checks = @()
+if (Test-Path -LiteralPath $baseline) {
+  $before = Get-Content -Raw -LiteralPath $baseline | ConvertFrom-Json
+  if (Compare-Object $before.prefabs $report.prefabs -CaseSensitive) { throw "预设已变化，请先复查差集" }
+}
 if ($Action -eq "Apply") {
-  if (!(Test-Path -LiteralPath $baseline)) {
+  if (!$before) {
     if ($report.dirty -or ($report.roots -contains "Folder|harbor_east")) {
       throw "首次布景需从已保存的原场景建立回退基线，复跑请使用原回执目录"
     }
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $baseline
+    $before = $report
   }
   foreach ($step in @("island", "harbor", "berths")) {
     Invoke-Scene $step
@@ -90,8 +110,7 @@ if ($Action -eq "Apply") {
   }
 }
 if ($Action -eq "Rollback") {
-  $before = Get-Content -Raw -LiteralPath $baseline | ConvertFrom-Json
-  if (Compare-Object $before.prefabs $report.prefabs) { throw "预设已变化，请先复查差集" }
+  if (!$before) { throw "请指定首次布景时保留了 before.json 的回执目录" }
   $poses = $before.poses -join "~"
   if ($poses.Contains("]]")) { throw "非法回执" }
   Invoke-Scene "rollback" $poses
@@ -99,15 +118,22 @@ if ($Action -eq "Rollback") {
   $checks = @(Invoke-Scene "check")
   $checks
 }
-$after = Read-Scene
+$after = if ($Action -eq "Check") { $report } else { Read-Scene }
 $after.checks = $checks
-if (Test-Path -LiteralPath $baseline) {
-  $before = Get-Content -Raw -LiteralPath $baseline | ConvertFrom-Json
-  $after.rootDiff = @(Compare-Object $before.roots $after.roots)
-  $after.prefabDiff = @(Compare-Object $before.prefabs $after.prefabs)
+if ($before) {
+  $after.rootDiff = @(Compare-Object $before.roots $after.roots -CaseSensitive)
+  $after.prefabDiff = @(Compare-Object $before.prefabs $after.prefabs -CaseSensitive)
   if ($after.prefabDiff.Count) { throw "本轮预设发生变化" }
-  if ($Action -eq "Rollback" -and ($after.rootDiff.Count -or (Compare-Object $before.poses $after.poses))) {
+  if ($Action -eq "Rollback" -and ($after.rootDiff.Count -or (Compare-Object $before.poses $after.poses -CaseSensitive))) {
     throw "回退后原场景与基线不符"
   }
 }
+if ($Action -eq "Check" -and (Test-Path -LiteralPath "$dir/Apply.json")) {
+  $applied = Get-Content -Raw -LiteralPath "$dir/Apply.json" | ConvertFrom-Json
+  $after.applyDiff = [ordered]@{}
+  foreach ($key in "roots", "prefabs", "poses", "checks") {
+    $after.applyDiff[$key] = @(Compare-Object $applied.$key $after.$key -CaseSensitive).Count
+  }
+}
 $after | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/$Action.json"
+if ($after.applyDiff -and ($after.applyDiff.Values -ne 0)) { throw "与布景回执存在差异，请查看 Check.json" }
