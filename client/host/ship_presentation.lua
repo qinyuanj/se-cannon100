@@ -3,17 +3,15 @@
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
 local input_mapper = require("client.rules.input_mapper")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 
 local ship_presentation = {}
 
-local DECK_CHARACTER_OFFSET_Y_METERS = 1.6
 local CAMERA_FOLLOW_DISTANCE_METERS = 24
 local CAMERA_FOLLOW_OFFSET_Y_METERS = 6
+local VISUAL_SCALE_EPSILON = 1e-5
 
 local function disable_visual_collision(unit)
-  if not unit then
-    return
-  end
   if unit.CanCollide ~= nil then
     unit.CanCollide = false
   end
@@ -26,25 +24,70 @@ local function disable_visual_collision(unit)
   if unit.PhysicsActive ~= nil then
     unit.PhysicsActive = false
   end
-  if unit.GetDescendants then
-    local descendants = unit:GetDescendants() or {}
-    for index = 1, #descendants do
-      local child = descendants[index]
-      if child then
-        if child.CanCollide ~= nil then
-          child.CanCollide = false
-        end
-        if child.CanQuery ~= nil then
-          child.CanQuery = false
-        end
-        if child.CanTouch ~= nil then
-          child.CanTouch = false
-        end
-        if child.PhysicsActive ~= nil then
-          child.PhysicsActive = false
-        end
+end
+
+local function restore_visual_scale(part, scale)
+  local actual = part.Scale
+  local errorMax = math.max(math.abs(actual.x - scale.x), math.abs(actual.y - scale.y), math.abs(actual.z - scale.z))
+  if errorMax < VISUAL_SCALE_EPSILON then
+    return
+  end
+  for _, child in ipairs(part:GetChildren()) do
+    if not child:IsA("PresetLink") then
+      return
+    end
+  end
+
+  -- ScaleTo 会把部分 WorldUnit 的 Z 轴钳成 X 轴，连镜像符号也会丢失。
+  local visual = game:CreateUnit("RenderUnit", {
+    Name = part.Name,
+    Parent = part.Parent,
+    CFrame = part:GetPivot(),
+    Scale = scale,
+    RenderMeshId = part.RenderMeshId,
+    SkinId = part.SkinId,
+    ModelColor1 = part.ModelColor1,
+    ModelColor2 = part.ModelColor2,
+    ModelColor3 = part.ModelColor3,
+    ModelColor4 = part.ModelColor4,
+    ModelAlpha = part.ModelAlpha,
+    ModelVisible = part.ModelVisible,
+    CastShadow = part.CastShadow,
+  })
+  if visual then
+    part:Destroy()
+  end
+end
+
+local function prepare_visual(root, scale)
+  disable_visual_collision(root)
+  local descendants = root.GetDescendants and root:GetDescendants() or {}
+  for _, part in ipairs(descendants) do
+    disable_visual_collision(part)
+  end
+  if not scale or scale <= 0 then
+    return
+  end
+  if root.ScaleTo then
+    local ratio = scale / (root.Scale or 1)
+    if ratio == 1 then
+      return
+    end
+    local targetScales = {}
+    for index, part in ipairs(descendants) do
+      if part.PhysicsActive ~= nil and part.RenderMeshId and part.SkinId then
+        local v = part.Scale
+        targetScales[index] = Vector3.New(v.x * ratio, v.y * ratio, v.z * ratio)
       end
     end
+    root:ScaleTo(scale)
+    for index, part in ipairs(descendants) do
+      if targetScales[index] then
+        restore_visual_scale(part, targetScales[index])
+      end
+    end
+  elseif root.SetScale then
+    root:SetScale(Vector3.New(scale, scale, scale))
   end
 end
 
@@ -92,12 +135,16 @@ local function read_active_camera(cameraService, world)
   return nil
 end
 
-function ship_presentation.create_simplified_hull_adapter()
+function ship_presentation.create_simplified_hull_adapter(options)
+  local opts = type(options) == "table" and options or {}
+  local deckOffset = ship_appearance_resolver.resolve_deck_offset(opts)
   return {
-    id = "m0_simplified_hull",
+    id = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
+    deckOffset = deckOffset,
+    muzzleOffset = opts.muzzleOffset,
     attach = function(shipRootUnit, context)
       return {
-        adapterId = "m0_simplified_hull",
+        adapterId = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
         shipRootUnit = shipRootUnit,
         voyageId = context and context.voyageId or nil,
       }
@@ -113,68 +160,97 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
   local offset = opts.localOffset or { x = 0, y = 0, z = 0 }
   local localYawDeg = tonumber(opts.localYawDeg) or 0
   local uniformScale = tonumber(opts.scale)
+  local deckOffset = ship_appearance_resolver.resolve_deck_offset(opts)
 
   return {
     id = opts.id or ("preset:" .. tostring(presetUri)),
     presetUri = presetUri,
+    deckOffset = deckOffset,
+    muzzleOffset = opts.muzzleOffset,
     attach = function(shipRootUnit, context)
-      if not shipRootUnit or type(presetUri) ~= "string" or #presetUri == 0 then
+      if not shipRootUnit or not shipRootUnit.GetPivot or type(presetUri) ~= "string" or #presetUri == 0 then
         return nil
       end
       local assetService = game:GetService("AssetService")
-      if not assetService or not assetService.LoadUnitAsset then
+      if not assetService or not assetService.LoadUnitAssetByData then
         return nil
       end
 
-      local units = assetService:LoadUnitAsset(presetUri)
+      -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
+      local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
       if type(units) ~= "table" or #units == 0 then
         return nil
       end
 
       local root = units[1]
-      disable_visual_collision(root)
-      if uniformScale and uniformScale > 0 then
-        if root.ScaleTo then
-          root:ScaleTo(uniformScale)
-        elseif root.SetScale then
-          -- AGENTS.md 实测硬约束：SetScale 必须传 Vector3.New(s, s, s)
-          root:SetScale(Vector3.New(uniformScale, uniformScale, uniformScale))
-        end
+      if not root or not root.PivotTo then
+        destroy_unit_safely(root)
+        return nil
       end
+      prepare_visual(root, uniformScale)
 
-      if root.ModelBindParent ~= nil then
-        root.ModelBindParent = true
-      end
       root.Parent = shipRootUnit
-
-      if shipRootUnit.GetPivot and root.PivotTo then
-        local basePivot = shipRootUnit:GetPivot()
-        local relOffset = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
-        local relRot = CFrame.FromEulerAnglesYXZ(0, math.rad(localYawDeg), 0)
-        root:PivotTo(basePivot * relOffset * relRot)
-      end
+      local localPivot = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
+        * CFrame.FromEulerAnglesYXZ(0, math.rad(localYawDeg), 0)
+      local shipPivot = shipRootUnit:GetPivot()
+      root:PivotTo(shipPivot * localPivot)
+      local hullVisible = shipRootUnit.ModelVisible
+      shipRootUnit.ModelVisible = false
 
       return {
         adapterId = opts.id or ("preset:" .. tostring(presetUri)),
         presetUri = presetUri,
         rootUnit = root,
-        units = units,
+        localPivot = localPivot,
+        shipPivot = shipPivot,
+        hullVisible = hullVisible,
         voyageId = context and context.voyageId or nil,
       }
     end,
-    detach = function(handle, _shipRootUnit)
-      if type(handle) ~= "table" then
+    -- ModelUnit 无 ModelBindParent。父子层级管理销毁，移动时单独更新模型枢轴。
+    follow = function(handle, shipPivot)
+      if handle.shipPivot ~= shipPivot then
+        handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
+        handle.shipPivot = shipPivot
+      end
+    end,
+    detach = function(handle, shipRootUnit)
+      if not handle then
         return
       end
-      if handle.rootUnit then
-        destroy_unit_safely(handle.rootUnit)
-      elseif type(handle.units) == "table" then
-        for index = #handle.units, 1, -1 do
-          destroy_unit_safely(handle.units[index])
-        end
+      destroy_unit_safely(handle.rootUnit)
+      if shipRootUnit then
+        shipRootUnit.ModelVisible = handle.hullVisible
       end
     end,
   }
+end
+
+function ship_presentation.create_adapter_from_plan(plan)
+  if type(plan) == "table"
+    and plan.adapterKind == ship_appearance_resolver.ADAPTER_KINDS.PRESET
+    and type(plan.presetUri) == "string"
+    and #plan.presetUri > 0 then
+    return ship_presentation.create_preset_appearance_adapter(plan.presetUri, {
+      id = plan.adapterId,
+      localOffset = plan.localOffset,
+      localYawDeg = plan.localYawDeg,
+      scale = plan.scale,
+      deckOffset = plan.deckOffset,
+      muzzleOffset = plan.muzzleOffset,
+    })
+  end
+
+  return ship_presentation.create_simplified_hull_adapter({
+    id = type(plan) == "table" and plan.adapterId or nil,
+    deckOffset = type(plan) == "table" and plan.deckOffset or nil,
+    muzzleOffset = type(plan) == "table" and plan.muzzleOffset or nil,
+  })
+end
+
+function ship_presentation.create_manifest_appearance_adapter(options)
+  local plan = ship_appearance_resolver.resolve(options)
+  return ship_presentation.create_adapter_from_plan(plan), plan
 end
 
 function ship_presentation.create(options)
@@ -188,9 +264,23 @@ function ship_presentation.create(options)
     keepAliveSeconds = opts.keepAliveSeconds,
   })
 
+  local initialAdapter = opts.appearanceAdapter
+  if not initialAdapter then
+    if type(opts.appearancePlan) == "table" then
+      initialAdapter = ship_presentation.create_adapter_from_plan(opts.appearancePlan)
+    else
+      initialAdapter = ship_presentation.create_manifest_appearance_adapter({
+        shipKey = opts.shipKey,
+        fallbackShipKey = opts.fallbackShipKey,
+        tenKillScaled = opts.tenKillScaled,
+        manifest = opts.manifest,
+      })
+    end
+  end
+
   local state = {
     mapper = mapper,
-    appearanceAdapter = opts.appearanceAdapter or ship_presentation.create_simplified_hull_adapter(),
+    appearanceAdapter = initialAdapter,
     appearanceHandle = nil,
     boundEntryId = nil,
     boundVoyageId = nil,
@@ -235,15 +325,18 @@ function ship_presentation.create(options)
     end
   end
 
-  local function sync_character_on_deck(character, shipUnit)
-    if not character or not shipUnit or not shipUnit.GetPivot then
+  local function sync_ship_pose(shipUnit)
+    local shipPivot = shipUnit:GetPivot()
+    local adapter = state.appearanceAdapter
+    if state.appearanceHandle and adapter.follow then
+      adapter.follow(state.appearanceHandle, shipPivot)
+    end
+    local character = state.character
+    if not character then
       return
     end
-    if character.EnableController ~= nil then
-      character.EnableController = false
-    end
-    local shipPivot = shipUnit:GetPivot()
-    local deckPivot = shipPivot * CFrame.New(0, DECK_CHARACTER_OFFSET_Y_METERS, 0)
+    local deckOffset = ship_appearance_resolver.resolve_deck_offset(adapter)
+    local deckPivot = shipPivot * CFrame.New(deckOffset.x, deckOffset.y, deckOffset.z)
     if character.PivotTo then
       character:PivotTo(deckPivot)
     else
@@ -272,7 +365,7 @@ function ship_presentation.create(options)
 
     state.pendingShipLookup = false
     attach_camera_to_ship(state.shipUnit)
-    sync_character_on_deck(state.character, state.shipUnit)
+    sync_ship_pose(shipUnit)
     return true
   end
 
@@ -390,8 +483,8 @@ function ship_presentation.create(options)
       if state.pendingShipLookup or (state.targetVoyageId and state.boundVoyageId ~= state.targetVoyageId) then
         try_resolve_and_attach_ship()
       end
-      if state.shipUnit and state.character then
-        sync_character_on_deck(state.character, state.shipUnit)
+      if state.shipUnit then
+        sync_ship_pose(state.shipUnit)
       end
       if not state.controllable then
         return

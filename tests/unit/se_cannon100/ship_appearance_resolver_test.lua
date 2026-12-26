@@ -1,0 +1,410 @@
+local migrated_manifest = require("common.assets.migrated_manifest")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
+
+local make_pending = require("tests.support.pending_ship")
+
+describe("client.rules.ship_appearance_resolver", function()
+  it("默认加载水线已校准的战舰Lv1，使用船舵后站位和右舷中炮口", function()
+    local plan = ship_appearance_resolver.resolve()
+    assert.are.equal("preset", plan.mode)
+    assert.are.equal("ship_preset:ship_lv1", plan.adapterId)
+    assert.are.equal(require("data.ModelPrefab")["战舰Lv1"], plan.presetUri)
+    assert.are.equal(1, plan.scale)
+    assert.are.equal(0, plan.localYawDeg)
+    assert.are.same({ x = 0, y = 0, z = 0 }, plan.localOffset)
+    assert.are.same({ x = 0, y = 0.60, z = -1.57 }, plan.deckOffset)
+    assert.are.same({ x = 1.10, y = 0.32, z = 0 }, plan.muzzleOffset)
+  end)
+
+  it("装配前拒绝非法标定，十杀缩放也能回退到默认甲板", function()
+    local entry = migrated_manifest.get_entry("ship_lv1")
+    entry.calibration.deckOffset.y = "bad"
+    local plan = ship_appearance_resolver.resolve({ manifest = { entry }, tenKillScaled = true })
+    assert.are.equal("simplified_hull", plan.adapterKind)
+    assert.are.equal("invalid_calibration", plan.fallbackReason)
+    assert.is_nil(plan.presetUri)
+    assert.is_near(1.6 * 1.5 ^ (1 / 3), plan.deckOffset.y, 1e-9)
+
+    entry.calibration = nil
+    assert.are.equal("simplified_hull", ship_appearance_resolver.resolve({ manifest = { entry } }).adapterKind)
+  end)
+
+  it("未迁入的船只回退到简化船体与默认甲板站位", function()
+    local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+    local plan = ship_appearance_resolver.resolve({ shipKey = "ship_lv2", manifest = pendingManifest })
+    assert.are.equal("fallback_simplified", plan.mode)
+    assert.are.equal("simplified_hull", plan.adapterKind)
+    assert.are.equal("m0_simplified_hull", plan.adapterId)
+    assert.are.equal("ship_lv2", plan.requestedKey)
+    assert.is_nil(plan.resolvedKey)
+    assert.are.equal("not_migrated", plan.fallbackReason)
+    assert.is_nil(plan.presetUri)
+    assert.are.equal(1, plan.scale)
+    assert.are.equal(0, plan.localYawDeg)
+    assert.are.same({ x = 0, y = 0, z = 0 }, plan.localOffset)
+    assert.are.same({ x = 0, y = 1.6, z = 0 }, plan.deckOffset)
+  end)
+
+  it("含样条的 migrated_with_gaps 船体仍解析为 preset 装配计划", function()
+    local entry = migrated_manifest.get_entry("skin_07")
+    local plan = ship_appearance_resolver.resolve({ shipKey = "skin_07" })
+    assert.are.equal("preset", plan.mode)
+    assert.are.equal("preset", plan.adapterKind)
+    assert.are.equal("ship_preset:skin_07", plan.adapterId)
+    assert.are.equal("skin_07", plan.resolvedKey)
+    assert.are.equal(entry.prefabUri, plan.presetUri)
+  end)
+
+  it("未迁入皮肤只能选基础舰兜底", function()
+    local manifest = make_pending(migrated_manifest.get_manifest(), "skin_04")
+    local plan = ship_appearance_resolver.resolve({
+      shipKey = "skin_04",
+      fallbackShipKey = "skin_07",
+      manifest = manifest,
+    })
+    assert.are.equal("simplified_hull", plan.adapterKind)
+    assert.is_nil(plan.presetUri)
+  end)
+
+  it("已迁入战舰解析为 preset 装配计划，合并水线偏移至 localOffset.y 并透传偏航、缩放、甲板与炮口偏移", function()
+    local custom = migrated_manifest.get_manifest()
+    local lv1, lv3
+    for _, entry in ipairs(custom.entries) do
+      if entry.key == "ship_lv1" then
+        lv1 = entry
+      elseif entry.key == "ship_lv3" then
+        lv3 = entry
+      end
+    end
+
+    lv1.status = "migrated"
+    lv1.prefabId = 3001
+    lv1.prefabUri = "map://preset/ship_lv1"
+    lv1.collisionCleaned = true
+    lv1.calibration = {
+      waterlineOffsetY = -0.4,
+      localOffset = { x = 0.1, y = 0.5, z = -0.2 },
+      forwardYawDeg = -90,
+      uniformScale = 0.25,
+      deckOffset = { x = 1.0, y = 0.7, z = 0.3 },
+      muzzleOffset = { x = 0.9, y = 0.5, z = 1.5 },
+    }
+    lv3.status = "migrated"
+    lv3.prefabId = 3003
+    lv3.prefabUri = "map://preset/ship_lv3"
+    lv3.collisionCleaned = true
+
+    local plan = ship_appearance_resolver.resolve({
+      shipKey = "ship_lv1",
+      manifest = custom,
+    })
+    assert.are.equal("preset", plan.mode)
+    assert.are.equal("preset", plan.adapterKind)
+    assert.are.equal("ship_preset:ship_lv1", plan.adapterId)
+    assert.are.equal("ship_lv1", plan.resolvedKey)
+    assert.are.equal("map://preset/ship_lv1", plan.presetUri)
+    assert.are.equal(3001, plan.prefabId)
+    assert.is_true(math.abs(plan.localOffset.x - 0.1) < 1e-12)
+    assert.is_true(math.abs(plan.localOffset.y - 0.1) < 1e-12)
+    assert.is_true(math.abs(plan.localOffset.z - (-0.2)) < 1e-12)
+    assert.are.equal(-90, plan.localYawDeg)
+    assert.are.equal(0.25, plan.scale)
+    assert.are.same({ x = 1.0, y = 0.7, z = 0.3 }, plan.deckOffset)
+    assert.are.same({ x = 0.9, y = 0.5, z = 1.5 }, plan.muzzleOffset)
+
+    make_pending(custom, "skin_07")
+    local skinPlan = ship_appearance_resolver.resolve({
+      shipKey = "skin_07",
+      fallbackShipKey = "ship_lv3",
+      manifest = custom,
+    })
+    assert.are.equal("preset", skinPlan.adapterKind)
+    assert.are.equal("ship_lv3", skinPlan.resolvedKey)
+    assert.are.equal("skin_07", skinPlan.fallbackFrom)
+    assert.are.equal("skin_not_migrated", skinPlan.fallbackReason)
+    assert.are.equal("map://preset/ship_lv3", skinPlan.presetUri)
+
+    local scaledPlan = ship_appearance_resolver.resolve({
+      shipKey = "ship_lv1",
+      tenKillScaled = true,
+      manifest = custom,
+    })
+    local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
+    assert.is_true(scaledPlan.tenKillScaled)
+    assert.is_true(math.abs(scaledPlan.scale - 0.25 * k) < 1e-12)
+    assert.is_true(math.abs(scaledPlan.localOffset.y - 0.1 * k) < 1e-12)
+    assert.is_true(math.abs(scaledPlan.deckOffset.x - 1.0 * k) < 1e-12)
+    assert.is_true(math.abs(scaledPlan.muzzleOffset.z - 1.5 * k) < 1e-12)
+  end)
+
+  it("resolve_deck_offset 合法时返回深拷贝，缺失或含非法数值时安全回退默认甲板高度", function()
+    local valid = ship_appearance_resolver.resolve_deck_offset({
+      deckOffset = { x = 1.2, y = 0.8, z = -0.5 },
+    })
+    assert.are.same({ x = 1.2, y = 0.8, z = -0.5 }, valid)
+
+    local fallbackMissing = ship_appearance_resolver.resolve_deck_offset({})
+    assert.are.same({ x = 0, y = 1.6, z = 0 }, fallbackMissing)
+
+    local fallbackNaN = ship_appearance_resolver.resolve_deck_offset({
+      deckOffset = { x = 0 / 0, y = 2.0, z = 0 },
+    })
+    assert.are.same({ x = 0, y = 1.6, z = 0 }, fallbackNaN)
+
+    local fallbackInf = ship_appearance_resolver.resolve_deck_offset({
+      deckOffset = { x = 0, y = math.huge, z = 0 },
+    })
+    assert.are.same({ x = 0, y = 1.6, z = 0 }, fallbackInf)
+  end)
+
+  describe("client.host.ship_presentation 消费清单装配计划", function()
+    local hostGlobals = { "game", "CFrame", "Vector3", "Enums" }
+    local savedGlobals
+
+    before_each(function()
+      savedGlobals = {}
+      for _, key in ipairs(hostGlobals) do
+        savedGlobals[key] = _G[key]
+      end
+    end)
+
+    after_each(function()
+      for _, key in ipairs(hostGlobals) do
+        _G[key] = savedGlobals[key]
+      end
+    end)
+
+    local function make_cframe(x, y, z, yawRad)
+      local cf = {
+        x = x or 0,
+        y = y or 0,
+        z = z or 0,
+        yawRad = yawRad or 0,
+      }
+      cf.Position = { x = cf.x, y = cf.y, z = cf.z }
+      return setmetatable(cf, {
+        __mul = function(lhs, rhs)
+          local c = math.cos(lhs.yawRad)
+          local s = math.sin(lhs.yawRad)
+          -- 按 +Y 偏航角旋转局部偏移：+Z 为船头，右旋 +90° 指向 +X
+          local rx = rhs.x * c + rhs.z * s
+          local rz = -rhs.x * s + rhs.z * c
+          return make_cframe(
+            lhs.x + rx,
+            lhs.y + rhs.y,
+            lhs.z + rz,
+            lhs.yawRad + (rhs.yawRad or 0)
+          )
+        end,
+      })
+    end
+
+    local function install_host_stub(opts)
+      local loadedUnits = opts and opts.loadedUnits or {}
+      local shipUnit = opts and opts.shipUnit or nil
+
+      _G.Vector3 = {
+        New = function(x, y, z)
+          return { x = x, y = y, z = z, _isVector3 = true }
+        end,
+      }
+      _G.CFrame = {
+        New = function(x, y, z)
+          return make_cframe(x, y, z, 0)
+        end,
+        FromEulerAnglesYXZ = function(_pitch, yaw, _roll)
+          return make_cframe(0, 0, 0, yaw)
+        end,
+      }
+      _G.Enums = {
+        CameraMode = { FOLLOW = 1 },
+      }
+      _G.game = {
+        GetService = function(_self, name)
+          if name == "World" then
+            return {
+              FindFirstChild = function(_w, targetName)
+                if shipUnit and shipUnit.Name == targetName then
+                  return shipUnit
+                end
+                return nil
+              end,
+            }
+          elseif name == "AssetService" then
+            return {
+              LoadUnitAssetByData = function(_svc, uri, overrides)
+                assert.are.same(_G.Vector3.New(0, 0, 0), overrides.Position)
+                return loadedUnits[uri]
+              end,
+            }
+          elseif name == "CameraService" then
+            return {}
+          elseif name == "UserInputService" then
+            return {}
+          end
+          return nil
+        end,
+      }
+    end
+
+    it("预设根无法移动时回收实例并保留简化船体", function()
+      local presentation = require("client.host.ship_presentation")
+      local uri = "map://preset/bad_root"
+      local root = { Destroy = function(self) self.destroyed = true end }
+      local hull = { ModelVisible = true, GetPivot = function() return make_cframe() end }
+      install_host_stub({ loadedUnits = { [uri] = { root } } })
+      local adapter = presentation.create_preset_appearance_adapter(uri)
+      local handle = adapter.attach(hull)
+      assert.is_nil(handle)
+      assert.is_true(root.destroyed)
+      assert.is_true(hull.ModelVisible)
+      adapter.detach(handle)
+    end)
+
+    it("未迁入的船只使用简化船体", function()
+      local ship_presentation = require("client.host.ship_presentation")
+
+      install_host_stub()
+      local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+      local fallbackPres = ship_presentation.create({ shipKey = "ship_lv2", manifest = pendingManifest })
+      local fallbackAdapter = fallbackPres:get_appearance_adapter()
+      assert.are.equal("m0_simplified_hull", fallbackAdapter.id)
+      assert.are.same({ x = 0, y = 1.6, z = 0 }, fallbackAdapter.deckOffset)
+    end)
+
+    it("已迁入的预设和自定义甲板站位随船旋转", function()
+      local ship_presentation = require("client.host.ship_presentation")
+      local custom = migrated_manifest.get_manifest()
+      custom.entries[1].status = "migrated"
+      custom.entries[1].prefabId = 4001
+      custom.entries[1].prefabUri = "map://preset/ship_lv1"
+      custom.entries[1].collisionCleaned = true
+      custom.entries[1].calibration = {
+        waterlineOffsetY = -0.25,
+        localOffset = { x = 0, y = 0.5, z = 0 },
+        forwardYawDeg = -90,
+        uniformScale = 0.25,
+        deckOffset = { x = 1.0, y = 0.7, z = 2.0 },
+        muzzleOffset = { x = 0.5, y = 0.4, z = 1.0 },
+      }
+
+      local childVisual = { CanCollide = true, CanQuery = true, CanTouch = true, PhysicsActive = true }
+      local presetRoot = {
+        CanCollide = true,
+        CanQuery = true,
+        CanTouch = true,
+        PhysicsActive = true,
+        GetDescendants = function()
+          return { childVisual }
+        end,
+        SetScale = function(self, vec)
+          self.appliedScale = vec
+        end,
+        PivotTo = function(self, cf)
+          self.appliedPivot = cf
+        end,
+      }
+      local shipPivot = make_cframe(10, 0, 20, math.rad(90))
+      local shipUnit = {
+        Name = "m0_ship_v1",
+        ModelVisible = true,
+        GetPivot = function()
+          return shipPivot
+        end,
+      }
+      local character = {
+        PivotTo = function(self, cf)
+          self.appliedPivot = cf
+        end,
+      }
+
+      install_host_stub({
+        shipUnit = shipUnit,
+        loadedUnits = {
+          ["map://preset/ship_lv1"] = { presetRoot },
+        },
+      })
+
+      local pres = ship_presentation.create({
+        shipKey = "ship_lv1",
+        manifest = custom,
+      })
+      local adapter = pres:get_appearance_adapter()
+      assert.are.equal("ship_preset:ship_lv1", adapter.id)
+      assert.are.equal("map://preset/ship_lv1", adapter.presetUri)
+      assert.are.same({ x = 1.0, y = 0.7, z = 2.0 }, adapter.deckOffset)
+
+      pres.hooks.onBindPresentation(nil, { entryId = "e1", voyageId = "v1" }, character)
+
+      assert.is_false(presetRoot.CanCollide)
+      assert.is_false(presetRoot.CanQuery)
+      assert.is_false(childVisual.CanCollide)
+      assert.is_false(childVisual.CanQuery)
+      assert.is_true(presetRoot.appliedScale._isVector3)
+      assert.are.equal(0.25, presetRoot.appliedScale.x)
+      assert.is_true(math.abs(presetRoot.appliedPivot.y - 0.25) < 1e-9)
+
+      assert.is_true(math.abs(character.appliedPivot.x - 12.0) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.y - 0.7) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.z - 19.0) < 1e-9)
+
+      -- ModelUnit 不继承父物体运动，下一帧船体转向时预设和甲板都应跟随。
+      assert.is_false(shipUnit.ModelVisible)
+      shipPivot = make_cframe(4, 0, -6, math.pi)
+      pres.hooks.onHeartbeat(nil, 0.016, 1)
+      assert.are.equal(4, presetRoot.appliedPivot.x)
+      assert.are.equal(-6, presetRoot.appliedPivot.z)
+      assert.is_true(math.abs(presetRoot.appliedPivot.yawRad - math.pi / 2) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.x - 3) < 1e-9)
+      assert.is_true(math.abs(character.appliedPivot.z + 8) < 1e-9)
+      pres:set_appearance_adapter(ship_presentation.create_simplified_hull_adapter())
+      assert.is_true(shipUnit.ModelVisible)
+    end)
+
+    it("十杀放大保留炮身的镜像、独立轴长、染色与相对位姿", function()
+      local presentation = require("client.host.ship_presentation")
+      local uri = "map://preset/test_ship"
+      local pivot = make_cframe(0.8, 0.3, 0, 0)
+      local cannon = {
+        Name = "右炮",
+        RenderMeshId = "official://mesh/58637",
+        SkinId = "official://skin/58637_0",
+        ModelColor1 = { r = 0.45 },
+        PhysicsActive = false,
+        Scale = { x = 0.08, y = 0.10, z = -0.12 },
+        GetPivot = function() return pivot end,
+        GetChildren = function()
+          return { { IsA = function(_, name) return name == "PresetLink" end } }
+        end,
+        Destroy = function(self) self.destroyed = true end,
+      }
+      local root = {
+        GetDescendants = function() return { cannon } end,
+        PivotTo = function() end,
+        ScaleTo = function(_, factor)
+          cannon.Scale = { x = 0.08 * factor, y = 0.10 * factor, z = 0.08 * factor }
+        end,
+      }
+      cannon.Parent = root
+      install_host_stub({ loadedUnits = { [uri] = { root } } })
+      local visual
+      function _G.game:CreateUnit(kind, props)
+        assert.are.equal("RenderUnit", kind)
+        visual = props
+        return props
+      end
+
+      local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
+      local adapter = presentation.create_preset_appearance_adapter(uri, { scale = k })
+      adapter.attach({ GetPivot = function() return make_cframe() end })
+      assert.is_true(cannon.destroyed)
+      assert.are.equal(root, visual.Parent)
+      assert.are.equal(cannon.Name, visual.Name)
+      assert.are.equal(cannon.RenderMeshId, visual.RenderMeshId)
+      assert.are.equal(cannon.SkinId, visual.SkinId)
+      assert.are.equal(cannon.ModelColor1, visual.ModelColor1)
+      assert.are.equal(pivot, visual.CFrame)
+      assert.are.same(_G.Vector3.New(0.08 * k, 0.10 * k, -0.12 * k), visual.Scale)
+    end)
+  end)
+end)

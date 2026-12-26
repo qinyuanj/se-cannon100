@@ -1,5 +1,6 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
 local constants = require("common.m0.constants")
+local migrated_manifest = require("common.assets.migrated_manifest")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local ship_control = require("server.rules.ship_control")
@@ -11,6 +12,7 @@ local SHIP_HULL_HEIGHT_METERS = 1.4
 local SHIP_HULL_LENGTH_METERS = 5.6
 local SHORE_CAST_SKIN_METERS = 0.08
 local DIRECTION_EPSILON = constants.SHIP_DIRECTION_EPSILON
+local deckOffset = migrated_manifest.resolve_ship_appearance(migrated_manifest.DEFAULT_SHIP_KEY).calibration.deckOffset
 
 local function build_ship_cframe(position, headingDeg)
   local rad = math.rad(headingDeg or 0)
@@ -22,6 +24,12 @@ end
 local function destroy_unit_safely(unit)
   if unit and unit.Destroy then
     unit:Destroy()
+  end
+end
+
+local function place_on_deck(player, shipPivot)
+  if player and player.Character then
+    player.Character:PivotTo(shipPivot * CFrame.New(deckOffset.x, deckOffset.y, deckOffset.z))
   end
 end
 
@@ -113,65 +121,54 @@ function ship_body.create(options)
     params.FilterDescendantsInstances = collect_exclude_units(manager.unitsByAccount, playersService)
 
     local origin = Vector3.New(startPos.x, startPos.y, startPos.z)
-    local direction = Vector3.New(dx, 0, dz)
     local radius = shipView.radius or constants.SHIP_COLLISION_RADIUS
-    local hit = physicsService:Spherecast(origin, radius, direction, params)
-    if not hit then
+    local function sweep(from, x, z, length)
+      local hit = physicsService:Spherecast(from, radius, Vector3.New(x, 0, z), params)
+      if not hit then
+        return length
+      end
+
+      -- SE 返回球面接触点和从球心指向接触点的法向。Distance 包含半径，不能直接当行程。
+      local normal = hit.Normal
+      local approach = x * normal.x + z * normal.z
+      if approach <= DIRECTION_EPSILON then
+        return length
+      end
+      local centerX = hit.Position.x - from.x - normal.x * radius
+      local centerZ = hit.Position.z - from.z - normal.z * radius
+      local travel = (centerX * x + centerZ * z) / length
+      return math.max(0, math.min(length, travel - SHORE_CAST_SKIN_METERS)), normal
+    end
+
+    local safeDist, normal = sweep(origin, dx, dz, dist)
+    if not normal then
       return candidatePos, false
     end
+    local safeX = startPos.x + dx * safeDist / dist
+    local safeZ = startPos.z + dz * safeDist / dist
 
-    local hitDist = tonumber(hit.Distance) or 0
-    local safeDist = math.max(0, hitDist - SHORE_CAST_SKIN_METERS)
-    local invDist = 1 / dist
-    local ux = dx * invDist
-    local uz = dz * invDist
-    local safeX = startPos.x + ux * safeDist
-    local safeZ = startPos.z + uz * safeDist
-
-    -- 命中岸边后沿水平切向尝试贴岸滑动，仍阻挡则停在安全接触点防穿岸
-    local remain = dist - safeDist
-    local normal = hit.Normal
-    if remain > DIRECTION_EPSILON and normal then
-      local nx = normal.x or 0
-      local nz = normal.z or 0
-      local nLen = math.sqrt(nx * nx + nz * nz)
-      if nLen > DIRECTION_EPSILON then
-        nx = nx / nLen
-        nz = nz / nLen
-        local remX = ux * remain
-        local remZ = uz * remain
-        local into = remX * nx + remZ * nz
-        if into < 0 then
-          local slideX = remX - into * nx
-          local slideZ = remZ - into * nz
-          local slideDist = math.sqrt(slideX * slideX + slideZ * slideZ)
-          if slideDist > DIRECTION_EPSILON then
-            local slideOrigin = Vector3.New(safeX, startPos.y, safeZ)
-            local slideHit = physicsService:Spherecast(
-              slideOrigin, radius, Vector3.New(slideX, 0, slideZ), params
-            )
-            if not slideHit then
-              return { x = safeX + slideX, y = startPos.y, z = safeZ + slideZ }, true
-            end
-            local slideSafe = math.max(0, (tonumber(slideHit.Distance) or 0) - SHORE_CAST_SKIN_METERS)
-            local slideScale = slideSafe / slideDist
-            return {
-              x = safeX + slideX * slideScale,
-              y = startPos.y,
-              z = safeZ + slideZ * slideScale,
-            }, true
-          end
-        end
-      end
+    local nx, nz = normal.x, normal.z
+    local projection = (dx * nx + dz * nz) / (nx * nx + nz * nz)
+    local remaining = 1 - safeDist / dist
+    local slideX = (dx - projection * nx) * remaining
+    local slideZ = (dz - projection * nz) * remaining
+    local slideDist = math.sqrt(slideX * slideX + slideZ * slideZ)
+    if slideDist > DIRECTION_EPSILON then
+      local slideOrigin = Vector3.New(safeX, startPos.y, safeZ)
+      local slideSafe = sweep(slideOrigin, slideX, slideZ, slideDist)
+      safeX = safeX + slideX * slideSafe / slideDist
+      safeZ = safeZ + slideZ * slideSafe / slideDist
     end
-
     return { x = safeX, y = startPos.y, z = safeZ }, true
   end
 
-  local function apply_pose_to_unit(shipSnap)
+  local function apply_pose_to_unit(shipSnap, runtimeInstance)
     local unit = manager.unitsByAccount[shipSnap.accountKey]
     if unit and unit.PivotTo then
-      unit:PivotTo(build_ship_cframe(shipSnap.position, shipSnap.headingDeg))
+      local pivot = build_ship_cframe(shipSnap.position, shipSnap.headingDeg)
+      unit:PivotTo(pivot)
+      local players = runtimeInstance and runtimeInstance.playersByAccount
+      place_on_deck(players and players[shipSnap.accountKey], pivot)
       manager.lastAppliedHeading[shipSnap.accountKey] = shipSnap.headingDeg
     end
   end
@@ -237,7 +234,7 @@ function ship_body.create(options)
       local headingChanged = prevHeading == nil
         or math.abs(shipSnap.headingDeg - prevHeading) > DIRECTION_EPSILON
       if shipSnap.moved or headingChanged then
-        apply_pose_to_unit(shipSnap)
+        apply_pose_to_unit(shipSnap, runtimeInstance)
         if runtimeInstance and type(runtimeInstance.update_ship_pose) == "function" then
           runtimeInstance:update_ship_pose(shipSnap.accountKey, shipSnap.position, shipSnap.headingDeg)
         elseif runtimeInstance and runtimeInstance.registry then
@@ -280,8 +277,26 @@ function ship_body.create(options)
   end
 
   manager.hooks = {
-    onSessionSpawned = function(_runtimeInstance, session, _player)
-      manager:spawn_for_session(session)
+    onCharacterRebind = function(_runtimeInstance, rebind, player)
+      local character = player.Character
+      local driver = character and character.Controller
+      if driver then
+        driver:SetPhysicsActive(false)
+        driver.GravityEnabled = false
+        driver.AutoRotate = false
+        driver.WalkSpeed = 0
+        driver.JumpPower = 0
+      end
+      local unit = manager:get_ship_unit(rebind.accountKey)
+      if unit then
+        place_on_deck(player, unit:GetPivot())
+      end
+    end,
+    onSessionSpawned = function(_runtimeInstance, session, player)
+      local _, unit = manager:spawn_for_session(session)
+      if unit and player then
+        place_on_deck(player, unit:GetPivot())
+      end
     end,
     onSessionDisconnected = function(_runtimeInstance, disc, _player)
       manager:handle_disconnected(disc)
