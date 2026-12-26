@@ -79,6 +79,7 @@ function runtime.start(hooks)
     banner = banner,
     registry = registry,
     areaState = field,
+    syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
     playersByAccount = {},
     playerConnections = {},
@@ -249,6 +250,7 @@ function runtime.start(hooks)
   local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
   if remote then
+    local stats = instance.syncStats
     instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
       function(player, payload)
         if not player then
@@ -269,6 +271,8 @@ function runtime.start(hooks)
           requiresRecovery = safe_call(instance.hooks.requiresRecovery, accountKey, player) == true,
         }
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_REQUEST then
+          stats.areas = stats.areas + 1
+          stats.requestId = payload.requestId
           local session = session_registry.get_session(registry, accountKey)
           if session and session.state == constants.SESSION_STATE.ACTIVE then
             fire_to_account(accountKey, area.refresh(field, session, server_now(), payload))
@@ -276,6 +280,8 @@ function runtime.start(hooks)
           return
         end
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
+          stats.weapons = stats.weapons + 1
+          stats.operationId = payload.operationId
           instance:submit_weapon_intent(sender, payload)
           return
         end
@@ -334,6 +340,7 @@ function runtime.start(hooks)
         end
       end
     )
+    stats.listeners = stats.listeners + 1
   end
 
   -- 2) 预留平台商品回调注册位置（在 RemoteEvent 之后、PlayerAdded 之前）

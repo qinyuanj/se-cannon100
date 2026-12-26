@@ -138,4 +138,42 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.is_nil(client.syncState.area.objects[bot.voyageId])
     assert.are.equal(1, bus.remote.OnServerEvent.registrations)
   end)
+
+  it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
+    local bus = fixture.start()
+    local function probe(side, phase)
+      local env = setmetatable({
+        game = { GetService = function() return { IsStudio = function() return true end } end },
+        require = function(name)
+          if name == side .. ".main" then return { runtime = bus[side] } end
+          return require(name)
+        end,
+        print = function() end,
+      }, { __index = _G })
+      local file = assert(io.open("tools/e2e/m1_sync_probe.lua", "rb"))
+      local source = file:read("a")
+      file:close()
+      source = source:gsub("__SIDE__", side):gsub("__PHASE__", phase):gsub("__RUN_ID__", "probe27")
+      return assert(load(source, "probe", "t", env))()
+    end
+    assert.matches("BEGIN run=probe27 side=server", probe("server", "BEGIN"))
+    local sent = probe("client", "BEGIN")
+    assert.matches("BEGIN run=probe27 side=client", sent)
+    local operation = assert(sent:match("operation=(%S+)"))
+    local request = assert(sent:match("request=(%S+)"))
+    assert.is_truthy(request:find("req", 1, true))
+    assert.matches("pending=true", probe("client", "RESULT"))
+    bus:step(1.1)
+    for _, side in ipairs({ "server", "client" }) do
+      local line = probe(side, "RESULT")
+      assert.is_truthy(line:find("operation=" .. operation, 1, true))
+      assert.is_truthy(line:find("request=" .. request, 1, true))
+      assert.matches("listeners=1 weapons=1 areas=2", line)
+    end
+    local result = probe("client", "RESULT")
+    assert.matches("pending=false", result)
+    assert.matches("reason=weapon_unhandled", result)
+    bus.remote.OnClientEvent:emit(bus.received[#bus.received])
+    assert.matches("areas=3", probe("client", "RESULT"))
+  end)
 end)
