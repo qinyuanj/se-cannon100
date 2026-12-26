@@ -18,18 +18,22 @@ end
 return function(failOnce)
   local nodes, shots, controls = {}, {}, {}
   local screen = { Size = vec(1920, 1080) }
+  function screen:FindFirstChild(name) return nodes[name] end
   local manager = {
     GetRootNode = function() return screen end,
     GetDeviceResolution = function() return screen.Size end,
   }
   local input = {
     stick = vec(0, 0), InputBegan = signal(), InputChanged = signal(), InputEnded = signal(),
+    JoystickStart = signal(), JoystickMove = signal(), JoystickEnd = signal(),
   }
+  function input:ConvertUIToScreenPosition(point) return vec(point.x / 2, (1080 - point.y) / 2) end
+  function input:IsKeyDown(key) return self.heldKey == key end
   function input:IsMouseButtonPressed() return self.mouseDown == true end
   function input:GetJoystickMoveVector() return self.stick end
   function input:GetJoystickMoveLength() return self.stick.Magnitude end
   local camera = { CFrame = ship.cframe() }
-  local hull = { GetPivot = function() return ship.cframe() end }
+  local hull = { pivot = ship.cframe(), GetPivot = function(self) return self.pivot end }
   local world = { FindFirstChild = function() return hull end }
   function world.CreateUnit(_world, _kind, props)
     if props.Name == failOnce then
@@ -39,6 +43,7 @@ return function(failOnce)
     nodes[props.Name] = props
     props.OnTouchBegan, props.OnTouchMoved, props.OnTouchEnded = signal(), signal(), signal()
     props.OnClicked, props.Destroying = signal(), signal()
+    function props:GetWorldPosition() return self.Position end
     function props:HitTest(point)
       local origin = self.Position
       local left = origin.x - self.Size.x * self.Anchor.x
@@ -54,6 +59,9 @@ return function(failOnce)
     return props
   end
   local services = {
+    RunService = {
+      IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = signal(),
+    },
     World = world,
     CameraService = { LiveCamera = camera },
     UserInputService = input,
@@ -65,7 +73,8 @@ return function(failOnce)
     Color = { New = function(...) return { ... } end },
     Enums = {
       EUITextHorizontalAlignment = { Left = 0, Center = 1 }, EUITextVerticalAlignment = { Center = 1 },
-      KeyCode = { Escape = 27 }, UserInputState = { Cancel = 3 }, UserInputType = { MouseButton1 = 1 },
+      KeyCode = { Escape = 27, W = 87, A = 65, S = 83, D = 68, Up = 38, Down = 40, Left = 37, Right = 39 },
+      UserInputState = { Cancel = 3 }, UserInputType = { MouseButton1 = 1 },
     },
   }, { __index = _G })
   function env.require(name)
@@ -77,6 +86,7 @@ return function(failOnce)
   local presentation = env.require("client.host.ship_presentation")
   local instance = presentation.create({ appearanceAdapter = presentation.create_simplified_hull_adapter() })
   local runtime = {
+    banner = { runId = "cli-1" },
     send_weapon_intent = function(_, intent)
       shots[#shots + 1] = intent
       return { operationId = "cli:op:" .. #shots }
@@ -88,12 +98,14 @@ return function(failOnce)
   local hooks = shop_panel.compose_runtime_hooks(shop_panel.create(), instance.hooks)
   runtime.hooks = hooks
   local scene = {
+    env = env, hull = hull, run = services.RunService,
     nodes = nodes, input = input, camera = camera, presentation = instance,
     runtime = runtime, hooks = hooks, shots = shots, controls = controls,
   }
   function scene:tick(seconds)
     runtime.elapsedSeconds = runtime.elapsedSeconds + seconds
     hooks.onHeartbeat(runtime, seconds, runtime.elapsedSeconds)
+    services.RunService.Heartbeat:Fire(seconds)
   end
   function scene:bind(voyageId)
     local snapshot = { entryId = "entry", voyageId = voyageId, controllable = true }
