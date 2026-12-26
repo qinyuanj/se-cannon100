@@ -183,6 +183,16 @@ local function make_ship_entry(spec)
   entry.calibration.waterlineOffsetY = 0
   entry.calibration.deckOffset = copy_vec3(spec.deckOffset, migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS)
   entry.calibration.muzzleOffset = copy_vec3(spec.muzzleOffset, 0)
+  if entry.status == migrated_manifest.STATUSES.MIGRATED_WITH_GAPS then
+    entry.appearanceGaps[1] = {
+      partName = "样条帆面",
+      meshId = 19000044,
+      recordCount = spec.splineRecordCount,
+      severity = migrated_manifest.GAP_SEVERITIES.MINOR,
+      note = "SE 原生预设只显示方块。按原图控制点、宽度和染色分三段重组，近看有折痕和接缝。",
+      resolved = false,
+    }
+  end
   return entry
 end
 
@@ -227,6 +237,11 @@ local DEFAULT_ENTRIES = {
     tier = 3,
     sourceName = "战舰Lv3",
     batch = migrated_manifest.BATCHES.BATCH1_REST,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/42fbcc51f3d04275ab7363e3258fec48",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 1.65, z = -1.57 },
+    muzzleOffset = { x = 1.121, y = 0.32, z = 0 },
     childCount = 98,
     meshKindCount = 14,
   }),
@@ -263,6 +278,11 @@ local DEFAULT_ENTRIES = {
     tier = 7,
     sourceName = "战舰Lv7",
     batch = migrated_manifest.BATCHES.BATCH1_REST,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/7cbb1456fe04446fa559a4b222f44a53",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 1.65, z = -1.57 },
+    muzzleOffset = { x = 1.121, y = 0.326, z = 0 },
     childCount = 121,
     meshKindCount = 14,
   }),
@@ -339,6 +359,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "07",
     sourceName = "飞翔的荷兰人号",
     batch = migrated_manifest.BATCHES.BATCH1_REST,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/7897713e10a04ca0b4f138c7cac03f95",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 1, z = -0.07 },
+    muzzleOffset = { x = 0.775, y = 0.67, z = 0.338 },
     childCount = 437,
     meshKindCount = 28,
     unmatchedMeshRecordCount = 10,

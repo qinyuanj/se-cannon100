@@ -11,9 +11,6 @@ local CAMERA_FOLLOW_DISTANCE_METERS = 24
 local CAMERA_FOLLOW_OFFSET_Y_METERS = 6
 
 local function disable_visual_collision(unit)
-  if not unit then
-    return
-  end
   if unit.CanCollide ~= nil then
     unit.CanCollide = false
   end
@@ -26,25 +23,68 @@ local function disable_visual_collision(unit)
   if unit.PhysicsActive ~= nil then
     unit.PhysicsActive = false
   end
-  if unit.GetDescendants then
-    local descendants = unit:GetDescendants() or {}
-    for index = 1, #descendants do
-      local child = descendants[index]
-      if child then
-        if child.CanCollide ~= nil then
-          child.CanCollide = false
-        end
-        if child.CanQuery ~= nil then
-          child.CanQuery = false
-        end
-        if child.CanTouch ~= nil then
-          child.CanTouch = false
-        end
-        if child.PhysicsActive ~= nil then
-          child.PhysicsActive = false
-        end
+end
+
+local function restore_visual_scale(part, scale)
+  local actual = part.Scale
+  local errorMax = math.max(math.abs(actual.x - scale.x), math.abs(actual.y - scale.y), math.abs(actual.z - scale.z))
+  if errorMax < 1e-5 then
+    return
+  end
+  for _, child in ipairs(part:GetChildren()) do
+    if not child:IsA("PresetLink") then
+      return
+    end
+  end
+
+  -- ScaleTo 会把部分 WorldUnit 的 Z 轴钳成 X 轴，连镜像符号也会丢失。
+  local visual = game:CreateUnit("RenderUnit", {
+    Name = part.Name,
+    Parent = part.Parent,
+    CFrame = part:GetPivot(),
+    Scale = scale,
+    RenderMeshId = part.RenderMeshId,
+    SkinId = part.SkinId,
+    ModelColor1 = part.ModelColor1,
+    ModelColor2 = part.ModelColor2,
+    ModelColor3 = part.ModelColor3,
+    ModelColor4 = part.ModelColor4,
+    ModelAlpha = part.ModelAlpha,
+    ModelVisible = part.ModelVisible,
+    CastShadow = part.CastShadow,
+  })
+  if visual then
+    part:Destroy()
+  end
+end
+
+local function prepare_visual(root, scale)
+  disable_visual_collision(root)
+  local descendants = root.GetDescendants and root:GetDescendants() or {}
+  for _, part in ipairs(descendants) do
+    disable_visual_collision(part)
+  end
+  if not scale or scale <= 0 then
+    return
+  end
+  if root.ScaleTo then
+    local ratio = scale / (root.Scale or 1)
+    if ratio == 1 then
+      return
+    end
+    local targetScales = {}
+    for _, part in ipairs(descendants) do
+      if part.PhysicsActive ~= nil and part.RenderMeshId and part.SkinId then
+        local v = part.Scale
+        targetScales[part] = Vector3.New(v.x * ratio, v.y * ratio, v.z * ratio)
       end
     end
+    root:ScaleTo(scale)
+    for part, target in pairs(targetScales) do
+      restore_visual_scale(part, target)
+    end
+  elseif root.SetScale then
+    root:SetScale(Vector3.New(scale, scale, scale))
   end
 end
 
@@ -142,15 +182,7 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       end
 
       local root = units[1]
-      disable_visual_collision(root)
-      if uniformScale and uniformScale > 0 then
-        if root.ScaleTo then
-          root:ScaleTo(uniformScale)
-        elseif root.SetScale then
-          -- AGENTS.md 实测硬约束：SetScale 必须传 Vector3.New(s, s, s)
-          root:SetScale(Vector3.New(uniformScale, uniformScale, uniformScale))
-        end
-      end
+      prepare_visual(root, uniformScale)
 
       root.Parent = shipRootUnit
       local localPivot = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)

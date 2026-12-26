@@ -1,6 +1,8 @@
 local migrated_manifest = require("common.assets.migrated_manifest")
 local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 
+local make_pending = require("tests.support.pending_ship")
+
 describe("client.rules.ship_appearance_resolver", function()
   it("默认加载水线已校准的战舰Lv1，使用船舵后站位和右舷中炮口", function()
     local plan = ship_appearance_resolver.resolve()
@@ -15,7 +17,8 @@ describe("client.rules.ship_appearance_resolver", function()
   end)
 
   it("未迁入的船只回退到简化船体与默认甲板站位", function()
-    local plan = ship_appearance_resolver.resolve({ shipKey = "ship_lv2" })
+    local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+    local plan = ship_appearance_resolver.resolve({ shipKey = "ship_lv2", manifest = pendingManifest })
     assert.are.equal("fallback_simplified", plan.mode)
     assert.are.equal("simplified_hull", plan.adapterKind)
     assert.are.equal("m0_simplified_hull", plan.adapterId)
@@ -27,6 +30,16 @@ describe("client.rules.ship_appearance_resolver", function()
     assert.are.equal(0, plan.localYawDeg)
     assert.are.same({ x = 0, y = 0, z = 0 }, plan.localOffset)
     assert.are.same({ x = 0, y = 1.6, z = 0 }, plan.deckOffset)
+  end)
+
+  it("含样条的 migrated_with_gaps 船体仍解析为 preset 装配计划", function()
+    local entry = migrated_manifest.get_entry("skin_07")
+    local plan = ship_appearance_resolver.resolve({ shipKey = "skin_07" })
+    assert.are.equal("preset", plan.mode)
+    assert.are.equal("preset", plan.adapterKind)
+    assert.are.equal("ship_preset:skin_07", plan.adapterId)
+    assert.are.equal("skin_07", plan.resolvedKey)
+    assert.are.equal(entry.prefabUri, plan.presetUri)
   end)
 
   it("已迁入战舰解析为 preset 装配计划，合并水线偏移至 localOffset.y 并透传偏航、缩放、甲板与炮口偏移", function()
@@ -75,7 +88,8 @@ describe("client.rules.ship_appearance_resolver", function()
     assert.are.same({ x = 1.0, y = 0.7, z = 0.3 }, plan.deckOffset)
     assert.are.same({ x = 0.9, y = 0.5, z = 1.5 }, plan.muzzleOffset)
 
-    -- 皮肤未迁入时回退同阶已迁入基础舰
+    -- 未迁入皮肤回退同阶已迁入基础舰
+    make_pending(custom, "skin_07")
     local skinPlan = ship_appearance_resolver.resolve({
       shipKey = "skin_07",
       fallbackShipKey = "ship_lv3",
@@ -209,12 +223,13 @@ describe("client.rules.ship_appearance_resolver", function()
       end
     end)
 
-    it("未迁入时回退简化船体，迁入后自动创建 preset 适配器并随船旋转自定义甲板站位", function()
+    it("人工置为 pending 时回退简化船体，已迁入时自动创建 preset 适配器并随船旋转自定义甲板站位", function()
       local ship_presentation = require("client.host.ship_presentation")
 
-      -- 1) 未迁入：自动回退简化船体
+      -- 1) 人工置为 pending：自动回退简化船体
       install_host_stub()
-      local fallbackPres = ship_presentation.create({ shipKey = "ship_lv2" })
+      local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+      local fallbackPres = ship_presentation.create({ shipKey = "ship_lv2", manifest = pendingManifest })
       local fallbackAdapter = fallbackPres:get_appearance_adapter()
       assert.are.equal("m0_simplified_hull", fallbackAdapter.id)
       assert.are.same({ x = 0, y = 1.6, z = 0 }, fallbackAdapter.deckOffset)
@@ -307,6 +322,52 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.is_true(math.abs(character.appliedPivot.z + 8) < 1e-9)
       pres:set_appearance_adapter(ship_presentation.create_simplified_hull_adapter())
       assert.is_true(shipUnit.ModelVisible)
+    end)
+
+    it("十杀放大保留炮身的镜像、独立轴长、染色与相对位姿", function()
+      local presentation = require("client.host.ship_presentation")
+      local uri = "map://preset/test_ship"
+      local pivot = make_cframe(0.8, 0.3, 0, 0)
+      local cannon = {
+        Name = "右炮",
+        RenderMeshId = "official://mesh/58637",
+        SkinId = "official://skin/58637_0",
+        ModelColor1 = { r = 0.45 },
+        PhysicsActive = false,
+        Scale = { x = 0.08, y = 0.10, z = -0.12 },
+        GetPivot = function() return pivot end,
+        GetChildren = function()
+          return { { IsA = function(_, name) return name == "PresetLink" end } }
+        end,
+        Destroy = function(self) self.destroyed = true end,
+      }
+      local root = {
+        GetDescendants = function() return { cannon } end,
+        PivotTo = function() end,
+        ScaleTo = function(_, factor)
+          cannon.Scale = { x = 0.08 * factor, y = 0.10 * factor, z = 0.08 * factor }
+        end,
+      }
+      cannon.Parent = root
+      install_host_stub({ loadedUnits = { [uri] = { root } } })
+      local visual
+      function _G.game:CreateUnit(kind, props)
+        assert.are.equal("RenderUnit", kind)
+        visual = props
+        return props
+      end
+
+      local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
+      local adapter = presentation.create_preset_appearance_adapter(uri, { scale = k })
+      adapter.attach({ GetPivot = function() return make_cframe() end })
+      assert.is_true(cannon.destroyed)
+      assert.are.equal(root, visual.Parent)
+      assert.are.equal(cannon.Name, visual.Name)
+      assert.are.equal(cannon.RenderMeshId, visual.RenderMeshId)
+      assert.are.equal(cannon.SkinId, visual.SkinId)
+      assert.are.equal(cannon.ModelColor1, visual.ModelColor1)
+      assert.are.equal(pivot, visual.CFrame)
+      assert.are.same(_G.Vector3.New(0.08 * k, 0.10 * k, -0.12 * k), visual.Scale)
     end)
   end)
 end)

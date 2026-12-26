@@ -1,15 +1,9 @@
 local migrated_manifest = require("common.assets.migrated_manifest")
 
-local pilotNames = {
-  ship_lv1 = "战舰Lv1",
-  island_2 = "海岛2",
-  projectile_normal = "普通弹",
-  projectile_rocket = "火箭弹",
-  projectile_torpedo = "鱼雷",
-}
+local make_pending = require("tests.support.pending_ship")
 
 describe("common.assets.migrated_manifest", function()
-  it("预留全部 17 艘战舰、3 种弹体与 3 套岛礁模板且未迁入项显式留空", function()
+  it("逐项核对三类资产、宿主预设、缩放基准和迁入状态", function()
     local all = migrated_manifest.list_entries()
     local ships = migrated_manifest.list_entries("ship")
     local projectiles = migrated_manifest.list_entries("projectile")
@@ -26,42 +20,54 @@ describe("common.assets.migrated_manifest", function()
     local hostModels = require("data.ModelPrefab")
     local seenKeys = {}
     local seenUris = {}
-    local pilotCount = 0
+    local modelCount = 0
     local totalShipChildren = 0
     local totalUnmatched = 0
+    local totalSpline = 0
+    local gapEntryCount = 0
     for _, entry in ipairs(all) do
       assert.is_nil(seenKeys[entry.key], "重复业务键: " .. tostring(entry.key))
       seenKeys[entry.key] = true
-      local name = pilotNames[entry.key]
-      if name then
-        pilotCount = pilotCount + 1
-        assert.are.equal("pilot", entry.batch)
-        assert.are.equal("fallback_rebuilt", entry.status)
-        assert.matches("^map://preset/[%w_]+$", hostModels[name], name)
-        assert.are.equal(hostModels[name], entry.prefabUri, name)
-        assert.is_nil(seenUris[entry.prefabUri], name)
-        seenUris[entry.prefabUri] = true
+      local name = entry.key == "island_2" and "海岛2" or entry.sourceName
+      local uri = hostModels[name]
+      if uri then
+        modelCount = modelCount + 1
+        assert.matches("^map://preset/[%w_]+$", uri, name)
+        assert.are.equal(uri, entry.prefabUri, name)
+        assert.is_nil(seenUris[uri], name)
+        seenUris[uri] = true
         assert.is_nil(entry.prefabId)
         assert.is_true(entry.collisionCleaned)
         assert.are.equal(1, entry.calibration.uniformScale)
         assert.are.equal(0, entry.calibration.forwardYawDeg)
         assert.are.same({ x = 0, y = 0, z = 0 }, entry.calibration.localOffset)
+        if entry.category == "ship" and entry.sourceBaseline.splineRecordCount > 0 then
+          gapEntryCount = gapEntryCount + 1
+          assert.are.equal("migrated_with_gaps", entry.status)
+          assert.are.equal(1, #entry.appearanceGaps)
+          assert.are.equal(entry.sourceBaseline.splineRecordCount, entry.appearanceGaps[1].recordCount)
+        else
+          assert.are.equal("fallback_rebuilt", entry.status)
+          assert.are.same({}, entry.appearanceGaps)
+        end
       else
         assert.are.equal("pending", entry.status)
         assert.is_nil(entry.prefabId)
         assert.is_nil(entry.prefabUri)
         assert.is_false(entry.collisionCleaned)
       end
-      assert.are.same({}, entry.appearanceGaps)
       if entry.category == "ship" then
         totalShipChildren = totalShipChildren + entry.sourceBaseline.childCount
         totalUnmatched = totalUnmatched + entry.sourceBaseline.unmatchedMeshRecordCount
+        totalSpline = totalSpline + entry.sourceBaseline.splineRecordCount
       end
     end
 
-    assert.are.equal(5, pilotCount)
+    assert.are.equal(8, modelCount)
     assert.are.equal(5048, totalShipChildren)
     assert.are.equal(23, totalUnmatched)
+    assert.are.equal(638, totalSpline)
+    assert.are.equal(1, gapEntryCount)
 
     -- 抽样核对关键业务键、原图名称、批次与未匹配基线
     local lv1 = migrated_manifest.get_entry("ship_lv1")
@@ -76,15 +82,21 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("batch1_rest", dutchman.batch)
     assert.are.equal(437, dutchman.sourceBaseline.childCount)
     assert.are.equal(10, dutchman.sourceBaseline.unmatchedMeshRecordCount)
+    assert.are.equal(102, dutchman.sourceBaseline.splineRecordCount)
+    assert.are.same({ 7000611, 7000612, 6000025 }, dutchman.sourceBaseline.unmatchedMeshIds)
 
     local moby = migrated_manifest.get_entry("skin_04")
     assert.are.equal("莫比迪克号", moby.sourceName)
     assert.are.equal("batch3", moby.batch)
     assert.are.equal(9, moby.sourceBaseline.unmatchedMeshRecordCount)
+    assert.are.equal(110, moby.sourceBaseline.splineRecordCount)
+    assert.are.same({ 7000611 }, moby.sourceBaseline.unmatchedMeshIds)
 
     local silentMary = migrated_manifest.get_entry("skin_09")
     assert.are.equal("沉默玛丽号", silentMary.sourceName)
     assert.are.equal(4, silentMary.sourceBaseline.unmatchedMeshRecordCount)
+    assert.are.equal(17, silentMary.sourceBaseline.splineRecordCount)
+    assert.are.same({ 7000609 }, silentMary.sourceBaseline.unmatchedMeshIds)
 
     local island2 = migrated_manifest.get_entry("island_2")
     assert.are.equal("island", island2.category)
@@ -123,7 +135,8 @@ describe("common.assets.migrated_manifest", function()
   end)
 
   it("resolve_ship_appearance 对未迁入项安全回退，对已迁入项返回预设与标定且支持皮肤回退同阶基础舰与十杀缩放", function()
-    local pendingRes = migrated_manifest.resolve_ship_appearance("ship_lv2")
+    local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+    local pendingRes = migrated_manifest.resolve_ship_appearance("ship_lv2", { manifest = pendingManifest })
     assert.are.equal("fallback_simplified", pendingRes.mode)
     assert.are.equal("ship_lv2", pendingRes.key)
     assert.are.equal("not_migrated", pendingRes.reason)
@@ -173,7 +186,8 @@ describe("common.assets.migrated_manifest", function()
     assert.are.same({ x = 0.8, y = 0.4, z = 1.2 }, migratedRes.calibration.muzzleOffset)
     assert.are.equal(1, migratedRes.scaleMultiplier)
 
-    -- 4) 皮肤未迁入时优先回退同阶已迁入基础舰，同阶未迁入再回退简化船体
+    -- 4) 未迁入皮肤优先回退同阶已迁入基础舰，同阶未迁入再回退简化船体
+    make_pending(custom, "skin_07")
     local skinFallbackToBase = migrated_manifest.resolve_ship_appearance("skin_07", {
       manifest = custom,
       fallbackShipKey = "ship_lv3",
@@ -184,6 +198,7 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("skin_not_migrated", skinFallbackToBase.fallbackReason)
     assert.are.equal("map://preset/ship_lv3", skinFallbackToBase.presetUri)
 
+    make_pending(custom, "ship_lv2")
     local skinFallbackToSimplified = migrated_manifest.resolve_ship_appearance("skin_07", {
       manifest = custom,
       fallbackShipKey = "ship_lv2",
@@ -208,53 +223,31 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal(0.25, lv1Entry.calibration.uniformScale)
   end)
 
-  it("list_appearance_gaps 返回全部登记了外观缺口的资产与独立深拷贝明细", function()
-    assert.are.same({}, migrated_manifest.list_appearance_gaps())
-
-    local custom = migrated_manifest.get_manifest()
-    for _, entry in ipairs(custom.entries) do
-      if entry.key == "skin_07" then
-        entry.status = "migrated_with_gaps"
-        entry.prefabUri = "map://preset/skin_07"
-        entry.appearanceGaps = {
-          {
-            partName = "幽灵船首雕像",
-            meshId = 7000612,
-            recordCount = 6,
-            severity = "minor",
-            note = "官方库缺同号网格，待集中精修",
-            resolved = false,
-          },
-        }
-      elseif entry.key == "skin_09" then
-        entry.status = "migrated_with_gaps"
-        entry.prefabUri = "map://preset/skin_09"
-        entry.appearanceGaps = {
-          {
-            partName = "船尾破损栏杆",
-            meshId = 7000609,
-            recordCount = 4,
-            severity = "major",
-            note = "轮廓完整可先入库，远景细件待补",
-            resolved = false,
-          },
-        }
-      end
+  it("list_appearance_gaps 返回已重组帆面的差异记录与独立深拷贝", function()
+    local gaps = migrated_manifest.list_appearance_gaps()
+    local expected = {
+      { key = "skin_07", sourceName = "飞翔的荷兰人号", recordCount = 102 },
+    }
+    assert.are.equal(#expected, #gaps)
+    for index, expectedEntry in ipairs(expected) do
+      local record = gaps[index]
+      assert.are.equal(expectedEntry.key, record.key)
+      assert.are.equal(expectedEntry.sourceName, record.sourceName)
+      assert.are.equal("migrated_with_gaps", record.status)
+      assert.are.equal(1, record.gapCount)
+      assert.are.equal(19000044, record.gaps[1].meshId)
+      assert.are.equal(expectedEntry.recordCount, record.gaps[1].recordCount)
+      assert.are.equal("minor", record.gaps[1].severity)
+      assert.is_false(record.gaps[1].resolved)
     end
 
-    local gaps = migrated_manifest.list_appearance_gaps(custom)
-    assert.are.equal(2, #gaps)
-    assert.are.equal("skin_07", gaps[1].key)
-    assert.are.equal("飞翔的荷兰人号", gaps[1].sourceName)
-    assert.are.equal(1, gaps[1].gapCount)
-    assert.are.equal(7000612, gaps[1].gaps[1].meshId)
-    assert.are.equal("skin_09", gaps[2].key)
-    assert.are.equal("沉默玛丽号", gaps[2].sourceName)
-
     -- 修改返回值不影响原清单
+    local originalPartName = gaps[1].gaps[1].partName
     gaps[1].gaps[1].partName = "tampered"
-    local freshGaps = migrated_manifest.list_appearance_gaps(custom)
-    assert.are.equal("幽灵船首雕像", freshGaps[1].gaps[1].partName)
+    gaps[1].gaps[1].severity = "major"
+    local freshGaps = migrated_manifest.list_appearance_gaps()
+    assert.are.equal(originalPartName, freshGaps[1].gaps[1].partName)
+    assert.are.equal("minor", freshGaps[1].gaps[1].severity)
   end)
 
   it("validate_manifest 校验内置清单通过，并拦截重复键、非法标定、状态与 URI 冲突及非法缺口记录", function()
@@ -271,6 +264,11 @@ describe("common.assets.migrated_manifest", function()
     local okDefault, defaultErrors = migrated_manifest.validate_manifest(migrated_manifest.get_manifest())
     assert.is_true(okDefault)
     assert.are.same({}, defaultErrors)
+
+    local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
+    local okPending, pendingErrors = migrated_manifest.validate_manifest(pendingManifest)
+    assert.is_true(okPending)
+    assert.are.same({}, pendingErrors)
 
     -- 2) 非法入参与空清单
     local okNil, nilErrors = migrated_manifest.validate_manifest(nil)
@@ -362,6 +360,7 @@ describe("common.assets.migrated_manifest", function()
     dutchman.status = "migrated_with_gaps"
     dutchman.prefabId = 2007
     dutchman.prefabUri = "custom://preset/skin_07"
+    dutchman.appearanceGaps = {}
     local okNoGaps, noGapsErrors = migrated_manifest.validate_manifest(gapsManifest)
     assert.is_false(okNoGaps)
     assert.is_true(has_error_code(noGapsErrors, "migrated_with_gaps_missing_records"))
