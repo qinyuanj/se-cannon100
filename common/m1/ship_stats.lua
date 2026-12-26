@@ -66,6 +66,8 @@ function ship_stats.resolve(profile)
   local secondLevel = level.level >= 2
   return {
     level = level.level,
+    learned = learned,
+    ammoId = profile.ammoId or 1,
     baseHp = level.baseHp,
     hullTier = tier,
     reinforcement = bonus,
