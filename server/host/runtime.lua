@@ -3,10 +3,15 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
+local area = require("server.rules.area_sync")
+local combat = require("common.m1.combat_protocol")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
 local disconnect_list = host_utils.disconnect_list
+
+-- 按 SE 每秒 30 个逻辑帧给每类新消息独立的突发额度。溢出的包由客户端按原编号补发。
+local COMBAT_REQUESTS_PER_SECOND = 30
 
 local function read_spawn_points(world)
   local list = {}
@@ -61,6 +66,8 @@ function runtime.start(hooks)
   print(protocol.format_runtime_banner(banner))
 
   local spawnPoints = read_spawn_points(world)
+  local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
+  local budgets = {}
   local registry = session_registry.new({
     runId = runId,
     spawnPoints = spawnPoints,
@@ -76,6 +83,8 @@ function runtime.start(hooks)
     side = constants.SIDES.SERVER,
     banner = banner,
     registry = registry,
+    areaState = field,
+    syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
     playersByAccount = {},
     playerConnections = {},
@@ -88,6 +97,17 @@ function runtime.start(hooks)
     return host_utils.server_now(world)
   end
 
+  local function admit_request(accountKey, kind)
+    local now = server_now()
+    local budget = budgets[accountKey]
+    if not budget or now >= budget.resetAt then
+      budget = { resetAt = now + 1 }
+      budgets[accountKey] = budget
+    end
+    budget[kind] = (budget[kind] or 0) + 1
+    return budget[kind] <= COMBAT_REQUESTS_PER_SECOND
+  end
+
   local function fire_to_account(accountKey, message)
     local player = instance.playersByAccount[accountKey]
     if player and instance.remoteEvent and message then
@@ -95,7 +115,68 @@ function runtime.start(hooks)
     end
   end
 
+  local function flush_area(now, hit, checkVersions)
+    local changed = area.take_changes(field, now)
+    if not changed and not hit and not checkVersions then return end
+    for accountKey in pairs(instance.playersByAccount) do
+      local session = session_registry.get_session(registry, accountKey)
+      if session and session.state == constants.SESSION_STATE.ACTIVE and session.lastRequestId then
+        if changed or hit then
+          fire_to_account(accountKey, area.refresh(field, session, now, nil, hit))
+        end
+        if checkVersions then
+          -- 最后一条增量也可能漏收，定期告知接收者自己的两个版本。
+          local view = field.views[session.entryId]
+          fire_to_account(accountKey, combat.build_versions(session, view and view.version or 0))
+        end
+      end
+    end
+  end
+
+  local function spawned(session, player)
+    area.publish_ship(field, session.voyageId, session.shipPosition, session.combat)
+    safe_call(instance.hooks.onSessionSpawned, instance, session, player)
+  end
+
+  function instance:publish_area_object(object)
+    return area.publish(self.areaState, object)
+  end
+
+  function instance:remove_area_object(id)
+    area.remove(self.areaState, id)
+  end
+
+  function instance:finish_shot(id, index, impact)
+    local finished, hit = area.finish_shot(self.areaState, id, index, impact)
+    if hit then flush_area(server_now(), hit) end
+    return finished
+  end
+
+  function instance:update_combat_state(session, value)
+    local message = session_registry.update_combat_state(self.registry, session, session.entryId, session.voyageId, value)
+    if message then
+      area.publish_ship(field, message.voyageId, message.shipPosition, message.combat)
+      fire_to_account(session.accountKey, message)
+    end
+    return message
+  end
+
+  function instance:submit_weapon_intent(sender, payload)
+    local rule = self.hooks.onWeaponIntent
+    local result = session_registry.handle_weapon_intent(
+      registry, sender, payload, server_now(), rule and function(session, intent, nowSeconds)
+        return rule(self, session, intent, nowSeconds)
+      end
+    )
+    if result.action == "receipt" and result.message.accepted then
+      area.publish(field, result.message.salvo)
+    end
+    fire_to_account(sender.accountKey, result.message)
+    return result
+  end
+
   local function bind_player_signals(accountKey, player)
+    budgets[accountKey] = nil
     disconnect_list(instance.playerConnections[accountKey])
     local conns = {}
     instance.playerConnections[accountKey] = conns
@@ -161,7 +242,7 @@ function runtime.start(hooks)
     }, server_now())
 
     if result.action == "spawned" then
-      safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+      spawned(result.session, player)
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     elseif result.action == "recovering" or result.action == "reconnected" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
@@ -180,14 +261,15 @@ function runtime.start(hooks)
       return
     end
     local accountKey = tostring(player.UserId)
+    if instance.playersByAccount[accountKey] ~= player then return end
     disconnect_list(instance.playerConnections[accountKey])
     instance.playerConnections[accountKey] = nil
-    if instance.playersByAccount[accountKey] == player then
-      instance.playersByAccount[accountKey] = nil
-    end
+    instance.playersByAccount[accountKey] = nil
+    budgets[accountKey] = nil
 
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
+      area.leave(field, cleanup.entryId, cleanup.voyageId)
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
     end
   end
@@ -196,12 +278,19 @@ function runtime.start(hooks)
   local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
   if remote then
+    local stats = instance.syncStats
     instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
       function(player, payload)
         if not player then
           return
         end
         local accountKey = tostring(player.UserId)
+        local bound = instance.playersByAccount[accountKey]
+        if bound ~= player then
+          -- 首包可以比 PlayerAdded 早，旧连接和已正式离场的玩家不能靠发包重新绑定。
+          if bound or type(payload) ~= "table" or payload.type ~= constants.MESSAGE_TYPES.SYNC_REQUEST
+            or playersService:GetPlayerByUserId(accountKey) ~= player then return end
+        end
         local sender = {
           accountKey = accountKey,
           displayName = player:GetName(),
@@ -209,7 +298,23 @@ function runtime.start(hooks)
           connectionId = "remote:" .. accountKey,
           requiresRecovery = safe_call(instance.hooks.requiresRecovery, accountKey, player) == true,
         }
-        instance.playersByAccount[accountKey] = player
+        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_REQUEST then
+          stats.areas = stats.areas + 1
+          if not admit_request(accountKey, payload.type) then return end
+          stats.requestId = payload.requestId
+          local session = session_registry.get_session(registry, accountKey)
+          if session and session.state == constants.SESSION_STATE.ACTIVE then
+            fire_to_account(accountKey, area.refresh(field, session, server_now(), payload))
+          end
+          return
+        end
+        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
+          stats.weapons = stats.weapons + 1
+          if not admit_request(accountKey, payload.type) then return end
+          stats.operationId = payload.operationId
+          instance:submit_weapon_intent(sender, payload)
+          return
+        end
 
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.CONTROL_INPUT then
           local okMsg = protocol.validate_control_input(payload, accountKey, constants.ACTOR_KINDS.PLAYER)
@@ -236,9 +341,13 @@ function runtime.start(hooks)
         local hadSession = session_registry.get_session(registry, accountKey) ~= nil
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if result.action == "snapshot" and result.session then
+          if not bound then
+            instance.playersByAccount[accountKey] = player
+            bind_player_signals(accountKey, player)
+          end
           if not hadSession then
             if result.session.voyageId then
-              safe_call(instance.hooks.onSessionSpawned, instance, result.session, player)
+              spawned(result.session, player)
             elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
               safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
             end
@@ -261,6 +370,7 @@ function runtime.start(hooks)
         end
       end
     )
+    stats.listeners = stats.listeners + 1
   end
 
   -- 2) 预留平台商品回调注册位置（在 RemoteEvent 之后、PlayerAdded 之前）
@@ -278,6 +388,16 @@ function runtime.start(hooks)
     end
   end
 
+  if runService and runService.Heartbeat then
+    local nextCheck = server_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+    instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
+      local now = server_now()
+      local due = now >= nextCheck
+      if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
+      flush_area(now, nil, due)
+    end)
+  end
+
   if runService and runService.PreSimulation then
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.PreSimulation:Connect(
       function(deltaTimeSim)
@@ -290,7 +410,7 @@ function runtime.start(hooks)
     local result = session_registry.complete_recovery(self.registry, accountKey, profileData, server_now())
     local player = self.playersByAccount[accountKey]
     if result.action == "spawned" then
-      safe_call(self.hooks.onSessionSpawned, self, result.session, player)
+      spawned(result.session, player)
     end
     if result.message then
       fire_to_account(accountKey, result.message)
@@ -323,7 +443,9 @@ function runtime.start(hooks)
   end
 
   function instance:update_ship_pose(accountKey, position, headingDeg)
-    return session_registry.update_ship_pose(self.registry, accountKey, position, headingDeg)
+    local message = session_registry.update_ship_pose(self.registry, accountKey, position, headingDeg)
+    if message then area.move_ship(field, message.voyageId, position) end
+    return message
   end
 
   function instance:register_bot(botParams)
@@ -342,7 +464,7 @@ function runtime.start(hooks)
       entitlements = botParams.entitlements,
     }, server_now())
     if result.action == "spawned" then
-      safe_call(self.hooks.onSessionSpawned, self, result.session, nil)
+      spawned(result.session, nil)
     end
     return result
   end
@@ -350,6 +472,7 @@ function runtime.start(hooks)
   function instance:remove_bot(accountKey)
     local cleanup = session_registry.leave_session(self.registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
+      area.leave(field, cleanup.entryId, cleanup.voyageId)
       safe_call(self.hooks.onSessionCleanup, self, cleanup, nil)
     end
     return cleanup

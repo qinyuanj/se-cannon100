@@ -2,6 +2,7 @@
 -- 不变式：同一 accountKey 始终最多拥有一个有效入场与一艘船；所有泊位容量均来自本图出生点配置，不硬编码上限。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local combat = require("common.m1.combat_protocol")
 
 local session_registry = {}
 
@@ -36,6 +37,7 @@ local function clone_session_view(session)
     state = session.state,
     recoveryStatus = session.recoveryStatus,
     snapshotVersion = session.snapshotVersion,
+    combat = combat.copy(session.combat),
     spawnPointId = session.spawnPointId,
     slotIndex = session.slotIndex,
     shipPosition = copy_position(session.shipPosition),
@@ -90,6 +92,7 @@ local function build_snapshot_message(session, requestId)
     or (session.lastRequestId or "server-push")
   return protocol.build_sync_snapshot({
     requestId = effectiveRequestId,
+    combat = session.combat,
     recoveryStatus = session.recoveryStatus,
     entryId = session.entryId,
     voyageId = session.voyageId,
@@ -113,6 +116,8 @@ local function spawn_ship_for_session(state, session, nowSeconds)
   state.occupiedCapacity = state.occupiedCapacity + 1
 
   session.voyageId = next_voyage_id(state)
+  session.weaponReceipts = {}
+  session.combat = { cooldowns = {} }
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
   session.shipPosition = copy_position(spawn.position)
@@ -454,6 +459,54 @@ function session_registry.validate_action_authority(state, sender, entryId, voya
   return true, nil
 end
 
+function session_registry.update_combat_state(state, sender, entryId, voyageId, value)
+  local session = state.sessionsByAccount[sender.accountKey]
+  if not session or session.entryId ~= entryId or not voyageId or session.voyageId ~= voyageId
+    or not combat.valid_state(value) then return nil end
+  session.combat = combat.copy(value)
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session, session.lastRequestId)
+end
+
+function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+  local valid, reason = combat.validate_weapon_intent(payload)
+  if not valid then return { action = "reject", reason = reason } end
+  local authorized, denied = session_registry.validate_action_authority(
+    state, sender, payload.entryId, payload.voyageId
+  )
+  if not authorized then
+    return {
+      action = "reject", reason = denied,
+      message = combat.build_receipt(payload, nil, { accepted = false, reason = denied }),
+    }
+  end
+  local session = state.sessionsByAccount[sender.accountKey]
+  local receipts = session.weaponReceipts
+  local id = payload.operationId
+  if receipts[id] then return { action = "replay", message = combat.copy(receipts[id]) } end
+  if receipts[id] == false then return { action = "pending" } end
+
+  -- 回调让出执行权期间，同号重试只等待原裁定。异步返回时再次核对出船。
+  receipts[id] = false
+  local result
+  if rule then
+    local ok, decision = pcall(rule, clone_session_view(session), combat.copy(payload), nowSeconds)
+    result = ok and decision or { accepted = false, reason = "weapon_rule_failed" }
+  else
+    result = { accepted = false, reason = "weapon_unhandled" }
+  end
+  if state.sessionsByAccount[sender.accountKey] ~= session or session.voyageId ~= payload.voyageId then
+    return { action = "reject", reason = constants.REJECT_REASON.STALE_VOYAGE }
+  end
+  session.snapshotVersion = session.snapshotVersion + 1
+  local receipt = combat.build_receipt(payload, session.snapshotVersion, result)
+  receipts[id] = combat.copy(receipt)
+  if receipt.cooldownUntil ~= nil then
+    session.combat.cooldowns[receipt.weapon] = receipt.cooldownUntil
+  end
+  return { action = "receipt", message = receipt }
+end
+
 function session_registry.update_ship_pose(state, accountKey, position, headingDeg)
   local session = state.sessionsByAccount[accountKey]
   if not session or session.voyageId == nil then
@@ -461,7 +514,7 @@ function session_registry.update_ship_pose(state, accountKey, position, headingD
   end
   session.shipPosition = copy_position(position)
   session.shipHeadingDeg = headingDeg
-  session.snapshotVersion = session.snapshotVersion + 1
+  -- 位姿由引擎复制，只刷新下次补发的基准，不消耗本人消息版本。
   return build_snapshot_message(session, session.lastRequestId)
 end
 
