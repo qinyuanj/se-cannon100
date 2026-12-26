@@ -77,6 +77,7 @@ function runtime.start(hooks)
     side = constants.SIDES.CLIENT,
     banner = banner,
     syncState = syncState,
+    syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
     remoteEvent = nil,
     currentCharacter = nil,
@@ -100,9 +101,22 @@ function runtime.start(hooks)
   local remote = resolve_client_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
   if remote then
+    local stats = instance.syncStats
     instance.connections[#instance.connections + 1] = remote.OnClientEvent:Connect(function(payload)
+      -- 在去重之前记录实际抵达次数，探针可以识别同名通道的重复回调。
+      if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT then
+        stats.weapons = stats.weapons + 1
+        stats.operationId = payload.operationId
+      elseif type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT then
+        stats.areas = stats.areas + 1
+        stats.requestId = payload.requestId
+      end
       if type(payload) == "table"
         and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.WEAPON_RECEIPT
+        and payload.type ~= constants.MESSAGE_TYPES.AREA_SNAPSHOT
+        and payload.type ~= constants.MESSAGE_TYPES.AREA_DELTA
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_VERSIONS
         and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
         local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
         if handled == true then
@@ -111,7 +125,14 @@ function runtime.start(hooks)
       end
 
       local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      if res.receipt then
+        stats.reason = res.receipt.reason
+        safe_call(instance.hooks.onWeaponReceipt, instance, res.receipt)
+      end
       if res.action == "applied" then
+        if res.shouldRequestArea then
+          send_message(sync_client.request_area(syncState, instance.elapsedSeconds).message)
+        end
         safe_call(instance.hooks.onSnapshotApplied, instance, res.snapshot)
         safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, res.snapshot)
         if res.shouldBindPresentation then
@@ -124,7 +145,9 @@ function runtime.start(hooks)
             shipHeadingDeg = res.snapshot.shipHeadingDeg,
           })
         end
-      elseif res.action == "version_gap_resync" then
+      elseif res.action == "area_applied" then
+        safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, res.hit)
+      elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then
         print(string.format(
@@ -136,6 +159,7 @@ function runtime.start(hooks)
       end
     end)
 
+    stats.listeners = stats.listeners + 1
     -- 2) 监听就绪后再发送本人快照请求（不阻塞于场景或角色）
     sync_client.set_network_ready(syncState, true)
     local started = sync_client.start_sync(syncState, instance.elapsedSeconds)
@@ -172,6 +196,7 @@ function runtime.start(hooks)
     instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function()
       instance.currentCharacter = nil
       sync_client.set_character_ready(syncState, false, nil)
+      safe_call(instance.hooks.onCharacterRemoving, instance)
     end)
   end
 
@@ -180,8 +205,12 @@ function runtime.start(hooks)
     instance.connections[#instance.connections + 1] = runService.Heartbeat:Connect(function(deltaTime)
       instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
       local step = sync_client.tick(syncState, instance.elapsedSeconds)
-      if step.action == "send_sync_request" then
+      if step.message then
         send_message(step.message)
+      elseif step.action == "weapon_timed_out" then
+        safe_call(instance.hooks.onWeaponTimeout, instance, step.operationId)
+      elseif step.action == "area_timed_out" then
+        safe_call(instance.hooks.onAreaTimeout, instance)
       elseif step.action == "sync_timed_out" then
         print(string.format(
           "[%s] client sync_timed_out request=%s retries=%d",
@@ -202,6 +231,12 @@ function runtime.start(hooks)
       safe_call(self.hooks.onSyncStatusChanged, self, self.syncState.recoveryStatus, res)
     end
     return res
+  end
+
+  function instance:send_weapon_intent(intent)
+    local result = sync_client.weapon_intent(self.syncState, intent, self.elapsedSeconds)
+    send_message(result.message)
+    return result.message, result.reason
   end
 
   function instance:send_control_input(inputFields)
