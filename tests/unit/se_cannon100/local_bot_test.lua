@@ -10,6 +10,7 @@ local session_registry = require("server.rules.session_registry")
 local ship_control = require("server.rules.ship_control")
 local local_bot = require("server.rules.local_bot")
 local datastore_fixture = require("tests.support.datastore_fixture")
+local island_route_fixture = require("tests.support.island_route_fixture")
 
 local function make_isolation(alias)
   return {
@@ -268,7 +269,7 @@ describe("server.rules.local_bot", function()
     local registry = session_registry.new({
       runId = "srv-studio-drill",
       spawnPoints = {
-        { id = "spawn_north", position = { x = 0, y = 0, z = 40 }, headingDeg = 90, capacity = 1 },
+        { id = "spawn_north", position = { x = 0, y = 0, z = 0 }, headingDeg = 90, capacity = 1 },
       },
     })
     local ctrl = ship_control.new({
@@ -350,13 +351,15 @@ describe("server.rules.local_bot", function()
     -- 持续向南驶向海岛2，验证真实碰撞校正（船心距离岛心 >= 岛半径 24 + 船半径 2.5 = 26.5）
     local t = 10.1
     local hitShore = false
-    for _ = 1, 15 do
+    for _ = 1, 20 do
       local turnAgain = local_bot.submit_turn(botState, deps, botKey, 0, -1, 1, t)
       assert.is_true(turnAgain.accepted)
       t = t + 0.2
       local stepped = local_bot.step_and_settle(botState, deps, 0.2, t)
       local shipNow = ship_control.get_ship(ctrl, botKey)
-      local distFromIsland = math.sqrt(shipNow.position.x * shipNow.position.x + shipNow.position.z * shipNow.position.z)
+      local dx = shipNow.position.x - route.islandCenter.x
+      local dz = shipNow.position.z - route.islandCenter.z
+      local distFromIsland = math.sqrt(dx * dx + dz * dz)
       assert.is_true(distFromIsland >= 26.5 - 1e-4)
       if stepped.stepResult.ships[1].collidedShore then
         hitShore = true
@@ -376,15 +379,7 @@ describe("server.rules.local_bot", function()
     assert.is_true(math.abs(posAfterStop.z - posAtStop.z) < 1e-6)
 
     -- 4) 沿绕「海岛2」航点操控完成一整圈并走真实航线结算到独立测试键主档
-    local waypoints = {
-      { x = 0, z = 36 },
-      { x = 36, z = 36 },
-      { x = 36, z = 0 },
-      { x = 36, z = -36 },
-      { x = 0, z = -36 },
-      { x = -36, z = -36 },
-      { x = -36, z = 0 },
-    }
+    local waypoints = island_route_fixture.waypoints(route)
     local completedCommit = nil
     t = t + 0.3
     for _, wp in ipairs(waypoints) do

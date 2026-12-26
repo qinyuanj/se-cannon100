@@ -7,6 +7,7 @@ local ship_control = require("server.rules.ship_control")
 local profile_store = require("server.rules.profile_store")
 local sync_client = require("client.rules.sync_client")
 local datastore_fixture = require("tests.support.datastore_fixture")
+local island_route_fixture = require("tests.support.island_route_fixture")
 
 local function base_isolation(alias)
   return {
@@ -34,13 +35,18 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     assert.are.equal(1, route.progressDelta)
     assert.are.equal(4, #route.checkpoints)
 
-    -- 四个检查点围绕海岛2中心依次排布，且具备正触发半径
-    local expectedIds = { "island2_north", "island2_east", "island2_south", "island2_west" }
+    assert.are.same({ x = 0, y = 0, z = -60 }, route.islandCenter)
+    local expected = {
+      { id = "island2_north", x = 0, z = -24 },
+      { id = "island2_east", x = 36, z = -60 },
+      { id = "island2_south", x = 0, z = -96 },
+      { id = "island2_west", x = -36, z = -60 },
+    }
     for index, cp in ipairs(route.checkpoints) do
-      assert.are.equal(expectedIds[index], cp.id)
-      assert.is_number(cp.x)
-      assert.is_number(cp.z)
-      assert.is_true(cp.radiusMeters > 0)
+      assert.are.equal(expected[index].id, cp.id)
+      assert.are.equal(expected[index].x, cp.x)
+      assert.are.equal(expected[index].z, cp.z)
+      assert.are.equal(12, cp.radiusMeters)
     end
 
     -- 修改返回值不会污染模块内部默认配置
@@ -635,7 +641,7 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     local registry = session_registry.new({
       runId = "srv-run-e2e",
       spawnPoints = {
-        { id = "spawn_north", position = { x = 0, y = 0, z = 40 }, headingDeg = 90, capacity = 2 },
+        { id = "spawn_north", position = { x = 0, y = 0, z = 0 }, headingDeg = 90, capacity = 2 },
       },
     })
     local route = route_config.get_default_route()
@@ -689,15 +695,7 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     }, 0.4)
 
     -- 连续操控简化船体围绕海岛2（半径 24）沿 4 个检查点航行，验证几何可达且步进触发完成
-    local waypoints = {
-      { x = 0, z = 36 },
-      { x = 36, z = 36 },
-      { x = 36, z = 0 },
-      { x = 36, z = -36 },
-      { x = 0, z = -36 },
-      { x = -36, z = -36 },
-      { x = -36, z = 0 },
-    }
+    local waypoints = island_route_fixture.waypoints(route)
     local seq = 0
     local now = 1.0
     local dt = 0.2

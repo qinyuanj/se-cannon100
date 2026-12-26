@@ -1,5 +1,13 @@
 local migrated_manifest = require("common.assets.migrated_manifest")
 
+local pilotNames = {
+  ship_lv1 = "战舰Lv1",
+  island_2 = "海岛2",
+  projectile_normal = "普通弹",
+  projectile_rocket = "火箭弹",
+  projectile_torpedo = "鱼雷",
+}
+
 describe("common.assets.migrated_manifest", function()
   it("预留全部 17 艘战舰、3 种弹体与 3 套岛礁模板且未迁入项显式留空", function()
     local all = migrated_manifest.list_entries()
@@ -15,17 +23,35 @@ describe("common.assets.migrated_manifest", function()
     -- 核对十杀体积线性缩放具名常量：∛1.5 ≈ 1.144714
     assert.is_true(math.abs(migrated_manifest.TEN_KILL_LINEAR_SCALE ^ 3 - 1.5) < 1e-9)
 
-    -- 核对业务键唯一性及所有初始条目均处于未迁入留空态
+    local hostModels = require("data.ModelPrefab")
     local seenKeys = {}
+    local seenUris = {}
+    local pilotCount = 0
     local totalShipChildren = 0
     local totalUnmatched = 0
     for _, entry in ipairs(all) do
       assert.is_nil(seenKeys[entry.key], "重复业务键: " .. tostring(entry.key))
       seenKeys[entry.key] = true
-      assert.are.equal("pending", entry.status)
-      assert.is_nil(entry.prefabId)
-      assert.is_nil(entry.prefabUri)
-      assert.is_false(entry.collisionCleaned)
+      local name = pilotNames[entry.key]
+      if name then
+        pilotCount = pilotCount + 1
+        assert.are.equal("pilot", entry.batch)
+        assert.are.equal("fallback_rebuilt", entry.status)
+        assert.matches("^map://preset/[%w_]+$", hostModels[name], name)
+        assert.are.equal(hostModels[name], entry.prefabUri, name)
+        assert.is_nil(seenUris[entry.prefabUri], name)
+        seenUris[entry.prefabUri] = true
+        assert.is_nil(entry.prefabId)
+        assert.is_true(entry.collisionCleaned)
+        assert.are.equal(1, entry.calibration.uniformScale)
+        assert.are.equal(0, entry.calibration.forwardYawDeg)
+        assert.are.same({ x = 0, y = 0, z = 0 }, entry.calibration.localOffset)
+      else
+        assert.are.equal("pending", entry.status)
+        assert.is_nil(entry.prefabId)
+        assert.is_nil(entry.prefabUri)
+        assert.is_false(entry.collisionCleaned)
+      end
       assert.are.same({}, entry.appearanceGaps)
       if entry.category == "ship" then
         totalShipChildren = totalShipChildren + entry.sourceBaseline.childCount
@@ -33,6 +59,7 @@ describe("common.assets.migrated_manifest", function()
       end
     end
 
+    assert.are.equal(5, pilotCount)
     assert.are.equal(5048, totalShipChildren)
     assert.are.equal(23, totalUnmatched)
 
@@ -82,10 +109,10 @@ describe("common.assets.migrated_manifest", function()
     lv1.sourceBaseline.childCount = 1
 
     local fresh = migrated_manifest.get_entry("ship_lv1")
-    assert.are.equal("pending", fresh.status)
-    assert.is_nil(fresh.prefabUri)
+    assert.are.equal("fallback_rebuilt", fresh.status)
+    assert.are.equal(require("data.ModelPrefab")["战舰Lv1"], fresh.prefabUri)
     assert.are.equal(0, fresh.calibration.localOffset.y)
-    assert.are.equal(0, fresh.calibration.deckOffset.z)
+    assert.are.equal(-1.57, fresh.calibration.deckOffset.z)
     assert.are.same({}, fresh.appearanceGaps)
     assert.are.equal(62, fresh.sourceBaseline.childCount)
 
@@ -96,10 +123,9 @@ describe("common.assets.migrated_manifest", function()
   end)
 
   it("resolve_ship_appearance 对未迁入项安全回退，对已迁入项返回预设与标定且支持皮肤回退同阶基础舰与十杀缩放", function()
-    -- 1) 默认未迁入状态：回退简化船体
-    local pendingRes = migrated_manifest.resolve_ship_appearance("ship_lv1")
+    local pendingRes = migrated_manifest.resolve_ship_appearance("ship_lv2")
     assert.are.equal("fallback_simplified", pendingRes.mode)
-    assert.are.equal("ship_lv1", pendingRes.key)
+    assert.are.equal("ship_lv2", pendingRes.key)
     assert.are.equal("not_migrated", pendingRes.reason)
     assert.is_nil(pendingRes.presetUri)
 
@@ -264,6 +290,7 @@ describe("common.assets.migrated_manifest", function()
 
     -- 4) pending 状态携带 prefabUri / prefabId 必须报错
     local pendingUriManifest = migrated_manifest.get_manifest()
+    pendingUriManifest.entries[1].status = "pending"
     pendingUriManifest.entries[1].prefabUri = "map://preset/illegal_pending"
     local okPendingUri, pendingUriErrors = migrated_manifest.validate_manifest(pendingUriManifest)
     assert.is_false(okPendingUri)
@@ -272,6 +299,7 @@ describe("common.assets.migrated_manifest", function()
     -- 5) migrated 状态缺少 prefabUri 或前缀非法必须报错
     local migratedMissingUri = migrated_manifest.get_manifest()
     migratedMissingUri.entries[1].status = "migrated"
+    migratedMissingUri.entries[1].prefabUri = nil
     local okMissingUri, missingUriErrors = migrated_manifest.validate_manifest(migratedMissingUri)
     assert.is_false(okMissingUri)
     assert.is_true(has_error_code(missingUriErrors, "invalid_prefab_uri"))

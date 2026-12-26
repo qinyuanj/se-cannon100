@@ -147,49 +147,19 @@ local function clone_entry(entry)
   }
 end
 
-local function make_ship_entry(spec)
+local function make_entry(category, spec)
   return {
     key = spec.key,
-    category = migrated_manifest.CATEGORIES.SHIP,
+    category = category,
     shipKind = spec.shipKind,
     tier = spec.tier,
     skinNumber = spec.skinNumber,
     sourceName = spec.sourceName,
     batch = spec.batch,
-    status = migrated_manifest.STATUSES.PENDING,
-    prefabId = nil,
-    prefabUri = nil,
-    collisionCleaned = false,
-    sourceBaseline = {
-      childCount = spec.childCount,
-      meshKindCount = spec.meshKindCount,
-      unmatchedMeshRecordCount = spec.unmatchedMeshRecordCount or 0,
-      splineRecordCount = spec.splineRecordCount or 0,
-      negativeScaleRecordCount = spec.negativeScaleRecordCount or 0,
-      unmatchedMeshIds = spec.unmatchedMeshIds,
-    },
-    calibration = {
-      waterlineOffsetY = 0,
-      localOffset = { x = 0, y = 0, z = 0 },
-      forwardYawDeg = 0,
-      uniformScale = 1,
-      deckOffset = { x = 0, y = migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS, z = 0 },
-      muzzleOffset = { x = 0, y = 0, z = 0 },
-    },
-    appearanceGaps = {},
-  }
-end
-
-local function make_projectile_entry(spec)
-  return {
-    key = spec.key,
-    category = migrated_manifest.CATEGORIES.PROJECTILE,
-    sourceName = spec.sourceName,
-    batch = spec.batch,
-    status = migrated_manifest.STATUSES.PENDING,
-    prefabId = nil,
-    prefabUri = nil,
-    collisionCleaned = false,
+    status = spec.status or migrated_manifest.STATUSES.PENDING,
+    prefabId = spec.prefabId,
+    prefabUri = spec.prefabUri,
+    collisionCleaned = spec.collisionCleaned == true,
     sourceBaseline = {},
     calibration = {
       localOffset = { x = 0, y = 0, z = 0 },
@@ -200,28 +170,30 @@ local function make_projectile_entry(spec)
   }
 end
 
-local function make_island_entry(spec)
-  return {
-    key = spec.key,
-    category = migrated_manifest.CATEGORIES.ISLAND,
-    sourceName = spec.sourceName,
-    batch = spec.batch,
-    status = migrated_manifest.STATUSES.PENDING,
-    prefabId = nil,
-    prefabUri = nil,
-    collisionCleaned = false,
-    sourceBaseline = {
-      instanceCount = spec.instanceCount,
-      childCount = spec.childCount,
-    },
-    calibration = {
-      groundOffsetY = 0,
-      localOffset = { x = 0, y = 0, z = 0 },
-      forwardYawDeg = 0,
-      uniformScale = 1,
-    },
-    appearanceGaps = {},
+local function make_ship_entry(spec)
+  local entry = make_entry(migrated_manifest.CATEGORIES.SHIP, spec)
+  entry.sourceBaseline = {
+    childCount = spec.childCount,
+    meshKindCount = spec.meshKindCount,
+    unmatchedMeshRecordCount = spec.unmatchedMeshRecordCount or 0,
+    splineRecordCount = spec.splineRecordCount or 0,
+    negativeScaleRecordCount = spec.negativeScaleRecordCount or 0,
+    unmatchedMeshIds = spec.unmatchedMeshIds,
   }
+  entry.calibration.waterlineOffsetY = 0
+  entry.calibration.deckOffset = copy_vec3(spec.deckOffset, migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS)
+  entry.calibration.muzzleOffset = copy_vec3(spec.muzzleOffset, 0)
+  return entry
+end
+
+local function make_island_entry(spec)
+  local entry = make_entry(migrated_manifest.CATEGORIES.ISLAND, spec)
+  entry.sourceBaseline = {
+    instanceCount = spec.instanceCount,
+    childCount = spec.childCount,
+  }
+  entry.calibration.groundOffsetY = 0
+  return entry
 end
 
 local DEFAULT_ENTRIES = {
@@ -232,6 +204,11 @@ local DEFAULT_ENTRIES = {
     tier = 1,
     sourceName = "战舰Lv1",
     batch = migrated_manifest.BATCHES.PILOT,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/1a8bb20849a34b45875609a3889ef5d8",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.60, z = -1.57 },
+    muzzleOffset = { x = 1.10, y = 0.32, z = 0 },
     childCount = 62,
     meshKindCount = 10,
   }),
@@ -405,26 +382,38 @@ local DEFAULT_ENTRIES = {
     negativeScaleRecordCount = 467,
   }),
   -- 3 种弹体
-  make_projectile_entry({
+  make_entry(migrated_manifest.CATEGORIES.PROJECTILE, {
     key = "projectile_normal",
     sourceName = "普通弹",
     batch = migrated_manifest.BATCHES.PILOT,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/b9cbbfd518214717b17835fea487fdd5",
+    collisionCleaned = true,
   }),
-  make_projectile_entry({
+  make_entry(migrated_manifest.CATEGORIES.PROJECTILE, {
     key = "projectile_rocket",
     sourceName = "火箭弹",
     batch = migrated_manifest.BATCHES.PILOT,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/81ef4140718e4f82be25711bd30237cd",
+    collisionCleaned = true,
   }),
-  make_projectile_entry({
+  make_entry(migrated_manifest.CATEGORIES.PROJECTILE, {
     key = "projectile_torpedo",
     sourceName = "鱼雷",
     batch = migrated_manifest.BATCHES.PILOT,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/668de77741b344cd8c98155fe7fab93a",
+    collisionCleaned = true,
   }),
   -- 3 套岛礁模板
   make_island_entry({
     key = "island_2",
     sourceName = "海岛2（组件组421）",
     batch = migrated_manifest.BATCHES.PILOT,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/ab3fc744cf394d3d8bf4714e72d41a70",
+    collisionCleaned = true,
     instanceCount = 16,
     childCount = 12,
   }),
