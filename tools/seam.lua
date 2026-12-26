@@ -279,7 +279,7 @@ M.quote = quote
 
 local dir_counter = 0
 
-local function unique_dir(base, prefix, label)
+function M.unique_dir(base, prefix, label)
   for _ = 1, 1000 do
     dir_counter = dir_counter + 1
     local dir = string.format("%s/%s-%d-%06d", base, prefix, os.time(), dir_counter)
@@ -293,7 +293,7 @@ local function capture_dir(spec, label)
   local base, base_err = M.absolute(spec.tmp_dir or "tmp")
   assert(base, label .. ".tmp_dir 无效: " .. tostring(base_err))
   M.ensure_dir(base)
-  return unique_dir(base, "seam-capture", label)
+  return M.unique_dir(base, "seam-capture", label)
 end
 
 function M.capture(spec)
@@ -418,7 +418,7 @@ function M.spawn_bg(spec)
   local base, base_err = M.absolute(spec.tmp_dir or "tmp")
   assert(base, "spawn_bg.tmp_dir 无效: " .. tostring(base_err))
   M.ensure_dir(base)
-  local dir = unique_dir(base, "seam-bg", "seam.spawn_bg")
+  local dir = M.unique_dir(base, "seam-bg", "seam.spawn_bg")
 
   local handle = {
     dir = dir,

@@ -56,6 +56,15 @@
 
 ## 混合搬迁流水线与保底重组
 
+| 观察结果 | 下一步 |
+| --- | --- |
+| 原图右键只有普通「导出」 | 在世界版转换清单核对目标是否可选，检查样包是否含合并子件。目标缺席且通用 ZIP 缺件时留存菜单和样包，按下方四件小样重组 |
+| 重开卡在「等待登录」 | 核对保存回执、目标地图和实例。确认旧实例已退出后，通过已登录启动器按草稿键打开 |
+| 启动器报告 `MAP_CHILD_EXITED` | 查启动日志和实例表，确认草稿可见且目标实例未启动，间隔后重试。重复失败时保留错误码与实例状态供接手 |
+| 大模型清场超时 | 重新枚举本轮临时根与子件，按实例 ID 分组回收残余对象，逐批回读，最后与布景前根节点清单核对 |
+
+批量装配、跨会话预设差集和预览图检查见[实机验收](playtest.md)。
+
 通用资源包仅互通纯美术资产。组件组走网易专用转换入口，技能、画布、触发器、Lua 与存档在百人图重建，参见 [组件组转换图解](https://u5-creator.s3.game.163.com/manual/se/module/se_fsunitconvert.html) 与 [资源包管理与互通范围](https://u5-creator.s3.game.163.com/manual/se/assetpack.html)。由于原图帧同步编辑器未提供导出组件组预设资源包的编程接口，搬迁采用 **Computer Use（最小 GUI 接触面）+ `editor-cli` 混合流水线**并直接导入绑定宿主（权衡见 [ADR-0007](adr/0007-computer-use-asset-migration.md)）。
 
 1. **导入前基线。** 先查 `editor-cli` 的命令帮助和编辑态 API。多实例时用 `--editor-instance` 指定地图名、进程 ID 或 HTTP 端口。核对两图的 `status --json` 和 `map dirty --json`。若绑定宿主正在试玩，先执行 `play stop`。轮询至 `edit_mode=true`、`in_game_runtime=false`、`editor_state=idle` 后，用 `PrefabService:GetAllPrefabIds()` 留存绑定宿主的预设基线。

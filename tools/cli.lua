@@ -5,7 +5,7 @@
 --   lua tools/cli.lua --help | -h
 --
 -- 退出码：0 成功 / 1 业务失败 / 2 用法错误（未知子命令、模块加载失败、未知参数）/
---         3 外部工具不可用（busted / editor-cli / pwsh / curl / emmylua_check 缺失）。
+--         3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check 缺失）。
 
 -- 解释器预检必须最先做；整个文件只用 5.1 也能解析的语法，否则旧解释器连提示都打不出来。
 if _VERSION ~= "Lua 5.4" then
@@ -17,7 +17,7 @@ end
 local M = {}
 
 M.commands = {
-  { name = "test", mod = "tools.test", summary = "运行测试：test [fast|full] [--compact] [-- <busted参数>...]，缺省 fast" },
+  { name = "test", mod = "tools.test", summary = "运行测试：test [fast|full] [--compact] [--tracked-only] [-- <busted参数>...]，缺省 fast" },
   { name = "deploy", mod = "tools.deploy", summary = "预览或应用仓库三端到编辑器宿主的镜像部署" },
   { name = "sync", mod = "tools.sync", summary = "预览或应用 API 存根与 data/ 从编辑器宿主到仓库的回同步" },
   { name = "docs", mod = "tools.docs", summary = "同步并离线检索 SE 官方手册与 API 存根：docs sync / docs search <查询> / docs get <条目> / docs stub <类型[.成员]>" },
@@ -69,7 +69,7 @@ local function usage()
   lines[#lines + 1] = "  0 成功"
   lines[#lines + 1] = "  1 业务失败（含测试失败：busted 的任何非 0 退出码都收成 1）"
   lines[#lines + 1] = "  2 用法错误（未知子命令、模块加载失败、未知参数）"
-  lines[#lines + 1] = "  3 外部工具不可用（busted / editor-cli / pwsh / curl / emmylua_check 缺失）"
+  lines[#lines + 1] = "  3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check 缺失）"
   lines[#lines + 1] = ""
   lines[#lines + 1] = "  lua tools/cli.lua <子命令> --help   子命令帮助"
   return table.concat(lines, "\n") .. "\n"
