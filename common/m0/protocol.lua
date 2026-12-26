@@ -3,6 +3,7 @@
 local identity = require("common.identity")
 local constants = require("common.m0.constants")
 local catalog = require("common.m0.catalog")
+local combat = require("common.m1.combat_protocol")
 
 local protocol = {}
 
@@ -141,6 +142,7 @@ function protocol.build_sync_snapshot(fields)
     entryId = fields.entryId,
     voyageId = fields.voyageId,
     snapshotVersion = fields.snapshotVersion,
+    combat = combat.copy(fields.combat or { cooldowns = {} }),
     shipPosition = pos and { x = pos.x, y = pos.y, z = pos.z } or nil,
     shipHeadingDeg = fields.shipHeadingDeg,
     confirmedProgress = fields.confirmedProgress or 0,
@@ -181,7 +183,7 @@ function protocol.validate_sync_snapshot(payload)
   if not is_valid_entitlements(payload.entitlements) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if type(payload.controllable) ~= "boolean" then
+  if type(payload.controllable) ~= "boolean" or not combat.valid_state(payload.combat) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
 

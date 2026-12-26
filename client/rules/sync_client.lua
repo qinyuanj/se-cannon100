@@ -3,6 +3,7 @@
 -- 角色晚到或重建仅触发重新挂接表现，不修改当前入场或出船标识。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local combat = require("common.m1.combat_protocol")
 
 local sync_client = {}
 
@@ -54,6 +55,8 @@ function sync_client.new(config)
   return {
     runId = config.runId,
     requestSeq = 0,
+    operationSeq = 0,
+    pendingWeapons = {},
     readiness = {
       scene = false,
       character = false,
@@ -116,7 +119,35 @@ function sync_client.retry_sync(state, nowSeconds)
   return begin_new_request(state, nowSeconds)
 end
 
+function sync_client.weapon_intent(state, intent, nowSeconds)
+  local snapshot = state.currentSnapshot
+  if not state.readiness.network or not state.hasAuthorizedShip or not snapshot.controllable then
+    return { action = "blocked", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
+  end
+  state.operationSeq = state.operationSeq + 1
+  local id = string.format("%s:op:%d", state.runId, state.operationSeq)
+  local message, reason = combat.build_weapon_intent(snapshot.entryId, snapshot.voyageId, id, intent)
+  if not message then
+    return { action = "blocked", reason = reason }
+  end
+  state.pendingWeapons[id] = {
+    message = combat.copy(message), retries = 0, retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS,
+  }
+  return { action = "send_weapon_intent", message = message }
+end
+
 function sync_client.tick(state, nowSeconds)
+  for id, pending in pairs(state.pendingWeapons) do
+    if nowSeconds >= pending.retryAt then
+      if pending.retries >= constants.SYNC_MAX_RETRY_COUNT then
+        state.pendingWeapons[id] = nil
+        return { action = "weapon_timed_out", operationId = id }
+      end
+      pending.retries = pending.retries + 1
+      pending.retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS
+      return { action = "send_weapon_intent", message = combat.copy(pending.message) }
+    end
+  end
   if not state.awaitingSnapshot or state.pendingRequestId == nil then
     return { action = "noop" }
   end
@@ -151,9 +182,30 @@ function sync_client.mark_entry_closed(state, entryId)
       state.activeEntryId = nil
       state.lastSnapshotVersion = 0
       state.currentSnapshot = nil
+      state.pendingWeapons = {}
       state.hasAuthorizedShip = false
     end
   end
+end
+
+local function handle_receipt(state, msg, nowSeconds)
+  if not combat.valid_receipt(msg) then return { action = "ignored_invalid" } end
+  local pending = state.pendingWeapons[msg.operationId]
+  local snapshot = state.currentSnapshot
+  if not pending or not snapshot or msg.entryId ~= snapshot.entryId or msg.voyageId ~= snapshot.voyageId
+    or msg.weapon ~= pending.message.weapon then return { action = "ignored_receipt" } end
+  state.pendingWeapons[msg.operationId] = nil
+  local version = msg.snapshotVersion
+  if version and version > state.lastSnapshotVersion + 1 and not state.awaitingSnapshot then
+    local request = begin_new_request(state, nowSeconds)
+    return { action = "version_gap_resync", message = request.message, receipt = msg }
+  end
+  if version == state.lastSnapshotVersion + 1 then
+    state.lastSnapshotVersion = version
+    snapshot.snapshotVersion = version
+    if msg.cooldownUntil then snapshot.combat.cooldowns[msg.weapon] = msg.cooldownUntil end
+  end
+  return { action = "receipt", receipt = msg }
 end
 
 function sync_client.handle_server_message(state, payload, nowSeconds)
@@ -161,6 +213,9 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
     return { action = "ignored_invalid" }
   end
 
+  if payload.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT then
+    return handle_receipt(state, payload, nowSeconds)
+  end
   if payload.type == constants.MESSAGE_TYPES.SYNC_REJECTED then
     local ok = protocol.validate_sync_rejected(payload)
     if not ok then
@@ -220,6 +275,9 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
     end
   end
 
+  if not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId then
+    state.pendingWeapons = {}
+  end
   state.activeEntryId = payload.entryId
   state.lastSnapshotVersion = payload.snapshotVersion
   state.recoveryStatus = payload.recoveryStatus
