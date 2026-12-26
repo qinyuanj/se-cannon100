@@ -8,14 +8,15 @@
 | 入口方法 | `client.main` 正常出船，`ship_presentation` 确认船、角色和操控权后调用 `weapon_controls.Init` |
 | 挂载根节点 | `LocalPlayer.PlayerGui.EuiManager:GetRootNode()` |
 
-按 [SE 试玩与实机验收](../../docs/playtest.md) 对齐《百人海战大乱斗》的绑定、代码差异和会话。等正常入口可操船后，在仓库根用 PowerShell 7 执行。首次调用挂载[手势探针](m1_weapon_probe.lua)，再次调用读取本轮计数。核对 `execution_mode=sync_eval`、`success=true`、`result_truncated=false` 和 `result`，同时按会话核对日志。
+按 [SE 试玩与实机验收](../../docs/playtest.md) 对齐绑定、代码差异和会话。正常出船后，在仓库根用 PowerShell 7 直接调用 `.exe` 传递多行 Lua。`$map` 可换成本图进程 ID。首次调用挂载[手势探针](m1_weapon_probe.lua)，再次调用读取计数。核对 `execution_mode=sync_eval`、`success=true`、`result_truncated=false` 和 `result`。
 
 ```powershell
+$CLI = Join-Path $env:USERPROFILE '.eggitor/cli/editor-cli.exe'
 $map = "百人海战大乱斗"
 $pc = @('--editor-instance', $map, '--json')
-$session = editor-cli @pc status | ConvertFrom-Json
+$session = & $CLI @pc status | ConvertFrom-Json
 function Read-WeaponProbe {
-    editor-cli @pc exec --platform client --file tools/e2e/m1_weapon_probe.lua
+    & $CLI @pc exec --platform client --file tools/e2e/m1_weapon_probe.lua
 }
 Read-WeaponProbe
 ```
@@ -53,7 +54,7 @@ Read-WeaponProbe
 
 出船前用 `StarterGui:GetCoreGuiEnabled` 分别记录 `JumpButton`、`RollButton`、`RushButton`、`LiftButton` 和 `Joystick`。武器面板建成后前四项应为关闭，摇杆和其余原生控件保持原值。核对火炮和取消区截图，确认没有原生动作按钮遮挡。失去操控、角色移除或面板销毁后逐项核对原值，其中至少一项在出船前已关闭。重建面板后再测一轮。
 
-用回执中的 `cannon`、`torpedo`、`cancel` 中心定位。后缀 `_ui` 是 EUI 左下原点坐标，`_px` 是经 `ConvertUIToScreenPosition` 换算的设备左上原点坐标，可用于 `editor-cli input touch`。以 `TOUCH` 实收的阶段、位置和 `id` 核对输入。每项开始和结束各读一次探针，比较计数增量。
+用回执中的 `cannon`、`torpedo`、`cancel` 中心定位。后缀 `_ui` 是 EUI 左下原点坐标，`_px` 是经 `ConvertUIToScreenPosition` 换算的设备左上原点坐标，可用于 `input touch`。以 `TOUCH` 实收的阶段、位置和 `id` 核对输入。每项开始和结束各读一次探针，比较计数增量。
 
 | 触发方式 | 触发节点 | 中间态 | 结束态与断言 |
 |---|---|---|---|
@@ -72,34 +73,34 @@ Read-WeaponProbe
 以下坐标取自 1185×889 的游戏画面，EUI 尺寸为 1920×1441。复跑先用 `Read-WeaponProbe` 核对中心，按当前分辨率调整。按住、点按和异地松手用 `input touch`，连续拖动用客户端 `ScreenGui:SimulateSwipe`，后者传 `_ui` 坐标和秒数。截图用 `screenshot game`，按会话保留回执中的 PNG。逐项执行，每次有效松手都先核对下方双端回执再做下一项。
 
 ```powershell
-editor-cli @pc input touch 1009 718 --phase began
+& $CLI @pc input touch 1009 718 --phase began
 try {
     Read-WeaponProbe
-    editor-cli @pc screenshot game
+    & $CLI @pc screenshot game
 } finally {
-    editor-cli @pc input touch 1009 718 --phase ended
+    & $CLI @pc input touch 1009 718 --phase ended
 }
 Read-WeaponProbe
 ```
 
-点按鱼雷用 `editor-cli @pc input touch 875 741 --phase tap`，换回火炮中心可复跑火炮点按。近射时从火炮中心按下，向右偏 8 像素执行 `editor-cli @pc input touch 1017 718 --phase ended`。
+点按鱼雷用 `& $CLI @pc input touch 875 741 --phase tap`，换回火炮中心可复跑火炮点按。近射时从火炮中心按下，向右偏 8 像素执行 `& $CLI @pc input touch 1017 718 --phase ended`。
 
 ```powershell
 function Start-UiSwipe($from, $to, $seconds) {
     $gui = "game:GetService('Players').LocalPlayer.PlayerGui.ScreenGui"
-    editor-cli @pc exec --platform client "${gui}:SimulateSwipe(Vector2.New($from), Vector2.New($to), $seconds) return 'started'"
+    & $CLI @pc exec --platform client "${gui}:SimulateSwipe(Vector2.New($from), Vector2.New($to), $seconds) return 'started'"
 }
 Start-UiSwipe '1635,277' '1520,313' 5.4
 ```
 
-`started` 只表示滑动已发起。看到火炮百分比时执行 `editor-cli @pc screenshot game`。等 `TOUCH` 出现 `phase=ended` 且回读 `active=none` 再开始下一项。用 `Start-UiSwipe '1418,240' '1531,539' 8` 把鱼雷拖入取消区，在「松手取消」出现时截图。用 `Start-UiSwipe '1635,277' '1495,638' 5.2` 穿过取消区再松手。
+`started` 只表示滑动已发起。看到火炮百分比时执行 `& $CLI @pc screenshot game`。等 `TOUCH` 出现 `phase=ended` 且回读 `active=none` 再开始下一项。用 `Start-UiSwipe '1418,240' '1531,539' 8` 把鱼雷拖入取消区，在「松手取消」出现时截图。用 `Start-UiSwipe '1635,277' '1495,638' 5.2` 穿过取消区再松手。
 
 ### 回执与收尾
 
 在单人试玩中只读查询最近一笔新操作。双端编号应与本次 `INTENT` 的 `operationId` 一致。读到上笔编号或 `pending` 时继续回读，取消动作应保持原编号。
 
 ```powershell
-editor-cli @pc exec --platform client "local s = require('client.main').runtime.syncStats return tostring(s.operationId) .. ' ' .. tostring(s.reason)"
+& $CLI @pc exec --platform client "local s = require('client.main').runtime.syncStats return tostring(s.operationId) .. ' ' .. tostring(s.reason)"
 $receipt = @'
 local rt = require('server.main').runtime
 local id = rt.syncStats.operationId
@@ -109,15 +110,15 @@ for _, session in pairs(rt.registry.sessionsByAccount) do
 end
 return 'pending'
 '@
-editor-cli @pc exec --platform server $receipt
+& $CLI @pc exec --platform server $receipt
 ```
 
 结束前取 `RESULT`，按 `run`、`entry`、`voyage` 和操作编号对齐日志。面板销毁会自动停止监听，重建后重新执行 `Read-WeaponProbe`。
 
 ```powershell
-editor-cli @pc exec --platform client "local p = require('client.main').weaponProbe return p and p.stop()"
-editor-cli log grep M1_A3 --max-matches 500 --play-session $session.play_session --log-path $session.log_file
-editor-cli --json log trace --play-session $session.play_session --log-path $session.log_file
+& $CLI @pc exec --platform client "local p = require('client.main').weaponProbe return p and p.stop()"
+& $CLI @pc log grep M1_A3 --max-matches 500 --play-session $session.play_session --log-path $session.log_file
+& $CLI @pc log trace --play-session $session.play_session --log-path $session.log_file
 ```
 
 ## 四、关键常量
