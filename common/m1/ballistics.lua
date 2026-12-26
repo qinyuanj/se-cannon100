@@ -4,8 +4,9 @@ local weapons = require("common.m1.weapons")
 
 local ballistics = {}
 
--- 同阶共用基础舰右舷中点。炮距、层距、鱼雷深度和管距为联调初值，单位米。
-local GUN_SPACING = 1
+-- Lv1 右舷前后炮端面实测 z 为 0.548、-0.546 米。两舷按平均炮距对称布置，中炮对齐美术挂点。
+local GUN_SPACING = 0.547
+-- 层距、鱼雷深度和管距为联调初值，单位米。
 local DECK_SPACING = 0.5
 local TORPEDO_DEPTH = 0.5
 local TUBE_SPACING = 1
@@ -101,7 +102,7 @@ function ballistics.project(ship, pose, intent, firedAt, salvoId)
   return shot
 end
 
-local function projectile_offset(salvo, index)
+function ballistics.projectile_offset(salvo, index)
   if index == 1 then
     return 0, 0, 0
   end
@@ -117,6 +118,10 @@ local function projectile_offset(salvo, index)
   return along * math.sin(yaw), deck * DECK_SPACING * salvo.scale, along * math.cos(yaw)
 end
 
+function ballistics.cannon_arc(fraction)
+  return 4 * weapons.CANNON_ARC_HEIGHT * fraction * (1 - fraction)
+end
+
 -- 按原始弹序号采样，补发时 inFlight 只保留未终止弹，序号仍从前炮开始。
 function ballistics.sample(salvo, index, now)
   local elapsed = now - salvo.firedAt
@@ -127,8 +132,8 @@ function ballistics.sample(salvo, index, now)
     u = elapsed / salvo.duration
   end
   local origin, target = salvo.origin, salvo.target
-  local arc = salvo.weapon == "cannon" and 4 * weapons.CANNON_ARC_HEIGHT * u * (1 - u) or 0
-  local x, y, z = projectile_offset(salvo, index)
+  local arc = salvo.weapon == "cannon" and ballistics.cannon_arc(u) or 0
+  local x, y, z = ballistics.projectile_offset(salvo, index)
   return {
     x = origin.x + (target.x - origin.x) * u + x,
     y = origin.y + (target.y - origin.y) * u + arc + y,

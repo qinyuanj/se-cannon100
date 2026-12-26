@@ -111,20 +111,11 @@ function runtime.start(hooks)
         stats.areas = stats.areas + 1
         stats.requestId = payload.requestId
       end
-      if type(payload) == "table"
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
-        and payload.type ~= constants.MESSAGE_TYPES.WEAPON_RECEIPT
-        and payload.type ~= constants.MESSAGE_TYPES.AREA_SNAPSHOT
-        and payload.type ~= constants.MESSAGE_TYPES.AREA_DELTA
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_VERSIONS
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
-        local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
-        if handled == true then
-          return
-        end
-      end
-
       local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      if res.action == "unhandled" then
+        safe_call(instance.hooks.onCustomMessage, instance, payload)
+        return
+      end
       if res.receipt then
         stats.reason = res.receipt.reason
         safe_call(instance.hooks.onWeaponReceipt, instance, res.receipt)
@@ -146,7 +137,13 @@ function runtime.start(hooks)
           })
         end
       elseif res.action == "area_applied" then
-        safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, res.hit)
+        if res.hits and #res.hits > 0 then
+          for _, hit in ipairs(res.hits) do
+            safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, hit)
+          end
+        else
+          safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil)
+        end
       elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then
@@ -193,7 +190,8 @@ function runtime.start(hooks)
         sync_client.set_character_ready(syncState, true, tostring(character))
       )
     end)
-    instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function()
+    instance.connections[#instance.connections + 1] = localPlayer.CharacterRemoving:Connect(function(character)
+      if character ~= instance.currentCharacter then return end
       instance.currentCharacter = nil
       sync_client.set_character_ready(syncState, false, nil)
       safe_call(instance.hooks.onCharacterRemoving, instance)

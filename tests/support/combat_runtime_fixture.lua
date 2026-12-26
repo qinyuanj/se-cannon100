@@ -1,18 +1,22 @@
 -- 仅替代 EggyAPI 的信号、事件传输与时钟。两端均走地图自身的 runtime.start。
 local fixture = {}
 
-local function signal()
-  local listeners = {}
-  local event = { registrations = 0 }
-  function event:Connect(listener)
-    self.registrations = self.registrations + 1
-    listeners[listener] = true
-    return { Disconnect = function() listeners[listener] = nil end }
-  end
-  function event:emit(...)
-    for listener in pairs(listeners) do listener(...) end
-  end
-  return event
+local signal = require("tests.support.ordered_signal")
+
+function fixture.probe(bus, side, phase)
+  local env = setmetatable({
+    game = { GetService = function() return { IsStudio = function() return true end } end },
+    require = function(name)
+      if name == side .. ".main" then return { runtime = bus[side] } end
+      return require(name)
+    end,
+    print = function() end,
+  }, { __index = _G })
+  local file = assert(io.open("tools/e2e/m1_sync_probe.lua", "rb"))
+  local source = file:read("a")
+  file:close()
+  source = source:gsub("__SIDE__", side):gsub("__PHASE__", phase):gsub("__RUN_ID__", "probe27")
+  return assert(load(source, "probe", "t", env))()
 end
 
 function fixture.player(id)
@@ -36,7 +40,8 @@ function fixture.start(serverHooks, clientHooks, dropFirst)
   end
   local services = {
     Players = players,
-    RunService = { Heartbeat = signal(), PreSimulation = signal(), IsStudio = function() return true end },
+    RunService = { Heartbeat = signal(), PreSimulation = signal(), PostSimulation = signal(),
+      IsStudio = function() return true end },
     World = {
       GetServerTime = function() return bus.now end,
       GetDescendants = function() return { spawn() } end,
@@ -68,6 +73,7 @@ function fixture.start(serverHooks, clientHooks, dropFirst)
   function remote:FireServer(payload)
     bus.sent[#bus.sent + 1] = payload
     if dropFirst and #bus.sent == 1 then return end
+    if bus.dropAreas and payload.type == "area_request" then return end
     self.OnServerEvent:emit(players.LocalPlayer, payload)
   end
   function remote:FireClient(recipient, payload)
@@ -80,10 +86,15 @@ function fixture.start(serverHooks, clientHooks, dropFirst)
       self.OnClientEvent:emit(payload)
     end
   end
-  function bus:step(seconds)
+  function bus:post(seconds)
     self.now = self.now + seconds
+    services.RunService.PostSimulation:emit(seconds)
+  end
+  function bus:step(seconds)
+    self:post(seconds)
     services.RunService.Heartbeat:emit(seconds)
   end
+  bus.run = services.RunService
   bus.remote, bus.players = remote, players
   bus.server = load_map("server/host/runtime.lua").start(serverHooks)
   bus.client = load_map("client/host/runtime.lua").start(clientHooks)

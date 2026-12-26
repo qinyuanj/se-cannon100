@@ -1,7 +1,7 @@
 {
   "issue": 24,
   "date": "2026-12-26",
-  "scope": "SE 编辑态固定场景，主线程在新进程重开同一草稿并执行 Check",
+  "scope": "SE 编辑态固定场景，主线程在新进程重开同一草稿并执行 Check 与 Inspect",
   "rawDirectory": "tmp/m1-a1-a4-1226/scene/",
   "initial": { "dirty": false, "roots": 7, "prefabs": 92, "spawnCapacities": [1, 1] },
   "applied": { "addedRoots": ["Folder|harbor_east"], "removedRoots": [], "prefabDiff": 0 },
@@ -18,6 +18,8 @@
     "dirty": false,
     "codeDiff": { "differs": 0, "only-on-map": 0, "only-local": 0 },
     "comparison": {
+      "objects": { "applied": 503, "reopened": 503, "changed": 0, "dirty": false, "evidence": "reopened_all/delta-built.json" },
+      "repeatedObjects": { "applied": 503, "reopened": 503, "changed": 0, "dirty": false, "evidence": "reopened_all/delta-repeated.json" },
       "roots":   { "applied": 8,  "reopened": 8,  "changed": 0 },
       "prefabs": { "applied": 92, "reopened": 92, "changed": 0 },
       "poses":   { "applied": 31, "reopened": 31, "changed": 0 },

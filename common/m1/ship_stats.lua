@@ -1,6 +1,15 @@
 local constants = require("common.m0.constants")
 
 local ship_stats = { M1_LEVEL_CAP = 2 }
+local MAX_LEVEL_KILL_XP = 1150
+local STARTING_HP, HP_PER_LEVEL = 500, 100
+local FIRST_HULL_SKILL, FIRST_REINFORCEMENT_SKILL = 27, 23
+local LEVELS_PER_HULL_UPGRADE = 3
+local DUAL_TUBE_TIER = 5
+local SPRINT_SPEED_MULTIPLIER, SPRINT_SECONDS, SPRINT_COOLDOWN_SECONDS = 2, 5, 30
+local RAM_DAMAGE_PERCENT, RAM_SELF_DAMAGE_PERCENT, RAM_COOLDOWN_SECONDS = 40, 30, 2
+local REPAIR_HP, ENHANCED_REPAIR_HP, REPAIR_TICKS = 10, 15, 10
+local REPAIR_COOLDOWN_SECONDS, FAST_REPAIR_COOLDOWN_SECONDS = 60, 53
 
 -- 《升级表》B 列是升到下一级的累计门槛，这里按进入本级的经验存放。
 local totalXp = {
@@ -23,9 +32,9 @@ function ship_stats.level_info(level)
     level = level,
     totalXp = xp,
     xpToNext = xpToNext,
-    killXp = xpToNext == 0 and 1150 or xpToNext // 2,
+    killXp = xpToNext == 0 and MAX_LEVEL_KILL_XP or xpToNext // 2,
     baseBounty = baseBounty[level],
-    baseHp = 500 + (level - 1) * 100,
+    baseHp = STARTING_HP + (level - 1) * HP_PER_LEVEL,
   }
 end
 
@@ -42,6 +51,14 @@ function ship_stats.gun_columns(tier)
   return columns[tier]
 end
 
+function ship_stats.cannon_count(tier)
+  return columns[tier] * decks[tier]
+end
+
+function ship_stats.torpedo_count(tier)
+  return tier >= DUAL_TUBE_TIER and 2 or 1
+end
+
 local function max_hp(baseHp, bonus)
   return ((baseHp * (100 + bonus)) + 50) // 100
 end
@@ -55,12 +72,12 @@ function ship_stats.resolve(profile)
     learned[id] = true
   end
   local tier = 1
-  while tier < 7 and learned[26 + tier] and level >= tier * 3 do
+  while tier < #columns and learned[FIRST_HULL_SKILL + tier - 1] and level >= tier * LEVELS_PER_HULL_UPGRADE do
     tier = tier + 1
   end
   local bonus = 0
   for rank, percent in ipairs(reinforcement) do
-    if not learned[22 + rank] or level < rank then
+    if not learned[FIRST_REINFORCEMENT_SKILL + rank - 1] or level < rank then
       break
     end
     bonus = percent
@@ -84,18 +101,18 @@ function ship_stats.resolve(profile)
     speed = constants.SHIP_BASE_SPEED + sailSpeed[sailId] + (skinSpeed[profile.skinKey] or 0),
     columns = columns[tier],
     decks = decks[tier],
-    cannonCount = columns[tier] * decks[tier],
-    torpedoCount = tier >= 5 and 2 or 1,
-    sprint = { speedMultiplier = 2, duration = 5, cooldown = 30 },
+    cannonCount = ship_stats.cannon_count(tier),
+    torpedoCount = ship_stats.torpedo_count(tier),
+    sprint = { speedMultiplier = SPRINT_SPEED_MULTIPLIER, duration = SPRINT_SECONDS, cooldown = SPRINT_COOLDOWN_SECONDS },
     ram = learned[1] and {
-      damage = maxHp * 40 // 100,
-      selfDamage = maxHp * 30 // 100,
-      cooldown = 2,
+      damage = maxHp * RAM_DAMAGE_PERCENT // 100,
+      selfDamage = maxHp * RAM_SELF_DAMAGE_PERCENT // 100,
+      cooldown = RAM_COOLDOWN_SECONDS,
     },
     repair = learned[10] and {
-      heal = secondLevel and learned[11] and 15 or 10,
-      ticks = 10,
-      cooldown = secondLevel and learned[15] and 53 or 60,
+      heal = secondLevel and learned[11] and ENHANCED_REPAIR_HP or REPAIR_HP,
+      ticks = REPAIR_TICKS,
+      cooldown = secondLevel and learned[15] and FAST_REPAIR_COOLDOWN_SECONDS or REPAIR_COOLDOWN_SECONDS,
     },
   }
 end

@@ -24,6 +24,31 @@ local function salvo()
 end
 
 describe("本人战斗同步", function()
+  it("本人、公开舰船与齐射只接受合法阶数和该阶武器的原始弹序号", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local server, sender, client = join()
+    local snapshot = client.currentSnapshot
+    local volley = salvo()
+    volley.inFlight = { 18 }
+    assert.is_false(area.publish(field, volley))
+    volley.hullTier, volley.inFlight = 8, { 2 }
+    assert.is_false(combat.valid_object(volley))
+    assert.is_false(combat.valid_object({ id = "ship", kind = "ship", hullTier = 8, position = volley.origin }))
+    assert.is_nil(registry.update_combat_state(server, sender, snapshot.entryId, snapshot.voyageId,
+      { hullTier = 8, cooldowns = {} }))
+    volley.hullTier, volley.inFlight = 7, { 2, 7, 18 }
+    assert.is_true(area.publish(field, volley))
+    volley.weapon, volley.side, volley.ammo = "torpedo", "bow", "salted_fish"
+    volley.hullTier, volley.inFlight = 4, { 2 }
+    assert.is_false(combat.valid_object(volley))
+    volley.hullTier = 5
+    assert.is_true(combat.valid_object(volley))
+    volley.inFlight = { 3 }
+    assert.is_false(combat.valid_object(volley))
+  end)
+
   it("船位由引擎复制，下一次本人进度仍连续，手动重请相同状态能结束等待", function()
     local server, sender, client = join()
     for x = 1, 5 do
@@ -44,6 +69,8 @@ describe("本人战斗同步", function()
     local server = registry.new({ runId = "sea", spawnPoints = { { capacity = 1 } } })
     local sender = { accountKey = "alpha" }
     local request = protocol.build_sync_request("first")
+    request.protocolVersion = 2
+    assert.are.equal("protocol_mismatch", registry.handle_sync_request(server, sender, request, 0).reason)
     request.protocolVersion = 1
     assert.are.equal("protocol_mismatch", registry.handle_sync_request(server, sender, request, 0).reason)
     request = protocol.build_sync_request("another")
@@ -64,6 +91,9 @@ describe("本人战斗同步", function()
     assert.are.equal("sea:entry:1", request.entryId)
     assert.are.equal("sea:voyage:1", request.voyageId)
     assert.is_true(combat.validate_weapon_intent(request))
+    request.connectionEpoch = nil
+    assert.is_false(combat.validate_weapon_intent(request))
+    request.connectionEpoch = 1
     for _, key in ipairs({ "userId", "accountKey", "damage", "cooldownUntil", "targetPlayer", "salvo" }) do
       request[key] = 99
       assert.is_false(combat.validate_weapon_intent(request))
@@ -260,18 +290,18 @@ describe("本人战斗同步", function()
     })
     assert.is_true(finished)
     assert.is_false(area.finish_shot(field, "burst", 3))
-    local delta = area.refresh(field, near, 5.1, nil, hit)
+    local delta = area.refresh(field, near, 5.1, nil, { hit })
     local change = sync.handle_server_message(client, delta, 5.1)
-    assert.are.equal(3, change.hit.shotIndex)
-    assert.are.equal("burst", change.hit.salvoId)
+    assert.are.equal(3, change.hits[1].shotIndex)
+    assert.are.equal("burst", change.hits[1].salvoId)
     assert.are.equal(350, client.area.objects[ship.id].hp)
     assert.is_nil(client.area.objects.burst)
-    assert.is_nil(sync.handle_server_message(client, delta, 5.2).hit)
-    assert.is_nil(area.refresh(field, far, 5.1, nil, hit))
+    assert.is_nil(sync.handle_server_message(client, delta, 5.2).hits)
+    assert.is_nil(area.refresh(field, far, 5.1, nil, { hit }))
     far.shipPosition.x = 0
     local late = area.refresh(field, far, 5.2)
     assert.are.equal(350, late.objects[ship.id].hp)
-    assert.is_nil(late.hit)
+    assert.is_nil(late.hits)
     assert.is_nil(late.objects.burst)
     area.remove(field, ship.id)
     sync.handle_server_message(client, area.refresh(field, near, 6), 6)

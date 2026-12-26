@@ -47,6 +47,8 @@ editor-cli --editor-instance $map --json exec --platform client --file tools/e2e
 
 ## 三、交互逻辑
 
+出船前用 `StarterGui:GetCoreGuiEnabled` 分别记录 `JumpButton`、`RollButton`、`RushButton`、`LiftButton` 和 `Joystick`。武器面板建成后前四项应为关闭，摇杆和其余原生控件保持原值。核对火炮和取消区截图，确认没有原生动作按钮遮挡。失去操控、角色移除或面板销毁后逐项核对原值，其中至少一项在出船前已关闭。重建面板后再测一轮。
+
 用回执中的 `cannon`、`torpedo`、`cancel` 中心定位。后缀 `_ui` 是 EUI 左下原点坐标，`_px` 是经 `ConvertUIToScreenPosition` 换算的设备左上原点坐标，可用于 `editor-cli input touch`。以 `TOUCH` 实收的阶段、位置和 `id` 核对输入。每项开始和结束各读一次探针，比较计数增量。
 
 | 触发方式 | 触发节点 | 中间态 | 结束态与断言 |
@@ -56,7 +58,8 @@ editor-cli --editor-instance $map --json exec --platform client --file tools/e2e
 | 滑动 | 两种武器分别测 | `moved` 增加，短拖标签 `Text` 为距离百分比，保留拖动截图 | `intents` 仅加 1，核对末次镜头、`lastDir`、`lastFraction` 和 `operationId` |
 | 滑动 | 拖入取消区 | `ButtonText=松手取消`，保留取消截图 | 区内松手 `cancelEnds` 加 1，`intents` 不增加。另测移出再松可正常提交 |
 | 点击 | 商店空白处、其他弹窗 | 商店有 `SHOP` 记录，已按住的手势收起 | 松开原武器，`intents` 不增加 |
-| 自动触发 | 失焦、角色移除、控件销毁或换船 | 预览清空，旧抬起无效 | 重建后重新注入，首次点按仅产生一个新编号 |
+| 并发输入 | 触摸拖动期间按下、松开鼠标或取消另一输入 | 原触点保持 `aimMode=drag` | 先松移动，再松原触点，`intents` 仅加 1 |
+| 自动触发 | 失焦、角色移除、控件销毁、换船或同船切换连接代次 | 预览清空，旧抬起无效 | 重建后重新注入，首次点按仅产生一个新编号 |
 
 保持左侧摇杆或 WASD 航行，分别先松武器、先松移动。查看 `JOYSTICK`、`CONTROL` 和 `CLEAR` 的时序。单次手势内 `frames` 为预览心跳数，`joystick`、`wasd` 和 `moving` 分别为有效摇杆帧、按键帧和最近操船指令处于移动的帧数。核对 `seq` 的续发区间、`from`、`to` 和水平累计路程 `meters`，在空旷处复测。PC 键鼠、同一触点异地抬起、真实双触点分别记证。双触点需实测左侧非零摇杆与右侧拖动重叠的两种释放顺序。
 
@@ -78,6 +81,8 @@ editor-cli --editor-instance $map log grep M1_A3 --play-session $session.play_se
 ## 五、设计意图
 
 武器仅在原触点有效释放时提交。画面和后续落点预览可订阅 `shipPresentation.weaponPreview`，值为瞄准意图、带 `cancelled=true` 的武器或 `nil`。探针按 `weaponReleased` 统计本地意图，实际受理由服务端回执核验。
+
+按下时记录输入来源。全局 `InputObject` 缺少 EUI 的 `TouchID`，触摸时按按钮收到的原触点事件跟踪手势。鼠标左键发起的手势另查丢键与左键取消。Esc、全局中断和弹窗接管均撤销瞄准。
 
 首轮能力取证使用集成基线 `b0d153d` 的正常入口和临时重叠按钮。会话 `76e4028`，CLI 0.23.4，在线代码 69 项一致。设备 (982, 626) 对应 EUI (1401.8, 547.0)，异地结束 (807, 444) 对应 (1152.0, 806.9)。顶层吞触后仅该按钮收到 `TouchID=0` 的开始和结束。异地松手也会触发 `OnClicked`，下一次按下时 `EndedPosition` 仍可能沿用旧值。
 

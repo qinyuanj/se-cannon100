@@ -1,5 +1,6 @@
 -- 客户端只输出瞄准意图，具体射程和发射条件由战斗规则解释。
 local input_mapper = require("client.rules.input_mapper")
+local weapons = require("common.m1.weapons")
 local weapon_gesture = {}
 weapon_gesture.__index = weapon_gesture
 
@@ -20,7 +21,7 @@ end
 
 function weapon_gesture:begin(weapon, touchId, point)
   if self.active or not finite(touchId) or not valid_point(point) then return false end
-  if weapon ~= "cannon" and weapon ~= "torpedo" then return false end
+  if not weapons.is_known(weapon) then return false end
   self.active = { weapon = weapon, touchId = touchId, x = point.x, y = point.y, dx = 0, dy = 0 }
   return true
 end

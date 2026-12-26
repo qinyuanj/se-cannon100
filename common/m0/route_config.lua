@@ -134,16 +134,16 @@ end
 function route_config.get_approach()
   local gate = scene.harbor.gates[1]
   local x, z = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
-  local turn = 5
+  local turnOffsetMeters = 5
   local outerZ = gate.b.z + route_config.DEFAULT_CHECKPOINT_RADIUS_METERS
   local north, west = DEFAULT_CHECKPOINTS[1], DEFAULT_CHECKPOINTS[4]
   return {
-    { x = x + turn, z = scene.harbor.center.z },
-    { x = x + turn, z = z - turn },
-    { x = x, z = z - turn },
+    { x = x + turnOffsetMeters, z = scene.harbor.center.z },
+    { x = x + turnOffsetMeters, z = z - turnOffsetMeters },
+    { x = x, z = z - turnOffsetMeters },
     { x = x, z = z },
-    { x = x - turn, z = z },
-    { x = x - turn, z = outerZ },
+    { x = x - turnOffsetMeters, z = z },
+    { x = x - turnOffsetMeters, z = outerZ },
     { x = west.x, z = outerZ },
     { x = west.x, z = north.z },
   }

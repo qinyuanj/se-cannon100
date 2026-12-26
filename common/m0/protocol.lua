@@ -139,6 +139,7 @@ function protocol.build_sync_snapshot(fields)
     buildTag = fields.buildTag or constants.BUILD_TAG,
     requestId = fields.requestId,
     recoveryStatus = fields.recoveryStatus,
+    connectionEpoch = fields.connectionEpoch or 1,
     entryId = fields.entryId,
     voyageId = fields.voyageId,
     snapshotVersion = fields.snapshotVersion,
@@ -174,7 +175,7 @@ function protocol.validate_sync_snapshot(payload)
   if not is_non_empty_string(payload.entryId) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if not is_positive_integer(payload.snapshotVersion) then
+  if not is_positive_integer(payload.snapshotVersion) or not is_positive_integer(payload.connectionEpoch) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if not is_non_negative_integer(payload.confirmedProgress) then

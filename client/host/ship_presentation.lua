@@ -467,6 +467,7 @@ function ship_presentation.create(options)
     self.state.character = nil
     self.state.boundEntryId = nil
     self.state.boundVoyageId = nil
+    self.state.connectionEpoch = nil
     self.state.targetEntryId = nil
     self.state.targetVoyageId = nil
     self.state.controllable = false
@@ -481,7 +482,10 @@ function ship_presentation.create(options)
       local wasControllable = state.controllable
       state.controllable = snapshot.controllable == true
       local changed = state.boundVoyageId ~= snapshot.voyageId or state.boundEntryId ~= snapshot.entryId
-      if changed or not state.controllable then destroy_weapons() end
+      if changed or state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
+        destroy_weapons()
+      end
+      state.connectionEpoch = snapshot.connectionEpoch
       if snapshot.entryId and snapshot.voyageId then
         if changed then state.pendingShipLookup = true end
         state.targetEntryId = snapshot.entryId

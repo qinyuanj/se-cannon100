@@ -37,13 +37,17 @@ $assets = & lua -e '
   local m = require("common.assets.migrated_manifest")
   local gate = require("common.assets.official_catalog").get_entry("scene_harbor_forcefield_gate")
   local muzzle = m.get_entry(m.DEFAULT_SHIP_KEY).calibration.muzzleOffset
-  local arc = require("common.m1.weapons").CANNON_ARC_HEIGHT
-  print(string.format("{island=%q,reef=%q,rock=%q,gate=%q,muzzleY=%g,arcHeight=%g}",
+  local ballistics = require("common.m1.ballistics")
+  local ARC_SEGMENTS = 200
+  local arc = {}
+  for i = 0, ARC_SEGMENTS do arc[i + 1] = ballistics.cannon_arc(i / ARC_SEGMENTS) end
+  print(string.format("{island=%q,reef=%q,rock=%q,gate=%q,muzzleY=%g,arc={%s}}",
     m.get_entry("island_2").prefabUri, m.get_entry("island_460").prefabUri, m.get_entry("island_431").prefabUri,
-    gate.assetUri, muzzle.y, arc))'
+    gate.assetUri, muzzle.y, table.concat(arc, ",")))'
 if ($LASTEXITCODE -ne 0) { throw "读取场景资源清单失败" }
 
-function Invoke-Scene([string]$Mode, [string]$Restore = "") {
+function Invoke-Scene([string]$Mode, [string]$Restore = "", [string]$Owned = "") {
+  if ($Restore.Contains("]]") -or $Owned.Contains("]]")) { throw "非法回执" }
   Assert-Target
   $lua = @"
 local scene = (function()
@@ -52,7 +56,7 @@ end)().get_scene()
 local run = (function()
 $script
 end)()
-return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]])
+return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]], [[$Owned]])
 "@
   $file = Join-Path $dir "scene-run.lua"
   Set-Content -LiteralPath $file -Value $lua -Encoding utf8NoBOM
@@ -71,12 +75,11 @@ function Read-Scene {
     roots = @(Invoke-Scene "roots")
     prefabs = @(Invoke-Scene "prefabs")
     poses = @(Invoke-Scene "poses")
+    objects = @(Read-Objects)
   }
 }
 
-Assert-Target
-$report = Read-Scene
-if ($Action -eq "Inspect") {
+function Read-Objects {
   $objects = @()
   $count = 0
   do {
@@ -86,34 +89,90 @@ if ($Action -eq "Inspect") {
     $objects += $page
   } while ($objects.Count -lt $count)
   if ($objects.Count -ne $count) { throw "盘点记录数与场景对象数不符" }
-  $report.objects = $objects
+  return $objects
+}
+
+function Get-AddedObjects($Rows) {
+  @($Rows) -cmatch '^(?:[^/|]+\|harbor_east(?:\||$)|harbor_east/|海岛2/[^/|]+\|AG5(?:\||$)|海岛2/AG5/)'
+}
+
+function Get-Structure($Rows) {
+  foreach ($row in $Rows) { ($row -split '\|', 3)[0..1] -join '|' }
+}
+
+Assert-Target
+$report = Read-Scene
+if ($Action -eq "Inspect") {
   $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/inspect.json"
   return $report.roots
 }
 $before = $null
+$applied = $null
+$createdPath = Join-Path $dir "created.json"
+$applyPath = Join-Path $dir "Apply.json"
+if (Test-Path -LiteralPath $applyPath) {
+  $applied = Get-Content -Raw -LiteralPath $applyPath | ConvertFrom-Json
+  if (!$applied.objects) {
+    # 早期回执把保存前的 Inspect 全量行另存为分页文本。
+    $pages = Get-ChildItem -LiteralPath $dir -Filter "built-*.txt" -File |
+      Where-Object BaseName -Match '^built-\d+$' | Sort-Object { [int]($_.BaseName -split '-')[1] }
+    if ($pages) { $applied | Add-Member objects @(Get-Content -LiteralPath $pages.FullName) }
+  }
+}
 $checks = @()
 if (Test-Path -LiteralPath $baseline) {
   $before = Get-Content -Raw -LiteralPath $baseline | ConvertFrom-Json
   if (Compare-Object $before.prefabs $report.prefabs -CaseSensitive) { throw "预设已变化，请先复查差集" }
+  if ($before.projectID -and $before.projectID -ne $project.projectID) { throw "回退基线属于其他地图" }
+  if (!$before.objects -and (Test-Path -LiteralPath "$dir/original.json")) {
+    $original = Get-Content -Raw -LiteralPath "$dir/original.json" | ConvertFrom-Json
+    $before | Add-Member objects $original.objects
+  } elseif (!$before.objects -and (Test-Path -LiteralPath "$dir/original.txt")) {
+    $before | Add-Member objects @(Get-Content -LiteralPath "$dir/original.txt")
+  }
 }
-if ($Action -eq "Apply") {
+if ($Action -in "Apply", "Rollback") {
+  $added = @(Get-AddedObjects $report.objects)
   if (!$before) {
-    if ($report.dirty -or ($report.roots -contains "Folder|harbor_east")) {
-      throw "首次布景需从已保存的原场景建立回退基线，复跑请使用原回执目录"
+    if ($Action -eq "Rollback" -or $report.dirty -or $added.Count -or $applied -or (Test-Path -LiteralPath $createdPath)) {
+      throw "首次布景需从已保存且无 AG5 和东港的原场景建立回退基线，复跑请使用原回执目录"
     }
+    $report.projectID = $project.projectID
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $baseline
     $before = $report
   }
-  foreach ($step in @("island", "harbor", "berths")) {
+  if (!$before.objects -or (Get-AddedObjects $before.objects)) { throw "原场景缺少全量基线或已有同名子树" }
+  if ($added.Count) {
+    $created = if (Test-Path -LiteralPath $createdPath) {
+      Get-Content -Raw -LiteralPath $createdPath | ConvertFrom-Json
+    } elseif ($applied.objects) {
+      # 历史布景按原场景和首次成功布景的全量差集认领。
+      Get-AddedObjects $applied.objects
+    }
+    if (!$created -or (Compare-Object @(Get-Structure $created) @(Get-Structure $added) -CaseSensitive)) {
+      throw "当前子树与本批创建记录不符"
+    }
+  }
+}
+if ($Action -eq "Apply") {
+  if (!$added.Count) {
+    if (Compare-Object $before.poses $report.poses -CaseSensitive) { throw "原场景位姿发生变化" }
+    Invoke-Scene "prepare"
+    $created = @(Get-AddedObjects @(Read-Objects))
+    if (!$created.Count) { throw "缺少本批新增子树" }
+    $created | ConvertTo-Json | Set-Content -LiteralPath $createdPath
+  }
+  foreach ($step in @("island", "berths")) {
     Invoke-Scene $step
     Start-Sleep -Milliseconds 250
   }
 }
 if ($Action -eq "Rollback") {
-  if (!$before) { throw "请指定首次布景时保留了 before.json 的回执目录" }
-  $poses = $before.poses -join "~"
-  if ($poses.Contains("]]")) { throw "非法回执" }
-  Invoke-Scene "rollback" $poses
+  $owned = @(Get-AddedObjects $applied.objects)
+  if (!$owned.Count -or (Compare-Object $owned $added -CaseSensitive)) {
+    throw "回退前需核对成功布景回执与当前新增子树的完整差集"
+  }
+  Invoke-Scene "rollback" ($before.poses -join "~") ($owned -join "~")
 } else {
   $checks = @(Invoke-Scene "check")
   $checks
@@ -127,13 +186,20 @@ if ($before) {
   if ($Action -eq "Rollback" -and ($after.rootDiff.Count -or (Compare-Object $before.poses $after.poses -CaseSensitive))) {
     throw "回退后原场景与基线不符"
   }
+  if ($Action -eq "Rollback" -and $before.projectID -and (Compare-Object $before.objects $after.objects -CaseSensitive)) {
+    throw "回退后全图对象与基线不符"
+  }
 }
-if ($Action -eq "Check" -and (Test-Path -LiteralPath "$dir/Apply.json")) {
-  $applied = Get-Content -Raw -LiteralPath "$dir/Apply.json" | ConvertFrom-Json
+if ($Action -in "Apply", "Check" -and $applied) {
   $after.applyDiff = [ordered]@{}
-  foreach ($key in "roots", "prefabs", "poses", "checks") {
+  $after.objectsCompared = [bool]$applied.objects
+  $keys = @("roots", "prefabs", "poses", "checks")
+  if ($after.objectsCompared) { $keys += "objects" }
+  foreach ($key in $keys) {
     $after.applyDiff[$key] = @(Compare-Object $applied.$key $after.$key -CaseSensitive).Count
   }
 }
-$after | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/$Action.json"
-if ($after.applyDiff -and ($after.applyDiff.Values -ne 0)) { throw "与布景回执存在差异，请查看 Check.json" }
+$changed = $after.applyDiff -and ($after.applyDiff.Values -ne 0)
+$name = if ($changed -and $Action -eq "Apply") { "Apply-mismatch" } else { $Action }
+$after | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/$name.json"
+if ($changed) { throw "与布景回执存在差异，请查看 $name.json" }

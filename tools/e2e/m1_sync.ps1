@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "playtest_workspace.ps1")
 $runId = [guid]::NewGuid().ToString("N")
 $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot "m1_sync_probe.lua")
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -17,6 +18,7 @@ $report = [ordered]@{
   git_head = git -C $PSScriptRoot rev-parse HEAD
   play_session = $null
   map_id = $null
+  preflight = [ordered]@{}
   samples = @()
   passed = $false
 }
@@ -36,6 +38,10 @@ function Confirm-Session {
   if (-not $report.play_session) {
     $report.play_session = $status.play_session
     $report.map_id = $status.map_id
+    Confirm-PlaytestWorkspace $status ${function:Invoke-SyncCli} $report.preflight
+    $version = & lua -e 'local c=require("common.m0.constants"); print(c.PROTOCOL_VERSION); print(c.BUILD_TAG)'
+    if ($LASTEXITCODE -ne 0 -or $version.Count -ne 2) { throw "无法读取仓库协议与构建标记" }
+    $report.protocol, $report.build = $version
   }
   if ($report.play_session -ne $status.play_session -or $report.map_id -ne $status.map_id) {
     throw "试玩会话或目标地图已经切换，请重新采集"
@@ -64,6 +70,9 @@ function Read-SyncProbe([string]$Side, [string]$Phase) {
     if (-not $fields.ContainsKey($key)) { throw "$Side 缺少 $key" }
   }
   if ($fields.listeners -ne "1") { throw "$Side 监听次数异常" }
+  if ($fields.protocol -cne $report.protocol -or $fields.build -cne $report.build) {
+    throw "$Side 运行中的协议或构建标记与仓库不一致"
+  }
   return $fields
 }
 
