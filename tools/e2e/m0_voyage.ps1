@@ -11,38 +11,47 @@ function Read-ShipPose([string]$Platform) {
 }
 
 function Send-ShipInput([string]$Key, [int]$DurationMs) {
+  $settleAfterReleaseMs = 200
   $press = Invoke-CliJson -CliArgs @("input", "key", $Key, "--hold-ms", "$DurationMs")
   if (-not $press.Data.success -or -not $press.Data.released) { throw "按键 $Key 未完成" }
-  Start-Sleep -Milliseconds 200
+  Start-Sleep -Milliseconds $settleAfterReleaseMs
 }
 
 function Move-ShipAxis([string]$Axis, [double]$Target) {
+  $maxCorrections = 7
+  $arrivalToleranceMeters = 0.85
+  $releaseDelayMs = 33
+  $minKeyHoldMs = 40.0
+  $maxKeyHoldMs = 4000.0
   $keys = if ($Axis -eq "x") { @("W", "S") } else { @("A", "D") }
   # 长直航分段按键，跨越港岛间距离的途中也回读权威位置。
-  for ($attempt = 0; $attempt -le 7; $attempt++) {
+  for ($attempt = 0; $attempt -le $maxCorrections; $attempt++) {
     $pose = Read-ShipPose "server"
     $distance = $Target - [double]$pose[$Axis]
-    if ([Math]::Abs($distance) -lt 0.85) { return }
-    if ($attempt -eq 7) { break }
+    if ([Math]::Abs($distance) -lt $arrivalToleranceMeters) { return }
+    if ($attempt -eq $maxCorrections) { break }
     # 按键释放在后续输入帧生效，预留约一帧，末次纠偏后仍需回读。
-    $duration = [Math]::Round(1000 * [Math]::Abs($distance) / [double]$pose.speed) - 33
-    Send-ShipInput $keys[[int]($distance -gt 0)] ([Math]::Clamp($duration, 40.0, 4000.0))
+    $durationMs = [Math]::Round(1000 * [Math]::Abs($distance) / [double]$pose.speed) - $releaseDelayMs
+    Send-ShipInput $keys[[int]($distance -gt 0)] ([Math]::Clamp($durationMs, $minKeyHoldMs, $maxKeyHoldMs))
   }
   throw "试航未到达 $Axis=$Target，实际值 $($pose[$Axis])"
 }
 
 function Save-ShipPose([string]$Label, [int]$ExpectedHeading = -1) {
+  $positionToleranceMeters = 0.06
+  $directionTolerance = 0.005
+  $headingToleranceDegrees = 0.2
   $server = Read-ShipPose "server"
   $client = Read-ShipPose "client"
   $yaw = [double]$server.heading
   $rad = $yaw * [Math]::PI / 180
-  if ($server.moving -ne "false" -or [Math]::Abs([double]$server.x - [double]$client.x) -gt 0.06 -or
-      [Math]::Abs([double]$server.z - [double]$client.z) -gt 0.06 -or
-      [Math]::Abs([Math]::Sin($rad) - [double]$client.dx) -gt 0.005 -or
-      [Math]::Abs([Math]::Cos($rad) - [double]$client.dz) -gt 0.005) {
+  if ($server.moving -ne "false" -or [Math]::Abs([double]$server.x - [double]$client.x) -gt $positionToleranceMeters -or
+      [Math]::Abs([double]$server.z - [double]$client.z) -gt $positionToleranceMeters -or
+      [Math]::Abs([Math]::Sin($rad) - [double]$client.dx) -gt $directionTolerance -or
+      [Math]::Abs([Math]::Cos($rad) - [double]$client.dz) -gt $directionTolerance) {
     throw "$Label 双端位姿不一致或船仍在运动"
   }
-  if ($ExpectedHeading -ge 0 -and [Math]::Abs(($yaw - $ExpectedHeading + 540) % 360 - 180) -gt 0.2) {
+  if ($ExpectedHeading -ge 0 -and [Math]::Abs(($yaw - $ExpectedHeading + 540) % 360 - 180) -gt $headingToleranceDegrees) {
     throw "$Label 船头朝向异常 $yaw"
   }
   $sample = [ordered]@{ label = $Label; server = $server; client = $client }
@@ -58,6 +67,10 @@ function Save-ShipPose([string]$Label, [int]$ExpectedHeading = -1) {
 }
 
 function Invoke-Voyage {
+  $turnHoldMs = 365
+  $shoreOvershootMeters = 1
+  $minShoreGapMeters = -0.02
+  $maxShoreGapMeters = 0.4
   $start = Read-ShipPose "server"
   $route = $start.route.Split("|")
   if ($start.berth -ne "true" -or $start.passed -ne "0" -or $route.Count -ne 4 -or
@@ -69,7 +82,7 @@ function Invoke-Voyage {
     Save-ShipPose "berth"
     $keys = @("D", "S", "A", "W")
     for ($i = 0; $i -lt 4; $i++) {
-      Send-ShipInput $keys[$i] 365
+      Send-ShipInput $keys[$i] $turnHoldMs
       Save-ShipPose "turn_$($i * 90)" ($i * 90)
     }
 
@@ -104,11 +117,10 @@ function Invoke-Voyage {
     if (-not $op -or $op -eq "none") { throw "缺少本次记账操作编号" }
     $travel = $sample.server.clearance
     if ($travel -eq "none" -or [double]$travel -le 0) { throw "北检查点未探到岛岸" }
-    # 以实际船心到接触位置的距离为准，再多按一米验证阻挡。
-    Send-ShipInput "A" ([Math]::Round(1000 * ([double]$travel + 1) / [double]$start.speed))
+    Send-ShipInput "A" ([Math]::Round(1000 * ([double]$travel + $shoreOvershootMeters) / [double]$start.speed))
     Save-ShipPose "shore"
     $gap = $report.voyage.samples[-1].server.clearance
-    if ($null -eq $gap -or $gap -eq "none" -or [double]$gap -lt -0.02 -or [double]$gap -gt 0.4) {
+    if ($null -eq $gap -or $gap -eq "none" -or [double]$gap -lt $minShoreGapMeters -or [double]$gap -gt $maxShoreGapMeters) {
       throw "冲岸停船间距异常 $gap"
     }
     Move-ShipAxis "z" $route[0].Split(",")[1]

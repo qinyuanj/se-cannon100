@@ -1,23 +1,10 @@
 local make_scene = require("tests.support.weapon_fixture")
 local ship = require("tests.support.ship_probe_fixture")
 
-local function probe_session(scene)
-  local main = { runtime = scene.runtime, shipPresentation = scene.presentation }
-  local logs = {}
-  local env = setmetatable({
-    require = function(name)
-      if name == "client.main" then return main end
-      return require(name)
-    end,
-    print = function(line) logs[#logs + 1] = line end,
-  }, { __index = scene.env })
-  return assert(loadfile("tools/e2e/m1_weapon_probe.lua", "t", env)), main, logs
-end
-
 describe("武器手势实机探针", function()
   it("从当前控件中心换算设备坐标，重复注入可读取计数且不重复监听", function()
     local scene = make_scene()
-    local run, main, logs = probe_session(scene)
+    local run, main, logs = scene:probe()
     local initial = run()
     assert.matches("cannon_ui=1653.2,259.7 cannon_px=827,410", initial, 1, true)
     assert.matches("torpedo_ui=1449.7,224.6 torpedo_px=725,428", initial, 1, true)
@@ -36,7 +23,7 @@ describe("武器手势实机探针", function()
 
   it("回读按住期间的摇杆、操船续发、实际船位与世界方向，区分松手后位移", function()
     local scene = make_scene()
-    local run, _, logs = probe_session(scene)
+    local run, _, logs = scene:probe()
     run()
     local button = scene.nodes["btn_鱼雷"]
     local point = ship.vector(button.Position.x + 45, button.Position.y)
@@ -60,7 +47,7 @@ describe("武器手势实机探针", function()
 
   it("保留实际摇杆事件与异地松手位置，即使没有移动回调也能核对取消时的意图增量", function()
     local scene = make_scene()
-    local run, main, logs = probe_session(scene)
+    local run, main, logs = scene:probe()
     run()
     scene.input.JoystickStart:Fire()
     local button = scene.nodes["btn_火炮"]
@@ -84,7 +71,7 @@ describe("武器手势实机探针", function()
 
   it("在按住中途注入也采到后续移动与商店接管，回执区分当前预览和上一发", function()
     local scene = make_scene()
-    local run, _, logs = probe_session(scene)
+    local run, _, logs = scene:probe()
     local button = scene.nodes["btn_火炮"]
     local start = { TouchID = 0, BeganPosition = button.Position }
     button.OnTouchBegan:Fire(start)

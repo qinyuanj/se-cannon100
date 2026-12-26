@@ -14,6 +14,9 @@ local physics = game:GetService("PhysicsService")
 local params = RaycastParams.New()
 params.FilterType = Enums.RaycastFilterType.Include
 local rows = { string.format("M1_SCENE session=%s run=%s", banner.playSessionId, banner.runId) }
+local MAX_ARC_STEP_METERS = 0.25
+local GATE_HALF_SWEEP_METERS = 12
+local CROWN_RAY_METERS = 24
 
 local function point(p)
   return Vector3.New(p.x, p.y, p.z)
@@ -29,7 +32,7 @@ local function first_hit(shot)
     origin = { x = shot.x, y = shot.y + muzzle.y, z = shot.z }, target = target,
   }
   local from = point(salvo.origin)
-  local steps = math.ceil(distance / 0.25)
+  local steps = math.ceil(distance / MAX_ARC_STEP_METERS)
   for i = 1, steps do
     local to = point(ballistics.sample(salvo, 1, salvo.duration * i / steps))
     local hit = physics:Raycast(from, to - from, params)
@@ -64,7 +67,7 @@ local west = scene.harbor.gates[1].a.x
 assert(physics:Spherecast(center, radius, Vector3.New(west - center.x, 0, 0), params), "未命中西礁")
 rows[#rows + 1] = "northShore=hit westReef=hit"
 
--- 按当前权威船体半径，从门内 12 米扫到门外 12 米。两条侧道的船心间隔一个直径。
+-- 偏移以门心为原点，从 a 到 b 为正。两条侧道的船心间隔一个直径。
 for _, gate in ipairs(scene.harbor.gates) do
   assert(harbor:FindFirstChild(gate.name), gate.name)
   local a, b = point(gate.a), point(gate.b)
@@ -72,9 +75,9 @@ for _, gate in ipairs(scene.harbor.gates) do
   local tangent = edge * (1 / edge.Magnitude)
   local middle = Vector3.New((a.x + b.x) / 2, scene.sea.y, (a.z + b.z) / 2)
   local outward = middle - center
-  local half = outward * (12 / outward.Magnitude)
+  local half = outward * (GATE_HALF_SWEEP_METERS / outward.Magnitude)
   for _, offset in ipairs({ 0, -radius, radius }) do
-    local start = middle - half - tangent * offset
+    local start = middle - half + tangent * offset
     local hit = physics:Spherecast(start, radius, half * 2, params)
     if hit then
       error(string.format("%s 偏移 %g 被 %s 阻挡", gate.name, offset, hit.Instance and hit.Instance.Name or "未知物体"))
@@ -91,7 +94,7 @@ for _, unit in ipairs(island:GetDescendants()) do
     local crown = assert(island:FindFirstChild(stem, true), stem)
     params.FilterDescendantsInstances = { crown, unit }
     local pivot = unit:GetPivot()
-    local down = pivot.UpVector * -24
+    local down = pivot.UpVector * -CROWN_RAY_METERS
     local hit = physics:Raycast(pivot.Position - down * 0.5, down, params)
     assert(hit and hit.Instance == unit, "穿冠射线失败 " .. stem)
     crowns = crowns + 1
