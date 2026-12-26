@@ -40,6 +40,7 @@ local constants = {
     AREA_REQUEST = "area_request",
     AREA_SNAPSHOT = "area_snapshot",
     AREA_DELTA = "area_delta",
+    SYNC_VERSIONS = "sync_versions",
     SHOP_STATE_SYNC = "shop_state_sync",
     SHOP_OPEN_PANEL_REQUEST = "shop_open_panel_request",
     SHOP_OPEN_PANEL_RESULT = "shop_open_panel_result",

@@ -277,4 +277,17 @@ describe("本人战斗同步", function()
     sync.handle_server_message(client, area.refresh(field, near, 6), 6)
     assert.are.same({}, client.area.objects)
   end)
+
+  it("已就绪后迟到的拒绝不再让商店回到失败态，旧协议拒绝也不终止新请求", function()
+    local _, _, client = join()
+    local late = protocol.build_sync_rejected(client.currentSnapshot.requestId, "protocol_mismatch")
+    sync.handle_server_message(client, late, 1)
+    assert.are.equal("ready", sync.get_status_summary(client).recoveryStatus)
+    local current = sync.retry_sync(client, 2).message
+    local old = protocol.build_sync_rejected(current.requestId, "invalid_payload")
+    old.protocolVersion = 1
+    sync.handle_server_message(client, old, 2)
+    assert.is_true(sync.get_status_summary(client).awaitingSnapshot)
+    assert.are.equal(current.requestId, sync.tick(client, 3).message.requestId)
+  end)
 end)

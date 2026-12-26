@@ -173,7 +173,41 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     local result = probe("client", "RESULT")
     assert.matches("pending=false", result)
     assert.matches("reason=weapon_unhandled", result)
-    bus.remote.OnClientEvent:emit(bus.received[#bus.received])
+    for i = #bus.received, 1, -1 do
+      if bus.received[i].type == "area_snapshot" then
+        bus.remote.OnClientEvent:emit(bus.received[i])
+        break
+      end
+    end
     assert.matches("areas=3", probe("client", "RESULT"))
+  end)
+
+  it("恢复完成与最后一条区域移除分别漏收，没有后续操作也能独立追齐两路状态", function()
+    local bus = fixture.start({ requiresRecovery = function() return true end })
+    local state = bus.client.syncState
+    assert.is_false(state.hasAuthorizedShip)
+    bus.drop = "sync_snapshot"
+    bus.server:complete_recovery("alpha", { confirmedProgress = 8 })
+    assert.is_false(state.hasAuthorizedShip)
+    bus:step(2)
+    assert.is_true(state.hasAuthorizedShip)
+    assert.are.equal(8, state.currentSnapshot.confirmedProgress)
+    local ship = state.currentSnapshot.voyageId
+    bus.server:publish_area_object({
+      kind = "pickup", id = "b", item = "bottle", batch = 1, position = { x = 1, y = 0, z = 0 },
+    })
+    bus:step(0.1)
+    assert.is_not_nil(state.area.objects.b)
+    bus.drop = "area_delta"
+    bus.server:remove_area_object("b")
+    bus:step(0.1)
+    assert.is_not_nil(state.area.objects.b)
+    local count = #bus.sent
+    bus:step(2)
+    assert.is_nil(state.area.objects.b)
+    assert.are.equal(count + 1, #bus.sent)
+    assert.are.equal("area_request", bus.sent[#bus.sent].type)
+    assert.are.equal(ship, state.currentSnapshot.voyageId)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
   end)
 end)

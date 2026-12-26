@@ -226,6 +226,9 @@ function protocol.validate_sync_rejected(payload)
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION or payload.buildTag ~= constants.BUILD_TAG then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
   if type(payload.requestId) ~= "string" or not is_non_empty_string(payload.reason) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end

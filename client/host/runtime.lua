@@ -116,6 +116,7 @@ function runtime.start(hooks)
         and payload.type ~= constants.MESSAGE_TYPES.WEAPON_RECEIPT
         and payload.type ~= constants.MESSAGE_TYPES.AREA_SNAPSHOT
         and payload.type ~= constants.MESSAGE_TYPES.AREA_DELTA
+        and payload.type ~= constants.MESSAGE_TYPES.SYNC_VERSIONS
         and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
         local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
         if handled == true then
@@ -146,7 +147,7 @@ function runtime.start(hooks)
         end
       elseif res.action == "area_applied" then
         safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, res.hit)
-      elseif res.action == "version_gap_resync" or res.action == "send_area_request" then
+      elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then
         print(string.format(

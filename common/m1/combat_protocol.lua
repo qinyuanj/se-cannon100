@@ -205,6 +205,18 @@ local function valid_header(msg)
     and msg.buildTag == constants.BUILD_TAG and identifier(msg.entryId) and identifier(msg.voyageId)
 end
 
+function combat.build_versions(session, areaVersion)
+  local msg = area_header(types.SYNC_VERSIONS, session)
+  msg.snapshotVersion = session.snapshotVersion
+  msg.areaVersion = areaVersion
+  return msg
+end
+
+function combat.valid_versions(msg)
+  return valid_header(msg) and msg.type == types.SYNC_VERSIONS
+    and integer(msg.snapshotVersion) and msg.snapshotVersion > 0 and integer(msg.areaVersion)
+end
+
 function combat.build_area_request(snapshot, requestId)
   return area_header(types.AREA_REQUEST, snapshot, requestId)
 end

@@ -4,6 +4,7 @@ local protocol = require("common.m0.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
+local combat = require("common.m1.combat_protocol")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -99,13 +100,20 @@ function runtime.start(hooks)
     end
   end
 
-  local function flush_area(hit)
-    local now = server_now()
-    if not area.take_changes(field, now) and not hit then return end
+  local function flush_area(now, hit, checkVersions)
+    local changed = area.take_changes(field, now)
+    if not changed and not hit and not checkVersions then return end
     for accountKey in pairs(instance.playersByAccount) do
       local session = session_registry.get_session(registry, accountKey)
-      if session and session.state == constants.SESSION_STATE.ACTIVE then
-        fire_to_account(accountKey, area.refresh(field, session, now, nil, hit))
+      if session and session.state == constants.SESSION_STATE.ACTIVE and session.lastRequestId then
+        if changed or hit then
+          fire_to_account(accountKey, area.refresh(field, session, now, nil, hit))
+        end
+        if checkVersions then
+          -- 最后一条增量也可能漏收，定期告知接收者自己的两个版本。
+          local view = field.views[session.entryId]
+          fire_to_account(accountKey, combat.build_versions(session, view and view.version or 0))
+        end
       end
     end
   end
@@ -125,7 +133,7 @@ function runtime.start(hooks)
 
   function instance:finish_shot(id, index, impact)
     local finished, hit = area.finish_shot(self.areaState, id, index, impact)
-    if hit then flush_area(hit) end
+    if hit then flush_area(server_now(), hit) end
     return finished
   end
 
@@ -359,8 +367,12 @@ function runtime.start(hooks)
   end
 
   if runService and runService.Heartbeat then
+    local nextCheck = server_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
-      flush_area()
+      local now = server_now()
+      local due = now >= nextCheck
+      if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
+      flush_area(now, nil, due)
     end)
   end
 

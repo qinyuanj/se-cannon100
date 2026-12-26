@@ -253,11 +253,29 @@ local function handle_area(state, msg, nowSeconds)
   return { action = "area_applied", area = area, hit = msg.hit }
 end
 
+local function check_versions(state, msg, nowSeconds)
+  if not combat.valid_versions(msg) or msg.entryId ~= state.activeEntryId then
+    return { action = "ignored_invalid" }
+  end
+  if msg.snapshotVersion > state.lastSnapshotVersion and not state.awaitingSnapshot then
+    return begin_new_request(state, nowSeconds)
+  end
+  if state.hasAuthorizedShip and state.currentSnapshot.voyageId == msg.voyageId
+    and msg.areaVersion > state.area.version and not state.area.pending then
+    state.area.requiredVersion = msg.areaVersion
+    return sync_client.request_area(state, nowSeconds)
+  end
+  return { action = "noop" }
+end
+
 function sync_client.handle_server_message(state, payload, nowSeconds)
   if type(payload) ~= "table" then
     return { action = "ignored_invalid" }
   end
 
+  if payload.type == constants.MESSAGE_TYPES.SYNC_VERSIONS then
+    return check_versions(state, payload, nowSeconds)
+  end
   if payload.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT or payload.type == constants.MESSAGE_TYPES.AREA_DELTA then
     return handle_area(state, payload, nowSeconds)
   end
@@ -269,7 +287,7 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
     if not ok then
       return { action = "ignored_invalid" }
     end
-    if state.pendingRequestId ~= nil and payload.requestId ~= "" and payload.requestId ~= state.pendingRequestId then
+    if not state.awaitingSnapshot or payload.requestId ~= state.pendingRequestId then
       return { action = "ignored_request" }
     end
     state.awaitingSnapshot = false
