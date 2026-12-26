@@ -1,4 +1,4 @@
-local weapons = {}
+local weapons = { CANNON_ARC_HEIGHT = 4 }
 local solidBonus = { skin_05 = 10, skin_10 = 20 }
 local torpedoBonus = { skin_03 = 10, skin_07 = 20 }
 
@@ -12,7 +12,7 @@ local function cannon(ship)
     count = ship.cannonCount,
     range = 25,
     speed = 20,
-    arcHeight = 4,
+    arcHeight = weapons.CANNON_ARC_HEIGHT,
     damage = solid and (80 + (solidBonus[ship.skinKey] or 0)) or 40,
     radius = solid and 1 or 3,
     cooldown = ship.level >= 2 and ship.learned[19] and 5 or 6,

@@ -38,23 +38,29 @@ local armorHp = { [10] = 100, [11] = 200, [12] = 350, [13] = 500 }
 local sailLimit = { 6, 7, 7, 8, 8, 9, 9 }
 local sailSpeed = { [6] = 0, [7] = 3, [8] = 6, [9] = 10 }
 
+function ship_stats.gun_columns(tier)
+  return columns[tier]
+end
+
 local function max_hp(baseHp, bonus)
   return ((baseHp * (100 + bonus)) + 50) // 100
 end
 
+-- 传入实际学习顺序和已装备的配件编号，缺省为新档。联调上限由经验结算方读取。
 function ship_stats.resolve(profile)
-  local level = ship_stats.level_info(profile.level or 1)
+  local level = profile.level or 1
+  local baseHp = ship_stats.level_info(level).baseHp
   local learned = {}
   for _, id in ipairs(profile.skills or {}) do
     learned[id] = true
   end
   local tier = 1
-  while tier < 7 and learned[26 + tier] and level.level >= tier * 3 do
+  while tier < 7 and learned[26 + tier] and level >= tier * 3 do
     tier = tier + 1
   end
   local bonus = 0
   for rank, percent in ipairs(reinforcement) do
-    if not learned[22 + rank] or level.level < rank then
+    if not learned[22 + rank] or level < rank then
       break
     end
     bonus = percent
@@ -62,13 +68,13 @@ function ship_stats.resolve(profile)
   local sailId = math.min(profile.sailId or 6, sailLimit[tier])
   local armor = armorHp[profile.armorId] or 0
   local skin = skinHp[profile.skinKey] or 0
-  local maxHp = max_hp(level.baseHp + armor + skin, bonus)
-  local secondLevel = level.level >= 2
+  local maxHp = max_hp(baseHp + armor + skin, bonus)
+  local secondLevel = level >= 2
   return {
-    level = level.level,
+    level = level,
     learned = learned,
     ammoId = profile.ammoId or 1,
-    baseHp = level.baseHp,
+    baseHp = baseHp,
     hullTier = tier,
     reinforcement = bonus,
     skinKey = profile.skinKey,
