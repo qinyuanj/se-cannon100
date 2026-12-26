@@ -5,6 +5,182 @@ local registry = require("server.rules.session_registry")
 local tap = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
 
 describe("SE 同名 RemoteEvent 双端接入", function()
+  it("顶号推送丢失时，心跳修复连接代次，旧回执与旧区域包不能污染新订阅", function()
+    local bus = fixture.start()
+    local state = bus.client.syncState
+    local snapshot = state.currentSnapshot
+    local oldArea = bus.received[#bus.received]
+    bus.client:send_weapon_intent(tap)
+    bus:post(0)
+    bus.drop = "sync_snapshot"
+    bus.player.OnRelay:emit()
+    assert.are.equal(1, state.currentSnapshot.connectionEpoch)
+    bus:step(1)
+    assert.are.equal(2, state.currentSnapshot.connectionEpoch)
+    assert.are.equal(snapshot.voyageId, state.currentSnapshot.voyageId)
+    assert.is_nil(next(state.pendingWeapons))
+    assert.are.equal(0, bus.client.syncStats.weapons)
+    assert.is_nil(state.area.pending)
+    assert.is_not_nil(state.area.objects[snapshot.voyageId])
+    bus.remote.OnClientEvent:emit(oldArea)
+    assert.are.equal(2, state.currentSnapshot.connectionEpoch)
+    assert.are.equal(1, bus.server.syncStats.weapons)
+  end)
+
+  it("进入裁定后断线，回调在离线状态返回时不能修改本人战斗状态", function()
+    local bus = fixture.start({ onWeaponIntent = function()
+      coroutine.yield()
+      return { accepted = false, reason = "cooldown", cooldownUntil = 35 }
+    end })
+    bus.client:send_weapon_intent(tap)
+    local thread = coroutine.create(function() bus:post(0) end)
+    assert.is_true(coroutine.resume(thread))
+    assert.are.equal("suspended", coroutine.status(thread))
+    bus.player.LoseClient:emit()
+    assert.is_true(coroutine.resume(thread))
+    bus:step(0)
+    assert.are.equal(0, bus.client.syncStats.weapons)
+    bus.client:retry_sync()
+    assert.is_nil(bus.client.syncState.currentSnapshot.combat.cooldowns.cannon)
+  end)
+
+  it("远程意图等到物理步后受理，重复排队只判一次，回执在心跳分发", function()
+    local decisions = {}
+    local bus = fixture.start({ onWeaponIntent = function(_, session, intent, now)
+      decisions[#decisions + 1] = { intent.operationId, session.shipPosition.x, now }
+      return { accepted = false, reason = "cooldown" }
+    end })
+    local before = #bus.received
+    local first = bus.client:send_weapon_intent(tap)
+    bus.remote:FireServer(first)
+    local second = bus.client:send_weapon_intent(tap)
+    assert.are.same({}, decisions)
+    bus.server:update_ship_pose("alpha", { x = 12, y = 0, z = 0 }, 0)
+    bus:post(0.25)
+    assert.are.same({ { first.operationId, 12, 5.25 }, { second.operationId, 12, 5.25 } }, decisions)
+    assert.are.equal(before, #bus.received)
+    bus.run.Heartbeat:emit(0.25)
+    assert.are.equal(first.operationId, bus.received[before + 1].operationId)
+    assert.are.equal(second.operationId, bus.received[before + 2].operationId)
+    bus.client:send_weapon_intent(tap)
+    bus.player.OnRelay:emit()
+    bus:step(0)
+    assert.are.equal(2, #decisions)
+  end)
+
+  it("每秒新操作额度耗尽后，同号仍收到原回执，超额新操作下一秒重试", function()
+    local calls = 0
+    local bus = fixture.start({ onWeaponIntent = function()
+      calls = calls + 1
+      return { accepted = false, reason = "cooldown" }
+    end })
+    local first = bus.client:send_weapon_intent(tap)
+    for _ = 2, 30 do bus.client:send_weapon_intent(tap) end
+    bus:step(0)
+    local before = #bus.received
+    local original = bus.received[before - 29]
+    assert.are.equal(first.operationId, original.operationId)
+    bus.remote:FireServer(first)
+    local extra = bus.client:send_weapon_intent(tap)
+    bus:step(0)
+    assert.are.equal(before + 1, #bus.received)
+    assert.are.same(original, bus.received[before + 1])
+    assert.are.equal(30, calls)
+    assert.is_not_nil(bus.client.syncState.pendingWeapons[extra.operationId])
+    bus:step(1)
+    bus:step(0)
+    assert.are.equal(31, calls)
+    assert.is_nil(next(bus.client.syncState.pendingWeapons))
+  end)
+
+  it("同船断线期间移除宝箱，恢复包丢失后重请，迟到旧快照和区域增量均无效", function()
+    local bus = fixture.start()
+    local state = bus.client.syncState
+    local initial = state.currentSnapshot
+    local box = { kind = "pickup", id = "box", item = "chest", batch = 1, position = { x = 1, y = 0, z = 0 } }
+    assert.is_true(bus.server:publish_area_object(box))
+    bus:step(0.1)
+    local oldDelta = bus.received[#bus.received]
+    assert.is_not_nil(state.area.objects.box)
+    bus.player.LoseClient:emit()
+    bus.server:remove_area_object("box")
+    bus:step(1.1)
+    bus.drop = "sync_snapshot"
+    bus.client:retry_sync()
+    bus:step(1.1)
+    assert.are.equal(initial.voyageId, state.currentSnapshot.voyageId)
+    assert.is_nil(state.area.objects.box)
+    bus.remote.OnClientEvent:emit(initial)
+    bus.remote.OnClientEvent:emit(oldDelta)
+    assert.is_nil(state.area.objects.box)
+    assert.is_false(state.awaitingSnapshot)
+  end)
+
+  for _, recovery in ipairs({ "重请本人快照", "版本心跳" }) do
+    it("区域首包及十次补发都丢失后通过" .. recovery .. "恢复零版本订阅", function()
+      local timeouts = 0
+      local bus = fixture.start(nil, { onAreaTimeout = function() timeouts = timeouts + 1 end }, true)
+      bus.dropAreas = true
+      for _ = 1, 12 do bus:step(1) end
+      local state = bus.client.syncState
+      assert.are.equal(1, timeouts)
+      assert.is_nil(state.area.pending)
+      assert.are.equal(13, #bus.sent)
+      assert.is_nil(bus.server.areaState.views[state.activeEntryId])
+      bus.dropAreas = false
+      bus.server:publish_area_object({
+        kind = "pickup", id = "missed", item = "chest", batch = 2, position = { x = 1, y = 0, z = 0 },
+      })
+      if recovery == "重请本人快照" then bus.client:retry_sync() else bus:step(1) end
+      assert.are.equal("area_request", bus.sent[#bus.sent].type)
+      assert.are.equal(2, state.area.objects.missed.batch)
+      assert.is_nil(state.area.pending)
+    end)
+  end
+
+  it("同一 Player 顶号后丢弃旧武器和区域请求，挂起裁定恢复也不能写冷却或回执", function()
+    local calls, receipts = 0, 0
+    local bus = fixture.start({ onWeaponIntent = function()
+      calls = calls + 1
+      if calls == 1 then coroutine.yield("等待裁定") end
+      return { accepted = false, reason = "cooldown", cooldownUntil = 35 }
+    end }, { onWeaponReceipt = function() receipts = receipts + 1 end })
+    local state = bus.client.syncState
+    local sync = require("client.rules.sync_client")
+    local previous = state.currentSnapshot
+    local old = sync.weapon_intent(state, tap, 0).message
+    local oldArea = sync.request_area(state, 0).message
+    local current = sync.weapon_intent(state, tap, 0).message
+    local thread = coroutine.create(function()
+      bus.remote:FireServer(current)
+      bus:post(0)
+    end)
+    local ok, waiting = coroutine.resume(thread)
+    assert.is_true(ok)
+    assert.are.equal("等待裁定", waiting)
+    bus.player.OnRelay:emit()
+    local version = registry.get_session(bus.server.registry, "alpha").snapshotVersion
+    assert.is_true(coroutine.resume(thread))
+    local session = registry.get_session(bus.server.registry, "alpha")
+    assert.are.equal(version, session.snapshotVersion)
+    assert.is_nil(session.combat.cooldowns.cannon)
+    assert.are.equal(previous.voyageId, session.voyageId)
+    assert.are.equal(previous.entryId, session.entryId)
+    assert.are_not.equal(previous.connectionEpoch, state.currentSnapshot.connectionEpoch)
+    assert.is_nil(next(state.pendingWeapons))
+    local count = #bus.received
+    bus.remote:FireServer(old)
+    bus.remote:FireServer(oldArea)
+    bus:step(0)
+    assert.are.equal(count, #bus.received)
+    assert.are.equal(1, calls)
+    assert.are.equal(0, receipts)
+    bus.client:send_weapon_intent(tap)
+    bus:step(0)
+    assert.are.equal(2, calls)
+    assert.are.equal(1, receipts)
+  end)
+
   it("只按剩余后炮与爆炸范围筛选，船静止时也会随弹离开视距", function()
     local bus = fixture.start()
     local server, client = bus.server, bus.client
@@ -116,6 +292,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(before + 1, #bus.sent)
     assert.are.equal(snapshot.entryId, msg.entryId)
     assert.are.equal(snapshot.voyageId, msg.voyageId)
+    bus:step(0)
     assert.are.equal(msg.operationId, received[1].operationId)
     assert.are.equal("weapon_unhandled", received[1].reason)
     bus.client:send_message(protocol.build_shop_open_panel_request({
@@ -149,6 +326,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(0, calls)
     bus.drop = "weapon_receipt"
     bus.client:send_weapon_intent(tap)
+    bus:step(0)
     bus:step(1)
     assert.are.equal("cooldown", receipt.reason)
     assert.are.equal(6, receipt.cooldownUntil)
@@ -187,6 +365,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     bus:step(0.05)
     assert.is_nil(client.syncState.area.objects[bot.voyageId])
     local op = client:send_weapon_intent(tap)
+    bus:step(0)
     assert.are.equal(op.operationId, receipt.operationId)
     bus:step(0.05)
     assert.are.equal(5.1, client.syncState.area.objects.s.firedAt)
@@ -311,12 +490,14 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       end,
     })
     for _ = 1, 31 do bus.client:send_weapon_intent(tap) end
+    bus:step(0)
     assert.are.equal(30, calls)
     local state = bus.client.syncState
     local sync = require("client.rules.sync_client")
     bus.client:send_message(sync.request_area(state, 0).message)
     assert.is_nil(state.area.pending)
     bus:step(1)
+    bus:step(0)
     assert.are.equal(31, calls)
     assert.is_nil(next(state.pendingWeapons))
   end)

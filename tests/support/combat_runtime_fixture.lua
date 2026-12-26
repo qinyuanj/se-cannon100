@@ -73,6 +73,7 @@ function fixture.start(serverHooks, clientHooks, dropFirst)
   function remote:FireServer(payload)
     bus.sent[#bus.sent + 1] = payload
     if dropFirst and #bus.sent == 1 then return end
+    if bus.dropAreas and payload.type == "area_request" then return end
     self.OnServerEvent:emit(players.LocalPlayer, payload)
   end
   function remote:FireClient(recipient, payload)

@@ -12,6 +12,7 @@ local disconnect_list = host_utils.disconnect_list
 
 -- 按 SE 每秒 30 个逻辑帧给每类新消息独立的突发额度。溢出的包由客户端按原编号补发。
 local COMBAT_REQUESTS_PER_SECOND = 30
+local BUDGET_WINDOW_SECONDS = 1
 
 local function read_spawn_points(world)
   local list = {}
@@ -68,6 +69,7 @@ function runtime.start(hooks)
   local spawnPoints = read_spawn_points(world)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
   local budgets = {}
+  local weaponQueue, pendingReceipts = {}, {}
   local registry = session_registry.new({
     runId = runId,
     spawnPoints = spawnPoints,
@@ -97,15 +99,20 @@ function runtime.start(hooks)
     return host_utils.server_now(world)
   end
 
-  local function admit_request(accountKey, kind)
+  local function admit_request(accountKey, payload)
+    local kind = payload.type
     local now = server_now()
     local budget = budgets[accountKey]
-    if not budget or now >= budget.resetAt then
-      budget = { resetAt = now + 1 }
+    if not budget or now >= budget.resetAt or budget.epoch ~= payload.connectionEpoch then
+      budget = { resetAt = now + BUDGET_WINDOW_SECONDS, epoch = payload.connectionEpoch, queued = {} }
       budgets[accountKey] = budget
     end
+    local id = payload.operationId
+    if id and budget.queued[id] then return false end
     budget[kind] = (budget[kind] or 0) + 1
-    return budget[kind] <= COMBAT_REQUESTS_PER_SECOND
+    if budget[kind] > COMBAT_REQUESTS_PER_SECOND then return false end
+    if id then budget.queued[id] = true end
+    return true
   end
 
   local function fire_to_account(accountKey, message)
@@ -131,7 +138,8 @@ function runtime.start(hooks)
         if checkVersions then
           -- 最后一条增量也可能漏收，定期告知接收者自己的两个版本。
           local view = field.views[session.entryId]
-          fire_to_account(accountKey, combat.build_versions(session, view and view.version or 0))
+          local current = view and view.connectionEpoch == session.connectionEpoch and view.voyageId == session.voyageId
+          fire_to_account(accountKey, combat.build_versions(session, current and view.version or 0))
         end
       end
     end
@@ -175,8 +183,23 @@ function runtime.start(hooks)
     if result.action == "receipt" and result.message.accepted then
       area.publish(field, result.message.salvo)
     end
-    fire_to_account(sender.accountKey, result.message)
+    if result.action == "receipt" and self.playersByAccount[sender.accountKey] then
+      pendingReceipts[#pendingReceipts + 1] = { accountKey = sender.accountKey, message = result.message }
+    end
     return result
+  end
+
+  local function flush_receipts()
+    local batch = pendingReceipts
+    pendingReceipts = {}
+    for _, item in ipairs(batch) do
+      local session = session_registry.get_session(registry, item.accountKey)
+      local msg = item.message
+      if session and session.state == constants.SESSION_STATE.ACTIVE and session.entryId == msg.entryId
+        and session.voyageId == msg.voyageId and session.connectionEpoch == msg.connectionEpoch then
+        fire_to_account(item.accountKey, msg)
+      end
+    end
   end
 
   local function bind_player_signals(accountKey, player)
@@ -201,6 +224,7 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.OnRelay:Connect(function()
+      budgets[accountKey] = nil
       instance.connectionSeq = instance.connectionSeq + 1
       local result = session_registry.register_player(registry, {
         accountKey = accountKey,
@@ -248,6 +272,8 @@ function runtime.start(hooks)
     if result.action == "spawned" then
       spawned(result.session, player)
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+    elseif result.action == "rebound" then
+      fire_to_account(accountKey, result.message)
     elseif result.action == "recovering" or result.action == "reconnected" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     end
@@ -260,6 +286,15 @@ function runtime.start(hooks)
     end
   end
 
+  local function cleanup_session(accountKey, player)
+    local cleanup = session_registry.leave_session(registry, accountKey, server_now())
+    if cleanup.action == "cleanup_ship" then
+      area.leave(field, cleanup.entryId, cleanup.voyageId)
+      safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
+    end
+    return cleanup
+  end
+
   local function handle_player_removing(player)
     if not player then
       return
@@ -270,12 +305,7 @@ function runtime.start(hooks)
     instance.playerConnections[accountKey] = nil
     instance.playersByAccount[accountKey] = nil
     budgets[accountKey] = nil
-
-    local cleanup = session_registry.leave_session(registry, accountKey, server_now())
-    if cleanup.action == "cleanup_ship" then
-      area.leave(field, cleanup.entryId, cleanup.voyageId)
-      safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
-    end
+    cleanup_session(accountKey, player)
   end
 
   -- 1) 先在 ReplicatedStorage 创建或复用同名 RemoteEvent 并绑定接收
@@ -304,19 +334,25 @@ function runtime.start(hooks)
         }
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_REQUEST then
           stats.areas = stats.areas + 1
-          if not admit_request(accountKey, payload.type) then return end
-          stats.requestId = payload.requestId
           local session = session_registry.get_session(registry, accountKey)
-          if session and session.state == constants.SESSION_STATE.ACTIVE then
+          if session and session.state == constants.SESSION_STATE.ACTIVE and combat.valid_area_request(payload)
+            and session.entryId == payload.entryId and session.voyageId == payload.voyageId
+            and session.connectionEpoch == payload.connectionEpoch and admit_request(accountKey, payload) then
+            stats.requestId = payload.requestId
             fire_to_account(accountKey, area.refresh(field, session, server_now(), payload))
           end
           return
         end
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
           stats.weapons = stats.weapons + 1
-          if not admit_request(accountKey, payload.type) then return end
+          local known = session_registry.check_weapon_intent(registry, sender, payload)
+          if known then
+            fire_to_account(accountKey, known.message)
+            return
+          end
+          if not admit_request(accountKey, payload) then return end
           stats.operationId = payload.operationId
-          instance:submit_weapon_intent(sender, payload)
+          weaponQueue[#weaponQueue + 1] = { sender = sender, payload = combat.copy(payload) }
           return
         end
 
@@ -395,6 +431,11 @@ function runtime.start(hooks)
   if runService and runService.PostSimulation then
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.PostSimulation:Connect(function()
       simulatedThrough = server_now()
+      local batch = weaponQueue
+      weaponQueue = {}
+      for _, item in ipairs(batch) do
+        instance:submit_weapon_intent(item.sender, item.payload)
+      end
     end)
   end
 
@@ -404,6 +445,7 @@ function runtime.start(hooks)
       local now = server_now()
       local due = now >= nextCheck
       if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
+      flush_receipts()
       flush_area(now, due)
     end)
   end
@@ -479,13 +521,8 @@ function runtime.start(hooks)
     return result
   end
 
-  function instance:remove_bot(accountKey)
-    local cleanup = session_registry.leave_session(self.registry, accountKey, server_now())
-    if cleanup.action == "cleanup_ship" then
-      area.leave(field, cleanup.entryId, cleanup.voyageId)
-      safe_call(self.hooks.onSessionCleanup, self, cleanup, nil)
-    end
-    return cleanup
+  function instance.remove_bot(_, accountKey)
+    return cleanup_session(accountKey, nil)
   end
 
   function instance:stop()

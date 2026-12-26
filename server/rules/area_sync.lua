@@ -123,13 +123,13 @@ function area.refresh(field, session, now, request, hits)
   local view = field.views[session.entryId]
   if request then
     if not combat.valid_area_request(request) or request.entryId ~= session.entryId
-      or request.voyageId ~= session.voyageId then return nil end
-    if not view or view.voyageId ~= session.voyageId then
-      view = { version = 0, voyageId = session.voyageId, visible = {} }
+      or request.voyageId ~= session.voyageId or request.connectionEpoch ~= (session.connectionEpoch or 1) then return nil end
+    if not view or view.voyageId ~= session.voyageId or view.connectionEpoch ~= session.connectionEpoch then
+      view = { version = 0, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch, visible = {} }
       field.views[session.entryId] = view
     end
   end
-  if not view or view.voyageId ~= session.voyageId then return nil end
+  if not view or view.voyageId ~= session.voyageId or view.connectionEpoch ~= session.connectionEpoch then return nil end
   local visible, changes, removed = {}, {}, {}
   for id, object in pairs(field.objects) do
     if nearby(session.shipPosition, object, field.distance, now) then

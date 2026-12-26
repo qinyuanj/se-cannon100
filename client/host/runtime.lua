@@ -111,20 +111,11 @@ function runtime.start(hooks)
         stats.areas = stats.areas + 1
         stats.requestId = payload.requestId
       end
-      if type(payload) == "table"
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT
-        and payload.type ~= constants.MESSAGE_TYPES.WEAPON_RECEIPT
-        and payload.type ~= constants.MESSAGE_TYPES.AREA_SNAPSHOT
-        and payload.type ~= constants.MESSAGE_TYPES.AREA_DELTA
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_VERSIONS
-        and payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
-        local handled = safe_call(instance.hooks.onCustomMessage, instance, payload)
-        if handled == true then
-          return
-        end
-      end
-
       local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      if res.action == "unhandled" then
+        safe_call(instance.hooks.onCustomMessage, instance, payload)
+        return
+      end
       if res.receipt then
         stats.reason = res.receipt.reason
         safe_call(instance.hooks.onWeaponReceipt, instance, res.receipt)

@@ -115,7 +115,25 @@ function combat.valid_state(value)
       and identifier(death.id) and finite(death.reviveAt)))
 end
 
+local function header(kind, session, requestId)
+  return {
+    type = kind, protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
+    entryId = session.entryId, voyageId = session.voyageId, requestId = requestId,
+    connectionEpoch = session.connectionEpoch or 1,
+  }
+end
+
+local function same_protocol(msg)
+  return msg.protocolVersion == constants.PROTOCOL_VERSION and msg.buildTag == constants.BUILD_TAG
+end
+
+local function valid_header(msg)
+  return type(msg) == "table" and same_protocol(msg) and identifier(msg.entryId) and identifier(msg.voyageId)
+    and integer(msg.connectionEpoch) and msg.connectionEpoch > 0
+end
+
 local intentFields = {
+  connectionEpoch = true,
   type = true, protocolVersion = true, buildTag = true, entryId = true, voyageId = true, operationId = true,
   weapon = true, aimMode = true, direction = true, rangeFraction = true, target = true,
 }
@@ -133,33 +151,29 @@ function combat.validate_weapon_intent(msg)
   if not only_fields(msg, intentFields) or msg.type ~= types.WEAPON_INTENT then
     return false, reject.INVALID_PAYLOAD
   end
-  if msg.protocolVersion ~= constants.PROTOCOL_VERSION or msg.buildTag ~= constants.BUILD_TAG then
+  if not same_protocol(msg) then
     return false, reject.PROTOCOL_MISMATCH
   end
-  if not identifier(msg.entryId) or not identifier(msg.voyageId) or not identifier(msg.operationId)
+  if not valid_header(msg) or not identifier(msg.operationId)
     or not weapons.is_known(msg.weapon) or not valid_aim(msg) then
     return false, reject.INVALID_PAYLOAD
   end
   return true
 end
 
-function combat.build_weapon_intent(entryId, voyageId, operationId, intent)
+function combat.build_weapon_intent(entryId, voyageId, operationId, intent, connectionEpoch)
   if type(intent) ~= "table" then return nil, reject.INVALID_PAYLOAD end
-  local msg = {
-    type = types.WEAPON_INTENT, protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
-    entryId = entryId, voyageId = voyageId, operationId = operationId,
-    weapon = intent.weapon, aimMode = intent.aimMode, target = intent.target,
-    direction = intent.direction, rangeFraction = intent.rangeFraction,
-  }
+  local msg = header(types.WEAPON_INTENT, { entryId = entryId, voyageId = voyageId, connectionEpoch = connectionEpoch })
+  msg.operationId = operationId
+  msg.weapon, msg.aimMode, msg.target = intent.weapon, intent.aimMode, intent.target
+  msg.direction, msg.rangeFraction = intent.direction, intent.rangeFraction
   local valid, reason = combat.validate_weapon_intent(msg)
   if not valid then return nil, reason end
   return copy(msg)
 end
 
 function combat.valid_receipt(msg)
-  if type(msg) ~= "table" or msg.type ~= types.WEAPON_RECEIPT
-    or msg.protocolVersion ~= constants.PROTOCOL_VERSION or msg.buildTag ~= constants.BUILD_TAG
-    or not identifier(msg.entryId) or not identifier(msg.voyageId) or not identifier(msg.operationId)
+  if not valid_header(msg) or msg.type ~= types.WEAPON_RECEIPT or not identifier(msg.operationId)
     or not weapons.is_known(msg.weapon)
     or (msg.snapshotVersion ~= nil and (not integer(msg.snapshotVersion) or msg.snapshotVersion == 0))
     or (msg.cooldownUntil ~= nil and not finite(msg.cooldownUntil)) then return false end
@@ -170,12 +184,10 @@ end
 
 function combat.build_receipt(intent, version, result)
   if type(result) ~= "table" then result = {} end
-  local receipt = {
-    type = types.WEAPON_RECEIPT, protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
-    entryId = intent.entryId, voyageId = intent.voyageId, operationId = intent.operationId,
-    weapon = intent.weapon, snapshotVersion = version, accepted = result.accepted,
-    reason = result.reason, cooldownUntil = result.cooldownUntil, salvo = result.salvo,
-  }
+  local receipt = header(types.WEAPON_RECEIPT, intent)
+  receipt.operationId, receipt.weapon = intent.operationId, intent.weapon
+  receipt.snapshotVersion, receipt.accepted = version, result.accepted
+  receipt.reason, receipt.cooldownUntil, receipt.salvo = result.reason, result.cooldownUntil, result.salvo
   if not combat.valid_receipt(receipt) then
     receipt.accepted, receipt.reason = false, "invalid_weapon_result"
     receipt.cooldownUntil, receipt.salvo = nil, nil
@@ -207,20 +219,8 @@ function combat.valid_hit(hit)
     and (hit.deathId == nil or identifier(hit.deathId))
 end
 
-local function area_header(kind, session, requestId)
-  return {
-    type = kind, protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
-    entryId = session.entryId, voyageId = session.voyageId, requestId = requestId,
-  }
-end
-
-local function valid_header(msg)
-  return type(msg) == "table" and msg.protocolVersion == constants.PROTOCOL_VERSION
-    and msg.buildTag == constants.BUILD_TAG and identifier(msg.entryId) and identifier(msg.voyageId)
-end
-
 function combat.build_versions(session, areaVersion)
-  local msg = area_header(types.SYNC_VERSIONS, session)
+  local msg = header(types.SYNC_VERSIONS, session)
   msg.snapshotVersion = session.snapshotVersion
   msg.areaVersion = areaVersion
   return msg
@@ -232,19 +232,20 @@ function combat.valid_versions(msg)
 end
 
 function combat.build_area_request(snapshot, requestId)
-  return area_header(types.AREA_REQUEST, snapshot, requestId)
+  return header(types.AREA_REQUEST, snapshot, requestId)
 end
 
 function combat.valid_area_request(msg)
   return valid_header(msg) and msg.type == types.AREA_REQUEST and identifier(msg.requestId)
     and only_fields(msg, {
+      connectionEpoch = true,
       type = true, protocolVersion = true, buildTag = true, entryId = true, voyageId = true, requestId = true,
     })
 end
 
 function combat.build_area_message(session, version, request, objects, removed, hits)
   local kind = request and types.AREA_SNAPSHOT or types.AREA_DELTA
-  local msg = area_header(kind, session, request and request.requestId)
+  local msg = header(kind, session, request and request.requestId)
   msg.areaVersion = version
   msg.objects = copy(objects)
   msg.removed = request and {} or removed

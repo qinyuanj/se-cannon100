@@ -31,6 +31,7 @@ local function clone_session_view(session)
     displayName = session.displayName,
     actorKind = session.actorKind,
     connectionId = session.connectionId,
+    connectionEpoch = session.connectionEpoch,
     entryId = session.entryId,
     entrySeq = session.entrySeq,
     voyageId = session.voyageId,
@@ -92,6 +93,7 @@ local function build_snapshot_message(session, requestId)
     or (session.lastRequestId or "server-push")
   return protocol.build_sync_snapshot({
     requestId = effectiveRequestId,
+    connectionEpoch = session.connectionEpoch,
     combat = session.combat,
     recoveryStatus = session.recoveryStatus,
     entryId = session.entryId,
@@ -183,6 +185,12 @@ function session_registry.list_active_sessions(state)
   return list
 end
 
+local function replace_connection(session, connectionId)
+  session.connectionId = connectionId or session.connectionId
+  session.connectionEpoch = session.connectionEpoch + 1
+  session.weaponReceipts = {}
+end
+
 function session_registry.register_player(state, params, nowSeconds)
   assert(type(params) == "table", "params must be a table")
   assert(type(params.accountKey) == "string" and #params.accountKey > 0, "accountKey required")
@@ -191,7 +199,7 @@ function session_registry.register_player(state, params, nowSeconds)
   local existing = state.sessionsByAccount[accountKey]
   if existing then
     if existing.state == constants.SESSION_STATE.DISCONNECTED then
-      existing.connectionId = params.connectionId or existing.connectionId
+      replace_connection(existing, params.connectionId)
       existing.state = existing.voyageId ~= nil
         and constants.SESSION_STATE.ACTIVE
         or constants.SESSION_STATE.RECOVERING
@@ -203,8 +211,15 @@ function session_registry.register_player(state, params, nowSeconds)
         message = build_snapshot_message(existing, existing.lastRequestId),
       }
     end
-    if params.connectionId ~= nil then
-      existing.connectionId = params.connectionId
+    if params.connectionId and existing.connectionId ~= params.connectionId then
+      replace_connection(existing, params.connectionId)
+      existing.snapshotVersion = existing.snapshotVersion + 1
+      existing.updatedAtSeconds = nowSeconds
+      return {
+        action = "rebound",
+        session = clone_session_view(existing),
+        message = build_snapshot_message(existing, existing.lastRequestId),
+      }
     end
     return {
       action = "deduplicated",
@@ -218,6 +233,7 @@ function session_registry.register_player(state, params, nowSeconds)
     displayName = params.displayName or accountKey,
     actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER,
     connectionId = params.connectionId,
+    connectionEpoch = 1,
     entryId = entryId,
     entrySeq = entrySeq,
     voyageId = nil,
@@ -355,7 +371,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
     session.updatedAtSeconds = nowSeconds
     retryRecovery = true
   elseif session.state == constants.SESSION_STATE.DISCONNECTED then
-    session.connectionId = sender.connectionId or session.connectionId
+    replace_connection(session, sender.connectionId)
     session.state = session.voyageId ~= nil
       and constants.SESSION_STATE.ACTIVE
       or constants.SESSION_STATE.RECOVERING
@@ -468,7 +484,8 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   return build_snapshot_message(session, session.lastRequestId)
 end
 
-function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+-- 入队和物理步受理时都核对权限。同号已裁定、正在裁定或被拒绝时直接返回结果。
+function session_registry.check_weapon_intent(state, sender, payload)
   local valid, reason = combat.validate_weapon_intent(payload)
   if not valid then return { action = "reject", reason = reason } end
   local authorized, denied = session_registry.validate_action_authority(
@@ -481,12 +498,23 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
     }
   end
   local session = state.sessionsByAccount[sender.accountKey]
+  if session.connectionEpoch ~= payload.connectionEpoch then return { action = "reject", reason = "stale_connection" } end
   local receipts = session.weaponReceipts
   local id = payload.operationId
   if receipts[id] then return { action = "replay", message = combat.copy(receipts[id]) } end
   if receipts[id] == false then return { action = "pending" } end
+  return nil
+end
 
-  -- 回调让出执行权期间，同号重试只等待原裁定。异步返回时再次核对出船。
+function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+  local known = session_registry.check_weapon_intent(state, sender, payload)
+  if known then return known end
+  local session = state.sessionsByAccount[sender.accountKey]
+  local receipts = session.weaponReceipts
+  local id = payload.operationId
+
+  -- 回调让出执行权期间，同号重试只等待原裁定。顶号可能沿用同一 Player 与出船。
+  local epoch = session.connectionEpoch
   receipts[id] = false
   local result
   if rule then
@@ -497,6 +525,9 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
   end
   if state.sessionsByAccount[sender.accountKey] ~= session or session.voyageId ~= payload.voyageId then
     return { action = "reject", reason = constants.REJECT_REASON.STALE_VOYAGE }
+  end
+  if session.connectionEpoch ~= epoch or session.state ~= constants.SESSION_STATE.ACTIVE then
+    return { action = "reject", reason = "stale_connection" }
   end
   session.snapshotVersion = session.snapshotVersion + 1
   local receipt = combat.build_receipt(payload, session.snapshotVersion, result)

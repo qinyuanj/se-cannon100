@@ -69,6 +69,8 @@ describe("本人战斗同步", function()
     local server = registry.new({ runId = "sea", spawnPoints = { { capacity = 1 } } })
     local sender = { accountKey = "alpha" }
     local request = protocol.build_sync_request("first")
+    request.protocolVersion = 2
+    assert.are.equal("protocol_mismatch", registry.handle_sync_request(server, sender, request, 0).reason)
     request.protocolVersion = 1
     assert.are.equal("protocol_mismatch", registry.handle_sync_request(server, sender, request, 0).reason)
     request = protocol.build_sync_request("another")
@@ -89,6 +91,9 @@ describe("本人战斗同步", function()
     assert.are.equal("sea:entry:1", request.entryId)
     assert.are.equal("sea:voyage:1", request.voyageId)
     assert.is_true(combat.validate_weapon_intent(request))
+    request.connectionEpoch = nil
+    assert.is_false(combat.validate_weapon_intent(request))
+    request.connectionEpoch = 1
     for _, key in ipairs({ "userId", "accountKey", "damage", "cooldownUntil", "targetPlayer", "salvo" }) do
       request[key] = 99
       assert.is_false(combat.validate_weapon_intent(request))

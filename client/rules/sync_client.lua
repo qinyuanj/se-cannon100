@@ -127,7 +127,7 @@ function sync_client.weapon_intent(state, intent, nowSeconds)
   end
   state.operationSeq = state.operationSeq + 1
   local id = string.format("%s:op:%d", state.runId, state.operationSeq)
-  local message, reason = combat.build_weapon_intent(snapshot.entryId, snapshot.voyageId, id, intent)
+  local message, reason = combat.build_weapon_intent(snapshot.entryId, snapshot.voyageId, id, intent, snapshot.connectionEpoch)
   if not message then
     return { action = "blocked", reason = reason }
   end
@@ -149,6 +149,7 @@ function sync_client.tick(state, nowSeconds)
   if areaRequest and nowSeconds >= areaRequest.retryAt then
     if areaRequest.retries >= constants.SYNC_MAX_RETRY_COUNT then
       state.area.pending = nil
+      state.area.subscribed = false
       return { action = "area_timed_out" }
     end
     areaRequest.retries = areaRequest.retries + 1
@@ -212,6 +213,7 @@ local function handle_receipt(state, msg, nowSeconds)
   local pending = state.pendingWeapons[msg.operationId]
   local snapshot = state.currentSnapshot
   if not pending or not snapshot or msg.entryId ~= snapshot.entryId or msg.voyageId ~= snapshot.voyageId
+    or msg.connectionEpoch ~= snapshot.connectionEpoch
     or msg.weapon ~= pending.message.weapon then return { action = "ignored_receipt" } end
   state.pendingWeapons[msg.operationId] = nil
   local version = msg.snapshotVersion
@@ -231,6 +233,7 @@ local function handle_area(state, msg, nowSeconds)
   if not combat.valid_area_message(msg) then return { action = "ignored_invalid" } end
   local area = state.area
   if msg.entryId ~= state.activeEntryId or not state.currentSnapshot
+    or msg.connectionEpoch ~= state.currentSnapshot.connectionEpoch
     or msg.voyageId ~= state.currentSnapshot.voyageId then return { action = "ignored_entry" } end
   if msg.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT then
     if not area.pending or msg.requestId ~= area.pending.message.requestId
@@ -239,10 +242,11 @@ local function handle_area(state, msg, nowSeconds)
     end
     area.objects = {}
     area.pending = nil
+    area.subscribed = true
     area.requiredVersion = nil
   elseif msg.areaVersion <= area.version then
     return { action = "ignored_stale_version" }
-  elseif area.pending or msg.areaVersion > area.version + 1 then
+  elseif not area.subscribed or area.pending or msg.areaVersion > area.version + 1 then
     area.requiredVersion = math.max(area.requiredVersion or 0, msg.areaVersion)
     if area.pending then return { action = "awaiting_area" } end
     return sync_client.request_area(state, nowSeconds)
@@ -254,15 +258,20 @@ local function handle_area(state, msg, nowSeconds)
 end
 
 local function check_versions(state, msg, nowSeconds)
-  if not combat.valid_versions(msg) or msg.entryId ~= state.activeEntryId then
+  if not combat.valid_versions(msg) or msg.entryId ~= state.activeEntryId or not state.currentSnapshot
+    or msg.connectionEpoch < state.currentSnapshot.connectionEpoch then
     return { action = "ignored_invalid" }
+  end
+  if msg.connectionEpoch > state.currentSnapshot.connectionEpoch and state.awaitingSnapshot then
+    return { action = "noop" }
   end
   if msg.snapshotVersion > state.lastSnapshotVersion and not state.awaitingSnapshot then
     return begin_new_request(state, nowSeconds)
   end
   if state.hasAuthorizedShip and state.currentSnapshot.voyageId == msg.voyageId
-    and msg.areaVersion > state.area.version and not state.area.pending then
-    state.area.requiredVersion = msg.areaVersion
+    and (not state.area.subscribed or msg.areaVersion > state.area.version) then
+    state.area.requiredVersion = math.max(state.area.requiredVersion or 0, state.area.version, msg.areaVersion)
+    if state.area.pending then return { action = "awaiting_area" } end
     return sync_client.request_area(state, nowSeconds)
   end
   return { action = "noop" }
@@ -300,6 +309,7 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
     }
   end
 
+  if payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT then return { action = "unhandled" } end
   local ok = protocol.validate_sync_snapshot(payload)
   if not ok then
     return { action = "ignored_invalid" }
@@ -324,6 +334,9 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
 
   local sameEntry = state.activeEntryId == payload.entryId
   if sameEntry then
+    if state.currentSnapshot and payload.connectionEpoch < state.currentSnapshot.connectionEpoch then
+      return { action = "ignored_stale_version" }
+    end
     if payload.snapshotVersion < state.lastSnapshotVersion
       or (payload.snapshotVersion == state.lastSnapshotVersion and not matchesPending) then
       return { action = "ignored_stale_version" }
@@ -342,7 +355,8 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   end
 
   local newVoyage = not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId
-  if newVoyage then
+  local newConnection = newVoyage or payload.connectionEpoch ~= state.currentSnapshot.connectionEpoch
+  if newConnection then
     state.area = { version = 0, objects = {} }
     state.pendingWeapons = {}
   end
@@ -359,7 +373,8 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   return {
     action = "applied",
     snapshot = payload,
-    shouldRequestArea = newVoyage and state.hasAuthorizedShip,
+    shouldRequestArea = state.hasAuthorizedShip and not state.area.pending
+      and (newConnection or (matchesPending and not state.area.subscribed)),
     shouldBindPresentation = can_bind_presentation(state),
   }
 end
