@@ -37,6 +37,7 @@ local function clone_session_view(session)
     state = session.state,
     recoveryStatus = session.recoveryStatus,
     snapshotVersion = session.snapshotVersion,
+    combat = combat.copy(session.combat),
     spawnPointId = session.spawnPointId,
     slotIndex = session.slotIndex,
     shipPosition = copy_position(session.shipPosition),

@@ -210,4 +210,35 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(ship, state.currentSnapshot.voyageId)
     assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
   end)
+
+  it("回调按当前服务端状态裁定，附近只同步舰船公开字段，私有成长变化不产生区域消息", function()
+    local bus = fixture.start({
+      onWeaponIntent = function(_, session)
+        return { accepted = false, reason = "cooldown", cooldownUntil = session.combat.cooldowns.cannon }
+      end,
+    })
+    local server, client = bus.server, bus.client
+    local bot = server:register_bot({ accountKey = "bot" }).session
+    local status = {
+      hp = 400, hullTier = 1, skin = "basic", cooldowns = { cannon = 7 },
+      growth = { level = 2, experience = 50, balance = 320, skills = { 10, 19 }, choices = {} },
+    }
+    assert.is_not_nil(server:update_combat_state(bot, status))
+    bus:step(0.1)
+    local public = client.syncState.area.objects[bot.voyageId]
+    assert.are.equal(400, public.hp)
+    assert.are.equal("basic", public.skin)
+    assert.is_nil(public.growth)
+    assert.is_nil(public.cooldowns)
+    local baseline = client.syncState.area.version
+    status.growth.balance = 220
+    server:update_combat_state(bot, status)
+    bus:step(0.1)
+    assert.are.equal(baseline, client.syncState.area.version)
+    local combat = require("common.m1.combat_protocol")
+    local request = combat.build_weapon_intent(bot.entryId, bot.voyageId, "bot-shot", tap)
+    local response = server:submit_weapon_intent(bot, request)
+    assert.are.equal(7, response.message.cooldownUntil)
+    assert.are.equal("cooldown", response.message.reason)
+  end)
 end)

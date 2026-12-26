@@ -82,15 +82,22 @@ local function valid_growth(growth)
     and (growth.pendingChoices == nil or integer(growth.pendingChoices))
 end
 
+local function public_ship_fields(value)
+  return (value.hp == nil or (finite(value.hp) and value.hp >= 0))
+    and (value.hullTier == nil or (integer(value.hullTier) and value.hullTier > 0))
+    and (value.skin == nil or identifier(value.skin))
+end
+
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
+    hullTier = true, skin = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
   end
   local death = value.death
-  return (value.hp == nil or (finite(value.hp) and value.hp >= 0))
+  return public_ship_fields(value)
     and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
     and (value.shieldUntil == nil or finite(value.shieldUntil))
     and (value.streak == nil or integer(value.streak))
@@ -172,9 +179,7 @@ function combat.valid_object(obj)
   if obj.kind == "salvo" then return valid_salvo(obj) end
   if obj.kind == "ship" then
     return only_fields(obj, { kind = true, id = true, position = true, hp = true, hullTier = true, skin = true })
-      and position(obj.position) and (obj.hp == nil or (finite(obj.hp) and obj.hp >= 0))
-      and (obj.hullTier == nil or (integer(obj.hullTier) and obj.hullTier > 0))
-      and (obj.skin == nil or identifier(obj.skin))
+      and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })
     and obj.kind == "pickup" and position(obj.position) and integer(obj.batch)

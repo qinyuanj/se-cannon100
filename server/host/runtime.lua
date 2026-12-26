@@ -119,7 +119,7 @@ function runtime.start(hooks)
   end
 
   local function spawned(session, player)
-    area.publish(field, { kind = "ship", id = session.voyageId, position = session.shipPosition })
+    area.publish_ship(field, session.voyageId, session.shipPosition, session.combat)
     safe_call(instance.hooks.onSessionSpawned, instance, session, player)
   end
 
@@ -139,7 +139,10 @@ function runtime.start(hooks)
 
   function instance:update_combat_state(session, value)
     local message = session_registry.update_combat_state(self.registry, session, session.entryId, session.voyageId, value)
-    if message then fire_to_account(session.accountKey, message) end
+    if message then
+      area.publish_ship(field, message.voyageId, message.shipPosition, message.combat)
+      fire_to_account(session.accountKey, message)
+    end
     return message
   end
 
