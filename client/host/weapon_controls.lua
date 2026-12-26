@@ -1,0 +1,192 @@
+-- 武器只从 EUI 取得触点，摇杆和 WASD 仍由操船输入独立采样。
+local constants = require("common.m0.constants")
+local official_catalog = require("common.assets.official_catalog")
+local weapon_gesture = require("client.rules.weapon_gesture")
+
+local weapon_controls = {}
+weapon_controls.__index = weapon_controls
+
+local function create_button(world, root, title, iconKey, position, size, color)
+  local button = world:CreateUnit("EUIButton", {
+    Parent = root, Name = "btn_" .. title,
+    Position = position, Size = Vector2.New(size, size),
+    NormalImage = "official://image/11018", PressImage = "official://image/11018",
+    ButtonNormalColor = color, ButtonPressColor = Color.New(255, 244, 187, 255),
+    TouchEnabled = true, SwallowTouchEnabled = true, Visible = true,
+  })
+  if not button then return nil end
+  local icon = world:CreateUnit("EUIImage", {
+    Parent = button, Name = "img_" .. title,
+    Position = Vector2.New(size * 0.5, size * 0.61),
+    Size = Vector2.New(size * 0.56, size * 0.56),
+    Image = official_catalog.get_entry(iconKey).assetUri,
+    TouchEnabled = false,
+  })
+  local label = world:CreateUnit("EUITextLabel", {
+    Parent = button, Name = "label_" .. title,
+    Position = Vector2.New(size * 0.5, size * 0.22),
+    Size = Vector2.New(size * 0.84, size * 0.27),
+    Text = title, FontSize = math.floor(size * 0.18),
+    TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
+    TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center,
+    TextColor = Color.New(13, 34, 54, 255), TouchEnabled = false,
+  })
+  if not icon or not label then return nil end
+  return { button = button, label = label }
+end
+
+local function destroy_root(root)
+  root.Visible = false
+  root:RemoveFromParent()
+  -- 部分宿主会在移出节点树时直接释放底层节点。
+  pcall(function() root:Destroy() end)
+end
+
+function weapon_controls.Init(preview, readView, submit, isBlocked)
+  local players = game:GetService("Players")
+  local player = players and players.LocalPlayer
+  local manager = player and player.PlayerGui and player.PlayerGui.EuiManager
+  local parent = manager and manager:GetRootNode()
+  if not parent then return nil end
+
+  local world = game:GetService("World")
+  local screen = manager:GetDeviceResolution()
+  if not screen or screen.x <= 0 or screen.y <= 0 then return nil end
+  local radius = math.min(screen.x * 0.078, screen.y * 0.13)
+  local root = world:CreateUnit("EUILayout", {
+    Name = "panel_武器", Parent = parent,
+    Position = Vector2.New(0, 0), Anchor = Vector2.New(0, 0), Size = screen,
+    TouchEnabled = false, Visible = true,
+  })
+  if not root then return nil end
+  local cannon = create_button(world, root, "火炮", "icon_accessory_14",
+    Vector2.New(screen.x - 1.9 * radius, 1.85 * radius), radius * 1.16, Color.New(255, 200, 80, 255))
+  local torpedo = create_button(world, root, "鱼雷", "icon_accessory_20",
+    Vector2.New(screen.x - 3.35 * radius, 1.6 * radius), radius, Color.New(111, 210, 255, 255))
+  local cancel = world:CreateUnit("EUIButton", {
+    Name = "btn_取消瞄准", Parent = root,
+    Position = Vector2.New(screen.x - 2.6 * radius, 3.6 * radius),
+    Size = Vector2.New(1.75 * radius, 0.68 * radius),
+    NormalImage = "official://image/10067", ButtonText = "拖至此处取消",
+    ButtonTextFontSize = math.floor(radius * 0.18),
+    TouchEnabled = false, Visible = false,
+  })
+  if not cannon or not torpedo or not cancel then
+    destroy_root(root)
+    return nil
+  end
+  local gesture = weapon_gesture.new(radius)
+  local self = setmetatable({
+    root = root, gesture = gesture, preview = preview, readView = readView, connections = {},
+  }, weapon_controls)
+
+  ---@param signal Signal
+  local function listen(signal, callback)
+    self.connections[#self.connections + 1] = signal:Connect(callback)
+  end
+
+  -- 销毁通知内只撤销输入，等退出引擎的销毁回调再移除其余节点。
+  local function watch(node)
+    listen(node.Destroying, function()
+      if node == root then self.root = nil end
+      self:disconnect()
+    end)
+  end
+  watch(root)
+  watch(cancel)
+
+  local input = game:GetService("UserInputService")
+  local function interrupt(event)
+    if event.UserInputState == Enums.UserInputState.Cancel or event.KeyCode == Enums.KeyCode.Escape then
+      self:cancel()
+    end
+  end
+  listen(input.InputBegan, interrupt)
+  listen(input.InputChanged, interrupt)
+  listen(input.InputEnded, interrupt)
+
+  -- 触摸位置和根节点同为左下原点。取消区只做命中判断，保持原按钮持有触点。
+  local function over_cancel(point)
+    if not point then return false end
+    if isBlocked and isBlocked(point) then return true end
+    return math.abs(point.x - cancel.Position.x) <= cancel.Size.x / 2
+      and math.abs(point.y - cancel.Position.y) <= cancel.Size.y / 2
+  end
+
+  local function bind(weapon, button)
+    watch(button)
+    listen(button.OnTouchBegan, function(info)
+      if not info.BeganPosition or (isBlocked and isBlocked(info.BeganPosition)) then return end
+      if gesture:begin(weapon, info.TouchID, info.BeganPosition) then
+        self.mouseHeld = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
+        preview:set(gesture:preview(readView()))
+      end
+    end)
+    listen(button.OnTouchMoved, function(info)
+      local point = info.MovedPosition
+      if gesture:move(weapon, info.TouchID, point, over_cancel(point)) then
+        preview:set(gesture:preview(readView()))
+      elseif not gesture.active then
+        preview:set(nil)
+      end
+    end)
+    listen(button.OnTouchEnded, function(info)
+      local point = info.EndedPosition
+      local intent = gesture:release(weapon, info.TouchID, point, over_cancel(point), readView())
+      if not gesture.active then preview:set(nil) end
+      if intent then submit(intent) end
+    end)
+  end
+
+  bind("cannon", cannon.button)
+  bind("torpedo", torpedo.button)
+  self.subscription = preview:subscribe(function(aim)
+    cancel.Visible = aim ~= nil
+    cancel.ButtonText = aim and aim.cancelled and "松手取消" or "拖至此处取消"
+    cannon.label.Text, torpedo.label.Text = "火炮", "鱼雷"
+    if aim and aim.aimMode == "drag" then
+      local label = aim.weapon == "cannon" and cannon.label or torpedo.label
+      label.Text = string.format("%.0f%%", aim.rangeFraction * 100)
+    end
+  end)
+  return self
+end
+
+function weapon_controls:update(input, deltaTime)
+  if not self.gesture.active then return end
+  -- PC 失焦时可能漏掉抬起。只对确实采到鼠标按下的手势检查丢键。
+  local down = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
+  if (self.mouseHeld and not down) or deltaTime >= constants.CONTROL_INPUT_TIMEOUT_SECONDS then
+    self:cancel()
+    return
+  end
+  self.mouseHeld = down
+  local current = self.preview:now()
+  if current and current.cancelled then return end
+  local aim = self.gesture:preview(self.readView())
+  if not aim or not current or aim.direction.x ~= current.direction.x or aim.direction.z ~= current.direction.z then
+    self.preview:set(aim)
+  end
+end
+
+function weapon_controls:cancel()
+  self.gesture:cancel()
+  self.preview:set(nil)
+end
+
+function weapon_controls:disconnect()
+  if self.disconnected then return end
+  self.disconnected = true
+  for _, connection in ipairs(self.connections) do connection:Disconnect() end
+  self.subscription:dispose()
+  self:cancel()
+end
+
+function weapon_controls:Destroy()
+  self:disconnect()
+  if not self.root then return end
+  destroy_root(self.root)
+  self.root = nil
+end
+
+return weapon_controls
