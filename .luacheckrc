@@ -77,5 +77,5 @@ files["client/main.lua"] = {
 }
 
 files["tools/e2e"] = {
-  read_globals = { "game" },
+  read_globals = { "game", "Vector3", "CFrame", "RaycastParams", "Enums" },
 }

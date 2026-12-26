@@ -1,12 +1,13 @@
 -- test 子命令：驱动 busted 按 .busted 车道运行测试。
 local seam = require("tools.seam")
 local exit_code = require("tools.exit_code")
+local test_snapshot = require("tools.test_snapshot")
 
 local M = {}
 
 M.LANES = {
   { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/se_cannon100" },
-  { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 测试" },
+  { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 和 Git 索引测试" },
 }
 M.DEFAULT_LANE = "fast"
 
@@ -25,7 +26,7 @@ end
 
 function M.usage()
   local lines = {
-    "用法: lua tools/cli.lua test [fast|full] [--compact] [-- <busted参数>...]",
+    "用法: lua tools/cli.lua test [fast|full] [--compact] [--tracked-only] [-- <busted参数>...]",
     "",
     "在仓库根按 .busted 车道驱动 busted 运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
     "",
@@ -36,8 +37,9 @@ function M.usage()
   end
   lines[#lines + 1] = ""
   lines[#lines + 1] = "--compact  紧凑输出模式：通过时只输出末行汇总统计，失败或报错时完整输出失败详情。"
+  lines[#lines + 1] = "--tracked-only  用 git checkout-index 导出暂存索引到全新临时目录，只测试索引内容。"
   lines[#lines + 1] = "-- 之后的参数原样追加给 busted，例如: lua tools/cli.lua test fast -- --filter=<用例名>"
-  lines[#lines + 1] = "退出码：0 通过；1 测试失败或配置无效；2 用法错误；3 busted 不可用。"
+  lines[#lines + 1] = "退出码：0 通过；1 测试失败、索引导出失败或配置无效；2 用法错误；3 busted 或 git 不可用。"
   return table.concat(lines, "\n") .. "\n"
 end
 
@@ -58,6 +60,8 @@ function M.parse(args)
       opts.help = true
     elseif a == "--compact" then
       opts.compact = true
+    elseif a == "--tracked-only" then
+      opts.tracked_only = true
     elseif a:sub(1, 1) == "-" then
       return nil, "未知参数: " .. a .. "（busted 参数写在 -- 之后）"
     elseif seen_lane then
@@ -103,18 +107,22 @@ local function load_config(root)
   return cfg
 end
 
-function M.main(args, env)
-  local opts, parse_err = M.parse(args or {})
-  if not opts then
-    io.stderr:write("test: " .. parse_err .. "\n\n" .. M.usage())
-    return exit_code.USAGE
+-- LuaRocks 的搜索路径是工具链的一部分；过滤原检出路径，保留指向快照的相对路径与外部依赖。
+local function isolated_path(name, worktree)
+  local source = os.getenv(name)
+  if not source then return nil end
+  local prefix = seam.normalize(worktree):lower():gsub("/+$", "") .. "/"
+  local paths = {}
+  for entry in (source .. ";"):gmatch("(.-);") do
+    local normalized = seam.normalize(entry):lower()
+    if normalized:sub(1, #prefix) ~= prefix and not normalized:match("^%.%./") then
+      paths[#paths + 1] = entry
+    end
   end
-  if opts.help then
-    io.stdout:write(M.usage())
-    return exit_code.OK
-  end
+  return table.concat(paths, ";")
+end
 
-  local root = repo_root(env)
+local function execute(opts, root, busted, worktree)
   local cfg, cfg_err = load_config(root)
   if not cfg then
     io.stderr:write("test: " .. cfg_err .. "\n")
@@ -126,17 +134,23 @@ function M.main(args, env)
     return exit_code.FAILURE
   end
 
-  local busted = seam.which("busted")
-  if not busted then
-    io.stderr:write("test: 找不到 busted。按固定版本用 luarocks 安装（luarocks install busted 2.3.0-1），"
-      .. "并确认 luarocks bin 目录在 PATH 中\n")
-    return exit_code.UNAVAILABLE
-  end
-
   local argv = { busted, "--run=" .. opts.lane }
   for _, a in ipairs(opts.rest) do argv[#argv + 1] = a end
   local run_token = string.format("%d-%d", os.time(), math.floor(os.clock() * 1000 + 0.5))
   local child_env = { SE_TEST_PROCESS = run_token }
+  if opts.tracked_only then
+    child_env.GIT_INDEX_FILE = ""
+    child_env.GIT_DIR = ""
+    child_env.GIT_COMMON_DIR = ""
+    child_env.GIT_WORK_TREE = ""
+    -- 快照位于仓库 tmp 下，阻止 git 向上找到真实工作区。
+    child_env.GIT_CEILING_DIRECTORIES = worktree .. "/tmp"
+    for _, name in ipairs({ "LUA_PATH", "LUA_PATH_5_4", "LUA_CPATH", "LUA_CPATH_5_4" }) do
+      child_env[name] = isolated_path(name, worktree)
+    end
+    child_env.LUA_INIT = ""
+    child_env.LUA_INIT_5_4 = ""
+  end
 
   if not opts.compact then
     if seam.spawn({ argv = argv, cwd = root, env = child_env }) ~= 0 then
@@ -166,6 +180,38 @@ function M.main(args, env)
   io.stdout:write(string.format("%d successes / %d failures / %d errors / %d pending : %.2f seconds\n",
     sum.successes, sum.failures, sum.errors, sum.pending, os.clock() - started))
   return exit_code.OK
+end
+
+function M.main(args, env)
+  local opts, parse_err = M.parse(args or {})
+  if not opts then
+    io.stderr:write("test: " .. parse_err .. "\n\n" .. M.usage())
+    return exit_code.USAGE
+  end
+  if opts.help then
+    io.stdout:write(M.usage())
+    return exit_code.OK
+  end
+
+  local root = repo_root(env)
+  local busted = seam.which("busted")
+  if not busted then
+    io.stderr:write("test: 找不到 busted。按固定版本用 luarocks 安装（luarocks install busted 2.3.0-1），"
+      .. "并确认 luarocks bin 目录在 PATH 中\n")
+    return exit_code.UNAVAILABLE
+  end
+  if not opts.tracked_only then return execute(opts, root, busted) end
+
+  local git = seam.which("git")
+  if not git then
+    io.stderr:write("test: --tracked-only 需要 git，但 PATH 中找不到 git\n")
+    return exit_code.UNAVAILABLE
+  end
+  local code, snapshot_err = test_snapshot.run(root, git, function(snapshot_root)
+    return execute(opts, snapshot_root, busted, root)
+  end)
+  if snapshot_err then io.stderr:write("test: " .. snapshot_err .. "\n") end
+  return type(code) == "number" and code or exit_code.FAILURE
 end
 
 return M

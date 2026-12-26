@@ -1,5 +1,6 @@
 # M0 实机冒烟：经 editor-cli 在 SE 试玩中核对服务端权威状态、客户端同步与样品商店 UI、有效截图与零错误日志。
-# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-KeepPlaying]
+# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-Assets] [-Voyage] [-KeepPlaying]
+# -Assets 检查清单装配，可用 -ReopenDir 指定保存重开回执目录。-Voyage 会按正常航行规则增加测试进度。
 # 退出码：0 全部通过 / 1 有断言失败 / 3 外部工具或探针缺失。
 param(
   [string]$CliPath = (Join-Path $env:USERPROFILE ".eggitor\cli\editor-cli.exe"),
@@ -7,24 +8,46 @@ param(
   [string]$OutDir = "",
   [int]$PlayTimeoutSec = 90,
   [int]$SettleSeconds = 3,
+  [switch]$Assets,
+  [string]$ReopenDir,
+  [string]$PreviewDir = "tmp/asset-previews",
+  [switch]$Voyage,
   [switch]$KeepPlaying
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not (Test-Path $CliPath)) { Write-Error "editor-cli.exe not found at $CliPath"; exit 3 }
+if (-not (Test-Path -LiteralPath $CliPath -PathType Leaf)) {
+  Write-Error "找不到 editor-cli.exe，路径为 $CliPath" -ErrorAction Continue
+  exit 3
+}
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $serverProbe = Join-Path $scriptDir "m0_server_probe.lua"
 $clientProbe = Join-Path $scriptDir "m0_client_probe.lua"
-foreach ($probe in @($serverProbe, $clientProbe)) {
-  if (-not (Test-Path $probe)) { Write-Error "probe not found: $probe"; exit 3 }
+$required = @($serverProbe, $clientProbe)
+if ($Assets) {
+  $required += Join-Path $scriptDir "m0_assets.ps1"
+  $required += Join-Path $scriptDir "ship_assembly_probe.lua"
+  $required += Join-Path $scriptDir "world_asset_probe.lua"
 }
+if ($Voyage) {
+  $required += Join-Path $scriptDir "m0_voyage.ps1"
+  $required += Join-Path $scriptDir "voyage_probe.lua"
+}
+foreach ($probe in $required) {
+  if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+    Write-Error "找不到探针文件 $probe" -ErrorAction Continue
+    exit 3
+  }
+}
+if ($Assets) { . (Join-Path $scriptDir "m0_assets.ps1") }
+if ($Voyage) { . (Join-Path $scriptDir "m0_voyage.ps1") }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   $OutDir = Join-Path (Get-Location) "tmp\m0-smoke"
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$baseArgs = @("--timeout", "30")
+$baseArgs = @("--timeout", "60")
 if ($EditorInstance -ne "") { $baseArgs += @("--editor-instance", $EditorInstance) }
 
 function Invoke-CliRaw {
@@ -72,12 +95,22 @@ function Wait-EditorState {
 
 function Invoke-Probe {
   param([string]$Platform, [string]$FilePath)
-  $res = Invoke-CliJson -CliArgs @("exec", "--platform", $Platform, "--file", $FilePath) -AllowFail
-  if (-not $res.Data -or $res.Data.success -ne $true) {
+  $res = Invoke-CliJson -CliArgs @("exec", "--platform", $Platform, "--file", $FilePath, "--exec-timeout", "55") -AllowFail
+  if ($res.ExitCode -ne 0 -or $res.Data.success -ne $true -or
+      $res.Data.execution_mode -ne "sync_eval" -or $res.Data.result_truncated) {
     $msg = if ($res.Data -and $res.Data.error) { [string]$res.Data.error.message } else { $res.Raw }
     return [pscustomobject]@{ ok = $false; text = $msg }
   }
   return [pscustomobject]@{ ok = $true; text = [string]$res.Data.result }
+}
+
+function Read-ProbeFields([string]$Text, [string]$Prefix) {
+  if (-not $Text.StartsWith("$Prefix ")) { throw "未收到 $Prefix 回执，实际为 $Text" }
+  $fields = @{}
+  foreach ($token in ($Text -split "\s+")) {
+    if ($token -match "^([a-zA-Z_]+)=(.+)$") { $fields[$Matches[1]] = $Matches[2] }
+  }
+  return $fields
 }
 
 function Get-ProbeField {
@@ -122,12 +155,38 @@ function Capture-ValidShot {
 }
 
 $stInit = Get-EditorStatus
-if (-not $stInit.running) { Write-Error "Editor instance is not running."; exit 3 }
+if (-not $stInit.running) { Write-Error "编辑器实例未运行" -ErrorAction Continue; exit 3 }
+if ($Assets -or $Voyage) {
+  $workspace = & lua -e 'print((assert(require("tools.eggy_workspace").resolve())))'
+  if ($LASTEXITCODE -ne 0) { throw "请在仓库根运行并绑定 SE 宿主" }
+  $project = Get-Content -LiteralPath (Join-Path $workspace "eggy.json") -Raw | ConvertFrom-Json
+  if (-not $project.projectID -or $project.projectID -ne $stInit.map_id -or -not $stInit.is_se_mode) {
+    throw "试玩目标与绑定的 SE 地图不一致"
+  }
+  $diff = (Invoke-CliJson -CliArgs @("code", "diff", "--workspace", $workspace)).Data.data.changelist
+  if (-not $diff -or $diff.differs.Count -or $diff.'only-on-map'.Count -or $diff.'only-local'.Count) {
+    throw "请先核对绑定宿主与编辑器的代码差异"
+  }
+}
 
+$head = $null
+$worktreeDirty = $null
+if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
+  $head = & git -C $scriptDir rev-parse --verify HEAD 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    $changes = & git -C $scriptDir status --porcelain 2>$null
+    if ($LASTEXITCODE -eq 0) { $worktreeDirty = [bool]$changes }
+  }
+}
 $startedPlay = $false
 $report = [ordered]@{
+  git_head          = $head
+  worktree_dirty    = $worktreeDirty
+  requested         = [ordered]@{ assets = [bool]$Assets; voyage = [bool]$Voyage }
   editor_instance   = $EditorInstance
   map_name          = [string]$stInit.map_name
+  map_id            = $stInit.map_id
+  editor_state      = $stInit.editor_state
   play_session      = $null
   started_play      = $false
   server_probe      = $null
@@ -135,18 +194,37 @@ $report = [ordered]@{
   entry_voyage_match = $false
   screenshot        = $null
   logs              = $null
-  all_passed        = $true
+  phase             = "starting"
+  all_passed        = $false
+}
+
+$summaryPath = Join-Path (Resolve-Path -LiteralPath $OutDir).ProviderPath "summary.json"
+function Save-Report {
+  $report.updated_at = [DateTimeOffset]::Now.ToString("o")
+  # 每次完整写好再替换，长任务中断时仍能读取上一份检查点。
+  $tempPath = "$summaryPath.$PID.tmp"
+  try {
+    $report | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8NoBOM -LiteralPath $tempPath
+    [IO.File]::Move($tempPath, $summaryPath, $true)
+  } finally {
+    if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath }
+  }
 }
 
 try {
+  Save-Report
   if ($stInit.in_game_runtime -ne $true) {
     Write-Host "[M0] starting play session..."
     Invoke-CliJson -CliArgs @("play", "start") | Out-Null
     $startedPlay = $true
+    $report.started_play = $true
   }
   $stNow = Wait-EditorState -Target "playing" -TimeoutSec $PlayTimeoutSec
-  $report.started_play = $startedPlay
+  $report.editor_state = $stNow.editor_state
   $report.play_session = [string]$stNow.play_session
+  if (-not $report.play_session) { throw "试玩会话标识为空" }
+  $report.phase = "smoke"
+  Save-Report
   Write-Host ("[M0] playing session=" + $report.play_session + " map=" + $stNow.map_name)
   if ($startedPlay -or $stInit.editor_state -ne "playing") {
     Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
@@ -156,13 +234,12 @@ try {
   $report.server_probe = $serverRes.text
   $serverOk = $serverRes.ok -and ((Get-ProbeField $serverRes.text "ok") -eq "true")
   Write-Host ("[M0] server probe transport={0} ok={1}" -f $serverRes.ok, $serverOk)
-  if (-not $serverOk) { $report.all_passed = $false }
 
   $clientRes = Invoke-Probe -Platform "client" -FilePath $clientProbe
   $report.client_probe = $clientRes.text
   $clientOk = $clientRes.ok -and ((Get-ProbeField $clientRes.text "ok") -eq "true")
   Write-Host ("[M0] client probe transport={0} ok={1}" -f $clientRes.ok, $clientOk)
-  if (-not $clientOk) { $report.all_passed = $false }
+  if (-not $clientOk) { Write-Warning $clientRes.text }
 
   $serverPlayerLine = Get-ProbeLine -Text $serverRes.text -Prefix "M0_SERVER_PLAYER"
   $clientLine = Get-ProbeLine -Text $clientRes.text -Prefix "M0_CLIENT"
@@ -170,20 +247,36 @@ try {
   $serverVoyage = Get-ProbeField -Text $serverPlayerLine -Key "voyage"
   $clientEntry = Get-ProbeField -Text $clientLine -Key "syncEntry"
   $clientVoyage = Get-ProbeField -Text $clientLine -Key "syncVoyage"
-  $match = ($serverEntry -ne $null) -and ($serverEntry -ne "nil") -and
+  $match = ($serverEntry -ne $null) -and ($serverEntry -ne "nil") -and $serverVoyage -and ($serverVoyage -ne "nil") -and
     ($serverEntry -eq $clientEntry) -and ($serverVoyage -eq $clientVoyage)
   $report.entry_voyage_match = $match
   Write-Host ("[M0] entry/voyage match={0} server={1}/{2} client={3}/{4}" -f $match, $serverEntry, $serverVoyage, $clientEntry, $clientVoyage)
-  if (-not $match) { $report.all_passed = $false }
 
   $shot = Capture-ValidShot -FileName "m0_smoke.png"
   $report.screenshot = $shot
   Write-Host ("[M0] screenshot {0} attempts={1}" -f $shot.reason_code, $shot.attempts)
-  if (-not $shot.valid) { $report.all_passed = $false }
+  $smokeOk = $serverOk -and $clientOk -and $match -and $shot.valid
+  if ($smokeOk -and $Assets) {
+    $report.phase = "assets"
+    Save-Report
+    Invoke-Assets
+  }
+  if ($smokeOk -and $Voyage) {
+    $report.phase = "voyage"
+    Save-Report
+    Invoke-Voyage
+  }
 
   $session = $report.play_session
-  $traceRes = Invoke-CliJson -CliArgs @("log", "trace", "--play-session", $session) -AllowFail
-  $latest = Invoke-CliRaw -CliArgs @("log", "latest", "--play-session", $session, "--level", "error") -AllowFail
+  $after = Get-EditorStatus
+  $report.editor_state = $after.editor_state
+  if ($after.play_session -ne $session -or -not $after.in_game_runtime -or $after.editor_state -ne "playing") {
+    throw "检查期间试玩会话已结束或切换"
+  }
+  if ($smokeOk) { $report.phase = "logs" }
+  Save-Report
+  $traceRes = Invoke-CliJson -CliArgs @("log", "trace", "--play-session", $session)
+  $latest = Invoke-CliRaw -CliArgs @("log", "latest", "--play-session", $session, "--level", "error")
   $errLines = @()
   if (-not [string]::IsNullOrWhiteSpace($latest.Raw)) {
     $errLines = @(($latest.Raw -split "`r?`n") | Where-Object { $_ -match "\[error/" })
@@ -201,7 +294,7 @@ try {
     server_errors      = $serverErrors
   }
   Write-Host ("[M0] logs session={0} clientErrors={1} serverErrors={2}" -f $session, $clientErrors.Count, $serverErrors.Count)
-  if ($clientErrors.Count -gt 0 -or $serverErrors.Count -gt 0) { $report.all_passed = $false }
+  $report.all_passed = $smokeOk -and $clientErrors.Count -eq 0 -and $serverErrors.Count -eq 0
 } catch {
   $report.all_passed = $false
   $report.error = [string]$_
@@ -210,19 +303,26 @@ try {
   if ($startedPlay -and -not $KeepPlaying) {
     try {
       $stEnd = Get-EditorStatus
-      if ($stEnd -and $stEnd.in_game_runtime -eq $true) {
+      $report.editor_state = $stEnd.editor_state
+      if ($stEnd.in_game_runtime -and $report.play_session -and $stEnd.play_session -ne $report.play_session) {
+        throw "试玩会话已切换"
+      }
+      if ($stEnd.in_game_runtime -eq $true) {
         Write-Host "[M0] stopping play session and waiting for idle..."
-        Invoke-CliJson -CliArgs @("play", "stop") -AllowFail | Out-Null
-        Wait-EditorState -Target "idle" -TimeoutSec $PlayTimeoutSec | Out-Null
+        Invoke-CliJson -CliArgs @("play", "stop") | Out-Null
+        $idle = Wait-EditorState -Target "idle" -TimeoutSec $PlayTimeoutSec
+        $report.editor_state = $idle.editor_state
       }
     } catch {
+      $report.all_passed = $false
+      $report.cleanup_error = [string]$_
       Write-Warning "Failed to cleanly stop play session: $_"
     }
   }
 }
 
-$summaryPath = Join-Path $OutDir "summary.json"
-$report | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -Path $summaryPath
+if ($report.all_passed) { $report.phase = "complete" }
+Save-Report
 Write-Host "[M0] summary=$summaryPath all_passed=$($report.all_passed)"
 if (-not $report.all_passed) { exit 1 }
 exit 0
