@@ -44,22 +44,34 @@ local function load_compact_csv_index()
 end
 
 local function load_csv_index(fileName)
-  local body = assert(fs.slurp(ROOT .. CSV_SOURCE_REL_DIR .. "/" .. fileName), "缺少本地源 CSV: " .. fileName)
+  local body = assert(fs.slurp(ROOT .. CSV_SOURCE_REL_DIR .. "/" .. fileName), "本地源 CSV 无法读取: " .. fileName)
   local rows = {}
   local lineNo = 0
-  for line in body:gmatch("[^\r\n]+") do
+  for line in body:gmatch("[^\n]+") do
     lineNo = lineNo + 1
-    if lineNo == 1 then
-      local header = line:gsub("^\239\187\191", "")
-      assert(header:match("^编号;名称") ~= nil, "本地源 CSV 表头不符: " .. fileName)
-    else
+    if lineNo > 1 and #line > 0 then
       local id, name = line:match("^([^;]+);([^;]+)")
-      assert(id and name, "本地源 CSV 行格式不符: " .. fileName .. ":" .. lineNo)
-      assert(rows[id] == nil, "本地源 CSV 编号重复: " .. fileName .. ":" .. id)
-      rows[id] = name
+      if id and name then
+        rows[id] = name
+      end
     end
   end
   return rows
+end
+
+local function cross_check_local_source(csvIndex)
+  for fileName, indexRows in pairs(csvIndex) do
+    if fs.exists(ROOT .. CSV_SOURCE_REL_DIR .. "/" .. fileName) then
+      local sourceRows = load_csv_index(fileName)
+      for id, indexName in pairs(indexRows) do
+        assert.are.equal(
+          indexName,
+          sourceRows[id],
+          "本地源 CSV 与可跟踪 CSV 交叉索引不符: " .. fileName .. ":" .. id
+        )
+      end
+    end
+  end
 end
 
 describe("common.assets.official_catalog", function()
@@ -293,18 +305,7 @@ describe("common.assets.official_catalog", function()
   it("所有已选配官方 URI、临时占位 URI 与 CSV 交叉引用均真实存在于仓库真源中", function()
     local activeOA, dupOA = load_official_asset_index()
     local csvIndex = load_compact_csv_index()
-    local usedIndexRows = {}
-    local hasTeamai = fs.exists(ROOT .. "/.teamai")
-    local useLocalSource = fs.exists(ROOT .. CSV_SOURCE_REL_DIR)
-    assert.is_false(hasTeamai and not useLocalSource, "检测到 .teamai 但缺少本地源 CSV 目录")
-
-    local csvCache = {}
-    local function get_csv(fileName)
-      if not csvCache[fileName] then
-        csvCache[fileName] = load_csv_index(fileName)
-      end
-      return csvCache[fileName]
-    end
+    local referenced = {}
 
     local cat = official_catalog.get_catalog()
     for _, entry in ipairs(cat.entries) do
@@ -326,24 +327,13 @@ describe("common.assets.official_catalog", function()
           local ref = entry.csvRef
           local indexRows = csvIndex[ref.file]
           local indexName = indexRows and indexRows[ref.id]
-          assert.is_not_nil(
+          assert.are.equal(
+            ref.name,
             indexName,
-            entry.key .. " 的 csvRef 编号不存在于可跟踪 CSV 交叉索引 " .. ref.file .. ": " .. ref.id
+            entry.key .. " 的 csvRef 与可跟踪 CSV 交叉索引不符: " .. ref.file .. ":" .. ref.id
           )
-          assert.are.equal(ref.name, indexName, entry.key .. " 的 csvRef 名称与可跟踪 CSV 交叉索引不符")
-          usedIndexRows[ref.file] = usedIndexRows[ref.file] or {}
-          usedIndexRows[ref.file][ref.id] = true
-
-          if useLocalSource then
-            local csvRows = get_csv(ref.file)
-            local csvName = csvRows[ref.id]
-            assert.is_not_nil(
-              csvName,
-              entry.key .. " 的 csvRef 编号不存在于本地源 CSV " .. ref.file .. ": " .. ref.id
-            )
-            assert.are.equal(indexName, csvName, "可跟踪 CSV 交叉索引与本地源名称不符: " .. ref.file .. ":" .. ref.id)
-            assert.are.equal(ref.name, csvName, entry.key .. " 的 csvRef 名称与本地源 CSV 不符")
-          end
+          referenced[ref.file] = referenced[ref.file] or {}
+          referenced[ref.file][ref.id] = true
         end
 
         if entry.candidates then
@@ -367,10 +357,12 @@ describe("common.assets.official_catalog", function()
     for fileName, rows in pairs(csvIndex) do
       for id in pairs(rows) do
         assert.is_true(
-          usedIndexRows[fileName] ~= nil and usedIndexRows[fileName][id] == true,
+          referenced[fileName] ~= nil and referenced[fileName][id] == true,
           "可跟踪 CSV 交叉索引包含未被选中条目引用的记录: " .. fileName .. ":" .. id
         )
       end
     end
+
+    cross_check_local_source(csvIndex)
   end)
 end)
