@@ -1,6 +1,7 @@
 -- 手工维护的本图绕「海岛2」测试航线检查点配置（纯 Lua，零引擎依赖；不写入宿主回同步的 data/ 目录）。
 -- 不变式：get_default_route 每次返回独立深拷贝；岛屿与检查点坐标统一采用水平面米制（XZ）。
-local island = require("common.m1.scene_config").get_scene().island
+local scene = require("common.m1.scene_config").get_scene()
+local island = scene.island
 local route_config = {
   ROUTE_ID = "island2_loop_v1",
   ISLAND_NAME = island.name,
@@ -126,6 +127,26 @@ function route_config.validate_route(route)
   end
 
   return true, nil
+end
+
+-- 从任一泊位先向港内侧转弯，再穿西北门、从岛西侧靠近北检查点。
+-- 试玩键盘逐段沿单轴移动，每个拐点都可回读。入航段不计绕岛进度。
+function route_config.get_approach()
+  local gate = scene.harbor.gates[1]
+  local x, z = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
+  local turn = 5
+  local outerZ = gate.b.z + route_config.DEFAULT_CHECKPOINT_RADIUS_METERS
+  local north, west = DEFAULT_CHECKPOINTS[1], DEFAULT_CHECKPOINTS[4]
+  return {
+    { x = x + turn, z = scene.harbor.center.z },
+    { x = x + turn, z = z - turn },
+    { x = x, z = z - turn },
+    { x = x, z = z },
+    { x = x - turn, z = z },
+    { x = x - turn, z = outerZ },
+    { x = west.x, z = outerZ },
+    { x = west.x, z = north.z },
+  }
 end
 
 function route_config.get_default_route()
