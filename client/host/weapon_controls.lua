@@ -5,6 +5,8 @@ local weapon_gesture = require("client.rules.weapon_gesture")
 
 local weapon_controls = {}
 weapon_controls.__index = weapon_controls
+local FULL_DRAG_WIDTH_FRACTION = 0.078
+local FULL_DRAG_HEIGHT_FRACTION = 0.13
 
 local function create_button(world, root, title, iconKey, position, size, color)
   local button = world:CreateUnit("EUIButton", {
@@ -42,6 +44,25 @@ local function destroy_root(root)
   pcall(function() root:Destroy() end)
 end
 
+local function hide_action_buttons()
+  local gui = game:GetService("StarterGui")
+  if not gui or not Enums.CoreGuiType then return nil end
+  local buttons = {
+    Enums.CoreGuiType.JumpButton, Enums.CoreGuiType.RollButton,
+    Enums.CoreGuiType.RushButton, Enums.CoreGuiType.LiftButton,
+  }
+  local previous = {}
+  for _, kind in ipairs(buttons) do
+    previous[kind] = gui:GetCoreGuiEnabled(kind)
+    if previous[kind] then gui:SetCoreGuiEnabled(kind, false) end
+  end
+  return function()
+    for _, kind in ipairs(buttons) do
+      gui:SetCoreGuiEnabled(kind, previous[kind])
+    end
+  end
+end
+
 function weapon_controls.Init(preview, readView, submit, isBlocked)
   local players = game:GetService("Players")
   local player = players and players.LocalPlayer
@@ -52,7 +73,7 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
   local world = game:GetService("World")
   local screen = manager:GetDeviceResolution()
   if not screen or screen.x <= 0 or screen.y <= 0 then return nil end
-  local radius = math.min(screen.x * 0.078, screen.y * 0.13)
+  local radius = math.min(screen.x * FULL_DRAG_WIDTH_FRACTION, screen.y * FULL_DRAG_HEIGHT_FRACTION)
   local root = world:CreateUnit("EUILayout", {
     Name = "panel_武器", Parent = parent,
     Position = Vector2.New(0, 0), Anchor = Vector2.New(0, 0), Size = screen,
@@ -97,7 +118,16 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
 
   local input = game:GetService("UserInputService")
   local function interrupt(event)
-    if event.UserInputState == Enums.UserInputState.Cancel or event.KeyCode == Enums.KeyCode.Escape then
+    if not gesture.active then return end
+    if event.KeyCode == Enums.KeyCode.Escape then
+      self:cancel()
+      return
+    end
+    if event.UserInputState ~= Enums.UserInputState.Cancel then return end
+    -- 全局 InputObject 没有 EUI 的 TouchID，不能据此判定某根手指已取消。
+    local source = event.UserInputType
+    local globalCancel = source == Enums.UserInputType.None or (source == nil and event.KeyCode == nil)
+    if globalCancel or (self.mouseGesture and source == Enums.UserInputType.MouseButton1) then
       self:cancel()
     end
   end
@@ -118,7 +148,8 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
     listen(button.OnTouchBegan, function(info)
       if not info.BeganPosition or (isBlocked and isBlocked(info.BeganPosition)) then return end
       if gesture:begin(weapon, info.TouchID, info.BeganPosition) then
-        self.mouseHeld = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
+        self.mouseGesture = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
+          and input:GetLastInputType() ~= Enums.UserInputType.Touch
         preview:set(gesture:preview(readView()))
       end
     end)
@@ -149,18 +180,18 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
       label.Text = string.format("%.0f%%", aim.rangeFraction * 100)
     end
   end)
+  self.restoreButtons = hide_action_buttons()
   return self
 end
 
 function weapon_controls:update(input, deltaTime)
   if not self.gesture.active then return end
   -- PC 失焦时可能漏掉抬起。只对确实采到鼠标按下的手势检查丢键。
-  local down = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
-  if (self.mouseHeld and not down) or deltaTime >= constants.CONTROL_INPUT_TIMEOUT_SECONDS then
+  local lostMouse = self.mouseGesture and not input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
+  if lostMouse or deltaTime >= constants.CONTROL_INPUT_TIMEOUT_SECONDS then
     self:cancel()
     return
   end
-  self.mouseHeld = down
   local current = self.preview:now()
   if current and current.cancelled then return end
   local aim = self.gesture:preview(self.readView())
@@ -180,6 +211,7 @@ function weapon_controls:disconnect()
   for _, connection in ipairs(self.connections) do connection:Disconnect() end
   self.subscription:dispose()
   self:cancel()
+  if self.restoreButtons then self.restoreButtons() end
 end
 
 function weapon_controls:Destroy()

@@ -3,6 +3,52 @@ local ship = require("tests.support.ship_probe_fixture")
 local vec = ship.vector
 
 describe("出船后的武器控件", function()
+  it("面板只收起四个右侧动作键，每次销毁按当次原值恢复并移除监听", function()
+    local enabled = { true, true, false, true, true, true }
+    local scene = make_scene(nil, enabled)
+    local function listeners(count)
+      assert.are.equal(count, scene.input.InputBegan:listener_count())
+      assert.are.equal(count, scene.input.InputChanged:listener_count())
+      assert.are.equal(count, scene.input.InputEnded:listener_count())
+    end
+    assert.are.same({ true, false, false, false, false, true }, enabled)
+    listeners(1)
+    local old = scene.nodes["btn_火炮"]
+    old:Destroy()
+    assert.are.same({ true, true, false, true, true, true }, enabled)
+    assert.are.equal(0, old.OnTouchEnded:listener_count())
+    listeners(0)
+    enabled[3], enabled[5] = true, false
+    scene:tick(0.03)
+    assert.are.same({ true, false, false, false, false, true }, enabled)
+    listeners(1)
+    scene.nodes["panel_武器"]:Destroy()
+    assert.are.same({ true, true, true, true, false, true }, enabled)
+    listeners(0)
+    scene:tick(0.03)
+    scene.hooks.onSnapshotApplied(scene.runtime, { entryId = "entry", voyageId = "first", controllable = false })
+    assert.are.same({ true, true, true, true, false, true }, enabled)
+    listeners(0)
+    scene:bind("next")
+    listeners(1)
+    scene.presentation:stop()
+    assert.are.same({ true, true, true, true, false, true }, enabled)
+    listeners(0)
+    for _, write in ipairs(scene.coreWrites) do
+      assert.is_true(write[1] >= 2 and write[1] <= 5)
+    end
+  end)
+
+  it("面板未建成时保留全部原生操作，重试成功后才收起并在角色移除时恢复", function()
+    local enabled = { true, true, true, true, true, false }
+    local scene = make_scene("btn_鱼雷", enabled)
+    assert.are.same({}, scene.coreWrites)
+    scene:tick(0.03)
+    assert.are.same({ true, false, false, false, false, false }, enabled)
+    scene.hooks.onCharacterRemoving(scene.runtime)
+    assert.are.same({ true, true, true, true, true, false }, enabled)
+  end)
+
   it("本人快照更新保留同代次手势，同船切换连接后原触点松手无效", function()
     local scene = make_scene()
     local old = scene.nodes["btn_火炮"]
@@ -52,6 +98,44 @@ describe("出船后的武器控件", function()
     scene:tick(0.03)
     assert.is_true(scene.controls[3].isStop)
     assert.are.equal(3, scene.controls[3].inputSeq)
+  end)
+
+  it("先松摇杆，独立鼠标按下再松开不打断触点 7 的拖动", function()
+    local scene = make_scene()
+    local button = scene.nodes["btn_火炮"]
+    local target = vec(button.Position.x + 42, button.Position.y)
+    scene.input.stick = vec(0, 1)
+    scene:tick(0.03)
+    button.OnTouchBegan:Fire({ TouchID = 7, BeganPosition = button.Position })
+    button.OnTouchMoved:Fire({ TouchID = 7, MovedPosition = target })
+    scene.input.mouseDown = true
+    scene:tick(0.03)
+    scene.input.mouseDown = false
+    scene.input.stick = vec(0, 0)
+    scene:tick(0.03)
+    assert.is_true(scene.controls[#scene.controls].isStop)
+    assert.is_not_nil(scene.presentation.weaponPreview:now())
+    assert.are.equal("drag", scene.presentation.weaponPreview:now().aimMode)
+    button.OnTouchEnded:Fire({ TouchID = 7, EndedPosition = target })
+    assert.are.equal(1, #scene.shots)
+    assert.are.equal("drag", scene.shots[1].aimMode)
+  end)
+
+  it("触摸开始时鼠标已按下，其他输入的取消和丢键仍不影响原触点", function()
+    local scene = make_scene()
+    local button = scene.nodes["btn_火炮"]
+    local input = scene.input
+    input.mouseDown = true
+    input.lastType = scene.env.Enums.UserInputType.Touch
+    button.OnTouchBegan:Fire({ TouchID = 3, BeganPosition = button.Position })
+    for _, source in ipairs({ 1, 6, 7 }) do
+      input.InputChanged:Fire({ UserInputState = 3, UserInputType = source })
+      assert.is_not_nil(scene.presentation.weaponPreview:now())
+    end
+    input.mouseDown = false
+    scene:tick(0.03)
+    button.OnTouchEnded:Fire({ TouchID = 3, EndedPosition = button.Position })
+    assert.are.equal(1, #scene.shots)
   end)
 
   it("先松摇杆后鱼雷仍在瞄准，拖入取消区可见提示且松手不提交", function()
@@ -162,6 +246,12 @@ describe("出船后的武器控件", function()
     scene.input.InputBegan:Fire({ KeyCode = 27 })
     check_cancel()
     scene.input.mouseDown = true
+    scene.input.lastType = scene.env.Enums.UserInputType.MouseButton1
+    press()
+    scene.input.InputChanged:Fire({ UserInputState = 3, UserInputType = 7 })
+    assert.is_not_nil(scene.presentation.weaponPreview:now())
+    scene.input.InputEnded:Fire({ UserInputState = 3, UserInputType = 1 })
+    check_cancel()
     press()
     scene:tick(0.04)
     scene.input.mouseDown = false

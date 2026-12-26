@@ -2,6 +2,7 @@
 return function()
   local listeners = {}
   local event = { registrations = 0 }
+  function event:listener_count() return #listeners end
   function event:Connect(callback)
     local connection = { callback = callback }
     self.registrations = self.registrations + 1

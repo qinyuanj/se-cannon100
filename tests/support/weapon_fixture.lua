@@ -4,7 +4,7 @@ local vec = ship.vector
 
 local signal = require("tests.support.ordered_signal")
 
-return function(failOnce)
+return function(failOnce, coreEnabled)
   local nodes, shots, controls = {}, {}, {}
   local screen = { Size = vec(1920, 1080) }
   function screen:FindFirstChild(name) return nodes[name] end
@@ -19,6 +19,7 @@ return function(failOnce)
   function input:ConvertUIToScreenPosition(point) return vec(point.x / 2, (1080 - point.y) / 2) end
   function input:IsKeyDown(key) return self.heldKey == key end
   function input:IsMouseButtonPressed() return self.mouseDown == true end
+  function input:GetLastInputType() return self.lastType end
   function input:GetJoystickMoveVector() return self.stick end
   function input:GetJoystickMoveLength() return self.stick.Magnitude end
   local camera = { CFrame = ship.cframe() }
@@ -56,14 +57,26 @@ return function(failOnce)
     UserInputService = input,
     Players = { LocalPlayer = { PlayerGui = { EuiManager = manager } } },
   }
+  local coreWrites = {}
+  if coreEnabled then
+    services.StarterGui = {
+      GetCoreGuiEnabled = function(_, kind) return coreEnabled[kind] end,
+      SetCoreGuiEnabled = function(_, kind, enabled)
+        coreWrites[#coreWrites + 1] = { kind, enabled }
+        coreEnabled[kind] = enabled
+      end,
+    }
+  end
   local env = setmetatable({
     game = { GetService = function(_, name) return services[name] end, CreateUnit = world.CreateUnit },
     Vector2 = { New = vec }, Vector3 = { New = vec }, CFrame = { New = ship.cframe },
     Color = { New = function(...) return { ... } end },
     Enums = {
+      CoreGuiType = { All = 0, Joystick = 1, JumpButton = 2, RollButton = 3, RushButton = 4,
+        LiftButton = 5, BattleButton = 6 },
       EUITextHorizontalAlignment = { Left = 0, Center = 1 }, EUITextVerticalAlignment = { Center = 1 },
       KeyCode = { Escape = 27, W = 87, A = 65, S = 83, D = 68, Up = 38, Down = 40, Left = 37, Right = 39 },
-      UserInputState = { Cancel = 3 }, UserInputType = { MouseButton1 = 1 },
+      UserInputState = { Cancel = 3 }, UserInputType = { None = 0, MouseButton1 = 1, Keyboard = 6, Touch = 7 },
     },
   }, { __index = _G })
   function env.require(name)
@@ -87,7 +100,7 @@ return function(failOnce)
   local hooks = shop_panel.compose_runtime_hooks(shop_panel.create(), instance.hooks)
   runtime.hooks = hooks
   local scene = {
-    env = env, hull = hull, run = services.RunService,
+    env = env, hull = hull, run = services.RunService, coreWrites = coreWrites,
     nodes = nodes, input = input, camera = camera, presentation = instance,
     runtime = runtime, hooks = hooks, shots = shots, controls = controls,
   }

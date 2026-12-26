@@ -90,8 +90,8 @@ listen(run.Heartbeat, function()
   motion.meters = motion.meters + math.sqrt(dx * dx + dz * dz)
   motion.x, motion.z = position.x, position.z
   motion.frames = motion.frames + 1
-  local keys = Enums.KeyCode
-  local held = input:IsKeyDown(keys.W) or input:IsKeyDown(keys.A) or input:IsKeyDown(keys.S) or input:IsKeyDown(keys.D)
+  local held = input:IsKeyDown(Enums.KeyCode.W) or input:IsKeyDown(Enums.KeyCode.A)
+    or input:IsKeyDown(Enums.KeyCode.S) or input:IsKeyDown(Enums.KeyCode.D)
   local length = input:GetJoystickMoveLength()
   if held then motion.wasd = motion.wasd + 1 end
   if length > state.mapper.deadzone then motion.joystick = motion.joystick + 1 end
