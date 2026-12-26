@@ -2,6 +2,8 @@ local fs = require("tests.support.fs_fixture")
 local official_catalog = require("common.assets.official_catalog")
 
 local ROOT = fs.repo_root()
+local CSV_INDEX_REL_PATH = "/tests/fixtures/se_cannon100/official_catalog_csv_index.csv"
+local CSV_SOURCE_REL_DIR = "/.teamai/docs/eggy-se/assets"
 
 local function load_official_asset_index()
   local body = assert(fs.slurp(ROOT .. "/data/OfficialAsset.lua"), "缺少 data/OfficialAsset.lua")
@@ -22,17 +24,39 @@ local function load_official_asset_index()
   return active, dupComment
 end
 
-local function load_csv_index(fileName)
-  local body = assert(fs.slurp(ROOT .. "/.teamai/docs/eggy-se/assets/" .. fileName), "缺少 CSV: " .. fileName)
+local function load_compact_csv_index()
+  local body = assert(fs.slurp(ROOT .. CSV_INDEX_REL_PATH), "缺少可跟踪 CSV 交叉索引: " .. CSV_INDEX_REL_PATH)
   local rows = {}
   local lineNo = 0
-  for line in body:gmatch("[^\n]+") do
+  for line in body:gmatch("[^\r\n]+") do
     lineNo = lineNo + 1
-    if lineNo > 1 and #line > 0 then
+    if lineNo == 1 then
+      assert(line == "file;id;name", "可跟踪 CSV 交叉索引表头不符: " .. line)
+    else
+      local fileName, id, name = line:match("^([^;]+);([^;]+);([^;]+)$")
+      assert(fileName and id and name, "可跟踪 CSV 交叉索引行格式不符: " .. lineNo)
+      rows[fileName] = rows[fileName] or {}
+      assert(rows[fileName][id] == nil, "可跟踪 CSV 交叉索引重复: " .. fileName .. ":" .. id)
+      rows[fileName][id] = name
+    end
+  end
+  return rows
+end
+
+local function load_csv_index(fileName)
+  local body = assert(fs.slurp(ROOT .. CSV_SOURCE_REL_DIR .. "/" .. fileName), "缺少本地源 CSV: " .. fileName)
+  local rows = {}
+  local lineNo = 0
+  for line in body:gmatch("[^\r\n]+") do
+    lineNo = lineNo + 1
+    if lineNo == 1 then
+      local header = line:gsub("^\239\187\191", "")
+      assert(header:match("^编号;名称") ~= nil, "本地源 CSV 表头不符: " .. fileName)
+    else
       local id, name = line:match("^([^;]+);([^;]+)")
-      if id and name then
-        rows[id] = name
-      end
+      assert(id and name, "本地源 CSV 行格式不符: " .. fileName .. ":" .. lineNo)
+      assert(rows[id] == nil, "本地源 CSV 编号重复: " .. fileName .. ":" .. id)
+      rows[id] = name
     end
   end
   return rows
@@ -268,6 +292,12 @@ describe("common.assets.official_catalog", function()
 
   it("所有已选配官方 URI、临时占位 URI 与 CSV 交叉引用均真实存在于仓库真源中", function()
     local activeOA, dupOA = load_official_asset_index()
+    local csvIndex = load_compact_csv_index()
+    local usedIndexRows = {}
+    local hasTeamai = fs.exists(ROOT .. "/.teamai")
+    local useLocalSource = fs.exists(ROOT .. CSV_SOURCE_REL_DIR)
+    assert.is_false(hasTeamai and not useLocalSource, "检测到 .teamai 但缺少本地源 CSV 目录")
+
     local csvCache = {}
     local function get_csv(fileName)
       if not csvCache[fileName] then
@@ -293,13 +323,27 @@ describe("common.assets.official_catalog", function()
         end
 
         if entry.csvRef then
-          local csvRows = get_csv(entry.csvRef.file)
-          local csvName = csvRows[entry.csvRef.id]
+          local ref = entry.csvRef
+          local indexRows = csvIndex[ref.file]
+          local indexName = indexRows and indexRows[ref.id]
           assert.is_not_nil(
-            csvName,
-            entry.key .. " 的 csvRef 编号不存在于 " .. entry.csvRef.file .. ": " .. entry.csvRef.id
+            indexName,
+            entry.key .. " 的 csvRef 编号不存在于可跟踪 CSV 交叉索引 " .. ref.file .. ": " .. ref.id
           )
-          assert.are.equal(entry.csvRef.name, csvName, entry.key .. " 的 csvRef 名称不符")
+          assert.are.equal(ref.name, indexName, entry.key .. " 的 csvRef 名称与可跟踪 CSV 交叉索引不符")
+          usedIndexRows[ref.file] = usedIndexRows[ref.file] or {}
+          usedIndexRows[ref.file][ref.id] = true
+
+          if useLocalSource then
+            local csvRows = get_csv(ref.file)
+            local csvName = csvRows[ref.id]
+            assert.is_not_nil(
+              csvName,
+              entry.key .. " 的 csvRef 编号不存在于本地源 CSV " .. ref.file .. ": " .. ref.id
+            )
+            assert.are.equal(indexName, csvName, "可跟踪 CSV 交叉索引与本地源名称不符: " .. ref.file .. ":" .. ref.id)
+            assert.are.equal(ref.name, csvName, entry.key .. " 的 csvRef 名称与本地源 CSV 不符")
+          end
         end
 
         if entry.candidates then
@@ -316,6 +360,15 @@ describe("common.assets.official_catalog", function()
         assert.is_true(
           activeOA[entry.temporaryFallbackUri] ~= nil or dupOA[entry.temporaryFallbackUri] ~= nil,
           entry.key .. " 的临时占位 URI 不存在于 OfficialAsset.lua: " .. entry.temporaryFallbackUri
+        )
+      end
+    end
+
+    for fileName, rows in pairs(csvIndex) do
+      for id in pairs(rows) do
+        assert.is_true(
+          usedIndexRows[fileName] ~= nil and usedIndexRows[fileName][id] == true,
+          "可跟踪 CSV 交叉索引包含未被选中条目引用的记录: " .. fileName .. ":" .. id
         )
       end
     end
