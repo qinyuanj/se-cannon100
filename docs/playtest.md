@@ -47,6 +47,23 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Voyage -Ou
 
 单人 PC 试玩正常出船并完成首次区域订阅后，执行 `pwsh -NoProfile -File tools/e2e/m1_sync.ps1 -EditorInstance $target`。探针先核对绑定的项目编号和在线代码，随后在同一试玩会话检查两端的协议、构建标记、监听次数、操作回执和区域补发。查看 `tmp/m1-sync` 内本轮 JSON 的 `preflight.projectID`、`preflight.codeDiff`、`samples` 与 `passed`。#27 预期收到一次 `weapon_unhandled` 拒绝，模拟漏发的区域请求应按原编号补发一次。
 
+## M1-A1～A4 整合实测
+
+2026-12-26（UTC）在 `39bd96f` 用本图 SE 正常入口单人 PC 试玩，协议 3，构建 `m1-a4-r2`。两轮 `summary.json` 均为 `all_passed=true`，双端游戏错误计数和会话 `log trace` 错误数均为 0。六张原图来自 `screenshot game`。
+
+| 会话与目录 | 客户端 run | 服务端 run |
+|---|---|---|
+| `052b879` · `voyage/` | `cli-4e0c1268-4a95-44f8-b4e1-14875f2bc520` | `srv-7f752b4b-6846-4ce6-86f0-5868ec19a639` |
+| `e6a4060` · `reentry-final/` | `cli-4ef55ca6-9940-453f-9863-b4650304b312` | `srv-3c3cb3a9-3280-48d6-84fd-0b303f2a091a` |
+
+在 `tmp/m1-a1-a4-1226/` 的对应目录查 `events_<会话>.txt` 和 `trace_<会话>.json`。`entry:1`、`voyage:1` 以当轮服务端 run 为前缀，`op`、`req` 以客户端 run 为前缀。复跑时给重进冒烟加 `-KeepPlaying`，沿用该会话检查同步和手势。
+
+- **#24 场景**　`scene-final/Check.json` 核对了 503 个对象，五项差集均为 0，`dirty=false`。`scene_0.json` 前两条弹道畅通，第三条命中 `06_椰子树76_树干_3`。穿冠 8 处，北岸和西礁均命中，四门各三条船道球扫通过。
+- **#24、#27 绕岛与重进**　[东港出船](m1-playtest/m0_smoke.png)后用 WASD 经西北门绕岛，北、东、南、西依次计入 1～4。20 次采样中，双端甲板、客户端右舷中炮和前炮的最大误差分别为 0.000008、0.000003、0.001001 米。[北岸停船](m1-playtest/voyage_shore.png)余量 0.080 米，返回北点仍为同一笔记账，双端进度 7 → 8。`compared.json` 确认同一隔离身份[正式重进](m1-playtest/reentry.png)后入场与出船编号更新，单船、商店就绪，双端读回 8。
+- **#25、#27 齐射同步**　临时注入齐射，`interop_3.json` 只收到在途弹 1、3。按原发射时刻回放，0.5 秒时各行进 10 米，间距 1.094 米。`hits_3.json`、`hits_4.json` 记录直接结算和先查后结算，两轮各收一包命中，弹序均为 1、2、3，区域版本依次 4～7，齐射清空，探针已撤。离线用例覆盖[战舰属性](../tests/unit/se_cannon100/m1_ship_stats_test.lua)、[换装快照](../tests/unit/se_cannon100/m1_weapons_test.lua)和[弹道边界](../tests/unit/se_cannon100/m1_ballistics_test.lua)。
+- **#26 操船与瞄准**　[按住](m1-playtest/held.png)、[拖动](m1-playtest/drag.png)、[取消](m1-playtest/cancel.png)均使用正式控件。W、S 分别叠加火炮、鱼雷拖动，两种释放顺序各提交一次。摇杆单独滑动。桌面锁屏，真实失焦和触屏双指待验。见[手势复跑、事件与探针补读](../tools/e2e/testspec_weapon_controls.md)。
+- **#27 双端回执**　`sync/` 运行 `9df04a7caa9c4c2687527324134cbf08` 的三类代码差异均为 0。双端各监听一次，`op:1` 和模拟漏发后同号补发的 `req:3` 各收一次，本人版本 3 → 4，`pending=false`。`resub` 模拟断连并移除临时对象，点商店重试后同船代次 1 → 2，双端区域版本回到 1，旧对象消失。正常入口明确返回 `weapon_unhandled`，实弹与掉血归 #29。
+
 ## 长任务交接
 
 默认检查点为 `tmp/m0-smoke/summary.json`。分批执行时为各批指定独立 `-OutDir`。每个资产与每个航行采样点完成后更新摘要。
