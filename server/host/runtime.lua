@@ -10,6 +10,9 @@ local runtime = {}
 local safe_call = host_utils.safe_call
 local disconnect_list = host_utils.disconnect_list
 
+-- 按 SE 每秒 30 个逻辑帧给每类新消息独立的突发额度。溢出的包由客户端按原编号补发。
+local COMBAT_REQUESTS_PER_SECOND = 30
+
 local function read_spawn_points(world)
   local list = {}
   if not world then
@@ -64,6 +67,7 @@ function runtime.start(hooks)
 
   local spawnPoints = read_spawn_points(world)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
+  local budgets = {}
   local registry = session_registry.new({
     runId = runId,
     spawnPoints = spawnPoints,
@@ -91,6 +95,17 @@ function runtime.start(hooks)
 
   local function server_now()
     return host_utils.server_now(world)
+  end
+
+  local function admit_request(accountKey, kind)
+    local now = server_now()
+    local budget = budgets[accountKey]
+    if not budget or now >= budget.resetAt then
+      budget = { resetAt = now + 1 }
+      budgets[accountKey] = budget
+    end
+    budget[kind] = (budget[kind] or 0) + 1
+    return budget[kind] <= COMBAT_REQUESTS_PER_SECOND
   end
 
   local function fire_to_account(accountKey, message)
@@ -161,6 +176,7 @@ function runtime.start(hooks)
   end
 
   local function bind_player_signals(accountKey, player)
+    budgets[accountKey] = nil
     disconnect_list(instance.playerConnections[accountKey])
     local conns = {}
     instance.playerConnections[accountKey] = conns
@@ -249,6 +265,7 @@ function runtime.start(hooks)
     disconnect_list(instance.playerConnections[accountKey])
     instance.playerConnections[accountKey] = nil
     instance.playersByAccount[accountKey] = nil
+    budgets[accountKey] = nil
 
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
@@ -283,6 +300,7 @@ function runtime.start(hooks)
         }
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AREA_REQUEST then
           stats.areas = stats.areas + 1
+          if not admit_request(accountKey, payload.type) then return end
           stats.requestId = payload.requestId
           local session = session_registry.get_session(registry, accountKey)
           if session and session.state == constants.SESSION_STATE.ACTIVE then
@@ -292,6 +310,7 @@ function runtime.start(hooks)
         end
         if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
           stats.weapons = stats.weapons + 1
+          if not admit_request(accountKey, payload.type) then return end
           stats.operationId = payload.operationId
           instance:submit_weapon_intent(sender, payload)
           return

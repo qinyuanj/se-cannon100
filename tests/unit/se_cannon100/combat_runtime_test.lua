@@ -241,4 +241,23 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(7, response.message.cooldownUntil)
     assert.are.equal("cooldown", response.message.reason)
   end)
+
+  it("单个连接的异常突发意图受限，区域请求独立，未受理的意图下一秒可按原编号重试", function()
+    local calls = 0
+    local bus = fixture.start({
+      onWeaponIntent = function()
+        calls = calls + 1
+        return { accepted = false, reason = "cooldown" }
+      end,
+    })
+    for _ = 1, 31 do bus.client:send_weapon_intent(tap) end
+    assert.are.equal(30, calls)
+    local state = bus.client.syncState
+    local sync = require("client.rules.sync_client")
+    bus.client:send_message(sync.request_area(state, 0).message)
+    assert.is_nil(state.area.pending)
+    bus:step(1)
+    assert.are.equal(31, calls)
+    assert.is_nil(next(state.pendingWeapons))
+  end)
 end)
