@@ -63,11 +63,11 @@ describe("common.assets.migrated_manifest", function()
       end
     end
 
-    assert.are.equal(8, modelCount)
+    assert.are.equal(14, modelCount)
     assert.are.equal(5048, totalShipChildren)
     assert.are.equal(23, totalUnmatched)
     assert.are.equal(638, totalSpline)
-    assert.are.equal(1, gapEntryCount)
+    assert.are.equal(2, gapEntryCount)
 
     -- 抽样核对关键业务键、原图名称、批次与未匹配基线
     local lv1 = migrated_manifest.get_entry("ship_lv1")
@@ -227,6 +227,7 @@ describe("common.assets.migrated_manifest", function()
     local gaps = migrated_manifest.list_appearance_gaps()
     local expected = {
       { key = "skin_07", sourceName = "飞翔的荷兰人号", recordCount = 102 },
+      { key = "skin_10", sourceName = "努力号", recordCount = 92 },
     }
     assert.are.equal(#expected, #gaps)
     for index, expectedEntry in ipairs(expected) do
