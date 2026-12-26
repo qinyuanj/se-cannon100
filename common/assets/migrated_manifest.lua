@@ -1,5 +1,4 @@
--- 手工维护的 3D 迁移资产与标定清单（纯 Lua，零引擎依赖；与宿主回同步的 data/Prefab.lua 解耦）。
--- 不变式：未迁入资产的 prefabId 与 prefabUri 显式留 nil，绝不捏造 URI；查询 API 均返回独立深拷贝。
+-- 业务标定独立于宿主的 data/ModelPrefab.lua。未迁入项的标识留 nil，查询返回独立深拷贝。
 local migrated_manifest = {}
 
 migrated_manifest.SCHEMA_VERSION = 1
@@ -202,12 +201,11 @@ local function make_island_entry(spec)
     instanceCount = spec.instanceCount,
     childCount = spec.childCount,
   }
-  entry.calibration.groundOffsetY = 0
+  entry.calibration.groundOffsetY = spec.groundOffsetY
   return entry
 end
 
 local DEFAULT_ENTRIES = {
-  -- 7 艘基础舰
   make_ship_entry({
     key = "ship_lv1",
     shipKind = "base",
@@ -328,6 +326,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "02",
     sourceName = "千里阳光号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/bab437a32c244f0c91c51c16406bc314",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 1.07, z = 0.23 },
+    muzzleOffset = { x = 1.12, y = 1.275, z = 1.246 },
     childCount = 242,
     meshKindCount = 28,
     negativeScaleRecordCount = 37,
@@ -338,6 +341,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "03",
     sourceName = "奥罗·杰克逊号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/53d74d871bc34d5591a14c87566de9c0",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.59, z = -0.87 },
+    muzzleOffset = { x = 0.85, y = 0.5, z = 0 },
     childCount = 308,
     meshKindCount = 16,
     splineRecordCount = 56,
@@ -349,6 +357,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "04",
     sourceName = "莫比迪克号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/2b48ba8808e844c096efa0dc3313237d",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.77, z = -0.57 },
+    muzzleOffset = { x = 1.06, y = 0.785, z = 0.073 },
     childCount = 260,
     meshKindCount = 15,
     unmatchedMeshRecordCount = 9,
@@ -362,6 +375,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "05",
     sourceName = "红色势力号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/9e0d90b5ab83431287bc97dcacb7859c",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.82, z = -0.07 },
+    muzzleOffset = { x = -0.83, y = 0.73, z = 1.141 },
     childCount = 491,
     meshKindCount = 23,
     splineRecordCount = 87,
@@ -373,6 +391,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "06",
     sourceName = "黑珍珠号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/eaa21cbc4aac40d09c43b6bc12538890",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.71, z = -0.87 },
+    muzzleOffset = { x = 0.7, y = 0.405, z = 0.089 },
     childCount = 390,
     meshKindCount = 19,
     splineRecordCount = 82,
@@ -402,6 +425,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "08",
     sourceName = "安妮女王复仇号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/cd1fc7f8fba944a9b9ff3e84fa823ec7",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 0.91, z = 0.43 },
+    muzzleOffset = { x = 0.79, y = 0.862, z = -0.072 },
     childCount = 759,
     meshKindCount = 27,
     splineRecordCount = 92,
@@ -413,6 +441,11 @@ local DEFAULT_ENTRIES = {
     skinNumber = "09",
     sourceName = "沉默玛丽号",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.MIGRATED_WITH_GAPS,
+    prefabUri = "map://preset/e21c3b1a756d49efadb1ff384c468864",
+    collisionCleaned = true,
+    deckOffset = { x = 0, y = 1.15, z = -0.07 },
+    muzzleOffset = { x = 0.86, y = 0.95, z = 0.33 },
     childCount = 221,
     meshKindCount = 14,
     unmatchedMeshRecordCount = 4,
@@ -436,7 +469,6 @@ local DEFAULT_ENTRIES = {
     splineRecordCount = 92,
     negativeScaleRecordCount = 467,
   }),
-  -- 3 种弹体
   make_entry(migrated_manifest.CATEGORIES.PROJECTILE, {
     key = "projectile_normal",
     sourceName = "普通弹",
@@ -461,7 +493,6 @@ local DEFAULT_ENTRIES = {
     prefabUri = "map://preset/668de77741b344cd8c98155fe7fab93a",
     collisionCleaned = true,
   }),
-  -- 3 套岛礁模板
   make_island_entry({
     key = "island_2",
     sourceName = "海岛2（组件组421）",
@@ -469,6 +500,7 @@ local DEFAULT_ENTRIES = {
     status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
     prefabUri = "map://preset/ab3fc744cf394d3d8bf4714e72d41a70",
     collisionCleaned = true,
+    groundOffsetY = 0,
     instanceCount = 16,
     childCount = 12,
   }),
@@ -476,6 +508,10 @@ local DEFAULT_ENTRIES = {
     key = "island_460",
     sourceName = "组件组460",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/eb5edf7c42384764a85f32044aaefd81",
+    collisionCleaned = true,
+    groundOffsetY = 0.5909,
     instanceCount = 14,
     childCount = 16,
   }),
@@ -483,6 +519,10 @@ local DEFAULT_ENTRIES = {
     key = "island_431",
     sourceName = "组件组431",
     batch = migrated_manifest.BATCHES.BATCH3,
+    status = migrated_manifest.STATUSES.FALLBACK_REBUILT,
+    prefabUri = "map://preset/36e4c856b0ab449f9e0c217dfa2fc0df",
+    collisionCleaned = true,
+    groundOffsetY = 3.9409,
     instanceCount = 5,
     childCount = 17,
   }),

@@ -20,7 +20,6 @@ describe("common.assets.migrated_manifest", function()
     local hostModels = require("data.ModelPrefab")
     local seenKeys = {}
     local seenUris = {}
-    local modelCount = 0
     local totalShipChildren = 0
     local totalUnmatched = 0
     local totalSpline = 0
@@ -30,31 +29,23 @@ describe("common.assets.migrated_manifest", function()
       seenKeys[entry.key] = true
       local name = entry.key == "island_2" and "海岛2" or entry.sourceName
       local uri = hostModels[name]
-      if uri then
-        modelCount = modelCount + 1
-        assert.matches("^map://preset/[%w_]+$", uri, name)
-        assert.are.equal(uri, entry.prefabUri, name)
-        assert.is_nil(seenUris[uri], name)
-        seenUris[uri] = true
-        assert.is_nil(entry.prefabId)
-        assert.is_true(entry.collisionCleaned)
-        assert.are.equal(1, entry.calibration.uniformScale)
-        assert.are.equal(0, entry.calibration.forwardYawDeg)
-        assert.are.same({ x = 0, y = 0, z = 0 }, entry.calibration.localOffset)
-        if entry.category == "ship" and entry.sourceBaseline.splineRecordCount > 0 then
-          gapEntryCount = gapEntryCount + 1
-          assert.are.equal("migrated_with_gaps", entry.status)
-          assert.are.equal(1, #entry.appearanceGaps)
-          assert.are.equal(entry.sourceBaseline.splineRecordCount, entry.appearanceGaps[1].recordCount)
-        else
-          assert.are.equal("fallback_rebuilt", entry.status)
-          assert.are.same({}, entry.appearanceGaps)
-        end
+      assert.matches("^map://preset/[%w_]+$", uri, name)
+      assert.are.equal(uri, entry.prefabUri, name)
+      assert.is_nil(seenUris[uri], name)
+      seenUris[uri] = true
+      assert.is_nil(entry.prefabId)
+      assert.is_true(entry.collisionCleaned)
+      assert.are.equal(1, entry.calibration.uniformScale)
+      assert.are.equal(0, entry.calibration.forwardYawDeg)
+      assert.are.same({ x = 0, y = 0, z = 0 }, entry.calibration.localOffset)
+      if entry.category == "ship" and entry.sourceBaseline.splineRecordCount > 0 then
+        gapEntryCount = gapEntryCount + 1
+        assert.are.equal("migrated_with_gaps", entry.status)
+        assert.are.equal(1, #entry.appearanceGaps)
+        assert.are.equal(entry.sourceBaseline.splineRecordCount, entry.appearanceGaps[1].recordCount)
       else
-        assert.are.equal("pending", entry.status)
-        assert.is_nil(entry.prefabId)
-        assert.is_nil(entry.prefabUri)
-        assert.is_false(entry.collisionCleaned)
+        assert.are.equal("fallback_rebuilt", entry.status)
+        assert.are.same({}, entry.appearanceGaps)
       end
       if entry.category == "ship" then
         totalShipChildren = totalShipChildren + entry.sourceBaseline.childCount
@@ -63,11 +54,10 @@ describe("common.assets.migrated_manifest", function()
       end
     end
 
-    assert.are.equal(14, modelCount)
     assert.are.equal(5048, totalShipChildren)
     assert.are.equal(23, totalUnmatched)
     assert.are.equal(638, totalSpline)
-    assert.are.equal(2, gapEntryCount)
+    assert.are.equal(8, gapEntryCount)
 
     -- 抽样核对关键业务键、原图名称、批次与未匹配基线
     local lv1 = migrated_manifest.get_entry("ship_lv1")
@@ -102,6 +92,8 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("island", island2.category)
     assert.are.equal("pilot", island2.batch)
     assert.are.equal(0, island2.calibration.groundOffsetY)
+    assert.are.equal(0.5909, migrated_manifest.get_entry("island_460").calibration.groundOffsetY)
+    assert.are.equal(3.9409, migrated_manifest.get_entry("island_431").calibration.groundOffsetY)
 
     local torpedo = migrated_manifest.get_entry("projectile_torpedo")
     assert.are.equal("projectile", torpedo.category)
@@ -226,7 +218,13 @@ describe("common.assets.migrated_manifest", function()
   it("list_appearance_gaps 返回已重组帆面的差异记录与独立深拷贝", function()
     local gaps = migrated_manifest.list_appearance_gaps()
     local expected = {
+      { key = "skin_03", sourceName = "奥罗·杰克逊号", recordCount = 56 },
+      { key = "skin_04", sourceName = "莫比迪克号", recordCount = 110 },
+      { key = "skin_05", sourceName = "红色势力号", recordCount = 87 },
+      { key = "skin_06", sourceName = "黑珍珠号", recordCount = 82 },
       { key = "skin_07", sourceName = "飞翔的荷兰人号", recordCount = 102 },
+      { key = "skin_08", sourceName = "安妮女王复仇号", recordCount = 92 },
+      { key = "skin_09", sourceName = "沉默玛丽号", recordCount = 17 },
       { key = "skin_10", sourceName = "努力号", recordCount = 92 },
     }
     assert.are.equal(#expected, #gaps)

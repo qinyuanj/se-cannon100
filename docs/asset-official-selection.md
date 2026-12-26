@@ -186,16 +186,12 @@ tmp/asset-previews/
 - `<skin_key>` 取值范围：`skin_01`～`skin_10`。
 - 上传为 SE 自定义图片后，须将实际返回的 `custom://<id>` 登记回资产清单，并将 [official_catalog.lua](../common/assets/official_catalog.lua) 中对应皮肤项的状态由缺口切换为已落地资产引用。
 
-## 7. 当前验证边界
+## 7. 验证记录
 
-截至本文落盘，已完成以下离线核查与工程门禁：
+对照 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 和 `editor-cli docs search --docset asset` 核查了 113 项需求。81 项已选配，32 项登记为缺口。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua)核对官方标识、类型与出处。场景物件、粒子尺寸和音效仍待对应玩法联调时逐项预览、实听。
 
-- 基于 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 与 `editor-cli docs search --docset asset` 完成 113 项逐条编号核查与外观交叉复核；
-- [official_catalog.lua](../common/assets/official_catalog.lua) 与 [official_catalog_test.lua](../tests/unit/se_cannon100/official_catalog_test.lua) 通过 `luac -p`、`luacheck`、`lua tools/cli.lua test fast --compact` 与 `lua tools/cli.lua emmylua`。
+保存重开后，用 `World:CaptureScreenshot` 为 17 艘船、3 种弹体和 3 套岛礁拍摄了 69 张带尺三视图。战舰Lv1 的水线近景中，船底低于方块下沿约 0.2 个编辑器长度单位。探路批人工审图通过后，已完成[样船与弹体 PC 试玩](assets-and-map.md#可驾驶战舰装配与-77-组外观规格)。
 
-以下项目**尚未执行实机验证**，留待后续搬迁与联调子任务在绑定宿主中验收：
+10 款皮肤在同一海面布景按右前上方机位单独拍摄。从 2560 × 1440 的编辑态画面中截取等效视场角 42° 的 1024 × 1024 区域，避开编辑器叠加层，生成 512 × 512 商店图。本地 `tmp/asset-previews/index.html` 汇总 69 张三视图、10 张母图和 10 张商店图。每款的相机位置、注视点、裁切区域及图片摘要见 `tmp/spec13-batches/<批次工单号>/<skin_key>/final_shop.photos.json`。
 
-- 编辑器场景内对选配模型、特效与音效的实时视觉预览、粒子尺寸微调与实听效果复核；
-- 试玩纯相机通道的实际出图与 10 款皮肤预览图上传验收。
-
-#14 探路批已在重开的绑定宿主中，用 `World:CaptureScreenshot` 拍摄战舰Lv1、海岛2 与 3 种弹体的带尺三视图。战舰水线近景中，船底低于方块下沿约 0.2 个编辑器长度单位。人工审图通过后，已完成[样船与弹体 PC 试玩](assets-and-map.md#可驾驶战舰装配与-77-组外观规格)。
+32 项缺口中，10 项已有本地皮肤预览图，仍待上传并登记平台返回的图片 URI。其余 22 项为待补图标。
