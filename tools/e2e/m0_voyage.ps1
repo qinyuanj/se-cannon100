@@ -3,7 +3,7 @@ function Read-ShipPose([string]$Platform) {
   $probe = Invoke-Probe -Platform $Platform -FilePath (Join-Path $scriptDir "voyage_probe.lua")
   if (-not $probe.ok) { throw "试航 $Platform 探针失败 $($probe.text)" }
   $pose = Read-ProbeFields $probe.text "M0_POSE"
-  if ($pose.voyage -ne $serverVoyage) { throw "试航期间航次发生变化" }
+  if ($pose.entry -cne $serverEntry -or $pose.voyage -cne $serverVoyage) { throw "试航期间入场或航次发生变化" }
   foreach ($field in @("x", "z", "progress", "deck")) {
     if (-not $pose.ContainsKey($field)) { throw "试航回执缺少 $field" }
   }
@@ -18,14 +18,15 @@ function Send-ShipInput([string]$Key, [int]$DurationMs) {
 
 function Move-ShipAxis([string]$Axis, [double]$Target) {
   $keys = if ($Axis -eq "x") { @("W", "S") } else { @("A", "D") }
-  for ($attempt = 0; $attempt -le 4; $attempt++) {
+  # 长直航分段按键，跨越港岛间距离的途中也回读权威位置。
+  for ($attempt = 0; $attempt -le 7; $attempt++) {
     $pose = Read-ShipPose "server"
     $distance = $Target - [double]$pose[$Axis]
     if ([Math]::Abs($distance) -lt 0.85) { return }
-    if ($attempt -eq 4) { break }
+    if ($attempt -eq 7) { break }
     # 按键释放在后续输入帧生效，预留约一帧，末次纠偏后仍需回读。
     $duration = [Math]::Round(1000 * [Math]::Abs($distance) / [double]$pose.speed) - 33
-    Send-ShipInput $keys[[int]($distance -gt 0)] ([Math]::Max(40.0, $duration))
+    Send-ShipInput $keys[[int]($distance -gt 0)] ([Math]::Clamp($duration, 40.0, 4000.0))
   }
   throw "试航未到达 $Axis=$Target，实际值 $($pose[$Axis])"
 }
@@ -44,25 +45,44 @@ function Save-ShipPose([string]$Label, [int]$ExpectedHeading = -1) {
   if ($ExpectedHeading -ge 0 -and [Math]::Abs(($yaw - $ExpectedHeading + 540) % 360 - 180) -gt 0.2) {
     throw "$Label 船头朝向异常 $yaw"
   }
-  $report.voyage.samples += [ordered]@{ label = $Label; server = $server; client = $client }
+  $sample = [ordered]@{ label = $Label; server = $server; client = $client }
+  $report.voyage.samples += $sample
   Save-Report
+  if ([int]$server.passed -lt 4 -and ([int]$server.progress -ne $report.voyage.initial_progress -or
+      [int]$client.progress -ne $report.voyage.initial_progress)) { throw "$Label 绕岛完成前进度已变化" }
+  if ($Label -in @("checkpoint_0", "shore")) {
+    $sample.screenshot = Capture-ValidShot "voyage_$Label.png"
+    Save-Report
+    if (-not $sample.screenshot.valid) { throw "$Label 截图无效" }
+  }
 }
 
 function Invoke-Voyage {
   $start = Read-ShipPose "server"
   $route = $start.route.Split("|")
-  if ($start.passed -ne "0" -or $route.Count -ne 4 -or [double]$start.speed -le 0) {
-    throw "试航需要尚未通过检查点的 M0 新航次"
+  if ($start.berth -ne "true" -or $start.passed -ne "0" -or $route.Count -ne 4 -or
+      -not $start.approach -or [int]$start.delta -ne 1 -or [double]$start.speed -le 0) {
+    throw "试航需要东港泊位上尚未通过检查点的新航次"
   }
   $report.voyage = [ordered]@{ passed = $false; initial_progress = [int]$start.progress; samples = @() }
   try {
+    Save-ShipPose "berth"
     $keys = @("D", "S", "A", "W")
     for ($i = 0; $i -lt 4; $i++) {
       Send-ShipInput $keys[$i] 365
       Save-ShipPose "turn_$($i * 90)" ($i * 90)
     }
 
-    # 沿四个检查点组成的外接矩形行驶，避免在相邻检查点之间斜穿岛体。
+    # 先穿西北门，再沿岛西侧抵达北检查点，沿四个检查点组成的外接矩形行驶。
+    $index = 0
+    foreach ($point in $start.approach.Split("|")) {
+      $x, $z = $point.Split(",")
+      Move-ShipAxis "x" $x
+      Move-ShipAxis "z" $z
+      Save-ShipPose "approach_$index"
+      if ([int]$report.voyage.samples[-1].server.passed -ne 0) { throw "出港途中提前通过检查点" }
+      $index++
+    }
     for ($i = 0; $i -le 4; $i++) {
       $x, $z = $route[$i % 4].Split(",")
       if ($i -eq 0 -or $i % 2 -eq 1) {
@@ -80,14 +100,23 @@ function Invoke-Voyage {
     if ([int]$sample.server.progress -ne $expected -or [int]$sample.client.progress -ne $expected) {
       throw "绕岛后双端进度未同步至 $expected"
     }
-    Send-ShipInput "A" 2540
+    $op = $sample.server.op
+    if (-not $op -or $op -eq "none") { throw "缺少本次记账操作编号" }
+    $travel = $sample.server.clearance
+    if ($travel -eq "none" -or [double]$travel -le 0) { throw "北检查点未探到岛岸" }
+    # 以实际船心到接触位置的距离为准，再多按一米验证阻挡。
+    Send-ShipInput "A" ([Math]::Round(1000 * ([double]$travel + 1) / [double]$start.speed))
     Save-ShipPose "shore"
     $gap = $report.voyage.samples[-1].server.clearance
-    if ($gap -eq "none" -or [double]$gap -lt -0.02 -or [double]$gap -gt 0.4) {
+    if ($null -eq $gap -or $gap -eq "none" -or [double]$gap -lt -0.02 -or [double]$gap -gt 0.4) {
       throw "冲岸停船间距异常 $gap"
     }
     Move-ShipAxis "z" $route[0].Split(",")[1]
     Save-ShipPose "return"
+    $last = $report.voyage.samples[-1]
+    if ($last.server.op -cne $op -or [int]$last.server.progress -ne $expected -or [int]$last.client.progress -ne $expected) {
+      throw "返回北检查点后记账编号或进度发生变化"
+    }
     $report.voyage.passed = $true
     Write-Host "[M0] 试航通过，进度 $($start.progress) → $expected，冲岸余量 $gap 米"
   } catch {

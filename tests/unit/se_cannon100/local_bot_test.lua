@@ -269,7 +269,7 @@ describe("server.rules.local_bot", function()
     local registry = session_registry.new({
       runId = "srv-studio-drill",
       spawnPoints = {
-        { id = "spawn_north", position = { x = 0, y = 0, z = 0 }, headingDeg = 90, capacity = 1 },
+        { id = "spawn_north", position = island_route_fixture.north_approach(route), headingDeg = 90, capacity = 1 },
       },
     })
     local ctrl = ship_control.new({

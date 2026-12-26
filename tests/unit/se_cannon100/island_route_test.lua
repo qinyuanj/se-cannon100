@@ -35,12 +35,12 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     assert.are.equal(1, route.progressDelta)
     assert.are.equal(4, #route.checkpoints)
 
-    assert.are.same({ x = 0, y = 0, z = -60 }, route.islandCenter)
+    assert.are.same({ x = 150, y = 0, z = 150 }, route.islandCenter)
     local expected = {
-      { id = "island2_north", x = 0, z = -24 },
-      { id = "island2_east", x = 36, z = -60 },
-      { id = "island2_south", x = 0, z = -96 },
-      { id = "island2_west", x = -36, z = -60 },
+      { id = "island2_north", x = 150, z = 186 },
+      { id = "island2_east", x = 186, z = 150 },
+      { id = "island2_south", x = 150, z = 114 },
+      { id = "island2_west", x = 114, z = 150 },
     }
     for index, cp in ipairs(route.checkpoints) do
       assert.are.equal(expected[index].id, cp.id)
@@ -631,22 +631,30 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     assert.are.equal(0, persisted.testProgress)
   end)
 
-  it("真实航向操控绕「海岛2」经串行写入队列提交后，客户端快照同步更新为 1 且支持提交结果未知时回读恢复", function()
+  it("老档从东港经西北门绕海岛2，写入超时后双端与重进均只增加一次进度", function()
     local backend = datastore_fixture.new()
+    local previous = require("server.rules.profile_schema").create_new_profile({
+      accountKey = "u_alpha", ownerId = "previous-run", nowSeconds = -100, isolation = base_isolation("test_alpha"),
+    })
+    previous.testProgress = 4
+    backend:seed_raw("se_cannon100_m0_test", "m0_route_scope", "u_alpha", previous)
     local store = profile_store.new({
       storage = backend:open_handle("se_cannon100_m0_test", "m0_route_scope", "srv-run-e2e"),
       isolation = base_isolation("test_alpha"),
       leaseTtlSeconds = 60,
     })
+    local route = route_config.get_default_route()
+    local harbor = require("common.m1.scene_config").get_scene().harbor
     local registry = session_registry.new({
       runId = "srv-run-e2e",
       spawnPoints = {
-        { id = "spawn_north", position = { x = 0, y = 0, z = 0 }, headingDeg = 90, capacity = 2 },
+        { id = "west", position = harbor.berths[1], headingDeg = -90, capacity = 1 },
       },
     })
-    local route = route_config.get_default_route()
     local ctrl = ship_control.new({
       shoreObstacles = {
+        { id = "west_reef", kind = "circle", x = 160.5, z = 0, radius = 10 },
+        { id = "north_reef", kind = "circle", x = 187.5, z = 27, radius = 10 },
         {
           id = "island_2",
           kind = "circle",
@@ -684,7 +692,7 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     local spawned = session_registry.complete_recovery(registry, "u_alpha", acq.sessionProfileData, 0.3)
     local cliInit = sync_client.handle_server_message(client, spawned.message, 0.35)
     assert.are.equal("applied", cliInit.action)
-    assert.are.equal(0, client.currentSnapshot.confirmedProgress)
+    assert.are.equal(previous.testProgress, client.currentSnapshot.confirmedProgress)
 
     ship_control.register_ship(ctrl, {
       accountKey = "u_alpha",
@@ -694,16 +702,22 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
       headingDeg = spawned.session.shipHeadingDeg,
     }, 0.4)
 
-    -- 连续操控简化船体围绕海岛2（半径 24）沿 4 个检查点航行，验证几何可达且步进触发完成
-    local waypoints = island_route_fixture.waypoints(route)
+    local waypoints = route_config.get_approach()
+    for _, waypoint in ipairs(island_route_fixture.waypoints(route)) do
+      waypoints[#waypoints + 1] = waypoint
+    end
     local seq = 0
     local now = 1.0
     local dt = 0.2
     local completion = nil
 
+    local passedGate = false
     for _, wp in ipairs(waypoints) do
-      for _ = 1, 40 do
+      for _ = 1, 90 do
         local ship = ship_control.get_ship(ctrl, "u_alpha")
+        if math.abs(ship.position.x - 169.5) <= 2 and math.abs(ship.position.z - 18) <= 2 then
+          passedGate = true
+        end
         local dx = wp.x - ship.position.x
         local dz = wp.z - ship.position.z
         if (dx * dx + dz * dz) <= 4 then
@@ -723,6 +737,7 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
         assert.is_true(sub.accepted)
         now = now + dt
         local stepRes = ship_control.step(ctrl, dt, now)
+        assert.is_false(stepRes.ships[1].collidedShore)
         local obs = island_route.observe_step_result(tracker, stepRes, now)
         if #obs.completions > 0 then
           completion = obs.completions[1]
@@ -734,9 +749,10 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
       end
     end
 
+    assert.is_true(passedGate)
     assert.is_table(completion)
 
-    -- 注入一次写入后超时（unknown_after_commit），验证经串行写入队列回读核对仍精准记为 1 并同步给客户端
+    -- 写入后超时，串行队列回读确认本航次只记一次。
     backend:queue_update_fault("u_alpha", { kind = "unknown_after_commit" })
     local commitResult = nil
     store:enqueue_account_task("u_alpha", spawned.session.entryId, completion.opId, function()
@@ -753,12 +769,21 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     assert.is_true(drained[1].ok)
     assert.is_true(commitResult.ok)
     assert.is_true(commitResult.recoveredFromUnknown)
-    assert.are.equal(1, commitResult.confirmedProgress)
+    assert.are.equal(previous.testProgress + 1, commitResult.confirmedProgress)
     assert.is_table(commitResult.snapshotMessage)
 
     local cliUpdated = sync_client.handle_server_message(client, commitResult.snapshotMessage, now + 0.2)
     assert.are.equal("applied", cliUpdated.action)
-    assert.are.equal(1, client.currentSnapshot.confirmedProgress)
+    assert.are.equal(previous.testProgress + 1, client.currentSnapshot.confirmedProgress)
     assert.are.equal(commitResult.snapshotMessage.snapshotVersion, client.lastSnapshotVersion)
+
+    assert.is_true(store:release_entry({ accountKey = "u_alpha", entryId = spawned.session.entryId }, now + 1).ok)
+    local rejoined = store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "next-entry", ownerId = "next-run", testAccountAlias = "test_alpha",
+    }, now + 2)
+    assert.is_true(rejoined.ok)
+    assert.are.equal(previous.testProgress + 1, rejoined.sessionProfileData.confirmedProgress)
+    assert.is_table(rejoined.profile.processedOps[completion.opId])
   end)
 end)
