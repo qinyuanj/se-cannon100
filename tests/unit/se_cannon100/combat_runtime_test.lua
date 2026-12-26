@@ -5,6 +5,76 @@ local registry = require("server.rules.session_registry")
 local tap = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
 
 describe("SE 同名 RemoteEvent 双端接入", function()
+  it("只按剩余后炮与爆炸范围筛选，船静止时也会随弹离开视距", function()
+    local bus = fixture.start()
+    local server, client = bus.server, bus.client
+    local stats = require("common.m1.ship_stats").resolve({})
+    local pose = { position = { x = 0, y = 0, z = 0 }, headingDeg = 0, voyageId = "enemy" }
+    local aim = { weapon = "cannon", aimMode = "drag", direction = { x = 1, z = 0 }, rangeFraction = 1 }
+    local salvo = require("common.m1.ballistics").project(stats, pose, aim, 5, "parallel").salvo
+    assert.is_true(server:publish_area_object(salvo))
+    assert.is_true(server:finish_shot(salvo.id, 1))
+    assert.is_true(server:finish_shot(salvo.id, 2))
+    local function observe(x, z)
+      server:update_ship_pose("alpha", { x = x, y = 0, z = z }, 0)
+      bus:step(0)
+      return client.syncState.area.objects.parallel
+    end
+    bus:step(0.4)
+    assert.are.same({ 3 }, assert(observe(10, -103)).inFlight)
+    assert.is_nil(observe(10, 103))
+    assert.is_not_nil(observe(-90, -0.547))
+    bus:step(0.35)
+    assert.is_nil(client.syncState.area.objects.parallel)
+    assert.is_not_nil(server.areaState.objects.parallel)
+  end)
+
+  for _, count in ipairs({ 3, 18 }) do
+    it("终点同一步提交 " .. count .. " 发命中，查询隐藏到期弹，心跳只发一份变化", function()
+      local impacts = {}
+      local bus = fixture.start(nil, { onAreaChanged = function(_, _, hit)
+        if hit then impacts[#impacts + 1] = hit.shotIndex end
+      end })
+      local server = bus.server
+      local session = registry.get_session(server.registry, "alpha")
+      local profile = count == 3 and {} or { level = 18, skills = { 27, 28, 29, 30, 31, 32 } }
+      local ship = require("common.m1.ship_stats").resolve(profile)
+      local ballistics = require("common.m1.ballistics")
+      local salvo = ballistics.project(ship, { voyageId = session.voyageId, position = session.shipPosition,
+        headingDeg = 0 }, tap, 5, "endpoints").salvo
+      assert.is_true(server:publish_area_object(salvo))
+      bus:step(0.5)
+      local before = bus.client.syncState.area.version
+      local received = #bus.received
+      local expected = {}
+      bus.run.PostSimulation:Connect(function()
+        if count == 3 then
+          local reader = { entryId = "reader", voyageId = session.voyageId, shipPosition = session.shipPosition }
+          local request = require("common.m1.combat_protocol").build_area_request(reader, "inspect")
+          local reply = require("server.rules.area_sync").refresh(server.areaState, reader, bus.now, request)
+          assert.is_nil(reply.objects.endpoints)
+        end
+        for i = 1, count do
+          expected[i] = i
+          local position = ballistics.sample(salvo, i, 6.25)
+          assert.is_true(server:finish_shot("endpoints", i, { position = position }))
+        end
+        assert.are.equal(received, #bus.received)
+      end)
+      bus:step(0.75)
+      assert.are.same(expected, impacts)
+      assert.are.equal(before + 1, bus.client.syncState.area.version)
+      assert.is_nil(bus.client.syncState.area.objects.endpoints)
+      local msg = bus.received[received + 1]
+      assert.are.equal("area_delta", msg.type)
+      assert.are.equal(count, #msg.hits)
+      assert.are.same({}, msg.objects)
+      assert.are.same({ "endpoints" }, msg.removed)
+      bus.remote.OnClientEvent:emit(msg)
+      assert.are.same(expected, impacts)
+    end)
+  end
+
   it("先监听且只注册一次，丢首包、重复请求和角色重建沿用原船，释放一次收到本人明确回执", function()
     local spawned, cleared, received = 0, 0, {}
     local bus = fixture.start({
@@ -121,6 +191,8 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     bus:step(0.05)
     assert.are.equal(5.1, client.syncState.area.objects.s.firedAt)
     assert.is_true(server:finish_shot("s", 1, { position = { x = 1, y = 0, z = 0 } }))
+    assert.is_nil(hit)
+    bus:step(0.05)
     assert.are.equal(1, hit.shotIndex)
     assert.is_nil(client.syncState.area.objects.s)
     local player = registry.get_session(server.registry, "alpha")
@@ -142,19 +214,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
   it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
     local bus = fixture.start()
     local function probe(side, phase)
-      local env = setmetatable({
-        game = { GetService = function() return { IsStudio = function() return true end } end },
-        require = function(name)
-          if name == side .. ".main" then return { runtime = bus[side] } end
-          return require(name)
-        end,
-        print = function() end,
-      }, { __index = _G })
-      local file = assert(io.open("tools/e2e/m1_sync_probe.lua", "rb"))
-      local source = file:read("a")
-      file:close()
-      source = source:gsub("__SIDE__", side):gsub("__PHASE__", phase):gsub("__RUN_ID__", "probe27")
-      return assert(load(source, "probe", "t", env))()
+      return fixture.probe(bus, side, phase)
     end
     assert.matches("BEGIN run=probe27 side=server", probe("server", "BEGIN"))
     local sent = probe("client", "BEGIN")

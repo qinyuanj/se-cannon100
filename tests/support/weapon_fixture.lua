@@ -2,18 +2,7 @@
 local ship = require("tests.support.ship_probe_fixture")
 local vec = ship.vector
 
-local function signal()
-  local callbacks = {}
-  return {
-    Connect = function(_, callback)
-      callbacks[callback] = true
-      return { Disconnect = function() callbacks[callback] = nil end }
-    end,
-    Fire = function(_, ...)
-      for callback in pairs(callbacks) do callback(...) end
-    end,
-  }
-end
+local signal = require("tests.support.ordered_signal")
 
 return function(failOnce)
   local nodes, shots, controls = {}, {}, {}

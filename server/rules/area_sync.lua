@@ -1,5 +1,6 @@
 -- 每个观察者仅为自己实际收到的变化编号。对象替换产生新版本，移动只参与视距筛选。
 local combat = require("common.m1.combat_protocol")
+local ballistics = require("common.m1.ballistics")
 local area = {}
 
 function area.new(viewDistance)
@@ -62,9 +63,10 @@ local function expire(field, now)
   end
 end
 
-function area.take_changes(field, now)
-  expire(field, now)
-  local changed = field.dirty
+-- 仅清理已完成物理步的到期弹。区域查询可隐藏弹体，结算仍能逐发提交终点命中。
+function area.take_changes(field, simulatedThrough)
+  if simulatedThrough then expire(field, simulatedThrough) end
+  local changed = field.dirty or field.nextExpiry ~= nil
   field.dirty = false
   return changed
 end
@@ -78,7 +80,7 @@ function area.finish_shot(field, id, index, impact)
       if impact then
         hit = {
           salvoId = id, voyageId = salvo.voyageId, shotIndex = index,
-          targetVoyageId = impact.targetVoyageId, position = impact.position, radius = impact.radius,
+          targetVoyageId = impact.targetVoyageId, position = combat.copy(impact.position), radius = impact.radius,
           hp = impact.hp, deathId = impact.deathId,
         }
         if not combat.valid_hit(hit) then return false end
@@ -95,21 +97,28 @@ end
 
 -- 按剩余航线到观察者的最短水平距离筛选，包含服务端给出的爆炸范围。
 local function nearby(observer, object, distance, now)
-  local point = object.position or object.origin
-  local dx, dz = observer.x - point.x, observer.z - point.z
-  if object.kind == "salvo" then
-    local x, z = object.target.x - point.x, object.target.z - point.z
-    local lengthSquared = x * x + z * z
+  local radiusSquared = (distance + (object.radius or 0)) ^ 2
+  if object.kind ~= "salvo" then
+    local dx, dz = observer.x - object.position.x, observer.z - object.position.z
+    return dx * dx + dz * dz <= radiusSquared
+  end
+  if now >= object.firedAt + object.duration or object.duration == 0 then return false end
+  local x, z = object.target.x - object.origin.x, object.target.z - object.origin.z
+  local lengthSquared = x * x + z * z
+  local progress = math.max(0, (now - object.firedAt) / object.duration)
+  for _, index in ipairs(object.inFlight) do
+    local ox, _, oz = ballistics.projectile_offset(object, index)
+    local dx, dz = observer.x - object.origin.x - ox, observer.z - object.origin.z - oz
     if lengthSquared > 0 then
-      local progress = math.max(0, (now - object.firedAt) / object.duration)
       local ratio = math.max(progress, math.min(1, (dx * x + dz * z) / lengthSquared))
       dx, dz = dx - ratio * x, dz - ratio * z
     end
+    if dx * dx + dz * dz <= radiusSquared then return true end
   end
-  return dx * dx + dz * dz <= (distance + (object.radius or 0)) ^ 2
+  return false
 end
 
-function area.refresh(field, session, now, request, hit)
+function area.refresh(field, session, now, request, hits)
   if not session.shipPosition or not session.voyageId then return nil end
   local view = field.views[session.entryId]
   if request then
@@ -121,7 +130,6 @@ function area.refresh(field, session, now, request, hit)
     end
   end
   if not view or view.voyageId ~= session.voyageId then return nil end
-  expire(field, now)
   local visible, changes, removed = {}, {}, {}
   for id, object in pairs(field.objects) do
     if nearby(session.shipPosition, object, field.distance, now) then
@@ -133,15 +141,22 @@ function area.refresh(field, session, now, request, hit)
     if not visible[id] then removed[#removed + 1] = id end
   end
   -- 命中是一次性事件，补发只包含现存对象。发射方和受击方也需要本次命中。
-  if hit and (request or (session.voyageId ~= hit.voyageId and session.voyageId ~= hit.targetVoyageId
-    and not nearby(session.shipPosition, hit, field.distance, now))) then hit = nil end
-  if next(changes) or #removed > 0 or hit then
+  local relevant = {}
+  if hits and not request then
+    for _, hit in ipairs(hits) do
+      if session.voyageId == hit.voyageId or session.voyageId == hit.targetVoyageId
+        or nearby(session.shipPosition, hit, field.distance, now) then
+        relevant[#relevant + 1] = hit
+      end
+    end
+  end
+  if next(changes) or #removed > 0 or #relevant > 0 then
     view.version = view.version + 1
     view.visible = visible
   elseif not request then
     return nil
   end
-  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, hit)
+  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, relevant)
 end
 
 return area

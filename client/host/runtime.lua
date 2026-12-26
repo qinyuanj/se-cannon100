@@ -146,7 +146,13 @@ function runtime.start(hooks)
           })
         end
       elseif res.action == "area_applied" then
-        safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, res.hit)
+        if res.hits and #res.hits > 0 then
+          for _, hit in ipairs(res.hits) do
+            safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, hit)
+          end
+        else
+          safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil)
+        end
       elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then

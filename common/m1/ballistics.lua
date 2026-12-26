@@ -102,7 +102,7 @@ function ballistics.project(ship, pose, intent, firedAt, salvoId)
   return shot
 end
 
-local function projectile_offset(salvo, index)
+function ballistics.projectile_offset(salvo, index)
   if index == 1 then
     return 0, 0, 0
   end
@@ -133,7 +133,7 @@ function ballistics.sample(salvo, index, now)
   end
   local origin, target = salvo.origin, salvo.target
   local arc = salvo.weapon == "cannon" and ballistics.cannon_arc(u) or 0
-  local x, y, z = projectile_offset(salvo, index)
+  local x, y, z = ballistics.projectile_offset(salvo, index)
   return {
     x = origin.x + (target.x - origin.x) * u + x,
     y = origin.y + (target.y - origin.y) * u + arc + y,

@@ -242,13 +242,13 @@ function combat.valid_area_request(msg)
     })
 end
 
-function combat.build_area_message(session, version, request, objects, removed, hit)
+function combat.build_area_message(session, version, request, objects, removed, hits)
   local kind = request and types.AREA_SNAPSHOT or types.AREA_DELTA
   local msg = area_header(kind, session, request and request.requestId)
   msg.areaVersion = version
   msg.objects = copy(objects)
   msg.removed = request and {} or removed
-  msg.hit = copy(hit)
+  if hits and #hits > 0 then msg.hits = copy(hits) end
   return msg
 end
 
@@ -256,11 +256,20 @@ function combat.valid_area_message(msg)
   if not valid_header(msg) or not integer(msg.areaVersion) or type(msg.objects) ~= "table"
     or type(msg.removed) ~= "table" then return false end
   if msg.type == types.AREA_SNAPSHOT then
-    if not identifier(msg.requestId) or next(msg.removed) or msg.hit ~= nil then return false end
+    if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil then return false end
   elseif msg.type ~= types.AREA_DELTA or msg.requestId ~= nil then
     return false
   end
-  if msg.hit ~= nil and not combat.valid_hit(msg.hit) then return false end
+  if msg.hit ~= nil then return false end
+  if msg.hits ~= nil then
+    if type(msg.hits) ~= "table" then return false end
+    local count = 0
+    for i, hit in pairs(msg.hits) do
+      if not integer(i) or i < 1 or i > #msg.hits or not combat.valid_hit(hit) then return false end
+      count = count + 1
+    end
+    if count ~= #msg.hits then return false end
+  end
   for id, object in pairs(msg.objects) do
     if not combat.valid_object(object) or id ~= object.id then return false end
   end
