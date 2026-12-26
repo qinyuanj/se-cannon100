@@ -68,6 +68,12 @@ local function resolve_camera_basis(rawInput)
   return fwdX, fwdZ, rightX, rightZ
 end
 
+-- 航行与瞄准共用水平相机基，二者各自管理触点和操作序号。
+function input_mapper.world_direction(rawInput, localRight, localForward)
+  local fwdX, fwdZ, rightX, rightZ = resolve_camera_basis(rawInput)
+  return normalize_2d(fwdX * localForward + rightX * localRight, fwdZ * localForward + rightZ * localRight)
+end
+
 local function extract_local_stick(rawInput, deadzone)
   if type(rawInput.joystick) == "table" then
     local jx = is_finite_number(rawInput.joystick.x) and rawInput.joystick.x or 0
@@ -191,10 +197,7 @@ function input_mapper.sample(state, rawInput, nowSeconds)
     return { action = "noop" }
   end
 
-  local fwdX, fwdZ, rightX, rightZ = resolve_camera_basis(input)
-  local worldX = fwdX * localForward + rightX * localRight
-  local worldZ = fwdZ * localForward + rightZ * localRight
-  local dirX, dirZ, worldLen = normalize_2d(worldX, worldZ)
+  local dirX, dirZ, worldLen = input_mapper.world_direction(input, localRight, localForward)
   if worldLen <= EPSILON then
     if state.lastSentMoving then
       return input_mapper.submit_stop(state, now)

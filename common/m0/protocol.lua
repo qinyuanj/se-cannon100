@@ -3,6 +3,7 @@
 local identity = require("common.identity")
 local constants = require("common.m0.constants")
 local catalog = require("common.m0.catalog")
+local combat = require("common.m1.combat_protocol")
 
 local protocol = {}
 
@@ -116,6 +117,9 @@ function protocol.validate_sync_request(payload, authorityAccountKey, authorityA
   if not is_non_empty_string(payload.requestId) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
+  if payload.buildTag ~= constants.BUILD_TAG then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
+  end
   if not is_non_empty_string(authorityAccountKey) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
@@ -135,9 +139,11 @@ function protocol.build_sync_snapshot(fields)
     buildTag = fields.buildTag or constants.BUILD_TAG,
     requestId = fields.requestId,
     recoveryStatus = fields.recoveryStatus,
+    connectionEpoch = fields.connectionEpoch or 1,
     entryId = fields.entryId,
     voyageId = fields.voyageId,
     snapshotVersion = fields.snapshotVersion,
+    combat = combat.copy(fields.combat or { cooldowns = {} }),
     shipPosition = pos and { x = pos.x, y = pos.y, z = pos.z } or nil,
     shipHeadingDeg = fields.shipHeadingDeg,
     confirmedProgress = fields.confirmedProgress or 0,
@@ -157,7 +163,7 @@ function protocol.validate_sync_snapshot(payload)
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION or payload.buildTag ~= constants.BUILD_TAG then
     return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
   end
   if not is_non_empty_string(payload.requestId) then
@@ -169,7 +175,7 @@ function protocol.validate_sync_snapshot(payload)
   if not is_non_empty_string(payload.entryId) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if not is_positive_integer(payload.snapshotVersion) then
+  if not is_positive_integer(payload.snapshotVersion) or not is_positive_integer(payload.connectionEpoch) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if not is_non_negative_integer(payload.confirmedProgress) then
@@ -178,7 +184,7 @@ function protocol.validate_sync_snapshot(payload)
   if not is_valid_entitlements(payload.entitlements) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if type(payload.controllable) ~= "boolean" then
+  if type(payload.controllable) ~= "boolean" or not combat.valid_state(payload.combat) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
 
@@ -220,6 +226,9 @@ function protocol.validate_sync_rejected(payload)
   end
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_REJECTED then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
+  end
+  if payload.protocolVersion ~= constants.PROTOCOL_VERSION or payload.buildTag ~= constants.BUILD_TAG then
+    return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
   end
   if type(payload.requestId) ~= "string" or not is_non_empty_string(payload.reason) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD

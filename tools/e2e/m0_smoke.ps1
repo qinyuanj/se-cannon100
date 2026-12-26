@@ -157,16 +157,8 @@ function Capture-ValidShot {
 $stInit = Get-EditorStatus
 if (-not $stInit.running) { Write-Error "编辑器实例未运行" -ErrorAction Continue; exit 3 }
 if ($Assets -or $Voyage) {
-  $workspace = & lua -e 'print((assert(require("tools.eggy_workspace").resolve())))'
-  if ($LASTEXITCODE -ne 0) { throw "请在仓库根运行并绑定 SE 宿主" }
-  $project = Get-Content -LiteralPath (Join-Path $workspace "eggy.json") -Raw | ConvertFrom-Json
-  if (-not $project.projectID -or $project.projectID -ne $stInit.map_id -or -not $stInit.is_se_mode) {
-    throw "试玩目标与绑定的 SE 地图不一致"
-  }
-  $diff = (Invoke-CliJson -CliArgs @("code", "diff", "--workspace", $workspace)).Data.data.changelist
-  if (-not $diff -or $diff.differs.Count -or $diff.'only-on-map'.Count -or $diff.'only-local'.Count) {
-    throw "请先核对绑定宿主与编辑器的代码差异"
-  }
+  . (Join-Path $scriptDir "playtest_workspace.ps1")
+  Confirm-PlaytestWorkspace $stInit { param($cliArgs) (Invoke-CliJson -CliArgs $cliArgs).Data } @{}
 }
 
 $head = $null
