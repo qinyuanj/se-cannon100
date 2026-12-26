@@ -1,5 +1,9 @@
 -- 本人操作与战场消息共用 M0 通道。只在通过字段校验之后复制载荷。
 local constants = require("common.m0.constants")
+local ship_stats = require("common.m1.ship_stats")
+local weapons = require("common.m1.weapons")
+local MAX_ID_BYTES = 160
+local DIRECTION_LENGTH_SQUARED_TOLERANCE = 0.001
 local types = constants.MESSAGE_TYPES
 local reject = constants.REJECT_REASON
 local combat = {}
@@ -9,7 +13,7 @@ local function finite(n)
 end
 
 local function identifier(value)
-  return type(value) == "string" and #value > 0 and #value <= 160
+  return type(value) == "string" and #value > 0 and #value <= MAX_ID_BYTES
 end
 
 local function only_fields(value, allowed)
@@ -27,7 +31,7 @@ end
 
 local function direction(value)
   return only_fields(value, { x = true, z = true }) and finite(value.x) and finite(value.z)
-    and math.abs(value.x * value.x + value.z * value.z - 1) < 0.001
+    and math.abs(value.x * value.x + value.z * value.z - 1) < DIRECTION_LENGTH_SQUARED_TOLERANCE
 end
 
 local function copy(value)
@@ -43,11 +47,16 @@ local function integer(n)
   return math.type(n) == "integer" and n >= 0
 end
 
-local function valid_indices(values)
+local function valid_tier(tier)
+  return integer(tier) and ship_stats.gun_columns(tier) ~= nil
+end
+
+local function valid_indices(values, limit)
   if type(values) ~= "table" then return false end
   local seen = {}
   for i, n in pairs(values) do
     if not integer(i) or i < 1 or i > #values or not integer(n) or n < 1 or seen[n] then return false end
+    if limit and n > limit then return false end
     seen[n] = true
   end
   for i = 1, #values do
@@ -65,13 +74,13 @@ local salvoFields = {
 local function valid_salvo(value)
   return only_fields(value, salvoFields) and value.kind == "salvo" and identifier(value.id)
     and identifier(value.voyageId) and finite(value.firedAt)
-    and (value.weapon == "cannon" or value.weapon == "torpedo") and identifier(value.ammo)
+    and weapons.is_known(value.weapon) and identifier(value.ammo)
     and (value.side == "left" or value.side == "right" or value.side == "bow")
     and position(value.shipPosition) and finite(value.shipHeadingDeg)
-    and integer(value.hullTier) and value.hullTier > 0 and finite(value.scale) and value.scale > 0
+    and valid_tier(value.hullTier) and finite(value.scale) and value.scale > 0
     and position(value.origin) and position(value.target) and finite(value.duration) and value.duration >= 0
     and (value.radius == nil or (finite(value.radius) and value.radius >= 0))
-    and valid_indices(value.inFlight) and #value.inFlight > 0
+    and valid_indices(value.inFlight, weapons.shot_count(value.weapon, value.hullTier)) and #value.inFlight > 0
 end
 
 local function valid_growth(growth)
@@ -84,7 +93,7 @@ end
 
 local function public_ship_fields(value)
   return (value.hp == nil or (finite(value.hp) and value.hp >= 0))
-    and (value.hullTier == nil or (integer(value.hullTier) and value.hullTier > 0))
+    and (value.hullTier == nil or valid_tier(value.hullTier))
     and (value.skin == nil or identifier(value.skin))
 end
 
@@ -128,7 +137,7 @@ function combat.validate_weapon_intent(msg)
     return false, reject.PROTOCOL_MISMATCH
   end
   if not identifier(msg.entryId) or not identifier(msg.voyageId) or not identifier(msg.operationId)
-    or (msg.weapon ~= "cannon" and msg.weapon ~= "torpedo") or not valid_aim(msg) then
+    or not weapons.is_known(msg.weapon) or not valid_aim(msg) then
     return false, reject.INVALID_PAYLOAD
   end
   return true
@@ -151,7 +160,7 @@ function combat.valid_receipt(msg)
   if type(msg) ~= "table" or msg.type ~= types.WEAPON_RECEIPT
     or msg.protocolVersion ~= constants.PROTOCOL_VERSION or msg.buildTag ~= constants.BUILD_TAG
     or not identifier(msg.entryId) or not identifier(msg.voyageId) or not identifier(msg.operationId)
-    or (msg.weapon ~= "cannon" and msg.weapon ~= "torpedo")
+    or not weapons.is_known(msg.weapon)
     or (msg.snapshotVersion ~= nil and (not integer(msg.snapshotVersion) or msg.snapshotVersion == 0))
     or (msg.cooldownUntil ~= nil and not finite(msg.cooldownUntil)) then return false end
   if msg.accepted == false then return identifier(msg.reason) and msg.salvo == nil end

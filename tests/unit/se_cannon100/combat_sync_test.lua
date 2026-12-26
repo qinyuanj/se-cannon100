@@ -24,6 +24,31 @@ local function salvo()
 end
 
 describe("本人战斗同步", function()
+  it("本人、公开舰船与齐射只接受合法阶数和该阶武器的原始弹序号", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local server, sender, client = join()
+    local snapshot = client.currentSnapshot
+    local volley = salvo()
+    volley.inFlight = { 18 }
+    assert.is_false(area.publish(field, volley))
+    volley.hullTier, volley.inFlight = 8, { 2 }
+    assert.is_false(combat.valid_object(volley))
+    assert.is_false(combat.valid_object({ id = "ship", kind = "ship", hullTier = 8, position = volley.origin }))
+    assert.is_nil(registry.update_combat_state(server, sender, snapshot.entryId, snapshot.voyageId,
+      { hullTier = 8, cooldowns = {} }))
+    volley.hullTier, volley.inFlight = 7, { 2, 7, 18 }
+    assert.is_true(area.publish(field, volley))
+    volley.weapon, volley.side, volley.ammo = "torpedo", "bow", "salted_fish"
+    volley.hullTier, volley.inFlight = 4, { 2 }
+    assert.is_false(combat.valid_object(volley))
+    volley.hullTier = 5
+    assert.is_true(combat.valid_object(volley))
+    volley.inFlight = { 3 }
+    assert.is_false(combat.valid_object(volley))
+  end)
+
   it("船位由引擎复制，下一次本人进度仍连续，手动重请相同状态能结束等待", function()
     local server, sender, client = join()
     for x = 1, 5 do

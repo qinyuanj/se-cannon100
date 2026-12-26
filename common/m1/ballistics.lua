@@ -4,8 +4,9 @@ local weapons = require("common.m1.weapons")
 
 local ballistics = {}
 
--- 同阶共用基础舰右舷中点。炮距、层距、鱼雷深度和管距为联调初值，单位米。
-local GUN_SPACING = 1
+-- Lv1 右舷前后炮端面实测 z 为 0.548、-0.546 米。两舷按平均炮距对称布置，中炮对齐美术挂点。
+local GUN_SPACING = 0.547
+-- 层距、鱼雷深度和管距为联调初值，单位米。
 local DECK_SPACING = 0.5
 local TORPEDO_DEPTH = 0.5
 local TUBE_SPACING = 1
