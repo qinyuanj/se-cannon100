@@ -35,12 +35,12 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
     assert.are.equal(1, route.progressDelta)
     assert.are.equal(4, #route.checkpoints)
 
-    assert.are.same({ x = 0, y = 0, z = -60 }, route.islandCenter)
+    assert.are.same({ x = 150, y = 0, z = 150 }, route.islandCenter)
     local expected = {
-      { id = "island2_north", x = 0, z = -24 },
-      { id = "island2_east", x = 36, z = -60 },
-      { id = "island2_south", x = 0, z = -96 },
-      { id = "island2_west", x = -36, z = -60 },
+      { id = "island2_north", x = 150, z = 186 },
+      { id = "island2_east", x = 186, z = 150 },
+      { id = "island2_south", x = 150, z = 114 },
+      { id = "island2_west", x = 114, z = 150 },
     }
     for index, cp in ipairs(route.checkpoints) do
       assert.are.equal(expected[index].id, cp.id)
@@ -638,13 +638,13 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
       isolation = base_isolation("test_alpha"),
       leaseTtlSeconds = 60,
     })
+    local route = route_config.get_default_route()
     local registry = session_registry.new({
       runId = "srv-run-e2e",
       spawnPoints = {
-        { id = "spawn_north", position = { x = 0, y = 0, z = 0 }, headingDeg = 90, capacity = 2 },
+        { id = "spawn_north", position = island_route_fixture.north_approach(route), headingDeg = 90, capacity = 2 },
       },
     })
-    local route = route_config.get_default_route()
     local ctrl = ship_control.new({
       shoreObstacles = {
         {

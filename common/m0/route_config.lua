@@ -1,14 +1,14 @@
 -- 手工维护的本图绕「海岛2」测试航线检查点配置（纯 Lua，零引擎依赖；不写入宿主回同步的 data/ 目录）。
 -- 不变式：get_default_route 每次返回独立深拷贝；岛屿与检查点坐标统一采用水平面米制（XZ）。
+local island = require("common.m1.scene_config").get_scene().island
 local route_config = {
   ROUTE_ID = "island2_loop_v1",
-  ISLAND_NAME = "海岛2",
+  ISLAND_NAME = island.name,
   TEST_PROGRESS_DELTA = 1,
 
-  -- 本图「海岛2」参考中心与环岛航线半径（米）；若地图场景调整岛位，仅更新此处具名常量。
-  ISLAND_CENTER_X_METERS = 0,
-  ISLAND_CENTER_Y_METERS = 0,
-  ISLAND_CENTER_Z_METERS = -60,
+  ISLAND_CENTER_X_METERS = island.center.x,
+  ISLAND_CENTER_Y_METERS = island.center.y,
+  ISLAND_CENTER_Z_METERS = island.center.z,
   ISLAND_APPROX_RADIUS_METERS = 24,
   ORBIT_OFFSET_METERS = 36,
   DEFAULT_CHECKPOINT_RADIUS_METERS = 12,
