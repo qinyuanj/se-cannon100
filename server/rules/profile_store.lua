@@ -335,6 +335,14 @@ function profile_store.compute_mutation_transition(currentRecord, params)
       detail = opResultOrReason,
     }
   end
+  local validDraft, draftInvalidReason = profile_schema.validate_profile(draft)
+  if not validDraft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
+      detail = draftInvalidReason or "invalid_mutated_profile",
+    }
+  end
 
   draft.revision = draft.revision + 1
   if params.renewLease ~= false then
@@ -401,6 +409,14 @@ function profile_store.compute_release_transition(currentRecord, params)
           status = profile_schema.COMMIT_STATUS.CANCELLED,
           reason = profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR,
           detail = resOrReason,
+        }
+      end
+      local validDraft, draftInvalidReason = profile_schema.validate_profile(draft)
+      if not validDraft then
+        return nil, {
+          status = profile_schema.COMMIT_STATUS.CANCELLED,
+          reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
+          detail = draftInvalidReason or "invalid_final_save_profile",
         }
       end
       opResult = profile_schema.deep_copy(resOrReason)
@@ -681,6 +697,7 @@ local function is_lease_lost_reason(reason)
   return reason == profile_schema.CANCEL_REASON.LEASE_LOST
     or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
     or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
+    or reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
 end
 
 function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
@@ -713,6 +730,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         active.profile = profile_schema.clone_profile(latestRecord)
         active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
         active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+        active.renewFailed = false
         return {
           ok = true,
           status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -726,6 +744,8 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         }
       end
     end
+    -- 回读无法确认续约成功时仍在有效期内也停止新增写入，避免凭旧租约继续提交。
+    active.renewFailed = true
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
@@ -751,6 +771,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   active.profile = outcome.record
   active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
   active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+  active.renewFailed = false
 
   return {
     ok = true,
@@ -796,6 +817,15 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       reason = profile_schema.CANCEL_REASON.LEASE_LOST,
     }
   end
+  if active.renewFailed == true then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+      attempts = 0,
+      opId = params.opId,
+    }
+  end
 
   local function run_mutation_once()
     return execute_update_with_retry(self, active.storageKey, function(currentValue)
@@ -823,6 +853,22 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       local committedOp = latestRecord.processedOps[params.opId]
       if committedOp ~= nil then
         local recovered = profile_schema.clone_profile(latestRecord)
+        local leaseStillOwned = type(recovered.lease) == "table"
+          and recovered.lease.ownerId == active.ownerId
+          and recovered.lease.epoch == active.epoch
+        if not leaseStillOwned then
+          if self.activeLeases[params.accountKey] == active then
+            self.activeLeases[params.accountKey] = nil
+          end
+          return {
+            ok = false,
+            status = profile_schema.COMMIT_STATUS.CANCELLED,
+            reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+            recoveredCommittedOp = true,
+            opId = params.opId,
+            attempts = outcome.attempts,
+          }
+        end
         if self.activeLeases[params.accountKey] == active then
           active.profile = recovered
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
@@ -907,6 +953,83 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     attempts = outcome.attempts,
     profile = profile_schema.clone_profile(active.profile),
     sessionProfileData = profile_schema.to_session_profile_data(active.profile),
+  }
+end
+
+-- 按“事件类型 + 稳定业务编号”组合去重键，余额、成长与结果回执在同一次 UpdateAsync 内提交。
+function StoreMethods:apply_business_event(params, nowSeconds)
+  assert(type(params) == "table", "business event params required")
+  assert(is_non_empty_string(params.eventType), "eventType required")
+  assert(is_non_empty_string(params.businessId), "businessId required")
+  assert(type(params.mutator) == "function", "mutator function required")
+
+  local opId = profile_schema.make_event_op_id(params.eventType, params.businessId)
+  local result = self:apply_account_mutation({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    opId = opId,
+    opType = params.eventType,
+    mutator = params.mutator,
+    renewLease = params.renewLease,
+  }, nowSeconds)
+  result.eventType = params.eventType
+  result.businessId = params.businessId
+  result.opId = opId
+  result.dedupKey = opId
+  return result
+end
+
+-- 双档对账读取：始终 UseCache=false；读失败或未知新版返回明确原因，供调用方保留线索。
+function StoreMethods:read_account_profile(params)
+  assert(type(params) == "table", "read params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  local actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER
+  local storageKey = profile_schema.build_storage_key(params.accountKey, actorKind)
+  local okRead, recordOrErr, keyInfo = read_without_cache(self, storageKey)
+  if not okRead then
+    return {
+      ok = false,
+      found = false,
+      reason = "read_failed",
+      error = tostring(recordOrErr),
+      storageKey = storageKey,
+    }
+  end
+  if recordOrErr == nil then
+    return {
+      ok = true,
+      found = false,
+      record = nil,
+      storageKey = storageKey,
+      keyInfo = keyInfo,
+    }
+  end
+  if type(recordOrErr) ~= "table" then
+    return {
+      ok = false,
+      found = true,
+      reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
+      storageKey = storageKey,
+      keyInfo = keyInfo,
+    }
+  end
+  local upgraded, invalidReason = profile_schema.upgrade_profile(recordOrErr)
+  if not upgraded then
+    return {
+      ok = false,
+      found = true,
+      reason = invalidReason,
+      rawRecord = profile_schema.clone_profile(recordOrErr),
+      storageKey = storageKey,
+      keyInfo = keyInfo,
+    }
+  end
+  return {
+    ok = true,
+    found = true,
+    record = upgraded,
+    storageKey = storageKey,
+    keyInfo = keyInfo,
   }
 end
 
