@@ -1,6 +1,6 @@
 -- 服务端简化船体权威操控、超时停船与碰撞校正规则（纯 Lua，零引擎依赖）。
 -- 不变式：同一步所有船体基于步起始位姿统一计算候选位姿并经确定性碰撞校正后写回；
--- 历史已关闭入场/出船与非严格递增输入序号一律拒绝，不污染当前船位与航向。
+-- 历史已关闭入场/出船、旧连接代次及同代次非严格递增输入序号一律拒绝，不污染当前船位与航向。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local sprint = require("common.m1.ship_stats").resolve({}).sprint
@@ -51,6 +51,7 @@ local function clone_ship(ship)
     headingDeg = ship.headingDeg,
     radius = ship.radius,
     baseSpeed = ship.baseSpeed,
+    lastInputEpoch = ship.lastInputEpoch,
     lastInputSeq = ship.lastInputSeq,
     moveDirX = ship.moveDirX,
     moveDirZ = ship.moveDirZ,
@@ -213,6 +214,7 @@ function ship_control.register_ship(state, params, nowSeconds)
       and params.radius or state.shipRadius,
     baseSpeed = is_finite_number(params.baseSpeed) and params.baseSpeed > 0
       and params.baseSpeed or state.baseSpeed,
+    lastInputEpoch = 1,
     lastInputSeq = 0,
     moveDirX = 0,
     moveDirZ = 0,
@@ -296,10 +298,19 @@ function ship_control.submit_input(state, sender, payload, nowSeconds)
   if ship.voyageId ~= payload.voyageId then
     return { accepted = false, reason = constants.REJECT_REASON.STALE_VOYAGE }
   end
-  if payload.inputSeq <= ship.lastInputSeq then
+  if payload.connectionEpoch < ship.lastInputEpoch then
+    return { accepted = false, reason = constants.REJECT_REASON.STALE_CONNECTION }
+  end
+  local newConnection = payload.connectionEpoch > ship.lastInputEpoch
+  if not newConnection and payload.inputSeq <= ship.lastInputSeq then
     return { accepted = false, reason = constants.REJECT_REASON.STALE_INPUT_SEQ }
   end
 
+  if newConnection then
+    clear_motion(ship, "connection_changed")
+    ship.lastInputEpoch = payload.connectionEpoch
+    ship.lastInputSeq = 0
+  end
   ship.lastInputSeq = payload.inputSeq
   local now = is_finite_number(nowSeconds) and nowSeconds or 0
 
