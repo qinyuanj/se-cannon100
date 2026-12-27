@@ -241,6 +241,23 @@ function protocol.validate_sync_rejected(payload)
   return true, nil
 end
 
+-- 协议 6 的早期操控和商店包没有代次，限第一次连接使用。
+local firstConnectionRequests = {
+  [constants.MESSAGE_TYPES.CONTROL_INPUT] = true,
+  [constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST] = true,
+  [constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST] = true,
+  [constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST] = true,
+}
+
+function protocol.normalize_request(payload)
+  if type(payload) ~= "table" or payload.connectionEpoch ~= nil
+    or payload.protocolVersion ~= 6 or not firstConnectionRequests[payload.type] then return payload end
+  local request = {}
+  for key, value in pairs(payload) do request[key] = value end
+  request.connectionEpoch = 1
+  return request
+end
+
 function protocol.build_control_input(fields)
   assert(type(fields) == "table", "fields must be a table")
   return {

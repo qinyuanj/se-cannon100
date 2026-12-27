@@ -153,7 +153,7 @@ local function start_shop_bus()
   bus:drain()
   bus:drain()
   bus.client:retry_sync()
-  return bus, bridge
+  return bus, bridge, cFixture
 end
 
 describe("C2 服务器会话与连接边界", function()
@@ -260,6 +260,62 @@ describe("C2 服务器会话与连接边界", function()
     bus.remote:FireServer(control(current.connectionEpoch, 100))
     assert.are.equal(1, #received)
     assert.are.equal(current.connectionEpoch, received[1].connectionEpoch)
+  end)
+
+  it("主动同步接回时旧监听失效，连续顶号清空上一台客户端的操控", function()
+    local stops = {}
+    local bus = fixture.start({
+      onSessionDisconnected = function(_, stopped) stops[#stops + 1] = stopped.accountKey end,
+    })
+    local old = bus.server.playerConnections.alpha[2].callback
+    bus.player.LoseClient:emit()
+    bus.client:retry_sync()
+    assert.are.equal(2, bus.client.syncState.currentSnapshot.connectionEpoch)
+    old()
+    assert.are.equal("active", registry.get_session(bus.server.registry, "alpha").state)
+    bus.player.OnRelay:emit()
+    assert.are.equal(3, bus.client.syncState.currentSnapshot.connectionEpoch)
+    assert.are.same({ "alpha", "alpha" }, stops)
+    assert.are.equal(1, bus.player.LoseClient.listener_count())
+  end)
+
+  it("协议 6 无代次字段的历史操控、开窗和偏好仅在首次连接生效", function()
+    local bus = start_shop_bus()
+    local session = bus:session()
+    session.combat.growth.skills = { 10 }
+    session.combat.growth.choices = {}
+    bus.server:update_combat_state(session, session.combat)
+    local controls = 0
+    bus.server.hooks.onControlInput = function() controls = controls + 1 end
+    local function legacy(msg)
+      msg.connectionEpoch = nil
+      bus.remote:FireServer(msg)
+    end
+    local function send()
+      legacy(protocol.build_control_input({
+        entryId = session.entryId, voyageId = session.voyageId, inputSeq = 1, dirX = 1, throttle = 1,
+      }))
+      legacy(protocol.build_shop_open_panel_request({ entryId = session.entryId, businessId = "diamond_100" }))
+      legacy(protocol.build_auto_aim_toggle_request({
+        entryId = session.entryId, enabled = not bus:session().entitlements.autoAimEnabled,
+      }))
+      bus:drain()
+    end
+    send()
+    assert.are.equal(1, controls)
+    local enabled = bus:session().entitlements.autoAimEnabled
+    assert.are_not.equal(session.entitlements.autoAimEnabled, enabled)
+    bus.player.OnRelay:emit()
+    send()
+    assert.are.equal(1, controls)
+    assert.are.equal(enabled, bus:session().entitlements.autoAimEnabled)
+    local opened = 0
+    for _, packet in ipairs(bus.received) do
+      if packet.type == constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT and packet.allowed then
+        opened = opened + 1
+      end
+    end
+    assert.are.equal(1, opened)
   end)
 
   it("input_mapper 更新代次时沿用同船递增序号并携带最新代次", function()
@@ -454,6 +510,30 @@ describe("C2 服务器会话与连接边界", function()
     bus:drain()
     bus:drain()
     assert.are.equal(not initialEnabled, bus:session().entitlements.autoAimEnabled)
+  end)
+
+  it("排队中的旧连接核对不写入新连接，当前客户端可继续按累计份数核对", function()
+    local bus, bridge, goods = start_shop_bus()
+    local session = bus:session()
+    goods:set_commodity_count("alpha", 10002, 1)
+    local function query(epoch)
+      bus.remote:FireServer(protocol.build_shop_reconcile_request({
+        entryId = session.entryId, connectionEpoch = epoch, businessId = "diamond_100",
+      }))
+    end
+    local function balance()
+      return bridge.store:get_active_lease("alpha").profile.wallet.diamondBalance
+    end
+    assert.are.equal(0, balance())
+    query(session.connectionEpoch)
+    assert.are.equal(1, bridge.store:get_pending_queue_depth("alpha"))
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.equal(0, balance())
+    query(bus:session().connectionEpoch)
+    bus:drain()
+    assert.are.equal(100, balance())
+    assert.are.equal(100, bus:session().entitlements.diamondBalance)
   end)
 
   it("旧代次开窗、旧入场或旧代次核对请求被拒绝且不污染新会话商店视图", function()

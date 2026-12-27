@@ -470,87 +470,58 @@ function runtime.start(hooks)
     return disc
   end
 
-  function instance:relay_client(player)
+  local function connect_player(player, relay)
     if not player then return { action = "ignored", reason = "missing_player" } end
     local accountKey = tostring(player.UserId)
-    if self.playersByAccount[accountKey] ~= player then
-      return { action = "ignored", reason = "stale_player" }
-    end
-    -- 顶号接回后旧回调闭包失效，迟到的旧 LoseClient/OnRelay 不再误伤新连接。
-    bind_player_signals(accountKey, player)
-    self.connectionSeq = self.connectionSeq + 1
-    local result = session_registry.register_player(registry, {
-      accountKey = accountKey,
-      displayName = player:GetName(),
-      actorKind = constants.ACTOR_KINDS.PLAYER,
-      connectionId = string.format("%s:conn:%d", runId, self.connectionSeq),
-      requiresRecovery = safe_call(activeHooks.requiresRecovery, accountKey, player) == true,
-    }, server_now())
-    if result.message then
-      self:send_message(accountKey, result.message)
-      if revival then revival:connection(instance, result.session, true) end
-    end
-    if result.action == "spawned" then
-      result = spawned(result, player)
-      safe_call(self.hooks.onPlayerJoined, self, player, result.session)
-    elseif (result.action == "reconnected" or result.action == "rebound")
-      and result.session.state == constants.SESSION_STATE.RECOVERING
-      and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
-      safe_call(self.hooks.onPlayerJoined, self, player, result.session)
-    end
-    return result
-  end
-
-  local function handle_player_added(player)
-    if not player then
-      return
-    end
-    local accountKey = tostring(player.UserId)
-    local alreadyBoundPlayer = instance.playersByAccount[accountKey]
-    local isSameConnection = alreadyBoundPlayer == player
-    local existingSession = session_registry.get_session(registry, accountKey)
-    local connectionId
-    if isSameConnection and existingSession then
-      connectionId = existingSession.connectionId
-    else
+    local previous = instance.playersByAccount[accountKey]
+    if relay and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    local existing = session_registry.get_session(registry, accountKey)
+    local same = not relay and previous == player and existing and existing.state ~= constants.SESSION_STATE.DISCONNECTED
+    local connectionId = same and existing.connectionId
+    if not connectionId then
       instance.connectionSeq = instance.connectionSeq + 1
       connectionId = string.format("%s:conn:%d", runId, instance.connectionSeq)
     end
-
     instance.playersByAccount[accountKey] = player
-    if not isSameConnection or not instance.playerConnections[accountKey] then
+    if not same or not instance.playerConnections[accountKey] then
       bind_player_signals(accountKey, player)
     end
 
-    local needsRecovery = safe_call(instance.hooks.requiresRecovery, accountKey, player) == true
     local result = session_registry.register_player(registry, {
       accountKey = accountKey,
       displayName = player:GetName(),
       actorKind = constants.ACTOR_KINDS.PLAYER,
       connectionId = connectionId,
-      requiresRecovery = needsRecovery,
+      requiresRecovery = safe_call(instance.hooks.requiresRecovery, accountKey, player) == true,
     }, server_now())
-
     if result.action == "spawned" then
       result = spawned(result, player)
-      safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
-    elseif result.action == "rebound" then
-      fire_to_account(accountKey, result.message)
-      if result.session.state == constants.SESSION_STATE.RECOVERING
-        and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
-        safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+    elseif result.action == "reconnected" or result.action == "rebound" then
+      if result.action == "rebound" then
+        safe_call(instance.hooks.onSessionDisconnected, instance, existing, previous)
+      elseif revival then
+        revival:connection(instance, result.session, true)
       end
-    elseif result.action == "recovering" or result.action == "reconnected" then
-      if revival and result.action == "reconnected" then revival:connection(instance, result.session, true) end
+      fire_to_account(accountKey, result.message)
+    end
+    if result.session and result.action ~= "deduplicated" and result.action ~= "spawn_failed" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     end
-
-    if player.Character then
+    if player.Character and not relay then
       local rebind = session_registry.handle_character_rebind(registry, accountKey, tostring(player.Character))
       if rebind.action == "rebind_visual" then
         safe_call(instance.hooks.onCharacterRebind, instance, rebind, player)
       end
     end
+    return result
+  end
+
+  function instance.relay_client(_, player)
+    return connect_player(player, true)
+  end
+
+  local function handle_player_added(player)
+    return connect_player(player, false)
   end
 
   function instance.prepare_leave(_, session)
@@ -608,6 +579,7 @@ function runtime.start(hooks)
           if bound or type(payload) ~= "table" or payload.type ~= constants.MESSAGE_TYPES.SYNC_REQUEST
             or playersService:GetPlayerByUserId(accountKey) ~= player then return end
         end
+        payload = protocol.normalize_request(payload)
         local sender = {
           accountKey = accountKey,
           displayName = player:GetName(),
@@ -668,7 +640,7 @@ function runtime.start(hooks)
         local previous = session_registry.get_session(registry, accountKey)
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if result.action == "snapshot" and result.session then
-          if not bound then
+          if not bound or (previous and previous.state == constants.SESSION_STATE.DISCONNECTED) then
             instance.playersByAccount[accountKey] = player
             bind_player_signals(accountKey, player)
           end
