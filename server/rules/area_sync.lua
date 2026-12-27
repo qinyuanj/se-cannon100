@@ -48,7 +48,8 @@ function area.leave(field, entryId, voyageId)
   if not voyageId then return end
   area.remove(field, voyageId)
   for id, object in pairs(field.objects) do
-    if object.voyageId == voyageId then area.remove(field, id) end
+    local shot = field.shotsBySalvo[id]
+    if object.voyageId == voyageId or (shot and shot.entryId == entryId) then area.remove(field, id) end
   end
 end
 

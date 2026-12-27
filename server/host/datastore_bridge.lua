@@ -202,9 +202,12 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
 
     self.inFlightRecoveryEntries[entryId] = nil
 
-    -- 异步返回核对玩家与入场编号：防止离场后才返回的响应污染新入场或新船
     local latestSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-    if not latestSession or latestSession.entryId ~= entryId then
+    local stillRecovering = latestSession
+      and latestSession.entryId == entryId
+      and latestSession.state == constants.SESSION_STATE.RECOVERING
+      and latestSession.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
+    if not stillRecovering then
       if result and result.ok then
         self.store:release_entry({
           accountKey = accountKey,
@@ -243,31 +246,37 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
   end)
 end
 
-function BridgeMethods:_enqueue_profile_write(runtimeInstance, params, writeFn, onComplete)
-  local accountKey = params.accountKey
-  local entryId = params.entryId
+function BridgeMethods:enqueue_write(runtimeInstance, params, writeFn, onComplete)
+  local accountKey, entryId = params.accountKey, params.entryId
   local guard = self.store:create_async_guard(accountKey, entryId)
+  self.store:enqueue_account_task(accountKey, entryId, params.opId or params.businessId, function()
+    local ok, result = pcall(writeFn, self.store, params, self:_now())
+    if not ok then
+      print(string.format("[se-cannon100] 主档写入异常 entry=%s reason=%s", entryId, tostring(result)))
+      result = { ok = false, reason = "write_failed" }
+    end
+    local session = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey)
+    local valid = self.store:verify_async_guard(guard, accountKey, entryId)
+      and session ~= nil and session.entryId == entryId
+    safe_call(onComplete, result, valid)
+    return result
+  end)
+  self:_pump_account_queue(accountKey)
+end
 
-  self.store:enqueue_account_task(accountKey, entryId, params.opId, function()
-    local result = writeFn(self.store, params, self:_now())
-    local validGuard = self.store:verify_async_guard(guard, accountKey, entryId)
-    local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
-    local validSession = currentSession ~= nil and currentSession.entryId == entryId
-
-    if validGuard and validSession and result.ok and result.sessionProfileData then
+function BridgeMethods:_enqueue_profile_write(runtimeInstance, params, writeFn, onComplete)
+  self:enqueue_write(runtimeInstance, params, writeFn, function(result, valid)
+    if valid and result.ok and result.sessionProfileData then
       session_registry.update_progress_and_entitlements(
         runtimeInstance.registry,
-        accountKey,
+        params.accountKey,
         result.sessionProfileData.confirmedProgress,
         result.sessionProfileData.entitlements
       )
-      runtimeInstance:send_snapshot(accountKey)
+      runtimeInstance:send_snapshot(params.accountKey)
     end
-    safe_call(onComplete, result, validGuard and validSession)
-    return result
+    safe_call(onComplete, result, valid)
   end)
-
-  self:_pump_account_queue(accountKey)
 end
 
 function BridgeMethods:submit_account_mutation(runtimeInstance, params, onComplete)
@@ -342,11 +351,12 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   end
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
-  self:_spawn(function()
+  self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
     local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now())
     self.inFlightSaveTasks[taskInfo.taskKey] = nil
     self:_notify_save_listeners(taskInfo.taskKey, result)
   end)
+  self:_pump_account_queue(cleanup.accountKey)
   return taskInfo
 end
 
@@ -359,6 +369,8 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   game:BindToClose(function(closeReason)
     local activeSessions = runtimeInstance and session_registry.list_active_sessions(runtimeInstance.registry) or {}
     for _, session in ipairs(activeSessions) do
+      local progression = runtimeInstance.hooks and runtimeInstance.hooks.progression
+      if progression then progression.revival:connection(runtimeInstance, session, false, true) end
       self:schedule_leave_save({
         accountKey = session.accountKey,
         entryId = session.entryId,

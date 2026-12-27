@@ -125,6 +125,82 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Duel -Grow
 - **重进建船**　两笔 25% 宝箱经验使本级经验依次为 37.5、75，累计 175。升 3 级选 27 后花 300 万贝里买前桅横帆，余额 20。重放购买仍为修订号 15。降阶和重学后各从读回的隔离档建船，按 0.1 秒位移测得航速分别为 10 和 13，单舷发数分别为 3 和 4，每发伤害 80，装填 5 秒。恢复后的 2 阶船生命上限 700，与客户端预览一致。
 - **外观与回收**　单舷炮数依次为 3、4、8、10、10、12、18，单轮雷数为 1、1、1、1、2、2、2。21 次同外观换船、21 次阵亡、14 次实体销毁均已解绑。四向枢轴误差按六位小数记录均为 0，临时船体残留数为 0。此项检查客户端预设和弹道采样，十杀触发与放大后的服务端碰撞另验。
 
+### M1-B2、B4 与 M2 持续效果、三路复活
+
+用单人 PC 和一艘临时靶船复跑。首次选卡和购物走正式按钮。[成长探针](../tools/e2e/m1_progression_probe.lua)只在 Studio 专用测试域提供造档、发奖励和靶船还击。
+
+在 `server/main.lua` 临时设置独立的测试域。把 `sample01` 换成本轮的字母数字编号，重进沿用同一编号。先检查部署计划，应用后确认在线代码三类差异为 0。
+
+```lua
+local profileBridge = datastore_bridge.new({
+  testScope = game:GetService("RunService"):IsStudio() and "m1_progress_sample01" or nil,
+})
+```
+
+```powershell
+$target = "百人海战大乱斗"
+pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill 10 -KeepPlaying -OutDir tmp/m1-selection
+& $CLI --editor-instance $target exec --platform server --file tools/e2e/m1_progression_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_progression_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_shop_probe.lua
+```
+
+1. 新档可选 `-FirstSkill 1`、`10` 或 `23`。在 `summary.json` 查 `first_skill.tapped` 和 `selected`。已有首选时直接读回。每次点按前重新查询客户端探针的 `*_px`，用 `input touch <x> <y> --phase tap`。
+2. 服务端执行 `return require("server.main").progressProbe.reward("low")` 入账 99 万贝里。点购买后核对拒绝，再将参数改为 `"full"`，追加 201。等余额达到 300 再买实心弹，核对持有状态后手动切弹并关店。
+3. 按[双船实弹复跑](#双船实弹复跑)的航线驶到试射点，注入双端交火探针。开店后用服务端的同一 `progressProbe` 调用 `counter(1, false)` 让靶船开火。关店后用 `reward("level")` 发 100 经验。收起选卡，操船开火，再展开选 19。
+4. 每条复活路线从试射点开始。用 `prepare(8)` 准备隔离档，等 `write=confirmed`。用 `counter(1, true)` 触发阵亡，在等待期买弹。调用 `reward("inflight")` 模拟阵亡后的在途收益。关店后等倒计时结束或点一次主动复活，核对 `route`、`history`、`nowLeft`、`safeLeft`、`shieldDuration`、`entry` 和 `voyage`。
+5. 每局结束前依次调用两端的 `combatProbe.stop()`、客户端的 `shopProbe.stop()` 和服务端的 `progressProbe.stop()`。执行 `play stop --wait-idle`，检查完整日志与地图状态。最后把构造恢复成 `datastore_bridge.new()` 并重新部署。
+
+协议 5。以下隔离档 PC 记录来自 `m1-b2-b4-m2-r2` 至 `r6`。本机回执根目录为 `tmp/swarm-b2-8145288/`。每局的 `steps.jsonl` 记录输入、回执和采样时间，`summary.json` 记录会话与退出检查。各局退出时均为 `FRESH_COMPLETE`，错误和警告均为 0，地图 `dirty=false`，三类代码差异均为 0。
+
+| 构建和会话 | 复跑结果 | 证据 |
+| --- | --- | --- |
+| r2 `3cfcda7` | 港内选 10。海上受击后升到 2 级，生命从 420/500 变为 520/600，舰体仍为 1 阶。收起面板航行 1 米并开火。再打开选 19，下一轮炮装填从 6 秒变成 5 秒。 | [首选](m1-playtest/skill-first.png)、[升级](m1-playtest/skill-upgrade.png) |
+| r2 `3cfcda7` | 链弹减速和点燃各叠 3 层。点损管清空两种效果，首次恢复后为 170，余下 9 次恢复后为 260。 | [效果层数](m1-playtest/skill-effects.png) |
+| r2 `5b0e332` | 重进读到技能 10、19，余额 200，已装实心弹。用 8 级隔离档依次验立即、免惩罚、普通复活，各新增 1 条阵亡历史。 | [阵亡选择](m1-playtest/revival-routes.png) |
+| r3 `63d380f`、`5e16dd3` | 1 级阵亡开店停在 1 秒，买实心弹后余额 150 降到 50。关店回港，旧船和外观均回收。另一次 2 级普通复活降为 1 级，生命 500，保留技能 10、实心弹和 320 万贝里。出港开火恢复 6 秒装填。 | [回港护盾](m1-playtest/revival-shield.png) |
+| r3 `6e6c8e7` | 重进读回上一局阵亡购物的 50 万贝里和两种弹药。隔离候选实测技能 23、24 将上限分别提升至 550、720。技能 11 每跳恢复 15，技能 15 使损管冷却变为 53 秒。技能 2 将鱼雷速度提升到 22 米/秒，技能 6 将装填缩短为 9 秒。 | `r3-shop-reentry/steps.jsonl` |
+| r4 `0c42c8d` | 开店期间生命从 500 降到 420。两船接触后玩家剩 270、靶船剩 300。贴住跨过冷却只触发一次，分离到 9.67 米再接触后分别剩 120、100。 | [开店受击](m1-playtest/ammo-under-fire.png)、[技能 1 撞击](m1-playtest/skill-ram.png) |
+| r5 `edf11ae` | 余额 99 时拒购。补到 300 后 `op:3` 成交，原号重发和 `op:4` 再买均保留 200，持有列表为 `1,2`。切弹与关店后武器输入数为 0。 | [余额不足](m1-playtest/ammo-low.png)、[已购买](m1-playtest/ammo-owned.png) |
+| r5 `edf11ae`、r6 `b9f8a93` | `op:8` 开炮，`op:9` 切弹时 3 发霰弹仍在飞行，装填截止均为 `1798364306.3742`。旧弹每发 40、半径 3 米，`op:10` 每发 80、半径 1 米，靶船生命依次为 500、380、140。重进双端均读回余额 200、持有 `1,2`、装配 2。 | `r5-controls/steps.jsonl`、`r6-reentry/readback.png` |
+
+#### 默认主档回归
+
+恢复 `datastore_bridge.new()` 后，r6 会话 `025ba96` 的霰弹命中回执为 `460.0` 和 `420.0`。原脚本按整数字符串匹配，误报了伤害或冷却异常。[双船检查](../tools/e2e/m1_duel.ps1)现按整行舰船记录和逐发目标匹配生命值，兼容小数部分为零的写法。错目标、错序号、`420.1` 和 `4200` 的反例均被拒绝。
+
+会话 `f4b7ef7` 用 `-Duel -Growth -Hulls` 复跑，命中飘字 5 次，弹体生成和移除各 13 发。舰体验收到第 31 项时脚本中断。在同一会话核对原回执后续跑余下 25 项。56 个状态的编号各异，临时对象残留均为 0。三个开关全部通过，退出记录为 `FRESH_COMPLETE`，错误、警告、代码差异均为 0，`dirty=false`。见本机 `r6-combined/summary.json`。
+
+#### 8 级复活对照
+
+r2 会话 `5b0e332` 和 r6 会话 `b9f8a93` 均跑过三路。每路从 8 级 75/450 经验、150 万贝里、两类复活各 1 次开始。隔离档提供次数，靶船触发阵亡。等待期花 100 万贝里，探针模拟一笔 50 经验和 60 万贝里的在途收益。三路复活后均持实心弹、余额 110、满血，首次出船护盾 5 秒。平台扣款、真实跨服和双账号击沉收益另验。
+
+| 路线 | 等级与经验 | 技能与候选 | 舰体与单舷发数 | 剩余次数（立即、免惩罚） |
+| --- | --- | --- | --- | --- |
+| 普通 | 7 级 50/400 | 移除 28，候选含 28 | 2 阶 4 发 | 1、1 |
+| 立即 | 7 级 50/400 | 移除 28，候选含 28 | 2 阶 4 发 | 0、1 |
+| 免惩罚 | 8 级 125/450 | 保留 7 项技能与候选 1、2、6 | 3 阶 8 发 | 1、0 |
+
+r6 会话 `b9f8a93` 的立即复活请求为 `op:5`。结算后再为同一阵亡模拟交付 1 次立即复活。重放旧请求，回执仍为 0 次，当前主档为 1 次。重放前后修订号均为 34，历史只有 1 条，`mutated=false`。
+
+#### 720 组离线重放
+
+在仓库根用 PowerShell 7 执行。每组使用独立存储夹具，调用生产代码 `profile_store`、`growth_ledger` 和 `revival`。
+
+```powershell
+New-Item -ItemType Directory -Force tmp | Out-Null
+@'
+local replay = require("tests.support.m2_revive_replay")
+local result = replay.run_all()
+print(replay.format_summary(result))
+local file = assert(io.open("tmp/revival-720.csv", "wb"))
+assert(file:write(replay.format_csv_rows(result), "\n"))
+assert(file:close())
+assert(result.total == 720 and result.failed == 0)
+'@ | lua -
+```
+
+普通到期、立即、免惩罚、开店买弹、在途收益共有 120 种顺序。每种在第 0 至 5 个事件后切换写入者。720 组全部通过，每组仅一条历史、一次结算，三路各 240 组。A 结算 540 组，B 结算 180 组。待结算时实际开店和关店共检查 432 次，C 接管后拒绝旧写入者 1,440 次。逐组结果见本机 `tmp/swarm-b2-8145288/revival-720.csv`。
+
 ## M1-A5、A6 实弹与航行实测
 
 基线 `28b776f` 的 PC 会话 `96fa4c8` 已驶出西北门。正常入口的火炮和鱼雷均返回 `hook=nil accepted=false reason=weapon_unhandled`。修复版使用协议 3。以下目录均相对于本机回执根目录 `tmp/m1-combat-28b776f-01a2b51c/`。

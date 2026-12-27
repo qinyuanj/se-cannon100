@@ -1,5 +1,5 @@
 # M0 实机冒烟：经 editor-cli 在 SE 试玩中核对服务端权威状态、客户端同步与样品商店 UI、有效截图与零错误日志。
-# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-Assets] [-Voyage|-Duel] [-Growth] [-Hulls] [-KeepPlaying]
+# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-FirstSkill 10] [-Assets] [-Voyage|-Duel] [-Growth] [-Hulls] [-KeepPlaying]
 # -Assets 检查清单装配，可用 -ReopenDir 指定保存重开回执目录。-Voyage 会按正常航行规则增加测试进度。
 # 退出码：0 全部通过 / 1 有断言失败 / 3 外部工具或探针缺失。
 param(
@@ -8,6 +8,7 @@ param(
   [string]$OutDir = "",
   [int]$PlayTimeoutSec = 90,
   [int]$SettleSeconds = 3,
+  [ValidateSet(1, 10, 23)][int]$FirstSkill = 10,
   [switch]$Assets,
   [string]$ReopenDir,
   [string]$PreviewDir = "tmp/asset-previews",
@@ -94,6 +95,46 @@ function Invoke-CliJson {
     try { $parsed = $res.Raw.Substring($start) | ConvertFrom-Json } catch { $parsed = $null }
   }
   return [pscustomobject]@{ ExitCode = $res.ExitCode; Raw = $res.Raw; Data = $parsed }
+}
+
+function Confirm-FirstSkill {
+  $probe = @"
+if not game:GetService('RunService'):IsStudio() then return 'unavailable' end
+local m = require('client.main')
+local snapshot = m.runtime.syncState.currentSnapshot
+local growth = snapshot and snapshot.combat.growth
+if not growth or snapshot.combat.death then return 'waiting' end
+if #growth.skills > 0 and snapshot.controllable then return 'ready ' .. growth.skills[1] end
+for _, choice in ipairs(m.skillPanel:get_interactables().list) do
+  if choice.index and choice.skillId == $FirstSkill and choice.available and choice.center then
+    return string.format('choose %.0f %.0f', choice.center.x, choice.center.y)
+  end
+end
+return 'waiting'
+"@
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  $sent = $false
+  do {
+    $res = Invoke-CliJson @("exec", "--platform", "client", $probe)
+    if (-not $res.Data.success -or $res.Data.execution_mode -ne "sync_eval") { throw $res.Raw }
+    $state = ([string]$res.Data.result).Trim()
+    if ($state -match '^ready (\d+)$') {
+      $learned = [int]$Matches[1]
+      if ($sent -and $learned -ne $FirstSkill) { throw "首选回执不符，实测技能为 $learned" }
+      $report.first_skill = @{ selected = $learned; tapped = $sent }
+      return
+    }
+    if (-not $sent -and $state -match '^choose (\d+) (\d+)$') {
+      $pointX, $pointY = $Matches[1], $Matches[2]
+      $shot = Capture-ValidShot "first_skill.png"
+      if (-not $shot.valid) { throw "首选截图无效" }
+      $tap = Invoke-CliJson @("input", "touch", $pointX, $pointY, "--phase", "tap")
+      if (-not $tap.Data.success) { throw $tap.Raw }
+      $sent = $true
+    }
+    Start-Sleep -Milliseconds 300
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "等待首选回执或恢复驾驶超时，最后状态为 $state"
 }
 
 function Get-EditorStatus {
@@ -248,6 +289,7 @@ try {
     Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
   }
 
+  Confirm-FirstSkill
   $serverRes = Invoke-Probe -Platform "server" -FilePath $serverProbe
   $report.server_probe = $serverRes.text
   $serverOk = $serverRes.ok -and ((Get-ProbeField $serverRes.text "ok") -eq "true")

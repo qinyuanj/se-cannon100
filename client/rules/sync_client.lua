@@ -123,7 +123,15 @@ end
 
 local function queue_intent(state, intent, nowSeconds, build)
   local snapshot = state.currentSnapshot
-  if not state.readiness.network or not state.hasAuthorizedShip or not snapshot.controllable then
+  if not state.readiness.network or not snapshot or snapshot.recoveryStatus ~= constants.RECOVERY_STATUS.READY then
+    return { action = "blocked", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
+  end
+  local death = snapshot.combat.death
+  local action = build == combat.build_ship_action and type(intent) == "table" and intent.action
+  if death and combat.can_use_while_sunk(action) then
+    intent = combat.copy(intent)
+    intent.deathId = intent.deathId or death.id
+  elseif not state.hasAuthorizedShip or (not snapshot.controllable and (action ~= "choose_skill" or death)) then
     return { action = "blocked", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
   end
   state.operationSeq = state.operationSeq + 1
@@ -223,7 +231,8 @@ local function handle_receipt(state, msg, nowSeconds)
   local snapshot = state.currentSnapshot
   if not pending or not snapshot or msg.entryId ~= snapshot.entryId or msg.voyageId ~= snapshot.voyageId
     or msg.connectionEpoch ~= snapshot.connectionEpoch
-    or msg.weapon ~= pending.message.weapon or msg.action ~= pending.message.action then
+    or msg.weapon ~= pending.message.weapon or msg.action ~= pending.message.action
+    or msg.deathId ~= pending.message.deathId then
     return { action = "ignored_receipt" }
   end
   state.pendingWeapons[msg.operationId] = nil

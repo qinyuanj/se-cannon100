@@ -206,11 +206,12 @@ function ship_body.create(options)
     return reg.ship, unit
   end
 
-  function manager:cleanup_for_session(cleanup)
-    if not cleanup or not cleanup.accountKey then
-      return
-    end
-    ship_control.unregister_ship(self.controller, cleanup.accountKey, cleanup.entryId, cleanup.voyageId)
+  function manager:cleanup_for_session(cleanup, keepEntry)
+    if not cleanup or not cleanup.accountKey then return end
+    local removed = ship_control.unregister_ship(
+      self.controller, cleanup.accountKey, cleanup.entryId, cleanup.voyageId, keepEntry
+    )
+    if removed.action ~= "unregistered" then return end
     local unit = self.unitsByAccount[cleanup.accountKey]
     if unit then
       destroy_unit_safely(unit)
@@ -238,7 +239,8 @@ function ship_body.create(options)
       self.simClockSeconds = self.simClockSeconds + dt
     end
     local sessions = runtimeInstance and runtimeInstance.registry.sessionsByAccount
-    local stepResult = ship_control.step(self.controller, dt, read_server_time(), resolve_world_shore, sessions)
+    local effects = runtimeInstance and runtimeInstance.effectsByAccount
+    local stepResult = ship_control.step(self.controller, dt, read_server_time(), resolve_world_shore, sessions, effects)
     for index = 1, #stepResult.ships do
       local shipSnap = stepResult.ships[index]
       local prevHeading = self.lastAppliedHeading[shipSnap.accountKey]
@@ -332,7 +334,7 @@ function ship_body.create(options)
       return true
     end,
     onShipSunk = function(_runtimeInstance, death)
-      manager:cleanup_for_session(death.victim)
+      manager:cleanup_for_session(death.victim, true)
     end,
     onSessionDisconnected = function(_runtimeInstance, disc, _player)
       manager:handle_disconnected(disc)

@@ -86,6 +86,18 @@ return table.concat(rows,' ')
   return $ships
 }
 
+function Test-DuelShipHp([string]$Frame, [string]$Voyage, [int]$Hp) {
+  $id = [regex]::Escape($Voyage)
+  return $Frame -cmatch "(?m)^ship=$id hp=$Hp(?:\.0+)?\r?$"
+}
+
+function Test-DuelHit([string]$Frame, [string]$Voyage, [int]$Index, [int]$Hp, [string]$Radius) {
+  $id = [regex]::Escape($Voyage)
+  $hit = "(?m)^salvo=\S+ index=$Index target=$id hp=$Hp(?:\.0+)? "
+  if ($Radius) { $hit += "radius=$([regex]::Escape($Radius)) " }
+  return $Frame -cmatch $hit
+}
+
 function Save-DuelResult([string]$Name, [int]$PlayerHp, [int]$BotHp) {
   $sample = Wait-Duel {
     $ships = Read-DuelShips
@@ -95,11 +107,11 @@ function Save-DuelResult([string]$Name, [int]$PlayerHp, [int]$BotHp) {
         -not $client.Contains("ship=$($report.duel.botVoyage) ")
     } else {
       $ships.bot -ceq $report.duel.botVoyage -and [double]$ships.botHp -eq $BotHp -and
-        $client.Contains("ship=$($ships.bot) hp=$BotHp")
+        (Test-DuelShipHp $client $ships.bot $BotHp)
     }
     $report.duel.last = [ordered]@{ server = $ships; client = $client }
     if ($ships.flying -eq "false" -and [double]$ships.playerHp -eq $PlayerHp -and
-        $client.Contains("ship=$serverVoyage hp=$PlayerHp") -and $botOk) { return $report.duel.last }
+        (Test-DuelShipHp $client $serverVoyage $PlayerHp) -and $botOk) { return $report.duel.last }
     Save-Report
   } "$Name 预期玩家 $PlayerHp、机器人 $BotHp"
   $report.duel.Remove("last")
@@ -273,8 +285,7 @@ function Test-Crossfire {
   } "火炮装填或冷却提示缺失"
   Save-DuelShot reload
   $cannon = Save-DuelResult cannon 500 420
-  $target = [regex]::Escape($berths.bot)
-  if ($cannon -notmatch "index=1 target=$target hp=460 " -or $cannon -notmatch "index=2 target=$target hp=420 " -or
+  if (-not (Test-DuelHit $cannon $berths.bot 1 460) -or -not (Test-DuelHit $cannon $berths.bot 2 420) -or
       $cannon -notmatch "weapon=cannon accepted=false reason=cooldown") { throw "霰弹逐发命中或冷却回执异常" }
   $report.duel.reloadView = Confirm-DuelView 420
 
@@ -290,13 +301,13 @@ function Test-Crossfire {
     throw "同编号还击产生了新齐射"
   }
   $counter = Save-DuelResult counter 420 420
-  if ($counter -notmatch "index=1 target=$serverVoyage hp=460 " -or
-      $counter -notmatch "index=2 target=$serverVoyage hp=420 ") { throw "机器人还击结果异常" }
+  if (-not (Test-DuelHit $counter $serverVoyage 1 460) -or
+      -not (Test-DuelHit $counter $serverVoyage 2 420)) { throw "机器人还击结果异常" }
 
   Send-WeaponTouch torpedo
   Save-DuelShot torpedo
   $torpedo = Save-DuelResult torpedo 420 320
-  if ($torpedo -notmatch "index=1 target=$target hp=320 radius=2\.5") { throw "鱼雷命中或半径异常" }
+  if (-not (Test-DuelHit $torpedo $berths.bot 1 320 '2.5')) { throw "鱼雷命中或半径异常" }
   $report.duel.inputs = Read-Gestures
   $report.duel.damageView = Confirm-DuelView 320
   $view = $report.duel.damageView

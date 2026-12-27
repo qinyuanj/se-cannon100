@@ -517,6 +517,14 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("港内禁攻", 1, true))
   end)
 
+  it("配件购买失败由商店显示，战斗提示继续显示武器拒绝原因", function()
+    local s = make_scene()
+    s.apply_combat({})
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "in_harbor" })
+    s.hooks.onWeaponReceipt(s.runtime, { action = "purchase_ammo", accepted = false, reason = "insufficient_beri" })
+    assert.are.equal("港内禁攻", s.combatHud:get_debug_snapshot().toast)
+  end)
+
   it("补发快照后到达的旧回执不能切回旧弹种、冲刺或装填时间", function()
     local s = make_scene()
     s.apply_combat({

@@ -1,0 +1,450 @@
+local signal = require("tests.support.ordered_signal")
+
+local function vec(x, y)
+  return { x = x, y = y }
+end
+
+local function screen_pos(node)
+  local parent = node.Parent
+  if not parent or not parent.Kind or not parent.Kind:match("^EUI") then
+    return node.Position
+  end
+  local parentPos = screen_pos(parent)
+  local parentAnchor = parent.Anchor or vec(0, 0)
+  return vec(
+    parentPos.x - parent.Size.x * parentAnchor.x + node.Position.x,
+    parentPos.y - parent.Size.y * parentAnchor.y + node.Position.y
+  )
+end
+
+local function make_scene()
+  local serverNow = 100
+  local function make_node(kind, props)
+    local node = {}
+    for key, value in pairs(props or {}) do
+      node[key] = value
+    end
+    node.Kind = kind
+    node._children = {}
+    node._destroyed = false
+    node.Anchor = node.Anchor or vec(0.5, 0.5)
+    node.Position = node.Position or vec(0, 0)
+    node.Visible = node.Visible ~= false
+    node.OnTouchBegan = signal()
+    node.OnTouchEnded = signal()
+    node.OnClicked = signal()
+    node.Destroying = signal()
+
+    local methods = {}
+    function methods.HitTest(target, point)
+      if target._destroyed or target.Visible == false then
+        return false
+      end
+      local pos = screen_pos(target)
+      local left = pos.x - target.Size.x * target.Anchor.x
+      local bottom = pos.y - target.Size.y * target.Anchor.y
+      return point.x >= left and point.x <= left + target.Size.x
+        and point.y >= bottom and point.y <= bottom + target.Size.y
+    end
+    function methods.RemoveFromParent(target)
+      target.Parent = nil
+    end
+    function methods.Destroy(target)
+      if target._destroyed then
+        return
+      end
+      target._destroyed = true
+      target.Destroying:Fire()
+      target.Visible = false
+      target.Parent = nil
+    end
+    function methods.FindFirstChild(target, name, recursive)
+      for _, child in ipairs(target._children) do
+        if not child._destroyed and child.Name == name then
+          return child
+        end
+      end
+      if recursive then
+        for _, child in ipairs(target._children) do
+          if not child._destroyed then
+            local found = child:FindFirstChild(name, true)
+            if found then
+              return found
+            end
+          end
+        end
+      end
+      return nil
+    end
+    setmetatable(node, {
+      __index = methods,
+      __newindex = function(target, key, value)
+        if key == "Parent" then
+          local old = rawget(target, "Parent")
+          if old and old._children then
+            for index, child in ipairs(old._children) do
+              if child == target then
+                table.remove(old._children, index)
+                break
+              end
+            end
+          end
+          rawset(target, key, value)
+          if value and value._children then
+            value._children[#value._children + 1] = target
+          end
+        else
+          rawset(target, key, value)
+        end
+      end,
+    })
+    if props and props.Parent then
+      node.Parent = nil
+      node.Parent = props.Parent
+    end
+    return node
+  end
+
+  local screen = make_node("EUILayout", {
+    Name = "EuiRoot", Size = vec(1920, 1080), Anchor = vec(0, 0), Position = vec(0, 0), Visible = true,
+  })
+  local manager = { GetRootNode = function() return screen end }
+  local services = {
+    Players = { LocalPlayer = { PlayerGui = { EuiManager = manager } } },
+    World = { GetServerTime = function() return serverNow end },
+    UserInputService = {
+      ConvertUIToScreenPosition = function(_, point)
+        return vec(point.x / 2, (1080 - point.y) / 2)
+      end,
+    },
+  }
+  local env = setmetatable({
+    game = {
+      GetService = function(_, name)
+        if services[name] == nil then
+          error("缺少服务 " .. name)
+        end
+        return services[name]
+      end,
+      CreateUnit = function(_, kind, props) return make_node(kind, props) end,
+    },
+    Vector2 = { New = vec },
+    Color = { New = function(r, g, b, a) return { r, g, b, a } end },
+    Enums = {
+      EUITextHorizontalAlignment = { Left = 0, Center = 1 },
+      EUITextVerticalAlignment = { Center = 1 },
+    },
+  }, { __index = _G })
+  env.require = function(name)
+    if name:match("^client%.host%.") then
+      return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
+    end
+    return require(name)
+  end
+
+  local shop_panel = env.require("client.host.shop_panel")
+  local panel = shop_panel.create()
+  local base = { interrupted = 0, baseReceipts = {} }
+  base.onInputInterrupted = function() base.interrupted = base.interrupted + 1 end
+  base.onWeaponReceipt = function(_, msg) base.baseReceipts[#base.baseReceipts + 1] = msg end
+  base.isWeaponInputBlocked = function() return false end
+  local hooks = shop_panel.compose_runtime_hooks(panel, base)
+
+  local runtime = {
+    banner = { runId = "run-test" },
+    elapsedSeconds = 0,
+    syncState = { currentSnapshot = nil },
+    sentActions = {},
+    weaponIntents = {},
+    nextOp = 0,
+    blockNextSend = false,
+  }
+  function runtime:send_ship_action(intent)
+    self.sentActions[#self.sentActions + 1] = intent
+    if self.blockNextSend then
+      self.blockNextSend = false
+      return nil, "session_not_active"
+    end
+    self.nextOp = self.nextOp + 1
+    return { operationId = "op-" .. tostring(self.nextOp), action = intent.action }, nil
+  end
+  function runtime:send_weapon_intent(intent)
+    self.weaponIntents[#self.weaponIntents + 1] = intent
+    return { operationId = "w-" .. tostring(#self.weaponIntents) }
+  end
+  hooks.onHeartbeat(runtime, 0.03, 0.03)
+  hooks.onHeartbeat(runtime, 0.03, 0.06)
+
+  local function apply_snapshot(patch)
+    patch = patch or {}
+    local combat = {
+      hp = 500, maxHp = 500, ammoId = 1, ownedAmmo = { 1 },
+      cooldowns = {}, growth = { balance = 300, level = 1, experience = 0, skills = {}, choices = {} },
+    }
+    if patch.balance ~= nil then combat.growth.balance = patch.balance end
+    for _, field in ipairs({ "hp", "ammoId", "ownedAmmo", "death", "cooldowns" }) do
+      if patch[field] ~= nil then combat[field] = patch[field] end
+    end
+    if type(patch.combat) == "table" then
+      for field, val in pairs(patch.combat) do combat[field] = val end
+    end
+    if type(patch.growth) == "table" then
+      for field, val in pairs(patch.growth) do combat.growth[field] = val end
+    end
+    local snapshot = {
+      entryId = patch.entryId or "entry-1",
+      voyageId = "voyage-1",
+      controllable = true,
+      snapshotVersion = patch.snapshotVersion or 1,
+      combat = combat,
+    }
+    runtime.syncState.currentSnapshot = snapshot
+    hooks.onSnapshotApplied(runtime, snapshot)
+    return snapshot
+  end
+
+  return {
+    panel = panel, hooks = hooks, runtime = runtime, base = base,
+    screen = screen, set_server_now = function(value) serverNow = value end,
+    apply_snapshot = apply_snapshot,
+  }
+end
+
+describe("M1 配件商店 EUI 面板", function()
+  it("保留 M0 商店节点与入口，对外开关接口控制同一配件商店面板", function()
+    local s = make_scene()
+    s.apply_snapshot({})
+    assert.is_not_nil(s.screen:FindFirstChild("m0_sample_shop_panel", true))
+    assert.is_true(s.screen:FindFirstChild("m0_sample_shop_panel", true).Visible)
+    local ammoRoot = s.screen:FindFirstChild("m1_ammo_shop_panel", true)
+    assert.is_not_nil(ammoRoot)
+    assert.is_false(ammoRoot.Visible)
+    assert.are.equal(s.screen, ammoRoot.Parent)
+    local entryBtn = s.screen:FindFirstChild("m1_ammo_shop_entry_btn", true)
+    assert.is_not_nil(entryBtn)
+    assert.are.equal(s.screen, entryBtn.Parent)
+    assert.is_true(entryBtn.Visible)
+    assert.is_false(s.panel:is_ammo_shop_open())
+    assert.is_false(s.panel:get_ammo_shop_positions().buy_2.visible)
+
+    local function overlaps(a, b)
+      local ap, bp = screen_pos(a), screen_pos(b)
+      local al, ab = ap.x - a.Size.x * a.Anchor.x, ap.y - a.Size.y * a.Anchor.y
+      local bl, bb = bp.x - b.Size.x * b.Anchor.x, bp.y - b.Size.y * b.Anchor.y
+      return al < bl + b.Size.x and bl < al + a.Size.x and ab < bb + b.Size.y and bb < ab + a.Size.y
+    end
+    local m0Root = s.screen:FindFirstChild("m0_sample_shop_panel", true)
+    assert.is_false(overlaps(entryBtn, m0Root))
+    assert.is_false(overlaps(entryBtn, ammoRoot))
+    assert.is_false(overlaps(ammoRoot, m0Root))
+
+    entryBtn.OnClicked:Fire()
+    assert.is_true(s.panel:is_ammo_shop_open())
+    assert.is_true(s.panel:get_ammo_shop_positions().buy_2.visible)
+    entryBtn.OnClicked:Fire()
+    assert.is_false(s.panel:is_ammo_shop_open())
+
+    assert.is_true(s.panel:open_ammo_shop())
+    assert.is_true(s.panel:is_ammo_shop_open())
+    assert.is_true(ammoRoot.Visible)
+    assert.is_true(s.panel:close_ammo_shop())
+    assert.is_false(s.panel:is_ammo_shop_open())
+    assert.is_false(ammoRoot.Visible)
+
+    s.panel:open_ammo_shop()
+    s.hooks.onStop(s.runtime)
+    assert.is_false(s.panel:is_ammo_shop_open())
+    assert.is_nil(s.screen:FindFirstChild("m1_ammo_shop_panel", true))
+  end)
+
+  it("战斗打开后受击阵亡保持同一入口并补发 shop open=true，关闭时补发 open=false", function()
+    local s = make_scene()
+    s.apply_snapshot({ balance = 300 })
+    s.panel:open_ammo_shop()
+    assert.are.equal(0, #s.runtime.sentActions)
+
+    s.apply_snapshot({
+      snapshotVersion = 2,
+      combat = {
+        hp = 0,
+        death = { id = "d-1", reviveAt = 130 },
+      },
+    })
+    s.set_server_now(120)
+    s.panel:open_ammo_shop()
+    assert.is_true(s.panel:is_ammo_shop_open())
+    assert.are.equal(1, #s.runtime.sentActions)
+    assert.are.same({ action = "shop", open = true }, s.runtime.sentActions[1])
+
+    s.apply_snapshot({
+      snapshotVersion = 3,
+      combat = {
+        hp = 0,
+        death = { id = "d-1", reviveAt = 130 },
+      },
+    })
+    assert.are.equal(1, #s.runtime.sentActions)
+    local view = s.panel:get_ammo_shop_state()
+    assert.is_true(view.dead)
+    assert.matches("最后 1 秒", view.hintText, 1, true)
+    assert.is_true(s.panel.ammoShopWidgets.root.LocalZOrder > 10)
+
+    s.panel:close_ammo_shop()
+    assert.is_false(s.panel:is_ammo_shop_open())
+    assert.are.equal(2, #s.runtime.sentActions)
+    assert.are.same({ action = "shop", open = false }, s.runtime.sentActions[2])
+
+    s.panel:open_ammo_shop()
+    assert.are.equal(3, #s.runtime.sentActions)
+    assert.are.same({ action = "shop", open = true }, s.runtime.sentActions[3])
+    s.apply_snapshot({ snapshotVersion = 4, combat = { hp = 500, death = nil } })
+    assert.are.equal(4, #s.runtime.sentActions)
+    assert.are.same({ action = "shop", open = false }, s.runtime.sentActions[4])
+  end)
+
+  it("死亡后从复活入口打开同一商店会发送 open=true，重进自动收起", function()
+    local s = make_scene()
+    s.apply_snapshot({
+      combat = { hp = 0, death = { id = "d-2", reviveAt = 160 } },
+    })
+    assert.is_false(s.panel:is_ammo_shop_open())
+    s.panel:open_ammo_shop()
+    assert.is_true(s.panel:is_ammo_shop_open())
+    assert.are.equal(1, #s.runtime.sentActions)
+    assert.are.same({ action = "shop", open = true }, s.runtime.sentActions[1])
+
+    s.apply_snapshot({ entryId = "entry-2", combat = { hp = 500, death = nil } })
+    assert.is_false(s.panel:is_ammo_shop_open())
+  end)
+
+  it("按 2/1/3/4/5 渲染余额不足、购买核对、到账、手动切弹与重进恢复", function()
+    local s = make_scene()
+    s.apply_snapshot({ balance = 99 })
+    s.panel:open_ammo_shop()
+    local w = s.panel.ammoShopWidgets
+    assert.are.equal("实心弹  100万贝里", w.items[2].label.Text)
+    assert.are.equal("霰弹  0万贝里", w.items[1].label.Text)
+    assert.are.equal("余额不足", w.items[2].statusLabel.Text)
+    assert.is_false(w.items[2].buyButton.Disabled)
+    assert.is_true(w.items[2].switchButton.Disabled)
+    assert.is_true(w.items[3].buyButton.Disabled)
+    assert.are.equal("未开放", w.items[3].statusLabel.Text)
+    assert.are.equal("当前装配", w.items[1].statusLabel.Text)
+    assert.matches("99", w.headerLabel.Text, 1, true)
+
+    w.items[2].buyButton.OnClicked:Fire()
+    assert.are.equal(1, #s.runtime.sentActions)
+    assert.are.same({ action = "purchase_ammo", ammoId = 2 }, s.runtime.sentActions[1])
+    assert.is_true(w.items[2].buyButton.Disabled)
+    assert.is_false(w.items[2].buyButton.TouchEnabled)
+    assert.are.equal("核对中", w.items[2].statusLabel.Text)
+
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_ammo", accepted = false, reason = "insufficient_beri", operationId = "op-1",
+    })
+    assert.is_false(w.items[2].buyButton.Disabled)
+    assert.is_true(w.items[2].buyButton.TouchEnabled)
+    assert.are.equal("余额不足", s.panel.ammoShopState.notice.text)
+    assert.are.equal("余额不足", w.items[2].statusLabel.Text)
+    assert.are.equal(1, #s.base.baseReceipts)
+
+    s.apply_snapshot({ balance = 300, snapshotVersion = 2 })
+    assert.are.equal("可购买", w.items[2].statusLabel.Text)
+    assert.is_nil(w.statusLabel.Text:find("余额不足", 1, true))
+    w.items[2].buyButton.OnClicked:Fire()
+    assert.are.equal(2, #s.runtime.sentActions)
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_ammo", accepted = true, ammoId = 2, operationId = "op-2", snapshotVersion = 3,
+    })
+    assert.are.equal(2, s.panel:get_confirmed_purchase().ammoId)
+    assert.is_nil(s.panel:get_ammo_shop_state().ownedSet[2])
+    assert.are.equal("核对中", w.items[2].statusLabel.Text)
+
+    s.apply_snapshot({
+      balance = 200, ownedAmmo = { 1, 2 }, ammoId = 1, snapshotVersion = 3,
+    })
+    assert.is_true(w.items[2].buyButton.Disabled)
+    assert.are.equal("已持有", w.items[2].buyButton.ButtonText)
+    assert.are.equal("已持有", w.items[2].statusLabel.Text)
+    assert.is_false(w.items[2].switchButton.Disabled)
+    assert.is_true(w.items[2].switchButton.TouchEnabled)
+    assert.matches("200", w.headerLabel.Text, 1, true)
+
+    w.items[2].switchButton.OnClicked:Fire()
+    assert.are.same({ action = "select_ammo", ammoId = 2 }, s.runtime.sentActions[#s.runtime.sentActions])
+    assert.is_true(w.items[2].switchButton.Disabled)
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "select_ammo", accepted = true, ammoId = 2, operationId = "op-3",
+    })
+    s.apply_snapshot({
+      balance = 200, ownedAmmo = { 1, 2 }, ammoId = 2, snapshotVersion = 4,
+    })
+    assert.are.equal("当前装配", w.items[2].statusLabel.Text)
+    assert.are.equal(1, w.statusLabel.Text:find("当前：实心弹", 1, true))
+
+    s.apply_snapshot({
+      entryId = "entry-9", balance = 88, ownedAmmo = { 1 }, ammoId = 1, snapshotVersion = 5,
+    })
+    assert.are.equal(88, s.panel:get_ammo_shop_state().balance)
+    assert.are.equal("余额不足", w.items[2].statusLabel.Text)
+    assert.is_nil(s.panel:get_confirmed_purchase())
+  end)
+
+  it("处理迟到回复、超时与发送被阻，恢复后仍可继续交易", function()
+    local s = make_scene()
+    s.apply_snapshot({ balance = 500 })
+    s.panel:open_ammo_shop()
+    local w = s.panel.ammoShopWidgets
+
+    s.runtime.blockNextSend = true
+    local blocked = s.panel:request_purchase_ammo(2)
+    assert.is_false(blocked.sent)
+    assert.is_nil(s.panel.ammoShopState.pendingPurchase)
+    assert.are.equal("战斗会话未激活", s.panel.ammoShopState.notice.text)
+
+    assert.is_true(s.panel:request_purchase_ammo(2).sent)
+    s.hooks.onWeaponTimeout(s.runtime, "op-1")
+    assert.is_nil(s.panel.ammoShopState.pendingPurchase)
+    assert.are.equal("操作超时，请重试", s.panel.ammoShopState.notice.text)
+
+    assert.is_true(s.panel:request_purchase_ammo(2).sent)
+    local currentOp = s.panel.ammoShopState.pendingPurchase.operationId
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_ammo", accepted = false, reason = "insufficient_beri", operationId = "op-1",
+    })
+    assert.are.equal(currentOp, s.panel.ammoShopState.pendingPurchase.operationId)
+    assert.are.equal("核对中", w.items[2].statusLabel.Text)
+
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_ammo", accepted = true, ammoId = 2, operationId = currentOp,
+    })
+    s.apply_snapshot({ balance = 400, ownedAmmo = { 1, 2 } })
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_ammo", accepted = false, reason = "already_owned", operationId = "op-1",
+    })
+    assert.are.equal("购买成功：实心弹", s.panel.ammoShopState.notice.text)
+  end)
+
+  it("商店命中区域与按钮触摸不穿透为武器开火，关闭后恢复区域", function()
+    local s = make_scene()
+    s.apply_snapshot({ balance = 300 })
+    s.panel:open_ammo_shop()
+    local positions = s.panel:get_ammo_shop_positions()
+    local buyPos = positions.buy_2
+    assert.is_not_nil(buyPos)
+    assert.is_true(buyPos.visible)
+    assert.is_true(type(buyPos.px) == "number" and type(buyPos.py) == "number")
+    assert.is_true(s.hooks.isWeaponInputBlocked({ x = buyPos.uiX, y = buyPos.uiY }))
+
+    local beforeInterrupt = s.base.interrupted
+    s.panel.ammoShopWidgets.items[2].buyButton.OnTouchBegan:Fire({ TouchID = 1 })
+    s.panel.ammoShopWidgets.items[2].buyButton.OnClicked:Fire()
+    assert.is_true(s.base.interrupted > beforeInterrupt)
+    assert.are.equal(0, #s.runtime.weaponIntents)
+
+    s.panel.ammoShopWidgets.closeButton.OnClicked:Fire()
+    assert.is_false(s.panel:is_ammo_shop_open())
+    assert.is_false(s.hooks.isWeaponInputBlocked({ x = buyPos.uiX, y = buyPos.uiY }))
+    assert.are.equal(0, #s.runtime.weaponIntents)
+  end)
+end)

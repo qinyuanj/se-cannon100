@@ -1,6 +1,6 @@
 local manifest = require("common.assets.migrated_manifest")
 local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m1.weapons")
+local weapons = require("common.m2.weapons")
 
 local ballistics = {}
 

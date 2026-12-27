@@ -291,7 +291,7 @@ function Methods:_ensure_ui()
 
     local radius = math.min(screen.x * 0.078, screen.y * 0.13)
     local panelW = math.min(640, math.max(360, screen.x * 0.36))
-    local panelH = 156
+    local panelH = 180
     local panel = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root,
@@ -328,9 +328,13 @@ function Methods:_ensure_ui()
     end))
     local hpLabel = self:_label(panel, "label_自身生命", "500 / 500", 22, self.colors.text,
         Vector2.New(panelW * 0.5, 126), Vector2.New(panelW - 56, 30))
-    local shieldLabel = self:_label(panel, "label_自身护盾", "", 17, self.colors.cyan,
-        Vector2.New(panelW * 0.5, 148), Vector2.New(panelW - 80, 22))
+    self.growthLabel = self:_label(panel, "label_等级经验", "", 19, self.colors.gold,
+        Vector2.New(panelW * 0.25, 160), Vector2.New(panelW * 0.5, 24))
+    local shieldLabel = self:_label(panel, "label_自身护盾", "", 19, self.colors.cyan,
+        Vector2.New(panelW * 0.75, 160), Vector2.New(panelW * 0.5, 24))
     if shieldLabel then shieldLabel.Visible = false end
+    self.effectsLabel = self:_label(panel, "label_持续效果", "", 20, self.colors.warning,
+        Vector2.New(panelW * 0.5, 198), Vector2.New(panelW, 28))
     local statusLabel = self:_label(panel, "label_战斗状态", "就绪", 19, self.colors.text,
         Vector2.New(panelW * 0.25, 97), Vector2.New(panelW * 0.5, 26))
     local ammoNameLabel = self:_label(panel, "label_当前弹种", "当前：霰弹", 19, self.colors.gold,
@@ -436,15 +440,15 @@ function Methods:_ensure_ui()
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root, Name = "panel_战斗提示",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 66),
-            Size = Vector2.New(440, 34), Image = IMAGE_PANEL,
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 90),
+            Size = Vector2.New(264, 34), Image = IMAGE_PANEL,
             Color = Color.New(24, 34, 48, 225), TouchEnabled = false, Visible = false,
         })
     end))
     if toast then
         self.toastNode = toast
         self.toastLabel = self:_label(toast, "label_战斗提示", "", 20, self.colors.gold,
-            Vector2.New(220, 17), Vector2.New(428, 30))
+            Vector2.New(132, 17), Vector2.New(252, 30))
         toast.Visible = false
     end
 
@@ -534,6 +538,7 @@ end
 function Methods:_clear_ui_refs()
     self.hpBar, self.hpLabel = nil, nil
     self.shieldLabel, self.statusLabel, self.ammoNameLabel = nil, nil, nil
+    self.growthLabel, self.effectsLabel = nil, nil
     self.sprintButton = nil
     self.sprintIcon = nil
     self.sprintLabel = nil
@@ -681,6 +686,8 @@ function Methods:_apply_view(view)
     if self.hpLabel then
         self.hpLabel.Text = string.format("%d / %d", math.floor(view.hp + 0.5), math.floor(view.maxHp + 0.5))
     end
+    if self.growthLabel then self.growthLabel.Text = view.growthText end
+    if self.effectsLabel then self.effectsLabel.Text = view.dead and "" or view.effectsText end
     if self.shieldLabel then
         self.shieldLabel.Visible = view.shieldActive
         if view.shieldActive then
@@ -1067,10 +1074,8 @@ function Methods:on_receipt(runtimeInstance, msg)
             end
             self:_notify_rejection(msg)
         end
-    elseif not msg.accepted then
-        if msg.weapon == "cannon" or msg.weapon == "torpedo" then
-            self.weaponFlashUntil[msg.weapon] = now + 0.45
-        end
+    elseif not msg.accepted and (msg.weapon == "cannon" or msg.weapon == "torpedo") then
+        self.weaponFlashUntil[msg.weapon] = now + 0.45
         self:_notify_rejection(msg)
     end
     if not self.uiBuilt then self:_ensure_ui() end

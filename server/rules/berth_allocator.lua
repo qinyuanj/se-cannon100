@@ -7,7 +7,8 @@ end
 
 local function available(position, sessions)
   for _, other in pairs(sessions) do
-    if other.voyageId and (overlap(position, other.berthPosition) or overlap(position, other.shipPosition)) then
+    if other.voyageId and not (other.combat and other.combat.death)
+      and (overlap(position, other.berthPosition) or overlap(position, other.shipPosition)) then
       return false
     end
   end

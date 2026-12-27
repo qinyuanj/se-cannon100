@@ -5,6 +5,7 @@ local fixture = require("tests.support.combat_runtime_fixture")
 local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local control = require("server.rules.ship_control")
+local effects = require("server.rules.continuous_effects")
 local protocol = require("common.m0.protocol")
 
 local function start()
@@ -162,6 +163,41 @@ describe("战舰动作", function()
     assert.is_near(4, move(9.9), 1e-6)
     assert.is_near(7, move(10.1), 1e-6)
     assert.is_near(7, move(10.3), 1e-6)
+  end)
+
+  it("链弹在物理步中依次过期，逐层扣减实际重叠时间并保留冲刺", function()
+    local state = control.new()
+    local ship = { accountKey = "alpha", entryId = "e", voyageId = "v" }
+    control.register_ship(state, ship, 10)
+    local input = protocol.build_control_input({
+      entryId = "e", voyageId = "v", inputSeq = 1, dirX = 0, dirZ = 1, throttle = 1, isStop = false,
+    })
+    assert.is_true(control.submit_input(state, ship, input, 10).accepted)
+    local active = effects.new()
+    active.voyageId = ship.voyageId
+    for _, time in ipairs({ 0.05, 0.10, 0.15 }) do effects.add_chain(active, {}, time) end
+    local sessions = { alpha = { voyageId = "v", combat = { chainStacks = 3, sprintUntil = 10.1 } } }
+    local result = control.step(state, 0.2, 10.2, nil, sessions, { alpha = active })
+    assert.is_near(2.4, result.ships[1].position.z, 1e-6)
+  end)
+
+  it("复活沿用入场，旧船的延迟清理不会关掉新船操控", function()
+    local state = control.new()
+    local ship = { accountKey = "alpha", entryId = "e", voyageId = "old" }
+    control.register_ship(state, ship, 0)
+    control.unregister_ship(state, "alpha", "e", "old", true)
+    ship.voyageId = "new"
+    control.register_ship(state, ship, 1)
+    control.unregister_ship(state, "alpha", "e", "old", true)
+    local input = protocol.build_control_input({
+      entryId = "e", voyageId = "old", inputSeq = 1, dirX = 0, dirZ = 1, throttle = 1, isStop = false,
+    })
+    assert.is_false(control.submit_input(state, ship, input, 1).accepted)
+    input.voyageId = "new"
+    assert.is_true(control.submit_input(state, ship, input, 1).accepted)
+    local sessions = { alpha = { voyageId = "new", combat = { stunnedUntil = 1.1, chainStacks = 3, sprintUntil = 6 } } }
+    local moved = control.step(state, 0.2, 1.2, nil, sessions).ships[1]
+    assert.is_near(1.4, moved.position.z, 1e-6)
   end)
 
   it("客户端不能指定冲刺时长、伪造弹种所有权或重放旧代次动作", function()
