@@ -188,7 +188,12 @@ function protocol.validate_sync_snapshot(payload)
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
 
-  if payload.recoveryStatus == constants.RECOVERY_STATUS.READY then
+  if payload.recoveryStatus == constants.RECOVERY_STATUS.READY and payload.voyageId == nil
+    and payload.combat.death and payload.combat.hp == 0 then
+    if payload.controllable or payload.shipPosition or payload.shipHeadingDeg then
+      return false, constants.REJECT_REASON.INVALID_PAYLOAD
+    end
+  elseif payload.recoveryStatus == constants.RECOVERY_STATUS.READY then
     if not is_non_empty_string(payload.voyageId)
       or not is_valid_position(payload.shipPosition)
       or not is_finite_number(payload.shipHeadingDeg) then

@@ -18,6 +18,54 @@ local function player(bus)
 end
 
 describe("战舰动作", function()
+  it("主档恢复保留四分之一经验、技能顺序和已购弹种，重新挂接不回满血", function()
+    local bus = fixture.start({
+      requiresRecovery = function() return true end,
+      combat = { scene = scene, sweep = function() end },
+    })
+    local data = {
+      confirmedProgress = 10,
+      growth = { level = 2, xpQuarters = 301, skills = { 10, 19 }, choices = {} },
+      wallet = { beriBalance = 320 },
+      equipment = { ammoId = 2, owned = { 1, 6, 14, 20, 2 } },
+    }
+    bus.server:complete_recovery("alpha", data)
+    local snapshot = bus.client.syncState.currentSnapshot
+    local combatState = snapshot.combat
+    assert.are.equal(10, snapshot.confirmedProgress)
+    assert.are.same({ 600, 600, 2 }, { combatState.hp, combatState.maxHp, combatState.ammoId })
+    assert.are.same({ 1, 2 }, combatState.ownedAmmo)
+    assert.are.same({
+      level = 2, experience = 75.25, balance = 320, skills = { 10, 19 }, choices = {}, pendingChoices = 0,
+    }, combatState.growth)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0, z = 0 }, 0)
+    bus.client:send_weapon_intent({ weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 })
+    bus:step(0)
+    assert.are.equal(10, player(bus).combat.cooldowns.cannon)
+    local state = player(bus).combat
+    state.hp = 520
+    bus.server:update_combat_state(player(bus), state)
+    bus.server:complete_recovery("alpha", data)
+    assert.are.equal(520, player(bus).combat.hp)
+    assert.are.equal(10, player(bus).combat.cooldowns.cannon)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+  end)
+
+  it("待处理阵亡重进只恢复本人阵亡记录，补发不占泊位也不能操船", function()
+    local bus = fixture.start({ requiresRecovery = function() return true end })
+    local pending = { deathId = "other:voyage:1:death", reviveAtSeconds = 42 }
+    bus.drop = "sync_snapshot"
+    bus.server:complete_recovery("alpha", { pendingDeath = pending })
+    bus:step(1.1)
+    local state = bus.client.syncState
+    assert.are.same({ id = pending.deathId, reviveAt = 42 }, state.currentSnapshot.combat.death)
+    assert.are.equal(0, state.currentSnapshot.combat.hp)
+    assert.is_false(state.hasAuthorizedShip)
+    assert.is_nil(bus.client:send_ship_action({ action = "sprint" }))
+    assert.are.equal(0, registry.get_occupied_capacity(bus.server.registry))
+    assert.is_nil(next(bus.server.areaState.objects))
+  end)
+
   it("冲刺只从受理时刻起算，丢回执重发不延长时间，也不生成齐射", function()
     local bus, results = start()
     local first = bus.client:send_ship_action({ action = "sprint" })

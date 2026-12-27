@@ -86,7 +86,8 @@ end
 local function valid_growth(growth)
   return only_fields(growth, {
     level = true, experience = true, balance = true, skills = true, choices = true, pendingChoices = true,
-  }) and integer(growth.level) and growth.level > 0 and integer(growth.experience) and integer(growth.balance)
+  }) and integer(growth.level) and growth.level > 0 and integer(growth.balance)
+    and finite(growth.experience) and growth.experience >= 0 and growth.experience * 4 % 1 == 0
     and valid_indices(growth.skills) and valid_indices(growth.choices)
     and (growth.pendingChoices == nil or integer(growth.pendingChoices))
 end
@@ -132,8 +133,9 @@ local function same_protocol(msg)
   return msg.protocolVersion == constants.PROTOCOL_VERSION and msg.buildTag == constants.BUILD_TAG
 end
 
-local function valid_header(msg)
-  return type(msg) == "table" and same_protocol(msg) and identifier(msg.entryId) and identifier(msg.voyageId)
+local function valid_header(msg, allowNoVoyage)
+  return type(msg) == "table" and same_protocol(msg) and identifier(msg.entryId)
+    and (identifier(msg.voyageId) or (allowNoVoyage and msg.voyageId == nil))
     and integer(msg.connectionEpoch) and msg.connectionEpoch > 0
 end
 
@@ -279,7 +281,8 @@ function combat.build_versions(session, areaVersion)
 end
 
 function combat.valid_versions(msg)
-  return valid_header(msg) and msg.type == types.SYNC_VERSIONS
+  return valid_header(msg, true) and msg.type == types.SYNC_VERSIONS
+    and (msg.voyageId ~= nil or msg.areaVersion == 0)
     and integer(msg.snapshotVersion) and msg.snapshotVersion > 0 and integer(msg.areaVersion)
 end
 

@@ -3,7 +3,7 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
-local initialShip = require("common.m1.ship_stats").resolve({})
+local ship_stats = require("common.m1.ship_stats")
 local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
@@ -108,6 +108,39 @@ local function build_snapshot_message(session, requestId)
   })
 end
 
+local function restore_combat(profile, nowSeconds)
+  local growth = profile.growth
+  local equipment = profile.equipment or {}
+  local ownedAmmo = { 1 }
+  for _, id in ipairs(equipment.owned or {}) do
+    if id == 2 then
+      ownedAmmo[2] = 2
+      break
+    end
+  end
+  local stats = ship_stats.resolve({
+    level = growth and growth.level, skills = growth and growth.skills, skinKey = equipment.skinKey,
+    ammoId = ownedAmmo[equipment.ammoId] or 1,
+  })
+  local result = {
+    cooldowns = {}, hp = stats.maxHp, maxHp = stats.maxHp,
+    hullTier = stats.hullTier, ammoId = stats.ammoId, ownedAmmo = ownedAmmo, skin = stats.skinKey,
+  }
+  if growth then
+    result.growth = {
+      level = growth.level, experience = growth.xpQuarters / 4, balance = profile.wallet.beriBalance,
+      skills = combat.copy(growth.skills), choices = combat.copy(growth.choices),
+      pendingChoices = math.max(0, growth.level - #growth.skills),
+    }
+  end
+  local death = profile.pendingDeath
+  if death then
+    result.hp = 0
+    result.death = { id = death.deathId, reviveAt = death.reviveAtSeconds or nowSeconds }
+  end
+  return result
+end
+
 local function spawn_ship_for_session(state, session, nowSeconds)
   local spawn, slotIndex, position = allocate_berth(state)
   if not spawn then
@@ -118,10 +151,7 @@ local function spawn_ship_for_session(state, session, nowSeconds)
 
   session.voyageId = next_voyage_id(state)
   session.weaponReceipts = {}
-  session.combat = {
-    cooldowns = {}, hp = initialShip.maxHp, maxHp = initialShip.maxHp,
-    hullTier = initialShip.hullTier, ammoId = initialShip.ammoId, ownedAmmo = { initialShip.ammoId },
-  }
+  session.combat = session.combat or restore_combat({}, nowSeconds)
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
   session.berthPosition = copy_position(position)
@@ -207,7 +237,7 @@ function session_registry.register_player(state, params, nowSeconds)
   if existing then
     if existing.state == constants.SESSION_STATE.DISCONNECTED then
       replace_connection(existing, params.connectionId)
-      existing.state = existing.voyageId ~= nil
+      existing.state = existing.recoveryStatus == constants.RECOVERY_STATUS.READY
         and constants.SESSION_STATE.ACTIVE
         or constants.SESSION_STATE.RECOVERING
       existing.snapshotVersion = existing.snapshotVersion + 1
@@ -298,13 +328,14 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     end
   end
 
-  if session.voyageId ~= nil then
+  if not session.voyageId then session.combat = restore_combat(profileData or {}, nowSeconds) end
+  if session.voyageId or session.combat.death then
     session.recoveryStatus = constants.RECOVERY_STATUS.READY
     session.state = constants.SESSION_STATE.ACTIVE
     session.snapshotVersion = session.snapshotVersion + 1
     session.updatedAtSeconds = nowSeconds
     return {
-      action = "updated",
+      action = session.voyageId and "updated" or "pending_death",
       session = clone_session_view(session),
       message = build_snapshot_message(session, session.lastRequestId),
     }
@@ -420,7 +451,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
     retryRecovery = true
   elseif session.state == constants.SESSION_STATE.DISCONNECTED then
     replace_connection(session, sender.connectionId)
-    session.state = session.voyageId ~= nil
+    session.state = session.recoveryStatus == constants.RECOVERY_STATUS.READY
       and constants.SESSION_STATE.ACTIVE
       or constants.SESSION_STATE.RECOVERING
     session.snapshotVersion = session.snapshotVersion + 1
