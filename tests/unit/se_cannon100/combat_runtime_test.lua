@@ -5,13 +5,17 @@ local registry = require("server.rules.session_registry")
 local tap = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
 
 describe("SE 同名 RemoteEvent 双端接入", function()
-  it("旧角色延迟移除不打断已绑定的新角色", function()
+  it("旧角色迟到的加入和移除不打断已绑定的新角色", function()
     local removed = 0
     local bus = fixture.start(nil, { onCharacterRemoving = function() removed = removed + 1 end })
     local first, second = {}, {}
+    bus.player.Character = first
     bus.player.CharacterAdded:emit(first)
+    bus.player.Character = second
     bus.player.CharacterAdded:emit(second)
+    bus.player.CharacterAdded:emit(first)
     bus.player.CharacterRemoving:emit(first)
+    assert.are.equal(tostring(second), registry.get_session(bus.server.registry, "alpha").characterId)
     assert.are.equal(second, bus.client.currentCharacter)
     assert.is_true(bus.client.syncState.readiness.character)
     assert.are.equal(0, removed)
@@ -368,9 +372,20 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       end,
     }, { onWeaponReceipt = function(_, msg) receipt = msg end })
     local previous = bus.player
+    local delayed = {}
+    for _, connection in ipairs(bus.server.playerConnections.alpha) do
+      delayed[#delayed + 1] = connection.callback
+    end
     local latest = fixture.player("alpha")
+    latest.Character = "new"
     bus.players.LocalPlayer = latest
     bus.players.PlayerAdded:emit(latest)
+    local current = registry.get_session(bus.server.registry, "alpha")
+    for _, callback in ipairs(delayed) do callback("old") end
+    local after = registry.get_session(bus.server.registry, "alpha")
+    assert.are.equal("new", after.characterId)
+    assert.are.equal(current.connectionEpoch, after.connectionEpoch)
+    assert.are.equal(current.state, after.state)
     local old = bus.client.syncState.currentSnapshot
     local combat = require("common.m1.combat_protocol")
     local payload = combat.build_weapon_intent(old.entryId, old.voyageId, "old", tap)

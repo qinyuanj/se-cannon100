@@ -118,6 +118,7 @@ runtime.send_ship_action = function(self, intent, ...)
   local msg, reason = probe.originalSend(self, intent, ...)
   if type(intent) == "table" and (intent.action == "purchase_ammo"
     or intent.action == "select_ammo" or intent.action == "shop") then
+    if intent.action == "purchase_ammo" and msg then probe.lastPurchase = msg end
     probe.shopIntentCount = probe.shopIntentCount + 1
     local entry = {
       action = intent.action,

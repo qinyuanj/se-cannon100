@@ -156,7 +156,8 @@ end
 
 function sync_client.request_area(state, nowSeconds)
   if not state.hasAuthorizedShip then return { action = "blocked" } end
-  local msg = combat.build_area_request(state.currentSnapshot, next_request_id(state))
+  local appliedAreaVersion = state.area.subscribed and state.area.version or nil
+  local msg = combat.build_area_request(state.currentSnapshot, next_request_id(state), appliedAreaVersion)
   state.area.pending = { message = msg, retries = 0, retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS }
   return { action = "send_area_request", message = msg }
 end
@@ -260,6 +261,9 @@ local function handle_area(state, msg, nowSeconds)
       or msg.areaVersion < (area.requiredVersion or area.version) then
       return { action = "ignored_request" }
     end
+    if msg.claimReplay and area.pending.message.appliedAreaVersion == nil then
+      return { action = "ignored_request" }
+    end
     area.objects = {}
     area.pending = nil
     area.subscribed = true
@@ -274,7 +278,7 @@ local function handle_area(state, msg, nowSeconds)
   for id, object in pairs(msg.objects) do area.objects[id] = object end
   for _, id in pairs(msg.removed) do area.objects[id] = nil end
   area.version = msg.areaVersion
-  return { action = "area_applied", area = area, hits = msg.hits }
+  return { action = "area_applied", area = area, hits = msg.hits, claims = msg.claims }
 end
 
 local function check_versions(state, msg, nowSeconds)

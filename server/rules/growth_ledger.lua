@@ -4,6 +4,7 @@ local equipment = require("common.m2.equipment")
 local ship_stats = require("common.m1.ship_stats")
 local m1_weapons = require("common.m1.weapons")
 local revival_rules = require("server.rules.revival")
+local kill_settlement = require("server.rules.kill_settlement")
 
 local growth_ledger = {
   EVENT_TYPE = {
@@ -13,6 +14,11 @@ local growth_ledger = {
     AMMO_PURCHASE = "ammo_purchase",
     AMMO_EQUIP = "ammo_equip",
     DEATH_FREEZE = "death_freeze",
+    KILL_CLUE = kill_settlement.EVENT_TYPE.CLUE,
+    KILL_DEATH_CONFIRM = kill_settlement.EVENT_TYPE.CONFIRM,
+    KILL_CREDIT = kill_settlement.EVENT_TYPE.CREDIT,
+    KILL_RECEIPT = kill_settlement.EVENT_TYPE.RECEIPT,
+    KILL_CLUE_CANCEL = kill_settlement.EVENT_TYPE.CANCEL,
   },
   DEATH_STATUS = {
     PENDING = "pending",
@@ -95,6 +101,21 @@ local function append_deferred_reward(pendingDeath, params)
   }
 end
 
+local function sync_pending_growth(pendingDeath, growthData)
+  if type(pendingDeath) ~= "table" or type(growthData) ~= "table" then return end
+  pendingDeath.level = growthData.level
+  pendingDeath.xpQuarters = growthData.xpQuarters
+  pendingDeath.skills = profile_schema.deep_copy(growthData.skills or {})
+  pendingDeath.choices = profile_schema.deep_copy(growthData.choices or {})
+  local snapshot = pendingDeath.growthSnapshot
+  if type(snapshot) == "table" then
+    snapshot.level = growthData.level
+    snapshot.xpQuarters = growthData.xpQuarters
+    snapshot.skills = profile_schema.deep_copy(growthData.skills or {})
+    snapshot.choices = profile_schema.deep_copy(growthData.choices or {})
+  end
+end
+
 local function duplicate(reason, receipt)
   return false, { reason = reason, receipt = receipt }
 end
@@ -154,11 +175,11 @@ local function plan_growth(ledger, params, eventType, resolve)
   local opId = profile_schema.make_event_op_id(eventType, params.businessId)
   if lease.profile.processedOps[opId] then return nil end
   local before = lease.profile.growth
-  return { before = before, result = resolve(before) }
+  return { before = before, result = resolve(before, lease.profile) }
 end
 
 local function apply_growth(draft, plan)
-  if not plan then return false, "growth_changed" end
+  if not plan or not plan.result then return false, "growth_changed" end
   local current, before = draft.growth, plan.before
   if current.level ~= before.level or current.xpQuarters ~= before.xpQuarters
     or not same_ids(current.skills, before.skills) or not same_ids(current.choices, before.choices) then
@@ -190,6 +211,15 @@ function LedgerMethods:choose_skill(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
+local function plan_reward(ledger, params, eventType, xpQuarters)
+  if xpQuarters <= 0 then return nil end
+  return plan_growth(ledger, params, eventType, function(value, profile)
+    local voyage = params.killerVoyageId or params.voyageId
+    if revival_rules.xp_forfeited(profile, voyage, params.hitOrder) then return nil end
+    return growth.grant_xp(value, math.floor(xpQuarters), ledger.rng, math.max(ledger.maxLevel, value.level))
+  end)
+end
+
 function LedgerMethods:credit_reward(params, nowSeconds)
   assert(type(params) == "table", "reward params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -205,12 +235,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     assert(is_non_negative_integer(params.hitOrder), "hitOrder must be a non-negative integer")
   end
   local metadata = profile_schema.deep_copy(params.metadata)
-  local plan
-  if xpQuarters > 0 then
-    plan = plan_growth(self, params, params.eventType, function(value)
-      return growth.grant_xp(value, math.floor(xpQuarters), self.rng, math.max(self.maxLevel, value.level))
-    end)
-  end
+  local plan = plan_reward(self, params, params.eventType, xpQuarters)
 
   local result = self.profileStore:apply_business_event({
     accountKey = params.accountKey,
@@ -218,7 +243,9 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     eventType = params.eventType,
     businessId = params.businessId,
     mutator = function(draft)
-      if should_defer_during_death(draft.pendingDeath, params) then
+      local forfeited = revival_rules.xp_forfeited(draft, params.voyageId, params.hitOrder)
+      local creditedXp = forfeited and 0 or xpQuarters
+      if not forfeited and should_defer_during_death(draft.pendingDeath, params) then
         append_deferred_reward(draft.pendingDeath, {
           eventType = params.eventType,
           businessId = params.businessId,
@@ -244,11 +271,12 @@ function LedgerMethods:credit_reward(params, nowSeconds)
       if not beriAfter then
         return false, "balance_overflow"
       end
-      if xpQuarters > 0 then
+      if creditedXp > 0 then
         local ok, reason = apply_growth(draft, plan)
         if not ok then return false, reason end
       end
       draft.wallet.beriBalance = beriAfter
+      sync_pending_growth(draft.pendingDeath, draft.growth)
       return true, {
         eventType = params.eventType,
         businessId = params.businessId,
@@ -256,11 +284,122 @@ function LedgerMethods:credit_reward(params, nowSeconds)
         xpQuartersBefore = xpBefore,
         xpQuartersAfter = draft.growth.xpQuarters,
         levelAfter = draft.growth.level,
-        xpQuartersDelta = xpQuarters,
+        xpQuartersDelta = creditedXp,
         beriBefore = beriBefore,
         beriAfter = beriAfter,
         beriDelta = beri,
         metadata = metadata,
+      }
+    end,
+  }, nowSeconds)
+  return normalize_result(self.profileStore, result, params.accountKey)
+end
+
+local function validate_kill_reward_params(params)
+  assert(type(params) == "table", "kill params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  assert(is_non_empty_string(params.entryId), "entryId required")
+  assert(is_non_empty_string(params.deathId), "deathId required")
+end
+
+local function simple_kill_mutation(self, eventType, params, nowSeconds, applyFn)
+  validate_kill_reward_params(params)
+  local result = self.profileStore:apply_business_event({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    eventType = eventType,
+    businessId = params.deathId,
+    mutator = function(draft)
+      return applyFn(draft, params, nowSeconds)
+    end,
+  }, nowSeconds)
+  return normalize_result(self.profileStore, result, params.accountKey)
+end
+
+function LedgerMethods:register_kill_clue(params, nowSeconds)
+  return simple_kill_mutation(self, growth_ledger.EVENT_TYPE.KILL_CLUE, params, nowSeconds,
+    kill_settlement.apply_clue)
+end
+
+function LedgerMethods:confirm_kill_receipt(params, nowSeconds)
+  return simple_kill_mutation(self, growth_ledger.EVENT_TYPE.KILL_RECEIPT, params, nowSeconds,
+    kill_settlement.apply_receipt)
+end
+
+function LedgerMethods:cancel_kill_clue(params, nowSeconds)
+  return simple_kill_mutation(self, growth_ledger.EVENT_TYPE.KILL_CLUE_CANCEL, params, nowSeconds,
+    kill_settlement.apply_cancel)
+end
+
+-- 第 3 步：甲档核对乙档确认记录后入账一次。已死时按 hitOrder 区分阵亡前后收益，
+-- 阵亡后收益暂存 postDeathRewards 交给复活结算在惩罚后入账；阵亡前收益计入本快照。
+function LedgerMethods:credit_kill_reward(params, nowSeconds)
+  validate_kill_reward_params(params)
+  params.businessId = params.businessId or params.deathId
+  local xpQuarters = params.xpQuarters or 0
+  local beri = params.beri or 0
+  assert(is_non_negative_integer(xpQuarters), "xpQuarters must be a non-negative integer")
+  assert(is_non_negative_integer(beri), "beri must be a non-negative integer")
+  assert(xpQuarters > 0 or beri > 0, "kill reward must contain xpQuarters or beri")
+  local eventType = growth_ledger.EVENT_TYPE.KILL_CREDIT
+  local plan = plan_reward(self, params, eventType, xpQuarters)
+
+  local result = self.profileStore:apply_business_event({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    eventType = eventType,
+    businessId = params.deathId,
+    mutator = function(draft)
+      local incoming = draft.reconciliation.incomingKills
+      local entry = kill_settlement.find_record(incoming, params.deathId)
+      if not entry then return false, "clue_not_found" end
+      if params.accountKey ~= entry.killerAccountKey or not kill_settlement.same_incident(entry, params) then
+        return false, "frozen_record_mismatch"
+      end
+      if entry.status == kill_settlement.INCOMING.CREDITED then
+        return duplicate("kill_already_credited", {
+          deathId = params.deathId, xpQuarters = entry.xpQuarters, beri = entry.beri,
+          credited = true,
+        })
+      end
+      if entry.status ~= kill_settlement.INCOMING.CLUE_PENDING then return false, "clue_cancelled" end
+
+      local forfeited = revival_rules.xp_forfeited(draft, entry.killerVoyageId, entry.hitOrder)
+      local creditedXp = forfeited and 0 or xpQuarters
+      local deferred = not forfeited and should_defer_during_death(draft.pendingDeath, params)
+      local beriBefore, beriAfter = draft.wallet.beriBalance, draft.wallet.beriBalance
+      if deferred then
+        append_deferred_reward(draft.pendingDeath, {
+          eventType = eventType, businessId = params.deathId, hitOrder = params.hitOrder,
+          xpQuarters = xpQuarters, beri = beri,
+        })
+      else
+        beriAfter = checked_add(beriBefore, beri)
+        if not beriAfter then
+          return false, "balance_overflow"
+        end
+        if creditedXp > 0 then
+          local ok, reason = apply_growth(draft, plan)
+          if not ok then return false, reason end
+        end
+        draft.wallet.beriBalance = beriAfter
+        sync_pending_growth(draft.pendingDeath, draft.growth)
+      end
+
+      entry.status = kill_settlement.INCOMING.CREDITED
+      entry.creditedAtSeconds = nowSeconds
+      entry.deferredUntilRevival = deferred
+      return true, {
+        eventType = eventType,
+        businessId = params.deathId,
+        deathId = params.deathId,
+        deferredUntilRevival = deferred,
+        xpQuartersDelta = creditedXp,
+        beriDelta = beri,
+        beriBefore = beriBefore,
+        beriAfter = beriAfter,
+        xpQuartersAfter = draft.growth.xpQuarters,
+        levelAfter = draft.growth.level,
       }
     end,
   }, nowSeconds)
@@ -383,6 +522,30 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
+local function freeze_death(draft, params, nowSeconds)
+  local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
+  local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
+  draft.pendingDeath = {
+    deathId = params.deathId,
+    status = growth_ledger.DEATH_STATUS.PENDING,
+    hitOrder = params.hitOrder,
+    voyageId = params.victimVoyageId or params.voyageId,
+    entryId = params.entryId,
+    level = draft.growth.level,
+    xpQuarters = draft.growth.xpQuarters,
+    skills = profile_schema.deep_copy(draft.growth.skills),
+    choices = profile_schema.deep_copy(draft.growth.choices),
+    growthSnapshot = profile_schema.deep_copy(draft.growth),
+    frozenAtSeconds = nowSeconds,
+    reviveAtSeconds = reviveAtSeconds,
+    remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
+    timerAnchorSeconds = nowSeconds,
+    pauseReasons = {},
+    frozenBounty = params.frozenBounty,
+    postDeathRewards = {},
+  }
+end
+
 function LedgerMethods:record_pending_death(params, nowSeconds)
   assert(type(params) == "table", "death params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -422,33 +585,44 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
       if find_death_history(draft, params.deathId) then
         return duplicate("death_already_settled", { deathId = params.deathId })
       end
-      local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
-      local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
-      draft.pendingDeath = {
-        deathId = params.deathId,
-        status = growth_ledger.DEATH_STATUS.PENDING,
-        hitOrder = params.hitOrder,
-        voyageId = params.voyageId,
-        entryId = params.entryId,
-        level = draft.growth.level,
-        xpQuarters = draft.growth.xpQuarters,
-        skills = profile_schema.deep_copy(draft.growth.skills),
-        choices = profile_schema.deep_copy(draft.growth.choices),
-        growthSnapshot = profile_schema.deep_copy(draft.growth),
-        frozenAtSeconds = nowSeconds,
-        reviveAtSeconds = reviveAtSeconds,
-        remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
-        timerAnchorSeconds = nowSeconds,
-        pauseReasons = {},
-        frozenBounty = params.frozenBounty,
-        postDeathRewards = {},
-      }
+      freeze_death(draft, params, nowSeconds)
       return true, {
         eventType = eventType,
         businessId = businessId,
         deathId = params.deathId,
         pendingDeath = profile_schema.deep_copy(draft.pendingDeath),
       }
+    end,
+  }, nowSeconds)
+  return normalize_result(self.profileStore, result, params.accountKey)
+end
+
+-- 第 2 步原子写：在乙档同一业务事件内先确保本次 pendingDeath 落盘，再写入待发确认 outgoingDeaths。
+function LedgerMethods:confirm_kill_death(params, nowSeconds)
+  validate_kill_reward_params(params)
+  local eventType = growth_ledger.EVENT_TYPE.KILL_DEATH_CONFIRM
+  local result = self.profileStore:apply_business_event({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    eventType = eventType,
+    businessId = params.deathId,
+    mutator = function(draft)
+      local outgoing = draft.reconciliation.outgoingDeaths
+      local existing = kill_settlement.find_record(outgoing, params.deathId)
+      if not existing then
+        local pending = draft.pendingDeath
+        if type(pending) == "table" and pending.status == growth_ledger.DEATH_STATUS.PENDING
+          and pending.deathId ~= params.deathId then
+          return false, "pending_death_exists"
+        end
+        if not kill_settlement.find_victim_death(draft, params.deathId, params.victimVoyageId) then
+          if draft.accountKey ~= params.victimAccountKey or params.entryId ~= params.victimEntryId
+            or draft.lease.epoch ~= params.victimEpoch then return false, "victim_entry_mismatch" end
+          if pending or find_death_history(draft, params.deathId) then return false, "victim_voyage_mismatch" end
+          freeze_death(draft, params, nowSeconds)
+        end
+      end
+      return kill_settlement.apply_confirm(draft, params, nowSeconds)
     end,
   }, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)

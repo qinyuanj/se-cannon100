@@ -333,6 +333,12 @@ function ship_body.create(options)
       end
       return true
     end,
+    onShipRelocated = function(runtimeInstance, session, destination)
+      local ship = manager.controller.shipsByAccount[session.accountKey]
+      if not ship or ship.voyageId ~= session.voyageId then return end
+      ship.position = { x = destination.x, y = destination.y, z = destination.z }
+      apply_pose_to_unit(ship, runtimeInstance)
+    end,
     onShipSunk = function(_runtimeInstance, death)
       manager:cleanup_for_session(death.victim, true)
     end,

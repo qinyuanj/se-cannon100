@@ -144,6 +144,9 @@ function runtime.start(hooks)
         else
           safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil)
         end
+        for _, claim in ipairs(res.claims or {}) do
+          safe_call(instance.hooks.onPickupClaim, instance, claim)
+        end
       elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then
@@ -185,6 +188,7 @@ function runtime.start(hooks)
       )
     end
     instance.connections[#instance.connections + 1] = localPlayer.CharacterAdded:Connect(function(character)
+      if instance.stopped or (localPlayer.Character and localPlayer.Character ~= character) then return end
       instance.currentCharacter = character
       dispatch_presentation_if_needed(
         sync_client.set_character_ready(syncState, true, tostring(character))
@@ -233,6 +237,7 @@ function runtime.start(hooks)
 
   function instance:send_weapon_intent(intent)
     local result = sync_client.weapon_intent(self.syncState, intent, self.elapsedSeconds)
+    if result.message then safe_call(self.hooks.onPlayInput, self) end
     send_message(result.message)
     return result.message, result.reason
   end
@@ -245,6 +250,7 @@ function runtime.start(hooks)
 
   function instance:send_control_input(inputFields)
     local msg = protocol.build_control_input(inputFields)
+    if not msg.isStop and msg.throttle > 0 then safe_call(self.hooks.onPlayInput, self) end
     if self.remoteEvent then
       self.remoteEvent:FireServer(msg)
     end

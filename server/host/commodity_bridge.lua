@@ -497,6 +497,11 @@ function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
     end
   end
 
+  composed.onDiamondBalanceChanged = function(runtimeInstance, session)
+    bridge:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, false)
+    safe_call(base.onDiamondBalanceChanged, runtimeInstance, session)
+  end
+
   composed.onSyncSnapshotSent = function(runtimeInstance, accountKey, session, snapshotMsg, player)
     safe_call(base.onSyncSnapshotSent, runtimeInstance, accountKey, session, snapshotMsg, player)
     if session then

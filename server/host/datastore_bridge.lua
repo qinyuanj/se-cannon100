@@ -326,6 +326,22 @@ function BridgeMethods:on_leave_save_settled(accountKey, entryId, callback)
   listeners[#listeners + 1] = callback
 end
 
+local function finish_writes(bridge, beforeRelease)
+  if not beforeRelease then return end
+  local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
+  local remaining = bridge.store.shutdownWaitTimeoutSeconds
+  local deadline = bridge:_now() + remaining
+  while true do
+    local ok, failed = pcall(beforeRelease, bridge:_now())
+    if not ok then return { reason = tostring(failed) } end
+    if not failed then return end
+    remaining = math.min(remaining, deadline - bridge:_now())
+    if remaining <= interval then return failed end
+    bridge:_wait(interval)
+    remaining = remaining - interval
+  end
+end
+
 function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   if not cleanup or not cleanup.accountKey or not cleanup.entryId then
     safe_call(onComplete, nil)
@@ -351,8 +367,10 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   end
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
+  local beforeRelease = cleanup.beforeRelease
   self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
-    local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now())
+    local failure = finish_writes(self, beforeRelease)
+    local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure)
     self.inFlightSaveTasks[taskInfo.taskKey] = nil
     self:_notify_save_listeners(taskInfo.taskKey, result)
   end)
@@ -369,12 +387,11 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   game:BindToClose(function(closeReason)
     local activeSessions = runtimeInstance and session_registry.list_active_sessions(runtimeInstance.registry) or {}
     for _, session in ipairs(activeSessions) do
-      local progression = runtimeInstance.hooks and runtimeInstance.hooks.progression
-      if progression then progression.revival:connection(runtimeInstance, session, false, true) end
       self:schedule_leave_save({
         accountKey = session.accountKey,
         entryId = session.entryId,
         actorKind = session.actorKind,
+        beforeRelease = runtimeInstance:prepare_leave(session),
       })
     end
 

@@ -79,7 +79,11 @@ function Methods:build()
     })
   end
   self.shopButton = button("revival_shop", "配件商店", 446, 78, 244, white, function()
-    self.shop:open_ammo_shop()
+    if self.shop:is_purchase_panel_open() then
+      self.shop:notify_panel_cancelled()
+    else
+      self.shop:open_ammo_shop()
+    end
     self:update()
   end)
   self.connections[#self.connections + 1] = root.Destroying:Connect(function() self.root = nil end)
@@ -103,11 +107,17 @@ function Methods:update()
   if self.root.Visible == open then self.root.Visible = not open end
   if open then return end
   local remaining = math.max(death.paused and 1 or 0, math.ceil(death.reviveAt - self.world:GetServerTime()))
-  if self.renderedDeath == death and self.remaining == remaining and self.renderedPending == self.pending then return end
+  local purchase = self.shop:is_purchase_panel_open()
+  if self.renderedDeath == death and self.remaining == remaining and self.renderedPending == self.pending
+    and self.renderedPurchase == purchase then return end
   self.renderedDeath, self.remaining, self.renderedPending = death, remaining, self.pending
+  self.renderedPurchase = purchase
+  self.shopButton.ButtonText = purchase and "继续回港" or "配件商店"
   self.timer.Text = death.settling and "正在安排泊位" or string.format("战舰沉没    %d 秒后回港", remaining)
   self.penalty.Text = penalty(self.growth)
-  self.hint.Text = self.pending and "正在确认复活" or self.notice or "普通与立即复活承受惩罚，免惩罚复活保留成长"
+  local hint = purchase and "购买期间倒计时停在最后 1 秒。返回后点「继续回港」"
+    or "普通与立即复活承受惩罚，免惩罚复活保留成长"
+  self.hint.Text = self.pending and "正在确认复活" or self.notice or hint
   for _, route in ipairs(routes) do
     local available = death[route.count] or 0
     local node = self.buttons[route.id]

@@ -51,6 +51,15 @@ function Methods:credit_reward(runtime, session, reward, callback)
   end, reward, callback)
 end
 
+-- 供 #34 拾取或命中分发取得与击沉同一尺度的服务端单调命中顺序。
+function Methods:next_hit_order()
+  return self.revival:next_hit_order()
+end
+
+function Methods:reconcile_kills(runtime, session)
+  return self.revival:reconcile_kills(runtime, session)
+end
+
 function Methods:submit(runtime, session, intent, complete)
   local death = session.combat.death
   if death and (not combat.can_use_while_sunk(intent.action) or intent.deathId ~= death.id) then

@@ -6,6 +6,7 @@ local combat = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
 local revival = require("server.rules.revival")
 local berth_allocator = require("server.rules.berth_allocator")
+local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
 
@@ -112,6 +113,10 @@ end
 
 local function restore_combat(profile, nowSeconds)
   local result = revival.build_combat_state(profile)
+  if result.growth then
+    result.bounty = kill_settlement.current_bounty(result.growth.level, 0)
+  end
+  result.bountyEarned = 0
   local death, spawn = profile.pendingDeath, profile.revivalSpawn
   if death then
     local counts = profile.reviveCounts
@@ -145,8 +150,31 @@ function session_registry.apply_profile(state, accountKey, entryId, profile)
   current.maxHp, current.hullTier = after.maxHp, after.hullTier
   current.growth, current.equipment, current.skin = restored.growth, restored.equipment, restored.skin
   current.ownedAmmo, current.ammoId = restored.ownedAmmo, restored.ammoId
+  local diamonds = profile.wallet and profile.wallet.diamondBalance
+  local changed = diamonds ~= nil and diamonds ~= session.entitlements.diamondBalance
+  if changed then session.entitlements.diamondBalance = diamonds end
+  if current.growth then
+    current.bounty = kill_settlement.current_bounty(current.growth.level, current.streak or 0)
+  end
+  current.bountyEarned = current.bountyEarned or 0
   session.snapshotVersion = session.snapshotVersion + 1
-  return build_snapshot_message(session)
+  return build_snapshot_message(session), changed
+end
+
+-- #36 服务端权威连杀、赏格、累计赏金与击沉回执投影，避免被战斗帧克隆状态覆盖。
+function session_registry.update_kill_state(state, accountKey, entryId, fields, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session or session.entryId ~= entryId or not session.combat then return nil end
+  if fields.streak ~= nil then session.combat.streak = fields.streak end
+  if fields.bountyEarned ~= nil then session.combat.bountyEarned = fields.bountyEarned end
+  if fields.clearReward then session.combat.killReward = nil end
+  if fields.killReward ~= nil then session.combat.killReward = combat.copy(fields.killReward) end
+  if session.combat.growth then
+    session.combat.bounty = kill_settlement.current_bounty(session.combat.growth.level, session.combat.streak or 0)
+  end
+  session.snapshotVersion = session.snapshotVersion + 1
+  if nowSeconds ~= nil then session.updatedAtSeconds = nowSeconds end
+  return build_snapshot_message(session, session.lastRequestId)
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
@@ -189,6 +217,10 @@ function session_registry.respawn(state, accountKey, entryId, spawn, nowSeconds,
   nextSession.combat.hp = nextSession.combat.maxHp
   nextSession.combat.streak = 0
   nextSession.combat.shieldUntil = nowSeconds + spawn.shieldDurationSeconds
+  nextSession.combat.bountyEarned = previous.combat.bountyEarned or 0
+  if nextSession.combat.growth then
+    nextSession.combat.bounty = kill_settlement.current_bounty(nextSession.combat.growth.level, 0)
+  end
   local ok, reason = spawn_ship_for_session(state, nextSession, nowSeconds, spawn.voyageId)
   if not ok then return { action = "waiting_berth", reason = reason } end
   if createShip(nextSession) == false then
@@ -616,6 +648,12 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   nextState.equipment = nextState.equipment or session.combat.equipment
   nextState.growth = nextState.growth or session.combat.growth
   nextState.skin = nextState.skin or session.combat.skin
+  nextState.streak = session.combat.streak or nextState.streak
+  nextState.bounty = session.combat.bounty or nextState.bounty
+  nextState.bountyEarned = session.combat.bountyEarned or nextState.bountyEarned
+  if session.combat.killReward ~= nil then
+    nextState.killReward = combat.copy(session.combat.killReward)
+  end
   session.combat = nextState
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)

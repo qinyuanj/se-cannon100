@@ -1,13 +1,30 @@
 local constants = require("common.m0.constants")
 local registry = require("server.rules.session_registry")
-local growth = require("common.m2.growth")
+local kill_settlement = require("server.rules.kill_settlement")
+local kill_coordinator = require("server.host.kill_coordinator")
 
 local revival_flow = {}
 local Methods = {}
 Methods.__index = Methods
 
 function revival_flow.new(progression)
-  return setmetatable({ progression = progression, entries = {}, order = 0 }, Methods)
+  return setmetatable({
+    progression = progression, entries = {}, order = 0, kills = kill_coordinator.new(progression),
+  }, Methods)
+end
+
+function Methods:next_hit_order()
+  self.order = self.order + 1
+  return self.order
+end
+
+function Methods:awaiting_freeze(entryId, hitOrder)
+  local entry = self.entries[entryId]
+  return entry and entry.hitOrder and entry.hitOrder < hitOrder and (entry.awaitingKillConfirm or entry.freeze)
+end
+
+function Methods:reconcile_kills(runtime, session)
+  self.kills:reconcile_session(runtime, session)
 end
 
 local function waiting(session)
@@ -43,6 +60,7 @@ local function pause(self, runtime, session, entry, changes, complete)
   changes.deathId = session.combat.death.id
   entry.pauses[#entry.pauses + 1] = { params = changes, complete = complete }
   if #entry.pauses == 1 and not entry.writing and not entry.pauseWriting
+    and not entry.awaitingKillConfirm
     and self.progression.bridge:_now() >= entry.pauseRetryAt then
     write_pause(self, runtime, session, entry)
   end
@@ -56,13 +74,16 @@ function Methods:recover(runtime, session, profile)
   elseif session.combat.death.paused then
     pause(self, runtime, session, entry, { offline = false, shopOpen = false, purchaseOpen = false })
   end
+  self.kills:reconcile_session(runtime, session)
 end
 
 function Methods:connection(runtime, session, connected, leaving)
   local entry = self.entries[session.entryId]
-  if not entry then return end
-  if session.combat.death and not entry.spawn then
+  if entry and session.combat and session.combat.death and not entry.spawn then
     pause(self, runtime, session, entry, { offline = not connected })
+  end
+  if connected and not leaving then
+    self.kills:reconcile_session(runtime, session)
   end
   if leaving then self.entries[session.entryId] = nil end
 end
@@ -81,35 +102,31 @@ local function freeze(self, runtime, session, entry, now)
   end)
 end
 
-local function bounty(base, streak)
-  if streak >= 10 then return base * streak end
-  return base * math.max(2, streak + 1) // 2
-end
-
 function Methods:sunk(runtime, event)
   local victim = event.victim
   local state = victim.combat
-  if not state.growth then return end
+  if not state or not state.growth or not state.death then return end
+  local previous = self.entries[victim.entryId]
+  if previous and previous.deathId == state.death.id then return end
   local entry = waiting(victim)
   self.entries[victim.entryId] = entry
-  self.order = self.order + 1
-  local info = growth.level_info(state.growth.level)
-  local value = bounty(info.baseBounty, state.streak or 0)
-  entry.freeze = {
-    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = self.order,
-    reviveAtSeconds = state.death.reviveAt, frozenBounty = value,
+  entry.hitOrder = event.hitOrder or self:next_hit_order()
+  self.order = math.max(self.order, entry.hitOrder)
+
+  local current = registry.get_session(runtime.registry, victim.accountKey)
+  if current and current.voyageId == victim.voyageId then state.streak = current.combat.streak end
+  entry.freezeData = {
+    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = entry.hitOrder,
+    reviveAtSeconds = state.death.reviveAt,
+    frozenBounty = kill_settlement.current_bounty(state.growth.level, state.streak or 0),
   }
-  freeze(self, runtime, victim, entry, event.time)
+  entry.awaitingKillConfirm = self.kills:on_sunk(runtime, event, entry.hitOrder)
+  if not entry.awaitingKillConfirm then
+    entry.freeze = entry.freezeData
+    freeze(self, runtime, victim, entry, event.time)
+  end
   if victim.state == constants.SESSION_STATE.DISCONNECTED then
     self:connection(runtime, victim, false)
-  end
-  local attacker = registry.get_session(runtime.registry, event.attacker)
-  if attacker and attacker.accountKey ~= victim.accountKey and attacker.entryId == event.attackerEntryId
-    and attacker.combat.growth then
-    self.progression:credit_reward(runtime, attacker, {
-      eventType = "kill", businessId = state.death.id, hitOrder = self.order,
-      xpQuarters = info.killXp * 4, beri = value,
-    })
   end
 end
 
@@ -202,14 +219,26 @@ function Methods:step(runtime, now)
       local active = session.state == constants.SESSION_STATE.ACTIVE
       local disconnected = session.state == constants.SESSION_STATE.DISCONNECTED
       local death = session.combat and session.combat.death
-      if (active or disconnected) and not entry.writing and entry.freeze and now >= entry.retryAt then
+      if entry.awaitingKillConfirm then
+        local lease = self.progression.bridge.store:get_active_lease(session.accountKey)
+        local profile = lease and lease.profile
+        if kill_settlement.find_victim_death(profile, entry.deathId) then
+          entry.awaitingKillConfirm = nil
+        elseif entry.awaitingKillConfirm.cancelled then
+          entry.awaitingKillConfirm = nil
+          entry.freeze = entry.freezeData
+        end
+      end
+      if (active or disconnected) and not entry.awaitingKillConfirm
+        and not entry.writing and entry.freeze and now >= entry.retryAt then
         freeze(self, runtime, session, entry, now)
       end
       if #entry.pauses > 0 and not entry.writing and not entry.pauseWriting and not entry.freeze
-        and now >= entry.pauseRetryAt then
+        and not entry.awaitingKillConfirm and now >= entry.pauseRetryAt then
         write_pause(self, runtime, session, entry)
       end
-      if active and not entry.writing and not entry.pauseWriting and #entry.pauses == 0
+      if active and not entry.awaitingKillConfirm and not entry.writing and not entry.pauseWriting
+        and #entry.pauses == 0
         and now >= entry.retryAt then
         if entry.confirmAt then
           confirm_spawn(self, runtime, session, entry, now)
@@ -221,6 +250,7 @@ function Methods:step(runtime, now)
       end
     end
   end
+  self.kills:step(runtime, now)
 end
 
 return revival_flow

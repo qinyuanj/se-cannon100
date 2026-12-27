@@ -201,6 +201,52 @@ assert(result.total == 720 and result.failed == 0)
 
 普通到期、立即、免惩罚、开店买弹、在途收益共有 120 种顺序。每种在第 0 至 5 个事件后切换写入者。720 组全部通过，每组仅一条历史、一次结算，三路各 240 组。A 结算 540 组，B 结算 180 组。待结算时实际开店和关店共检查 432 次，C 接管后拒绝旧写入者 1,440 次。逐组结果见本机 `tmp/swarm-b2-8145288/revival-720.csv`。
 
+## M1-B3、B5、B6 争宝、击沉与普通复活
+
+### 隔离双档复跑
+
+单人 PC 走正常入口。甲是本地玩家，乙由[争夺探针](../tools/e2e/m1_contest_probe.lua)通过 `bot_runner` 入场。用独立的 Studio 测试域，在 `server/main.lua` 临时设置 `local profileBridge = datastore_bridge.new({ testScope = game:GetService("RunService"):IsStudio() and "m1_contest_sample01" or nil })`。新场景换一个字母数字后缀，重进沿用原后缀。检查部署计划，应用后核对 `editor_verified=true`、地图和代码差异。
+
+```powershell
+$target = "百人海战大乱斗"
+pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill 10 -KeepPlaying -OutDir tmp/m1-contest
+& $CLI --editor-instance $target exec --platform server --file tools/e2e/m1_contest_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_contest_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_weapon_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_shop_probe.lua
+```
+
+以下调用在相应端用 `return require("server.main").contestProbe.read("B")` 这样的表达式执行，客户端改为 `client.main`。等乙 `hull=true`。区域对象只按视距下发。按当次探针的 `*_px` 点正式按钮。服务端 `writes()` 按提交顺序列出账号、类型、操作号、结果、修订号、万贝里和四分之一经验数。调用 `verify()` 后轮询 `fresh`，直到两档均返回。探针的 `roll("bottle", 61)` 可把移船途中碰到的瓶子固定为治疗，避免改变账面。
+
+1. **争夺与刷新**　服务端 `duel()` 摆好相距 30.65 米的射位。等有瓶后用 `bottle("B", 1)` 把一只现有瓶移到乙的船体处。用 `roll("chest", 1)` 固定宝箱抽数，`island()` 让两船斜对岛心。点甲的鱼雷，核对宝箱仍在。甲点炮后立即让乙 `fire()`、`replay()`。核对 `claim`、`pickupId`、`chestModel` 和两档余额。用 `island(true)` 交换射位，等 `chestAt` 到上次 `pickupAt + 180` 再让乙先打。满 50 瓶时核对 `bottleAt=nil`，拾取后读回补瓶时间和新批号。
+2. **击沉与断点**　在 `duel()` 射位用 `hp("B", 40)` 准备残血。先 `interrupt("kill_death_confirm")` 再点甲的炮，随后依次改拦 `kill_credit`、`kill_receipt`，每步回读两档，最后 `interrupt()` 放行。第二次出船等乙护盾结束再试 `interrupt("kill_credit", true)`，模拟写后丢回包。重放原请求，核对同一次阵亡与一次收益。客户端用 `remember()` 保存旧船输入，复活后 `replay_control()` 验证旧输入失效。
+3. **购物与泊位**　独立新档先 `fund_shop()` 给甲 150 万贝里，`duel()`、`hp("A", 40)`、`fire()`、`replay()`。从阵亡面板开店，等剩余 1 秒买实心弹，客户端 `replay_purchase()`，关店并重进复核。另一次阵亡时先 `hold_berths()`，等惩罚已结算、`hull=false` 后 `release_berths(true)`。核对 `failedSpawn`、`spawned`、`shieldDuration` 和可操控船数。
+4. **效果与经验**　`bottle("A", n)` 的第二个参数是 1～100 的抽数。用 41、51、61、91 依次验证复活盾重叠、冲刺加速、治疗和封印。两船在港外相距 30.65 米时用 `bottle("B", 71)`，再 `place("A", 181.5, 0, 270)` 测甲入港。调用 `duel()` 回到港外，再用 `drift(true)` 限定无解候选，`drift(false)` 加入合法落点。另以 2 级甲 `roll("chest", 91)` 连开两批，核对每次 150 个四分之一经验单位。
+5. **退出**　依次调用客户端与服务端 `contestProbe.stop()`，等乙清理完成。停掉客户端 `shopProbe`、`weaponProbe`，执行 `play stop --wait-idle` 并核对日志、地图与代码。最后恢复 `datastore_bridge.new()` 并重新部署。
+
+### 双档和画面回执
+
+协议 6，构建 `m1-b3-b5-b6-r2` 至 `r6`。隔离档的每局操作、回读和截图放在本机 `tmp/swarm-b3-b6-6c0b5ba/<场景>/`。按 `steps.jsonl` 与 `summary.json` 中的会话对齐。射位、残血、抽数与写入中断由探针控制，武器、判定、入账和出船走运行时路径。
+
+| 场景与会话 | 核对结果 | 画面 |
+| --- | --- | --- |
+| `double-write` · `6bc44fb` | 同一阵亡依次读到甲登记、乙待发、甲到账、乙确认。甲修订 7 → 8，余额 0 → 60，经验 0 → 50。乙待发和确认分别为修订 6、7。第二笔写后丢回包，最终甲 120 万贝里、2 级、两连杀。 | `double-write/steps.jsonl` |
+| `return-kill` · `63e7e2d` | 2 级甲重进后连杀归零，乙反杀得 70 万贝里和 75 经验。另用两艘残血船同场发炮、发雷，故障挂起两笔收益，普通复活后放行。甲阵亡前的 50 经验清零，乙余雷的 50 经验保留，两档各增 60 万贝里。 | [待核对](m1-playtest/kill-pending.png)、[已到账](m1-playtest/kill-credit.png) |
+| `shop-hold` · `ce69b26`、`shop-back` · `a70777a` | 阵亡开店跨过截止时刻仍停在 1 秒。买实心弹和原号重发后只扣 100 万贝里，关店后回港。重进仍持实心弹、余额 50、阵亡历史 1 条。第二次复活先等泊位，释放后首次建船失败，约 1.02 秒后成功，新船护盾从成功时起算 5 秒。 | [末秒购物](m1-playtest/respawn-shop.png)、[建船重试](m1-playtest/respawn-retry.png) |
+| `island-a` · `c635cc2` | 甲得第 2 行 300 万贝里，乙得第 11 行 50。甲买弹、两次击沉后为 2 级 520/600，余额 320，赏金 120。乙反杀得 105 万贝里和 75 经验，余额 155。甲等 20 秒，原入场的出船号 1 → 5，满血 500，0/100，保留技能 10、实心弹和 320，移除 19，炮装填恢复 6 秒。 | [入账](m1-playtest/chest-credit.png)、[普通复活](m1-playtest/return-20.png) |
+| 同局换位 | 宝箱从 `1798371915.9883` 命中到 `1798372095.9883` 刷新恰好 180 秒。乙先开新批得 300，甲保持 320。瓶第 60 批满 50 后暂停，拾取后视野内模型 7 → 6，第 61 批于 5 秒后补回。截图中是 r3 原尺寸漂流瓶，r4 起按实机视距缩放。 | [刷新](m1-playtest/chest-respawn.png)、[换边开箱](m1-playtest/chest-swap.png) |
+| 同局效果 | 两盾取最晚截止。生命 355 → 455，冲刺加速同开倍率 2，中风暴降到 1，入港清除后回到 2。无解迷航保留 (120, 60)，有解到 (60, 100)。封印期炮、雷均拒绝，10 秒后开炮使乙 500 → 420。 | [护盾](m1-playtest/bottle-shield.png)、[风暴](m1-playtest/bottle-storm.png) |
+| `chest-xp` · `d0fd9c7` | 双杀时赏格 105、本局赏金 120。2 级两批第 9 行宝箱各得 37.5，均用原批次重放，主档读回 75/150，累计经验 175。瓶子移至前方 8 米后可见，拾取生命符后 345/600 → 465/600，封印期冲刺、发雷和开炮均被拒绝。 | [双杀](m1-playtest/kill-streak.png)、[第二只经验箱](m1-playtest/chest-xp.png)、[漂流瓶](m1-playtest/bottle-ready.png)、[封印](m1-playtest/bottle-seal.png) |
+| `gem-shop` · `3fa3c5a`、`gem-back` · `0331d54` | 抽数 76 命中第 7 行，宝箱入账 100 钻石，商店同步刷新。阵亡期购弹并重进后，回读钻石 100、万贝里 50、实心弹和一条阵亡史。再次等泊并重试建船，确认新船护盾 5 秒。封印到期后开炮，乙生命 600 → 520，风暴倍率 0.5，入港后为 1。 | [钻石到账](m1-playtest/chest-diamonds.png) |
+| `gap-leave-r6` · `c8dbc2a` | 甲丢弃含乙拾瓶的区域版本 4，按已应用版本 3 补发。归属只显示一次。乙第 11 行奖励在线写入受阻 16 次，离场首次补写也受阻。恢复后原批次入账一次，释放租约，待写与未决均为 0。乙重进读回 50 万贝里。 | [补回对手归属](m1-playtest/recovered-claim.png) |
+| 同局阵亡购物 | 甲先拾第 11、12 行，余额为 150 万贝里。乙击沉甲后获得 60 万贝里与 50 经验，余额 110。甲开店停在最后 1 秒，购弹、重发、关店。入场号仍为 1，出船号由 1 变为 4。主档只记一次阵亡，持有实心弹、余额 50，新船满血且护盾 5 秒。 | [满血回港](m1-playtest/new-hull.png) |
+
+以上 9 局退出均为 `FRESH_COMPLETE`，错误和警告均为 0，地图 `dirty=false`，三类代码差异均为 0。恢复默认档并部署 `r6` 后，PC 冒烟会话 `e27dea1` 通过。`m1_sync.ps1` 的回执 `default-r6/sync/fa57a6be61834f629bee5f820039b7d2.json` 显示双端各一个监听，港内开火返回 `in_harbor`，同号补发各收一次，版本由 3 升至 4。该局退出同样通过。
+
+丢包与写入中断使用隔离域内的临时注入，具体调用见本机 `gap-leave-r6/steps.jsonl`。离线用 [区域同步用例](../tests/unit/se_cannon100/combat_sync_test.lua) 复跑同号补发、超时和换船，用 [主档入口用例](../tests/unit/se_cannon100/progression_runtime_test.lua) 复跑离场、关服与写后丢回包。补发只覆盖同一连接和航次最近 10 秒的可见领取，最多 64 条。离场补写耗尽关服等待时间后，主档服务按原操作号记录未决项。
+
+两池 1～100 的全部取值与同刻争夺轮换见[拾取规则用例](../tests/unit/se_cannon100/m1_pickup_rules_test.lua)和[战斗用例](../tests/unit/se_cannon100/m1_pickup_battle_test.lua)。[击沉回归](../tests/unit/se_cannon100/m1_kill_coordinator_test.lua)覆盖断点和迟到补账。M2 三路复活重放 720 组全过，逐组记录在本机 `tmp/swarm-b3-b6-6c0b5ba/revival-720.csv`。
+
 ## M1-A5、A6 实弹与航行实测
 
 基线 `28b776f` 的 PC 会话 `96fa4c8` 已驶出西北门。正常入口的火炮和鱼雷均返回 `hook=nil accepted=false reason=weapon_unhandled`。修复版使用协议 3。以下目录均相对于本机回执根目录 `tmp/m1-combat-28b776f-01a2b51c/`。

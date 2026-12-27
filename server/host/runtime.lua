@@ -6,6 +6,7 @@ local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
 local combat = require("common.m1.combat_protocol")
 local battle = require("server.rules.battle")
+local pickup_flow = require("server.host.pickup_flow")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -74,6 +75,7 @@ function runtime.start(hooks)
   local progression = activeHooks.progression
   local revival = progression and progression.revival
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
+  local loot = progression and fighting and fighting.pickups and pickup_flow.new(progression)
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
       if intent.action then return battle.ship_action(session, intent, now) end
@@ -98,6 +100,7 @@ function runtime.start(hooks)
     registry = registry,
     areaState = field,
     effectsByAccount = fighting and fighting.effects.byAccount,
+    pickups = fighting and fighting.pickups,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
     playersByAccount = {},
@@ -134,18 +137,18 @@ function runtime.start(hooks)
     end
   end
 
-  local pendingHits = {}
+  local pendingHits, pendingClaims = {}, {}
   local simulatedThrough
   local function flush_area(now, checkVersions)
     local changed = area.take_changes(field, simulatedThrough)
     if not changed and not checkVersions then return end
-    local hits = pendingHits
-    pendingHits = {}
+    local hits, claims = pendingHits, pendingClaims
+    pendingHits, pendingClaims = {}, {}
     for accountKey in pairs(instance.playersByAccount) do
       local session = session_registry.get_session(registry, accountKey)
       if session and session.state == constants.SESSION_STATE.ACTIVE and session.lastRequestId then
         if changed then
-          fire_to_account(accountKey, area.refresh(field, session, now, nil, hits))
+          fire_to_account(accountKey, area.refresh(field, session, now, nil, hits, claims))
         end
         if checkVersions then
           -- 最后一条增量也可能漏收，定期告知接收者自己的两个版本。
@@ -219,10 +222,15 @@ function runtime.start(hooks)
   end
 
   function instance:apply_profile(session, profile)
-    local message = session_registry.apply_profile(self.registry, session.accountKey, session.entryId, profile)
+    local message, diamondsChanged = session_registry.apply_profile(
+      self.registry, session.accountKey, session.entryId, profile
+    )
     if not message then return end
     if message.voyageId then area.publish_ship(field, message.voyageId, message.shipPosition, message.combat) end
     queue_personal(session.accountKey, message)
+    if diamondsChanged and self.playersByAccount[session.accountKey] then
+      safe_call(activeHooks.onDiamondBalanceChanged, self, session)
+    end
   end
 
   local function complete_intent(sender, payload, decision)
@@ -255,6 +263,19 @@ function runtime.start(hooks)
     }
   end
 
+  local function claim_pickup(event)
+    local session, object = event.session, event.object
+    if event.destination then
+      safe_call(activeHooks.onShipRelocated, instance, session, event.destination)
+      instance:update_ship_pose(session.accountKey, event.destination, session.shipHeadingDeg)
+    end
+    pendingClaims[#pendingClaims + 1] = {
+      id = object.id, item = object.item, batch = object.batch, position = object.position,
+      at = event.time, voyageId = session.voyageId,
+    }
+    if loot then loot:claim(instance, event) end
+  end
+
   local function resolve_battle(now, repairs)
     local frame = battle.advance(fighting, session_registry.list_active_sessions(registry), field, now, repairs)
     for _, event in ipairs(frame.impacts) do
@@ -275,10 +296,17 @@ function runtime.start(hooks)
       local decision = frame.repairs[request.accountKey][request.operationId]
       request.result = complete_intent(request.sender, request.payload, decision)
     end
+    local index = 1
+    local claims = frame.pickups or {}
     for _, death in ipairs(frame.sunk) do
+      while claims[index] and claims[index].eventOrder < death.eventOrder do
+        claim_pickup(claims[index])
+        index = index + 1
+      end
       safe_call(activeHooks.onShipSunk, instance, death)
       if revival then revival:sunk(instance, death) end
     end
+    for i = index, #claims do claim_pickup(claims[i]) end
   end
 
   function instance:submit_weapon_intent(sender, payload, now)
@@ -320,6 +348,9 @@ function runtime.start(hooks)
     instance.playerConnections[accountKey] = conns
 
     conns[#conns + 1] = player.CharacterAdded:Connect(function(character)
+      if instance.playerConnections[accountKey] ~= conns or (player.Character and player.Character ~= character) then
+        return
+      end
       local charId = tostring(character)
       local rebind = session_registry.handle_character_rebind(registry, accountKey, charId)
       if rebind.action == "rebind_visual" then
@@ -328,6 +359,7 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.LoseClient:Connect(function()
+      if instance.playerConnections[accountKey] ~= conns then return end
       local disc = session_registry.mark_disconnected(registry, accountKey, server_now())
       if disc.action == "disconnected" then
         if revival then revival:connection(instance, disc.session, false) end
@@ -336,6 +368,7 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.OnRelay:Connect(function()
+      if instance.playerConnections[accountKey] ~= conns then return end
       budgets[accountKey] = nil
       instance.connectionSeq = instance.connectionSeq + 1
       local result = session_registry.register_player(registry, {
@@ -405,13 +438,20 @@ function runtime.start(hooks)
     end
   end
 
+  function instance:prepare_leave(session)
+    if revival then revival:connection(self, session, false, true) end
+    if loot then return loot:prepare_leave(session) end
+  end
+
   local function cleanup_session(accountKey, player)
     local session = session_registry.get_session(registry, accountKey)
-    if revival and session then revival:connection(instance, session, false, true) end
+    local beforeRelease = session and instance:prepare_leave(session)
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
       area.leave(field, cleanup.entryId, cleanup.voyageId)
+      cleanup.beforeRelease = beforeRelease
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
+      cleanup.beforeRelease = nil
     end
     return cleanup
   end
@@ -569,6 +609,7 @@ function runtime.start(hooks)
         for _, item in ipairs(batch) do
           if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
         end
+        if loot then loot:retry(instance, simulatedThrough) end
         resolve_battle(simulatedThrough, repairs)
       end
       for _, item in ipairs(batch) do
@@ -608,6 +649,7 @@ function runtime.start(hooks)
     if result.action == "spawned" then
       result = spawned(result, player)
       local session = result.session
+      if progression and result.action == "spawned" then progression:reconcile_kills(self, session) end
       if progression and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
         and result.action == "spawned" and combat.needs_first_choice(session.combat) then
         local first = combat.build_ship_action(session.entryId, session.voyageId, session.voyageId .. ":first",

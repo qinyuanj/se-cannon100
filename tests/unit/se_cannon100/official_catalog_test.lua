@@ -80,7 +80,7 @@ describe("common.assets.official_catalog", function()
     local ok, errCode, detail = official_catalog.validate_catalog(cat1)
     assert.is_true(ok, tostring(errCode) .. ": " .. tostring(detail))
     assert.is_string(cat1.version)
-    assert.are.equal(113, #cat1.entries)
+    assert.are.equal(114, #cat1.entries)
 
     local originalKey = cat1.entries[1].key
     cat1.entries[1].key = "mutated_key"
@@ -187,7 +187,7 @@ describe("common.assets.official_catalog", function()
     assert.is_not_nil(official_catalog.get_entry("scene_drift_bottle"))
     assert.is_not_nil(official_catalog.get_entry("scene_harbor_forcefield_gate"))
 
-    assert.are.equal(8, #official_catalog.list_by_category(c.COMBAT_VFX))
+    assert.are.equal(9, #official_catalog.list_by_category(c.COMBAT_VFX))
     for _, key in ipairs({
       "vfx_muzzle_flash",
       "vfx_hit_explosion",
@@ -196,6 +196,7 @@ describe("common.assets.official_catalog", function()
       "vfx_ship_wake",
       "vfx_damage_control_heal",
       "vfx_shield",
+      "vfx_rain",
       "vfx_burn_dot",
     }) do
       local item = official_catalog.get_entry(key)
@@ -278,8 +279,8 @@ describe("common.assets.official_catalog", function()
     local m2Gaps = official_catalog.list_gaps("M2")
     local m3Gaps = official_catalog.list_gaps("M3")
 
-    assert.are.equal(113, summary.total)
-    assert.are.equal(81, summary.selected)
+    assert.are.equal(114, summary.total)
+    assert.are.equal(82, summary.selected)
     assert.are.equal(32, summary.gap)
     assert.are.equal(summary.gap, #allGaps)
     assert.are.equal(summary.gapsByMilestone.M1, #m1Gaps)

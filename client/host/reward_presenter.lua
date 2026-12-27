@@ -1,0 +1,643 @@
+-- 只消费正式快照字段与 onPickupClaim 钩子；探针接口为 get_models() 与 get_notice()。
+local official_catalog = require("common.assets.official_catalog")
+local reward_view = require("client.rules.reward_view")
+
+local reward_presenter = {}
+local Methods = {}
+Methods.__index = Methods
+
+local IMAGE_PANEL = "official://image/11017"
+local PICKUP_CATALOG_KEY = { chest = "scene_island_chest", bottle = "scene_drift_bottle" }
+local PICKUP_LABEL = { chest = "宝箱", bottle = "漂流瓶" }
+local PICKUP_SCALE = { chest = 1.0, bottle = 0.12 }
+local MODEL_Y_OFFSET = 0.15
+local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
+local RAIN_Y_OFFSET = 6.0
+local RAIN_SCALE = 2.0
+local ROW_HEIGHT = 28
+local PANEL_PADDING = 10
+local NOTICE_HEIGHT = 40
+local NOTICE_GAP = 9
+
+local function safe_call(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, result = pcall(fn, ...)
+    return ok and result or nil
+end
+
+local function finite(value)
+    return type(value) == "number" and value == value
+        and value ~= math.huge and value ~= -math.huge
+end
+
+local function whole(value)
+    return finite(value) and value % 1 == 0
+end
+
+local function non_empty(value)
+    return type(value) == "string" and #value > 0
+end
+
+local function valid_position(value)
+    return type(value) == "table" and finite(value.x) and finite(value.y) and finite(value.z)
+end
+
+local function copy_position(value)
+    return { x = value.x, y = value.y, z = value.z }
+end
+
+local function shallow_hooks(base)
+    local copy = {}
+    for key, value in pairs(base or {}) do copy[key] = value end
+    return copy
+end
+
+local function disconnect_all(connections)
+    for index = #connections, 1, -1 do
+        local conn = connections[index]
+        if conn and conn.Disconnect then
+            safe_call(function() conn:Disconnect() end)
+        end
+        connections[index] = nil
+    end
+end
+
+local function destroy_unit(unit)
+    if not unit then return end
+    safe_call(function() unit.Visible = false end)
+    safe_call(function() unit:RemoveFromParent() end)
+    safe_call(function() unit:Destroy() end)
+end
+
+local function self_voyage_id(snapshot)
+    if type(snapshot) ~= "table" then return nil end
+    local voyageId = snapshot.voyageId
+        or (type(snapshot.combat) == "table" and snapshot.combat.voyageId)
+        or (type(snapshot.voyage) == "table" and snapshot.voyage.voyageId)
+    return non_empty(voyageId) and voyageId or nil
+end
+
+local function set_model_position(model, position)
+    safe_call(function()
+        model.unit.Position = Vector3.New(position.x, position.y + MODEL_Y_OFFSET, position.z)
+    end)
+    model.position = copy_position(position)
+end
+
+function reward_presenter.new(options)
+    options = options or {}
+    local world = options.world or safe_call(function() return game:GetService("World") end)
+    assert(world, "world required")
+    return setmetatable({
+        world = world,
+        shipPresentation = options.shipPresentation,
+        view = reward_view.new(),
+        models = {},
+        nodes = {},
+        connections = {},
+        labels = {},
+        uiBuilt = false,
+        stopped = false,
+        rootNode = nil,
+        noticeNode = nil,
+        noticeLabel = nil,
+        panelNode = nil,
+        runtimeInstance = nil,
+        lastSnapshot = nil,
+        lastServerNow = nil,
+        lastScopeKey = nil,
+        pausedForCharacter = false,
+        currentNotice = nil,
+        noticeQueue = {},
+        rainUnit = nil,
+        rainSerial = nil,
+        colors = nil,
+    }, Methods)
+end
+
+function Methods:_now(runtimeInstance)
+    local serverNow = safe_call(function() return self.world:GetServerTime() end)
+    if finite(serverNow) then
+        self.lastServerNow = serverNow
+        return serverNow
+    end
+    if runtimeInstance and finite(runtimeInstance.elapsedSeconds) and self.lastServerNow == nil then
+        return runtimeInstance.elapsedSeconds
+    end
+    return self.lastServerNow or 0
+end
+
+function Methods:_current_snapshot(runtimeInstance)
+    return (runtimeInstance and runtimeInstance.syncState and runtimeInstance.syncState.currentSnapshot)
+        or self.lastSnapshot
+end
+
+function Methods:_check_scope(runtimeInstance, snapshot)
+    local syncState = runtimeInstance and runtimeInstance.syncState
+    local voyageId = (snapshot and snapshot.voyageId)
+        or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.voyageId)
+    local entryId = (snapshot and snapshot.entryId)
+        or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.entryId)
+    local epoch = (snapshot and snapshot.connectionEpoch)
+        or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.connectionEpoch)
+    local characterId = syncState and syncState.characterId
+    if not voyageId and not entryId and not characterId then return end
+    local key = table.concat({ tostring(entryId), tostring(voyageId), tostring(epoch), tostring(characterId) }, "|")
+    if self.lastScopeKey and key ~= self.lastScopeKey then
+        self:_clear_transient()
+    end
+    self.lastScopeKey = key
+end
+
+function Methods:_resume_for_character(runtimeInstance)
+    if not self.pausedForCharacter then return end
+    local syncState = runtimeInstance and runtimeInstance.syncState
+    if not (syncState and syncState.characterId ~= nil) then return end
+    self.pausedForCharacter = false
+    if not self.view.dead and syncState.area and type(syncState.area.objects) == "table" then
+        self:_sync_models(syncState.area.objects)
+    end
+end
+
+function Methods:_clear_transient()
+    self.currentNotice, self.noticeQueue = nil, {}
+    self:_destroy_rain()
+    self:_clear_models()
+end
+
+function Methods:_listen(signal, callback)
+    if not signal or type(signal.Connect) ~= "function" then return end
+    local conn = safe_call(function() return signal:Connect(callback) end)
+    if conn then self.connections[#self.connections + 1] = conn end
+end
+
+function Methods:_create_eui(kind, props)
+    local node = safe_call(function() return self.world:CreateUnit(kind, props) end)
+    if node then self.nodes[#self.nodes + 1] = node end
+    return node
+end
+
+function Methods:_label(parent, name, text, fontSize, color, position, size, alignLeft)
+    local align = Enums and Enums.EUITextHorizontalAlignment
+    local vertical = Enums and Enums.EUITextVerticalAlignment
+    return self:_create_eui("EUITextLabel", {
+        Parent = parent, Name = name,
+        Anchor = alignLeft and Vector2.New(0, 0.5) or Vector2.New(0.5, 0.5),
+        Position = position, Size = size, Text = text, FontSize = fontSize,
+        TextColor = color, TextHorizontalAlignment = align and (alignLeft and align.Left or align.Center) or nil,
+        TextVerticalAlignment = vertical and vertical.Center or nil,
+        OutlineEnabled = true, OutlineColor = self.colors.outline, OutlineWidth = 2,
+        TouchEnabled = false, SwallowTouchEnabled = false, Visible = true,
+    })
+end
+
+function Methods:_ensure_ui()
+    if self.uiBuilt and self.rootNode then return true end
+    if self.stopped then return false end
+    local manager = safe_call(function()
+        local players = game:GetService("Players")
+        local player = players and players.LocalPlayer
+        return player and player.PlayerGui and player.PlayerGui.EuiManager
+    end)
+    local parentRoot = manager and safe_call(function() return manager:GetRootNode() end) or nil
+    local screen = manager and safe_call(function() return manager:GetDeviceResolution() end)
+        or (parentRoot and parentRoot.Size)
+    if not parentRoot or not screen or not finite(screen.x) or not finite(screen.y)
+        or screen.x <= 0 or screen.y <= 0 then
+        return false
+    end
+    self:destroy_ui()
+    self.colors = {
+        text = Color.New(245, 248, 255, 255), gold = Color.New(255, 210, 90, 255),
+        cyan = Color.New(110, 215, 255, 255), warning = Color.New(255, 165, 95, 255),
+        success = Color.New(125, 235, 170, 255), outline = Color.New(8, 16, 28, 230),
+        panel = Color.New(15, 34, 52, 215), notice = Color.New(24, 34, 48, 230),
+    }
+    local root = self:_create_eui("EUILayout", {
+        Parent = parentRoot, Name = "panel_奖励反馈",
+        Anchor = Vector2.New(0, 0), Position = Vector2.New(0, 0), Size = Vector2.New(screen.x, screen.y),
+        TouchEnabled = false, SwallowTouchEnabled = false, Visible = true,
+    })
+    if not root then return false end
+    self.rootNode = root
+    self:_listen(root.Destroying, function()
+        if self.rootNode ~= root then return end
+        disconnect_all(self.connections)
+        self.nodes, self.labels = {}, {}
+        self.rootNode, self.noticeNode, self.noticeLabel, self.panelNode = nil, nil, nil, nil
+        self.uiBuilt = false
+        self:_clear_transient()
+    end)
+    local panelW = math.min(464, math.floor(screen.x * 0.32))
+    local panelY = screen.y - math.min(196, math.floor(screen.y * 0.14))
+    local font = math.min(20, math.floor((panelW - 28) / 20))
+    local notice = self:_create_eui("EUIImage", {
+        Parent = root, Name = "panel_奖励提示", Anchor = Vector2.New(1, 1),
+        Position = Vector2.New(screen.x - 16, panelY), Size = Vector2.New(panelW, NOTICE_HEIGHT),
+        Image = IMAGE_PANEL, Color = self.colors.notice, LocalZOrder = 18,
+        TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
+    })
+    local panel = self:_create_eui("EUIImage", {
+        Parent = root, Name = "panel_奖励状态", Anchor = Vector2.New(1, 1),
+        Position = Vector2.New(screen.x - 16, panelY),
+        Size = Vector2.New(panelW, ROW_HEIGHT), Image = IMAGE_PANEL, Color = self.colors.panel,
+        LocalZOrder = 18, TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
+    })
+    if not notice or not panel then
+        self:destroy_ui()
+        return false
+    end
+    self.noticeNode, self.panelNode = notice, panel
+    self.noticeLabel = self:_label(notice, "label_奖励提示", "", font, self.colors.gold,
+        Vector2.New(panelW * 0.5, NOTICE_HEIGHT * 0.5), Vector2.New(panelW - 16, ROW_HEIGHT), false)
+    local rows = {
+        { "summary", "label_奖励摘要" },
+        { "earned", "label_奖励本局赏金" },
+        { "kill", "label_奖励击沉收益" },
+        { "pickup", "label_奖励领取" },
+        { "effectsA", "label_奖励效果一" },
+        { "effectsB", "label_奖励效果二" },
+    }
+    for _, row in ipairs(rows) do
+        local size = row[1] == "summary" and font + 2 or font
+        self.labels[row[1]] = self:_label(panel, row[2], "", size, self.colors.text,
+            Vector2.New(14, 0), Vector2.New(panelW - 28, ROW_HEIGHT), true)
+    end
+    if not self.noticeLabel or not self.labels.summary then
+        self:destroy_ui()
+        return false
+    end
+    self.uiBuilt = true
+    self:_render_ui(self.runtimeInstance, self:_now(self.runtimeInstance))
+    return true
+end
+
+function Methods:destroy_ui()
+    disconnect_all(self.connections)
+    self.rootNode, self.noticeNode, self.noticeLabel, self.panelNode = nil, nil, nil, nil
+    self.labels, self.uiBuilt = {}, false
+    local nodes = self.nodes
+    self.nodes = {}
+    for index = #nodes, 1, -1 do
+        destroy_unit(nodes[index])
+        nodes[index] = nil
+    end
+end
+
+function Methods:_pump_notice(now)
+    if self.currentNotice and now >= self.currentNotice.expiresAt then
+        self.currentNotice = nil
+    end
+    while self.currentNotice == nil and #self.noticeQueue > 0 do
+        local nextNotice = table.remove(self.noticeQueue, 1)
+        if not nextNotice.noticeUntil or now < nextNotice.noticeUntil then
+            nextNotice.startedAt = now
+            nextNotice.expiresAt = nextNotice.noticeUntil or now + nextNotice.duration
+            self.currentNotice = nextNotice
+        end
+    end
+end
+
+function Methods:_enqueue_events(events, now)
+    if not events or #events == 0 then return end
+    local existing = {}
+    if self.currentNotice then existing[self.currentNotice.key] = self.currentNotice end
+    for _, queued in ipairs(self.noticeQueue) do existing[queued.key] = queued end
+    for _, event in ipairs(events) do
+        local notice = existing[event.key]
+        if not notice then
+            notice = { key = event.key }
+            existing[event.key] = notice
+            self.noticeQueue[#self.noticeQueue + 1] = notice
+        end
+        notice.text, notice.kind, notice.duration = event.text, event.kind, event.duration
+        notice.noticeUntil = event.noticeUntil
+        if notice == self.currentNotice then notice.expiresAt = event.noticeUntil or now + event.duration end
+    end
+    self:_pump_notice(now)
+end
+
+function Methods:_render_ui(runtimeInstance, nowSeconds)
+    if not self.uiBuilt or self.stopped then return end
+    local now = finite(nowSeconds) and nowSeconds or self:_now(runtimeInstance)
+    self:_pump_notice(now)
+    local desc = reward_view.describe(self.view, now)
+    local suppressed = self.pausedForCharacter
+    local colors = self.colors
+    local notice = self.currentNotice
+    local showNotice = notice ~= nil and now < notice.expiresAt and not suppressed
+    if self.noticeNode then self.noticeNode.Visible = showNotice end
+    if self.noticeLabel then
+        if showNotice then
+            self.noticeLabel.Text = notice.text
+            self.noticeLabel.TextColor = notice.kind == "confirmed" and colors.success
+                or notice.kind == "claim" and colors.cyan
+                or notice.kind == "pending" and colors.warning or colors.gold
+        else
+            self.noticeLabel.Text = ""
+        end
+    end
+    local showPanel = desc.panelVisible and not suppressed
+    if self.panelNode then self.panelNode.Visible = showPanel end
+    if not showPanel then return end
+    local killColor = desc.killReward
+        and (desc.killReward.status == "confirmed" and colors.success or colors.warning) or colors.text
+    local pickupColor = desc.pickup
+        and (desc.pickup.status == "confirmed" and colors.success or colors.warning)
+        or colors.gold
+    local lines = {
+        { "summary", desc.summaryLine, colors.gold },
+        { "earned", desc.earnedLine, colors.text },
+        { "kill", desc.killLine, killColor, desc.killReward },
+        { "pickup", desc.pickupLine, pickupColor, desc.pickup },
+        { "effectsA", desc.effectsLineA, colors.cyan },
+        { "effectsB", desc.effectsLineB, colors.cyan },
+    }
+    local count = 0
+    for _, item in ipairs(lines) do
+        local receipt = item[4]
+        local showingReceipt = showNotice and receipt and receipt.key == notice.key
+        item.visible = item[2] ~= nil and item[2] ~= "" and not showingReceipt
+        if item.visible then count = count + 1 end
+    end
+    local height = count * ROW_HEIGHT + 2 * PANEL_PADDING
+    local panel = self.panelNode
+    if panel.Size.y ~= height then
+        panel.Size = Vector2.New(panel.Size.x, height)
+        self.noticeNode.Position = Vector2.New(panel.Position.x, panel.Position.y - height - NOTICE_GAP)
+    end
+    local y = height - PANEL_PADDING - ROW_HEIGHT * 0.5
+    for _, item in ipairs(lines) do
+        local label = self.labels[item[1]]
+        if label then
+            label.Visible = item.visible
+            label.Text = item[2] or ""
+            label.TextColor = item[3]
+            if label.Visible then
+                if label.Position.y ~= y then label.Position = Vector2.New(14, y) end
+                y = y - ROW_HEIGHT
+            end
+        end
+    end
+end
+
+function Methods:_destroy_model(key)
+    local model = self.models[key]
+    if not model then return end
+    self.models[key] = nil
+    destroy_unit(model.unit)
+end
+
+function Methods:_clear_models()
+    for key in pairs(self.models) do self:_destroy_model(key) end
+end
+
+function Methods:_create_model(object)
+    local entry = official_catalog.get_entry(PICKUP_CATALOG_KEY[object.item])
+    local meshUri = entry and entry.assetUri
+    if not meshUri then return nil end
+    local scale = PICKUP_SCALE[object.item]
+    local name = "pickup_" .. PICKUP_LABEL[object.item] .. "_" .. tostring(object.id)
+    local unit = safe_call(function()
+        return self.world:CreateUnit("RenderUnit", {
+            Name = name, RenderMeshId = meshUri,
+            Position = Vector3.New(object.position.x, object.position.y + MODEL_Y_OFFSET, object.position.z),
+            Scale = Vector3.New(scale, scale, scale),
+        })
+    end)
+    if not unit then return nil end
+    for _, field in ipairs({ "CanCollide", "CanQuery", "CanTouch", "PhysicsActive" }) do
+        safe_call(function() unit[field] = false end)
+    end
+    safe_call(function() unit.Parent = self.world end)
+    safe_call(function() unit.Name = name end)
+    safe_call(function() unit.Scale = Vector3.New(scale, scale, scale) end)
+    local model = {
+        id = object.id, item = object.item, batch = object.batch, meshUri = meshUri,
+        scale = scale, name = name, unit = unit, position = copy_position(object.position),
+    }
+    set_model_position(model, object.position)
+    return model
+end
+
+function Methods:_sync_models(objects)
+    local active = {}
+    for _, object in pairs(objects or {}) do
+        if type(object) == "table" and object.kind == "pickup"
+            and (object.item == "chest" or object.item == "bottle")
+            and non_empty(object.id) and whole(object.batch) and valid_position(object.position) then
+            active[tostring(object.id)] = object
+        end
+    end
+    local kept = {}
+    for key, model in pairs(self.models) do
+        local object = active[key]
+        if not object or object.item ~= model.item or object.batch ~= model.batch then
+            self:_destroy_model(key)
+        else
+            kept[key] = true
+            local old = model.position
+            if old.x ~= object.position.x or old.y ~= object.position.y or old.z ~= object.position.z then
+                set_model_position(model, object.position)
+            end
+        end
+    end
+    for key, object in pairs(active) do
+        if not kept[key] then
+            local model = self:_create_model(object)
+            if model then self.models[key] = model end
+        end
+    end
+end
+
+function Methods:_ship_position(runtimeInstance, snapshot)
+    local shipUnit = self.shipPresentation and self.shipPresentation.get_bound_ship_unit
+        and self.shipPresentation:get_bound_ship_unit() or nil
+    local pivot = shipUnit and safe_call(function() return shipUnit:GetPivot() end)
+    if pivot and valid_position(pivot.Position) then return copy_position(pivot.Position) end
+    local snap = snapshot or self:_current_snapshot(runtimeInstance)
+    if snap and valid_position(snap.shipPosition) then return copy_position(snap.shipPosition) end
+    return nil
+end
+
+function Methods:_destroy_rain()
+    if self.rainUnit then
+        destroy_unit(self.rainUnit)
+        self.rainUnit = nil
+    end
+    self.rainSerial = nil
+end
+
+function Methods:_sync_rain(runtimeInstance, snapshot, now)
+    local desc = reward_view.describe(self.view, now)
+    local rain = self.view.rain
+    local remaining = desc.rainRemaining
+    if self.stopped or desc.dead or rain == nil or remaining <= 0.05 then
+        if self.rainUnit then self:_destroy_rain() else self.rainSerial = nil end
+        return
+    end
+    local position = self:_ship_position(runtimeInstance, snapshot)
+    if self.rainUnit and self.rainSerial == rain.serial then
+        if position then
+            safe_call(function()
+                self.rainUnit.Position = Vector3.New(
+                    position.x, position.y + RAIN_Y_OFFSET, position.z
+                )
+            end)
+        end
+        return
+    end
+    if not position then return end
+    self:_destroy_rain()
+    local effect = safe_call(function()
+        return self.world:CreateUnit("EffectUnit", {
+            Name = "fx_奖励暴雨", EffectId = RAIN_EFFECT_URI,
+            Position = Vector3.New(position.x, position.y + RAIN_Y_OFFSET, position.z),
+            Scale = Vector3.New(RAIN_SCALE, RAIN_SCALE, RAIN_SCALE),
+            Duration = remaining, ForceLoop = false,
+        })
+    end)
+    if not effect then return end
+    safe_call(function() effect.Parent = self.world end)
+    self.rainUnit, self.rainSerial = effect, rain.serial
+end
+
+function Methods:on_snapshot(runtimeInstance, snapshot)
+    self.runtimeInstance = runtimeInstance
+    if type(snapshot) ~= "table" or self.stopped then return end
+    self.lastSnapshot = snapshot
+    self:_check_scope(runtimeInstance, snapshot)
+    self:_resume_for_character(runtimeInstance)
+    local now = self:_now(runtimeInstance)
+    local result = reward_view.apply_snapshot(self.view, snapshot, now)
+    if result.entryChanged or result.voyageChanged then self:_clear_transient() end
+    if result.dead then
+        self:_clear_transient()
+    else
+        local area = runtimeInstance and runtimeInstance.syncState and runtimeInstance.syncState.area
+        if area and type(area.objects) == "table" then self:_sync_models(area.objects) end
+        self:_enqueue_events(result.events, now)
+    end
+    self:_sync_rain(runtimeInstance, snapshot, now)
+    if not self.uiBuilt then self:_ensure_ui() end
+    self:_render_ui(runtimeInstance, now)
+end
+
+function Methods:on_area_changed(runtimeInstance, objects)
+    self.runtimeInstance = runtimeInstance
+    if self.stopped then return end
+    self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
+    self:_resume_for_character(runtimeInstance)
+    if self.pausedForCharacter or self.view.dead then return end
+    self:_sync_models(objects or {})
+end
+
+function Methods:on_pickup_claim(runtimeInstance, claim)
+    self.runtimeInstance = runtimeInstance
+    if self.stopped then return nil, "stopped" end
+    self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
+    self:_resume_for_character(runtimeInstance)
+    local now = self:_now(runtimeInstance)
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    local entryId = type(snapshot) == "table" and snapshot.entryId or nil
+    local event, reason = reward_view.apply_claim(
+        self.view, claim, self_voyage_id(snapshot), entryId, now
+    )
+    if not event then return nil, reason end
+    if self.view.dead or self.pausedForCharacter then
+        return nil, "suppressed"
+    end
+    self:_enqueue_events({ event }, now)
+    if not self.uiBuilt then self:_ensure_ui() end
+    self:_render_ui(runtimeInstance, now)
+    return event
+end
+
+function Methods:on_character_removing(runtimeInstance)
+    self.runtimeInstance = runtimeInstance
+    self.pausedForCharacter = true
+    self:_clear_transient()
+    if self.uiBuilt then self:_render_ui(runtimeInstance, self:_now(runtimeInstance)) end
+end
+
+function Methods:tick(runtimeInstance)
+    runtimeInstance = runtimeInstance or self.runtimeInstance
+    self.runtimeInstance = runtimeInstance
+    if self.stopped then return end
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    self:_check_scope(runtimeInstance, snapshot)
+    self:_resume_for_character(runtimeInstance)
+    local now = self:_now(runtimeInstance)
+    self:_pump_notice(now)
+    self:_sync_rain(runtimeInstance, snapshot, now)
+    if not self.uiBuilt then self:_ensure_ui() end
+    self:_render_ui(runtimeInstance, now)
+end
+
+function Methods:get_models()
+    local list = {}
+    for _, model in pairs(self.models) do
+        list[#list + 1] = {
+            id = model.id, item = model.item, batch = model.batch, meshUri = model.meshUri,
+            scale = model.scale, unitName = model.name, position = copy_position(model.position),
+        }
+    end
+    table.sort(list, function(a, b) return a.id < b.id end)
+    return list
+end
+
+function Methods:get_notice()
+    if self.stopped or self.pausedForCharacter or self.view.dead then
+        return nil
+    end
+    local now = self:_now(self.runtimeInstance)
+    self:_pump_notice(now)
+    local notice = self.currentNotice
+    if not notice then return nil end
+    return {
+        text = notice.text,
+        kind = notice.kind,
+        remaining = math.max(0, notice.expiresAt - now),
+    }
+end
+
+function Methods:stop()
+    if self.stopped then return end
+    self.stopped = true
+    self:_clear_transient()
+    self:destroy_ui()
+    self.runtimeInstance, self.lastSnapshot = nil, nil
+    self.lastScopeKey, self.pausedForCharacter, self.lastServerNow = nil, false, nil
+end
+
+function reward_presenter.compose_runtime_hooks(presenter, baseHooks)
+    local base = type(baseHooks) == "table" and baseHooks or {}
+    local composed = shallow_hooks(base)
+    composed.onSnapshotApplied = function(runtimeInstance, snapshot)
+        safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
+        presenter:on_snapshot(runtimeInstance, snapshot)
+    end
+    composed.onAreaChanged = function(runtimeInstance, objects, hit)
+        safe_call(base.onAreaChanged, runtimeInstance, objects, hit)
+        presenter:on_area_changed(runtimeInstance, objects)
+    end
+    composed.onPickupClaim = function(runtimeInstance, claim)
+        safe_call(base.onPickupClaim, runtimeInstance, claim)
+        presenter:on_pickup_claim(runtimeInstance, claim)
+    end
+    composed.onHeartbeat = function(runtimeInstance, deltaTime, elapsedSeconds)
+        safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
+        presenter:tick(runtimeInstance)
+    end
+    composed.onCharacterRemoving = function(runtimeInstance)
+        safe_call(base.onCharacterRemoving, runtimeInstance)
+        presenter:on_character_removing(runtimeInstance)
+    end
+    composed.onStop = function(runtimeInstance)
+        presenter:stop()
+        safe_call(base.onStop, runtimeInstance)
+    end
+    return composed
+end
+
+return reward_presenter

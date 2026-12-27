@@ -308,6 +308,315 @@ describe("本人战斗同步", function()
     assert.are.same({}, client.area.objects)
   end)
 
+  it("宝箱移除随同一增量公布胜者，附近可见，远处与重发不重复播报", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local _, _, client = join()
+    local observer = client.currentSnapshot
+    local position = { x = 5, y = 0, z = 0 }
+    local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = position }
+    assert.is_true(area.publish(field, box))
+    local request = sync.request_area(client, 3).message
+    sync.handle_server_message(client, area.refresh(field, observer, 3, request), 3)
+    assert.are.same(box, client.area.objects[box.id])
+    local far = {
+      entryId = "other", voyageId = "far", connectionEpoch = 1, shipPosition = { x = 210, y = 0, z = 0 },
+    }
+    area.refresh(field, far, 3, combat.build_area_request(far, "far"))
+
+    area.remove(field, box.id)
+    local claims = { { id = box.id, item = box.item, batch = box.batch, position = position,
+      voyageId = "winner", at = 4 } }
+    local delta = area.refresh(field, observer, 4, nil, nil, claims)
+    local applied = sync.handle_server_message(client, delta, 4)
+    assert.are.same(claims, applied.claims)
+    assert.is_nil(client.area.objects[box.id])
+    assert.is_nil(sync.handle_server_message(client, delta, 4.1).claims)
+    assert.is_nil(area.refresh(field, far, 4, nil, nil, claims))
+    assert.is_nil(area.refresh(field, observer, 4, request, nil, claims).claims)
+    delta.claims[1].balance = 100
+    assert.is_false(combat.valid_area_message(delta))
+  end)
+
+  it("漏收带归属的增量后版本跳号，修复快照只补原缺口且不重播命中", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local _, _, client = join()
+    local observer = client.currentSnapshot
+    local position = { x = observer.shipPosition.x + 5, y = 0, z = observer.shipPosition.z }
+    local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = position }
+    assert.is_true(area.publish(field, box))
+    local request = sync.request_area(client, 1).message
+    assert.is_nil(request.appliedAreaVersion)
+    local initial = area.refresh(field, observer, 1, request)
+    assert.are.equal("area_applied", sync.handle_server_message(client, initial, 1).action)
+    assert.are.equal(1, client.area.version)
+
+    area.remove(field, box.id)
+    local claims = { { id = box.id, item = box.item, batch = box.batch, position = position,
+      voyageId = "winner", at = 2 } }
+    local hits = { { salvoId = "burst", voyageId = "winner", shotIndex = 1, position = position, radius = 2 } }
+    local lost = area.refresh(field, observer, 2, nil, hits, claims)
+    assert.are.equal(2, lost.areaVersion)
+    assert.are.same(claims, lost.claims)
+    assert.are.same(hits, lost.hits)
+
+    local bottle = { kind = "pickup", id = "bottle:2", item = "bottle", batch = 2,
+      position = { x = position.x + 1, y = 0, z = position.z } }
+    assert.is_true(area.publish(field, bottle))
+    local v3 = area.refresh(field, observer, 3, nil, nil, nil)
+    assert.are.equal(3, v3.areaVersion)
+    local gap = sync.handle_server_message(client, v3, 3)
+    assert.are.equal("send_area_request", gap.action)
+    assert.are.equal(1, gap.message.appliedAreaVersion)
+
+    local repair = area.refresh(field, observer, 3.1, gap.message, nil, nil)
+    assert.are.equal("area_snapshot", repair.type)
+    assert.are.equal(3, repair.areaVersion)
+    assert.is_true(repair.claimReplay)
+    assert.are.same(claims, repair.claims)
+    assert.is_nil(repair.hits)
+    assert.is_true(combat.valid_area_message(repair))
+    local applied = sync.handle_server_message(client, repair, 3.1)
+    assert.are.equal("area_applied", applied.action)
+    assert.are.same(claims, applied.claims)
+    assert.is_nil(applied.hits)
+    assert.are.equal(3, client.area.version)
+    assert.is_nil(client.area.objects[box.id])
+    assert.are.equal(2, client.area.objects[bottle.id].batch)
+
+    assert.are.equal("ignored_request", sync.handle_server_message(client, repair, 3.2).action)
+    assert.are.equal("ignored_stale_version", sync.handle_server_message(client, lost, 3.3).action)
+    assert.are.equal("noop", sync.tick(client, 4).action)
+  end)
+
+  it("心跳发现漏收归属后，丢失的修复快照可按原请求重取，应用后不再回放", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local _, _, client = join()
+    local observer = client.currentSnapshot
+    local position = { x = observer.shipPosition.x + 5, y = 0, z = observer.shipPosition.z }
+    local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = position }
+    assert.is_true(area.publish(field, box))
+    local initial = area.refresh(field, observer, 10, sync.request_area(client, 10).message)
+    assert.are.equal("area_applied", sync.handle_server_message(client, initial, 10).action)
+    assert.are.equal(1, client.area.version)
+
+    area.remove(field, box.id)
+    local claims = { { id = box.id, item = box.item, batch = box.batch, position = position,
+      voyageId = "winner", at = 11 } }
+    local lost = area.refresh(field, observer, 11, nil, nil, claims)
+    assert.are.equal(2, lost.areaVersion)
+    assert.are.same(claims, lost.claims)
+
+    local gap = sync.handle_server_message(client, combat.build_versions(observer, lost.areaVersion), 11.1)
+    assert.are.equal("send_area_request", gap.action)
+    assert.are.equal(1, gap.message.appliedAreaVersion)
+    local firstRepair = area.refresh(field, observer, 11.2, gap.message)
+    assert.is_true(firstRepair.claimReplay)
+    assert.are.same(claims, firstRepair.claims)
+    assert.is_nil(firstRepair.hits)
+    local retry = sync.tick(client, 12.2)
+    assert.are.equal("send_area_request", retry.action)
+    assert.are.same(gap.message, retry.message)
+    local secondRepair = area.refresh(field, observer, 12.2, retry.message)
+    assert.are.equal("area_applied", sync.handle_server_message(client, secondRepair, 12.2).action)
+    assert.are.same(claims, secondRepair.claims)
+    assert.are.equal("ignored_request", sync.handle_server_message(client, firstRepair, 12.3).action)
+    assert.are.equal("ignored_request", sync.handle_server_message(client, secondRepair, 12.4).action)
+
+    local bottle = { kind = "pickup", id = "bottle:2", item = "bottle", batch = 2,
+      position = { x = position.x + 1, y = 0, z = position.z } }
+    assert.is_true(area.publish(field, bottle))
+    local nextDelta = area.refresh(field, observer, 13)
+    assert.are.equal(3, nextDelta.areaVersion)
+    assert.is_nil(nextDelta.claims)
+    local nextGap = sync.handle_server_message(client, combat.build_versions(observer, nextDelta.areaVersion), 13.1)
+    assert.are.equal(2, nextGap.message.appliedAreaVersion)
+    local noReplay = area.refresh(field, observer, 13.2, nextGap.message)
+    assert.are.equal(3, noReplay.areaVersion)
+    assert.is_nil(noReplay.claimReplay)
+    assert.is_nil(noReplay.claims)
+    assert.are.equal("area_applied", sync.handle_server_message(client, noReplay, 13.2).action)
+    assert.is_nil(noReplay.claims)
+    assert.are.equal("noop", sync.tick(client, 20).action)
+  end)
+
+  it("原请求、离场重进、换航次与换代连接都不回放旧归属", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local function missed_claim()
+      local field = area.new(100)
+      local server, sender, client = join()
+      local observer = registry.get_session(server, "alpha")
+      local position = { x = observer.shipPosition.x + 5, y = 0, z = observer.shipPosition.z }
+      local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = position }
+      assert.is_true(area.publish(field, box))
+      local initial = area.refresh(field, observer, 1, sync.request_area(client, 1).message)
+      assert.are.equal("area_applied", sync.handle_server_message(client, initial, 1).action)
+      area.remove(field, box.id)
+      local claims = { { id = box.id, item = box.item, batch = box.batch, position = position,
+        voyageId = "winner", at = 2 } }
+      assert.are.same(claims, area.refresh(field, observer, 2, nil, nil, claims).claims)
+      return { field = field, server = server, sender = sender, client = client, observer = observer }
+    end
+
+    local first = missed_claim()
+    local plain = area.refresh(first.field, first.observer, 3,
+      combat.build_area_request(first.observer, "plain"))
+    assert.is_nil(plain.claimReplay)
+    assert.is_nil(plain.claims)
+    area.leave(first.field, first.observer.entryId)
+    local rejoin = area.refresh(first.field, first.observer, 3.1,
+      combat.build_area_request(first.observer, "rejoin", 1))
+    assert.is_nil(rejoin.claimReplay)
+    assert.is_nil(rejoin.claims)
+
+    local second = missed_claim()
+    second.observer.voyageId = "sea:voyage:next"
+    local switched = area.refresh(second.field, second.observer, 3,
+      combat.build_area_request(second.observer, "switch", 1))
+    assert.are.equal("area_snapshot", switched.type)
+    assert.is_nil(switched.claimReplay)
+    assert.is_nil(switched.claims)
+
+    local third = missed_claim()
+    local oldEpoch = third.observer.connectionEpoch
+    registry.mark_disconnected(third.server, "alpha", 3)
+    local retry = sync.retry_sync(third.client, 3)
+    local reply = registry.handle_sync_request(third.server, third.sender, retry.message, 3)
+    assert.are.equal("applied", sync.handle_server_message(third.client, reply.message, 3).action)
+    assert.is_nil(third.client.area.subscribed)
+    assert.are.equal(0, third.client.area.version)
+    local request = sync.request_area(third.client, 3.1).message
+    assert.is_nil(request.appliedAreaVersion)
+    local current = registry.get_session(third.server, "alpha")
+    assert.are.equal(oldEpoch + 1, current.connectionEpoch)
+    local fresh = area.refresh(third.field, current, 3.1, request)
+    assert.is_nil(fresh.claimReplay)
+    assert.is_nil(fresh.claims)
+  end)
+
+  it("视距外、超过保留时限与超过数量上限的归属不补发", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local server, _, client = join()
+    local near = registry.get_session(server, "alpha")
+    near.shipPosition = { x = 0, y = 0, z = 0 }
+    local far = registry.register_player(server, { accountKey = "beta" }, 0).session
+    far.shipPosition = { x = 500, y = 0, z = 0 }
+    local field = area.new(10)
+    assert.are.equal("area_applied",
+      sync.handle_server_message(client, area.refresh(field, near, 1, sync.request_area(client, 1).message), 1).action)
+    local farRequest = combat.build_area_request(far, "far")
+    assert.is_not_nil(area.refresh(field, far, 1, farRequest))
+    local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = { x = 5, y = 0, z = 0 } }
+    assert.is_true(area.publish(field, box))
+    assert.are.equal(1, area.refresh(field, near, 1.1).areaVersion)
+    local bottle = { kind = "pickup", id = "bottle:far", item = "bottle", batch = 1,
+      position = { x = 500, y = 0, z = 0 } }
+    assert.is_true(area.publish(field, bottle))
+    assert.are.equal(1, area.refresh(field, far, 1.2).areaVersion)
+    area.remove(field, box.id)
+    local claims = { { id = box.id, item = box.item, batch = box.batch, position = box.position,
+      voyageId = "winner", at = 2 } }
+    assert.are.same(claims, area.refresh(field, near, 2, nil, nil, claims).claims)
+    assert.is_nil(area.refresh(field, far, 2, nil, nil, claims))
+    local farRepair = area.refresh(field, far, 2.1, combat.build_area_request(far, "far-repair", 0))
+    assert.is_nil(farRepair.claimReplay)
+    assert.is_nil(farRepair.claims)
+
+    local expired = area.refresh(field, near, 2 + area.CLAIM_REPLAY_SECONDS + 0.1,
+      combat.build_area_request(near, "expired", 1))
+    assert.is_nil(expired.claimReplay)
+    assert.is_nil(expired.claims)
+
+    local fieldMany = area.new(100)
+    local many, _, manyClient = join()
+    local watcher = registry.get_session(many, "alpha")
+    assert.are.equal("area_applied", sync.handle_server_message(manyClient,
+      area.refresh(fieldMany, watcher, 3, sync.request_area(manyClient, 3).message), 3).action)
+    local burst = {}
+    for index = 1, area.CLAIM_REPLAY_LIMIT + 1 do
+      burst[index] = { id = "bottle:" .. index, item = "bottle", batch = index, voyageId = "winner",
+        position = { x = 1, y = 0, z = 0 }, at = 4 }
+    end
+    local delta = area.refresh(fieldMany, watcher, 4, nil, nil, burst)
+    assert.are.equal(#burst, #delta.claims)
+    local repair = area.refresh(fieldMany, watcher, 4.1, combat.build_area_request(watcher, "bounded", 0))
+    assert.is_true(repair.claimReplay)
+    assert.are.equal(area.CLAIM_REPLAY_LIMIT, #repair.claims)
+    assert.are.equal("bottle:2", repair.claims[1].id)
+    assert.are.equal("bottle:" .. (#burst), repair.claims[#repair.claims].id)
+  end)
+
+  it("区域请求与修复标记保持可选且拒绝伪造的修复快照", function()
+    local combat = require("common.m1.combat_protocol")
+    local server, _, client = join()
+    local observer = registry.get_session(server, "alpha")
+    local request = combat.build_area_request(observer, "probe")
+    assert.is_nil(request.appliedAreaVersion)
+    assert.is_true(combat.valid_area_request(request))
+    request.appliedAreaVersion = 0
+    assert.is_true(combat.valid_area_request(request))
+    request.appliedAreaVersion = -1
+    assert.is_false(combat.valid_area_request(request))
+    request.appliedAreaVersion = 1.5
+    assert.is_false(combat.valid_area_request(request))
+    request.appliedAreaVersion = 2
+    assert.is_true(combat.valid_area_request(request))
+
+    local claims = { { id = "box:1", item = "chest", batch = 1, position = { x = 1, y = 0, z = 0 },
+      voyageId = "winner", at = 4 } }
+    local replay = combat.build_area_message(observer, 2, request, {}, {}, nil, claims)
+    assert.is_true(replay.claimReplay)
+    assert.is_true(combat.valid_area_message(replay))
+    replay.claimReplay = false
+    assert.is_false(combat.valid_area_message(replay))
+    replay.claimReplay = nil
+    assert.is_false(combat.valid_area_message(replay))
+    local plain = combat.build_area_message(observer, 2, request, {}, {})
+    assert.is_nil(plain.claimReplay)
+    assert.is_nil(plain.claims)
+    assert.is_true(combat.valid_area_message(plain))
+    local delta = combat.build_area_message(observer, 2, nil, {}, {}, nil, claims)
+    assert.is_nil(delta.claimReplay)
+    assert.is_true(combat.valid_area_message(delta))
+    delta.claimReplay = true
+    assert.is_false(combat.valid_area_message(delta))
+
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local fresh = area.refresh(field, observer, 1, sync.request_area(client, 1).message)
+    assert.are.equal("area_applied", sync.handle_server_message(client, fresh, 1).action)
+    local forged = combat.copy(replay)
+    forged.claimReplay = true
+    forged.requestId = "forged"
+    assert.are.equal("ignored_request", sync.handle_server_message(client, forged, 2).action)
+    forged.claimReplay = false
+    assert.are.equal("ignored_invalid", sync.handle_server_message(client, forged, 2).action)
+  end)
+
+  it("拾取结果仅下发本人，拒收伪造的行号、额外字段和非法截止时间", function()
+    local combat = require("common.m1.combat_protocol")
+    local state = {
+      cooldowns = {}, boostUntil = 14, stormUntil = 17, rainUntil = 9,
+      pickup = { id = "b:7", row = 17, status = "confirmed", at = 7, moved = false },
+    }
+    assert.is_true(combat.valid_state(state))
+    state.pickup.row = 19
+    assert.is_false(combat.valid_state(state))
+    state.pickup.row = 17
+    state.pickup.ownerKey = "forged"
+    assert.is_false(combat.valid_state(state))
+    state.pickup.ownerKey = nil
+    state.rainUntil = math.huge
+    assert.is_false(combat.valid_state(state))
+  end)
+
   it("已就绪后迟到的拒绝不再让商店回到失败态，旧协议拒绝也不终止新请求", function()
     local _, _, client = join()
     local late = protocol.build_sync_rejected(client.currentSnapshot.requestId, "protocol_mismatch")

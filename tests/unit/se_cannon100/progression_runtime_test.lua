@@ -20,6 +20,7 @@ local function start(seed, config)
   local env = setmetatable({
     game = {
       GetService = function(_, name) return services[name] end,
+      BindToClose = function(_, callback) bus.shutdown = callback end,
       GenerateGUID = function()
         guidSeq = guidSeq + 1
         return "bridge-guid-" .. guidSeq
@@ -34,7 +35,7 @@ local function start(seed, config)
   })
   local service = progression.new(bridge)
   local serverHooks = {
-    combat = { scene = scene, sweep = function() end },
+    combat = { scene = scene, sweep = function() end, pickups = cfg.pickups },
     progression = service,
     requiresRecovery = function() return true end,
   }
@@ -191,6 +192,395 @@ describe("主档与战斗的双端入口", function()
   end)
 end)
 
+describe("拾取回执与个人主档", function()
+  local function collect(flow, bus, item, batch, roll)
+    local session = bus:session()
+    local reward = require("common.m2.rewards").resolve(item, roll, session.combat.growth.level)
+    flow:claim(bus.server, {
+      object = { id = item .. ":" .. batch, item = item, batch = batch },
+      session = session, time = bus.now, reward = assert(reward),
+    })
+  end
+
+  local function level_two(profile)
+    profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
+  end
+
+  it("同批重放、写后丢回包和暂时写失败都只入一次账，旧回执不会覆盖新拾取", function()
+    local bus, _, service, bridge, _, storage = start(level_two)
+    local flow = require("server.host.pickup_flow").new(service)
+    local key = bridge.store:get_active_lease("alpha").storageKey
+    local shopUpdates = 0
+    bus.server.hooks.onDiamondBalanceChanged = function() shopUpdates = shopUpdates + 1 end
+    storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+    collect(flow, bus, "chest", 1, 1)
+    collect(flow, bus, "chest", 1, 1)
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    assert.are.equal(0, bus:record().wallet.beriBalance)
+    bus:drain()
+    assert.are.equal(300, bus:record().wallet.beriBalance)
+    assert.are.equal("confirmed", bus.client.syncState.currentSnapshot.combat.pickup.status)
+
+    storage:queue_update_fault(key, { kind = "unknown_not_committed" })
+    storage:queue_get_fault(key, { message = "retry" })
+    collect(flow, bus, "chest", 2, 90)
+    bus:drain()
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    assert.are.equal(0, bus:record().wallet.diamondBalance)
+    collect(flow, bus, "bottle", 1, 1)
+    bus:step(constants.SYNC_RETRY_INTERVAL_SECONDS)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    local snapshot = bus.client.syncState.currentSnapshot
+    assert.are.equal("bottle:1", snapshot.combat.pickup.id)
+    assert.are.equal(350, snapshot.combat.growth.balance)
+    assert.are.equal(200, snapshot.entitlements.diamondBalance)
+    assert.are.equal(200, bus:record().wallet.diamondBalance)
+    assert.are.equal(1, shopUpdates)
+
+    collect(flow, bus, "chest", 3, 85)
+    collect(flow, bus, "chest", 3, 85)
+    bus:drain()
+    assert.are.equal(300, bus:record().wallet.diamondBalance)
+    assert.are.equal(2, shopUpdates)
+  end)
+
+  local function collect_on_exit()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, pickups = { idPrefix = "leave" },
+    })
+    bus:drain()
+    local key = bridge.store:get_active_lease("alpha").storageKey
+    local function fail_write(kind)
+      storage:queue_update_fault(key, { kind = kind or "unknown_not_committed" })
+      storage:queue_get_fault(key, { message = "暂时不可读" })
+    end
+    local pickups = require("server.rules.pickups")
+    local sea = bus.server.pickups
+    pickups.set_roll(sea, "bottle", 1)
+    bus.server:update_ship_pose("alpha", { x = 120, y = 0.5, z = 60 }, 0)
+    bus:step(0)
+    local bottle = assert(pickups.spawn_bottle(sea, bus.now)).object
+    bottle.position = { x = 120, y = 0.5, z = 60 }
+    fail_write()
+    bus:step(0.1)
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    function bus:close()
+      function bridge.taskService.Wait(_, seconds)
+        bus.now = bus.now + seconds
+        if tasks[1] then table.remove(tasks, 1)() end
+      end
+      bridge:bind_to_close(self.server)
+      self.shutdown("test")
+    end
+    return bus, bridge.store, fail_write
+  end
+
+  it("拾瓶写入和离场补写连续失败时，释放租约前仍按原批次到账", function()
+    local bus, store, fail_write = collect_on_exit()
+    bus:drain()
+    assert.are.equal(0, bus:record().wallet.beriBalance)
+    fail_write()
+    bus.players.PlayerRemoving:emit(bus.player)
+    assert.is_nil(bus:session())
+    bus:drain()
+    assert.is_nil(store:get_active_lease("alpha"))
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("首次拾取写入未返回就离场，回读失联和写后丢回包仍只给一份", function()
+    local bus, store, fail_write = collect_on_exit()
+    fail_write("unknown_after_commit")
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.is_nil(store:get_active_lease("alpha"))
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+  end)
+
+  it("关服时在原账号队列补回拾取，清空离场任务后释放租约", function()
+    local bus, store, fail_write = collect_on_exit()
+    bus:drain()
+    fail_write()
+    bus:close()
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+    assert.is_nil(record.lease.ownerId)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
+  end)
+
+  it("离场补写超时以原拾取编号记为未决并停止续约", function()
+    local bus, store, fail_write = collect_on_exit()
+    store.shutdownWaitTimeoutSeconds = 1
+    fail_write()
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local unresolved = store:list_unresolved_saves()
+    assert.are.equal(1, #unresolved)
+    assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
+    assert.is_nil(store:get_active_lease("alpha"))
+  end)
+
+  it("两批百分比奖励各给 37.5 经验，双端与主档合计 175 经验", function()
+    local bus, _, service = start(level_two)
+    local flow = require("server.host.pickup_flow").new(service)
+    for batch = 1, 2 do
+      collect(flow, bus, "chest", batch, 91)
+      bus:drain()
+      assert.are.equal(batch * 37.5, bus:session().combat.growth.experience)
+      assert.are.equal(batch * 37.5, bus.client.syncState.currentSnapshot.combat.growth.experience)
+    end
+    assert.are.equal(300, bus:record().growth.xpQuarters)
+    assert.are.equal(175 * 4, require("common.m2.growth").cumulative_xp_quarters(bus:record().growth))
+  end)
+end)
+
+describe("正式齐射、击沉双档与回港", function()
+  local function duel()
+    local bus, _, service, bridge = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+      profile.equipment.owned = { 1, 2, 6, 14, 20 }
+      profile.equipment.ammoId = 2
+      profile.wallet.beriBalance = 200
+    end)
+    local candidates = { 2, 3, 6 }
+    service.ledger.rng = function(index) return candidates[index] end
+    local bot = bus.server:register_bot({ accountKey = "bot_bravo", requiresRecovery = true }).session
+    local recovery = bridge.store:acquire_entry({
+      accountKey = bot.accountKey, actorKind = bot.actorKind, entryId = bot.entryId, ownerId = "owner",
+    }, bus.now)
+    assert.is_true(recovery.ok)
+    local result = bus.server:complete_recovery(bot.accountKey, recovery.sessionProfileData)
+    assert.are.equal("spawned", result.action)
+    function bus:opponent()
+      return registry.get_session(self.server.registry, bot.accountKey)
+    end
+    function bus:other_record()
+      return bridge.store:get_active_lease(bot.accountKey).profile
+    end
+    bus:drain()
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+    bus.server:update_combat_state(bus:session(), { hp = 420, cooldowns = {} })
+    bus:step(0)
+    return bus, bridge.store
+  end
+
+  local function aim(weapon)
+    return { weapon = weapon, aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
+  end
+
+  local function line_up(bus)
+    local bot = bus:opponent()
+    bus.server:update_ship_pose(bot.accountKey, { x = 0, y = 0.5, z = 25 }, 180)
+    bus.server:update_combat_state(bot, { hp = 40, cooldowns = {} })
+    bus:step(0)
+    return bot
+  end
+
+  local function fire_back(bus, bot)
+    local msg = assert(combat.build_weapon_intent(bot.entryId, bot.voyageId, "fire", aim("cannon"), bot.connectionEpoch))
+    assert.is_true(bus.server:submit_weapon_intent(bot, msg).message.accepted)
+    assert.are.equal("replay", bus.server:submit_weapon_intent(bot, msg).action)
+  end
+
+  local function revive(bus, session)
+    bus:step(session.combat.death.reviveAt - bus.now)
+    bus:drain()
+    bus:drain()
+  end
+
+  it("开箱在阵亡前，故障重试跨过阵亡或普通复活都按开箱时刻清零经验", function()
+    for _, afterRevive in ipairs({ false, true }) do
+      local bus, store = duel()
+      local flow = require("server.host.pickup_flow").new(bus.server.hooks.progression)
+      local original = store.apply_account_mutation
+      local hold = true
+      function store:apply_account_mutation(params, now)
+        if hold and params.opType == "pickup" then return { ok = false, reason = "retry" } end
+        return original(self, params, now)
+      end
+      flow:claim(bus.server, {
+        object = { id = "early", item = "chest", batch = 1 },
+        session = bus:session(), time = bus.now, reward = { row = 9, xpQuarters = 100 },
+      })
+      bus:drain()
+      assert.are.equal("pending", bus:session().combat.pickup.status)
+      bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
+      fire_back(bus, line_up(bus))
+      bus:step(2)
+      bus:drain()
+      if afterRevive then revive(bus, bus:session()) end
+      hold = false
+      flow:retry(bus.server, bus.now)
+      bus:drain()
+      if not afterRevive then
+        assert.are.equal(100, bus:record().pendingDeath.growthSnapshot.xpQuarters)
+        revive(bus, bus:session())
+      end
+      assert.are.equal(0, bus:record().growth.xpQuarters)
+      assert.are.equal(0, bus.client.syncState.currentSnapshot.combat.growth.experience)
+    end
+  end)
+
+  it("两次超额齐射各记一次，选 19 后被反杀，普通复活保留实心弹和 320 万贝里", function()
+    local bus = duel()
+    for count = 1, 2 do
+      local bot = line_up(bus)
+      local op = assert(bus.client:send_weapon_intent(aim("cannon")))
+      bus:step(0)
+      bus.remote:FireServer(op)
+      bus:step(1.25)
+      local defeated = bus:opponent()
+      local death = assert(defeated.combat.death)
+      local pending = bus.client.syncState.currentSnapshot.combat.killReward
+      assert.are.same({ death.id, "pending" }, { pending.deathId, pending.status })
+      assert.are.equal(200 + 60 * (count - 1), bus:record().wallet.beriBalance)
+      bus:drain()
+      local current = bus.client.syncState.currentSnapshot.combat
+      assert.are.same({ count, count * 60, "confirmed", 200 + count * 60 },
+        { current.streak, current.bountyEarned, current.killReward.status, current.growth.balance })
+      local incoming = bus:record().reconciliation.incomingKills
+      local outgoing = bus:other_record().reconciliation.outgoingDeaths
+      assert.are.same({ count, count, death.id, death.id, "credited", "confirmed" },
+        { #incoming, #outgoing, incoming[count].deathId, outgoing[count].deathId,
+          incoming[count].status, outgoing[count].status })
+      assert.are.equal(bot.voyageId, incoming[count].victimVoyageId)
+      assert.are.equal(200, incoming[count].xpQuarters)
+      assert.are.equal(60, incoming[count].beri)
+      revive(bus, defeated)
+      local nextShip = bus:opponent()
+      assert.are_not.equal(bot.voyageId, nextShip.voyageId)
+      assert.are.equal(bot.entryId, nextShip.entryId)
+      assert.are.equal(bus.now + 5, nextShip.combat.shieldUntil)
+      assert.are.equal(count, #bus:other_record().deathHistory)
+      bus:step(5)
+    end
+
+    local ready = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 2, 0, 520, 600, 105 }, { ready.growth.level, ready.growth.experience,
+      ready.hp, ready.maxHp, ready.bounty })
+    assert(bus.client:send_ship_action({ action = "choose_skill", skillId = 19, choiceNumber = 2 }))
+    bus:step(0)
+    bus:drain()
+    assert.are.same({ 10, 19 }, bus:record().growth.skills)
+    local previous = bus:session()
+    bus.server:update_combat_state(previous, { hp = 40, cooldowns = {} })
+    local bot = line_up(bus)
+    fire_back(bus, bot)
+    bus:step(1.25)
+    bus:drain()
+    local defeated = bus:session()
+    local death = defeated.combat.death
+    assert.is_true(death.reviveAt > bus.now + 19 and death.reviveAt <= bus.now + 20)
+    assert.are.equal(105, bus:record().pendingDeath.frozenBounty)
+    local payment = bus:other_record().reconciliation.incomingKills[1]
+    assert.are.same({ death.id, 105, 75 }, { payment.deathId, payment.beri, payment.xpQuarters / 4 })
+    revive(bus, defeated)
+    local nextShip = bus.client.syncState.currentSnapshot
+    assert.are.equal(previous.entryId, nextShip.entryId)
+    assert.are_not.equal(previous.voyageId, nextShip.voyageId)
+    local state = nextShip.combat
+    assert.are.same({ 1, 0, { 10 }, 320, 2, 500, 0, 120, 60 },
+      { state.growth.level, state.growth.experience, state.growth.skills, state.growth.balance,
+        state.ammoId, state.hp, state.streak, state.bountyEarned, state.bounty })
+    local stats = require("common.m1.ship_stats").resolve(state)
+    assert.are.equal(6, require("common.m2.weapons").cooldown("cannon", stats.level, stats.learned))
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(death.id, bus:record().deathHistory[1].deathId)
+  end)
+
+  it("到账落盘后丢失队列回包，从已核对的账号记录恢复余额、经验和本人提示", function()
+    local bus, store = duel()
+    local original = store.apply_account_mutation
+    local lost = 0
+    function store:apply_account_mutation(params, now)
+      local result = original(self, params, now)
+      if params.opType == "kill_credit" and result.ok and lost == 0 then
+        lost = lost + 1
+        return { ok = false, status = "unknown", reason = "reply_lost" }
+      end
+      return result
+    end
+    line_up(bus)
+    assert(bus.client:send_weapon_intent(aim("cannon")))
+    bus:step(0)
+    bus:step(1.25)
+    bus:drain()
+    bus:step(3)
+    bus:drain()
+    assert.are.equal(1, lost)
+    local state = bus.client.syncState.currentSnapshot.combat
+    assert.are.equal(260, bus:record().wallet.beriBalance)
+    assert.are.same({ 260, 50, 60, "confirmed" }, { state.growth.balance, state.growth.experience,
+      state.bountyEarned, state.killReward.status })
+    assert.are.equal("confirmed", bus:other_record().reconciliation.outgoingDeaths[1].status)
+  end)
+
+  it("互杀的两笔到账均晚于普通复活时，只有阵亡后的余弹经验留给新船", function()
+    local bus, store = duel()
+    local original = store.apply_account_mutation
+    local hold = true
+    function store:apply_account_mutation(params, now)
+      if hold and params.opType == "kill_credit" then
+        return { ok = false, reason = "payment_delayed" }
+      end
+      return original(self, params, now)
+    end
+    bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
+    local bot = line_up(bus)
+    assert(bus.client:send_weapon_intent(aim("torpedo")))
+    bus:step(0)
+    bus:step(0.2)
+    fire_back(bus, bot)
+    bus:step(2.5)
+    bus:drain()
+    assert.is_true(bus:other_record().pendingDeath.hitOrder < bus:record().pendingDeath.hitOrder)
+    revive(bus, bus:session())
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(1, #bus:other_record().deathHistory)
+    assert.are.equal(200, bus:record().wallet.beriBalance)
+    hold = false
+    bus:step(3)
+    bus:drain()
+    local player, opponent = bus:record(), bus:other_record()
+    assert.are.same({ 0, 260, 50, 60 }, {
+      player.growth.xpQuarters / 4, player.wallet.beriBalance,
+      opponent.growth.xpQuarters / 4, opponent.wallet.beriBalance,
+    })
+    local state = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 0, 260, 60 }, { state.growth.experience, state.growth.balance, state.bountyEarned })
+    assert.are.equal("confirmed", opponent.reconciliation.outgoingDeaths[1].status)
+  end)
+
+  it("同一物理步先中炮再由余雷反杀，普通复活先惩罚再领阵亡后收益", function()
+    local bus = duel()
+    local alpha = bus:session()
+    bus.server:update_combat_state(alpha, { hp = 40, cooldowns = {} })
+    local bot = line_up(bus)
+    fire_back(bus, bot)
+    bus:step(0.5)
+    assert(bus.client:send_weapon_intent(aim("torpedo")))
+    bus:step(0)
+    bus:step(2)
+    bus:drain()
+    local first = assert(bus:record().pendingDeath)
+    local second = assert(bus:other_record().pendingDeath)
+    assert.is_true(first.hitOrder < second.hitOrder)
+    assert.are.equal(1, #first.postDeathRewards)
+    assert.are.equal(200, bus:record().wallet.beriBalance)
+    assert.are.equal(60, bus:other_record().wallet.beriBalance)
+    assert.are.equal(200, second.growthSnapshot.xpQuarters)
+    assert.are.equal(0, #second.postDeathRewards)
+    revive(bus, bus:session())
+    local revived = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 50, 260, 0, 500 }, { revived.growth.experience, revived.growth.balance,
+      revived.streak, revived.hp })
+  end)
+end)
+
 local function sink(bus)
   local session = bus:session()
   local target = bus.server:register_bot({ accountKey = "target" }).session
@@ -233,7 +623,8 @@ describe("阵亡后的同一入场", function()
     bus:drain()
     assert.is_near(bus.now + 1, bus:session().combat.death.reviveAt, 1e-6)
     local attempts = 0
-    bus.server.hooks.onSessionSpawned = function()
+    bus.server.hooks.onSessionSpawned = function(_, applicant)
+      if applicant.accountKey ~= previous.accountKey then return true end
       attempts = attempts + 1
       return attempts > 1
     end
@@ -242,6 +633,14 @@ describe("阵亡后的同一入场", function()
     assert.are.equal(1, attempts)
     assert.is_false(bus:record().revivalSpawn.spawnedConfirmed)
     assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+    assert.are.equal("spawned", bus.server:register_bot({ accountKey = "left" }).action)
+    assert.are.equal("spawned", bus.server:register_bot({ accountKey = "right" }).action)
+    bus:step(8)
+    bus:drain()
+    assert.are.equal(1, attempts)
+    assert.is_nil(bus:record().revivalSpawn.shieldUntilSeconds)
+    assert.is_false(bus.client.syncState.currentSnapshot.controllable)
+    bus.server:remove_bot("left")
     bus:step(1)
     bus:drain()
     local new = bus:session()

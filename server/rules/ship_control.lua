@@ -449,13 +449,8 @@ local function travel_distance(ship, session, now, dt, effect)
   local combat = session.combat
   local start = math.max(now - dt, combat.stunnedUntil or -math.huge)
   if start >= now then return 0 end
-  local distance = now - start - continuous_effects.chain_slow_seconds(effect, session, start, now)
-  if combat.sprintUntil then
-    local sprintStart = math.max(start, combat.sprintUntil - sprint.duration)
-    local sprintTime = math.max(0, math.min(combat.sprintUntil, now) - sprintStart)
-    distance = distance + sprintTime * (sprint.speedMultiplier - 1)
-  end
-  return speed * distance
+  local integral = continuous_effects.speed_integral(effect, combat, session, start, now, sprint.duration)
+  return speed * integral
 end
 
 function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessions, effectsByAccount)

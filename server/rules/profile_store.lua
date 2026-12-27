@@ -1334,18 +1334,29 @@ function StoreMethods:get_reconcile_history()
   return profile_schema.deep_copy(self.reconcileHistory)
 end
 
-function StoreMethods:run_leave_save_task(taskKey, nowSeconds)
+function StoreMethods:run_leave_save_task(taskKey, nowSeconds, writeFailure)
   local task = self.pendingSaveTasks[taskKey]
   if not task then
     return nil
   end
-  local result = self:release_entry({
-    accountKey = task.accountKey,
-    entryId = task.entryId,
-    opId = task.opId,
-    opType = task.opType,
-    finalMutator = task.finalMutator,
-  }, nowSeconds)
+  local result
+  if writeFailure then
+    local lease = self.activeLeases[task.accountKey]
+    if lease and lease.entryId == task.entryId then self.activeLeases[task.accountKey] = nil end
+    task.opId = writeFailure.opId or task.opId
+    result = {
+      ok = false, status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = writeFailure.reason or "leave_write_failed", opId = task.opId,
+    }
+  else
+    result = self:release_entry({
+      accountKey = task.accountKey,
+      entryId = task.entryId,
+      opId = task.opId,
+      opType = task.opType,
+      finalMutator = task.finalMutator,
+    }, nowSeconds)
+  end
 
   if self.pendingSaveTasks[taskKey] ~= task then
     return result
