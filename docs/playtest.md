@@ -299,6 +299,107 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance "百人海战大乱
 
 两件样品使用隔离依据。[目录](../common/m0/catalog.lua)三套环境的 `rawId`、`productId`、`commodityId` 为空，`commodityInfos` 无映射。真实购买和回调待绑定后核对消耗方式、永久及单次限购、`CommodityNum`、跨局累计份数、`GoodsPurchaseCompleted` 与 `CommodityObtain` 的触发和携入标记。
 
+## M1-C2 中途加入、在途弹互杀与断线重进
+
+构建 `m1-c2-r5`，游戏代码 `f73cb0c`，协议 6。在 SE Studio 用一台 PC 和一名服务端机器人进行隔离档联测。中途加入、互杀、离场、购物各用一个独立域，重进沿用原域。失联和接回由探针触发游戏的连接处理方法，正式重进另开试玩会话。
+
+### 中途加入复跑
+
+按[自主模式](#自主模式)启用测试开关并设定隔离域。为让单 PC 在机器人开箱后才登记，把下面这段临时代码插入 `server/main.lua` 的 `local instance = runtime.start(composedHooks)` 之前。它暂存首包，等到账后恢复原函数，再用同一名玩家和原请求登记。机器人开箱、物理步、视距和宝箱刷新均走游戏逻辑。
+
+```lua
+assert(game:GetService("RunService"):IsStudio() and LOCAL_BOT_TEST_ENABLED)
+assert((profileBridge.isolation.testScope or ""):match("^m1_contest_%w+$"))
+local registry = require("server.rules.session_registry")
+local register, sync = registry.register_player, registry.handle_sync_request
+local sender, request
+registry.register_player = function(state, params, now)
+  if params.actorKind == "player" then return { action = "held" } end
+  return register(state, params, now)
+end
+registry.handle_sync_request = function(state, actor, payload, now)
+  if actor.actorKind ~= "player" then return sync(state, actor, payload, now) end
+  sender, request = actor, payload
+  return { action = "held" }
+end
+local simulate = composedHooks.onSimulationStep
+composedHooks.onSimulationStep = function(rt, dt)
+  simulate(rt, dt)
+  local bot = rt.registry.sessionsByAccount.bot_auto_1
+  local paid = bot and bot.combat and bot.combat.pickup
+  local player = sender and rt.playersByAccount[sender.accountKey]
+  if not player or not paid or paid.status ~= "confirmed" or not paid.id:find(":chest:") then return end
+  local site = rt.pickups.sites[1]
+  rt.beforeJoin = { id = paid.id, at = paid.at, batch = site.batch, occupied = rt.registry.occupiedCapacity }
+  botRunner:stop_autonomous()
+  registry.register_player, registry.handle_sync_request = register, sync
+  composedHooks.onSimulationStep = simulate
+  rt:relay_client(player)
+  local reply = sync(rt.registry, sender, request, game:GetService("World"):GetServerTime())
+  rt:send_message(sender.accountKey, reply.message)
+end
+```
+
+检查部署计划，应用后确认 `editor_verified=true` 和三类代码差异为零。`$target` 是目标编辑器实例，`$CLI` 为编辑器命令行程序。
+
+```powershell
+pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -SettleSeconds 12 -KeepPlaying -OutDir tmp/c2-mid
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_contest_probe.lua
+& $CLI --editor-instance $target exec --platform client 'game:GetService("CameraService").LiveCamera.Yaw = 0'
+& $CLI --editor-instance $target exec --platform server --file tools/e2e/m1_join_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_join_probe.lua
+```
+
+1. 服务端调用 `return require("server.main").joinProbe.island()`。核对 `before=1`、`batch=1`、`active=false`。客户端 `contestProbe.read()` 应无宝箱和归属播报，在岛前截图。
+2. 服务端调用 `joinProbe.arm()`。等两船就位后在客户端调 `joinProbe.approach()`。观察船经摇杆映射向西航行，距入视边缘约 5 米时机器人开炮。按齐射号对齐两端的 `joinProbe.read()`。服务端 `fraction` 是入视时的时间进度，客户端 `visual` 是首次绘制时首枚弹沿航向的位移比例。
+3. 落水后在客户端执行下列代码重拉区域。等 `r.syncState.area.pending` 清空，调用客户端 `joinProbe.stop()` 查看命中数、残弹与炮口闪光。服务端再调 `joinProbe.island()` 回到原观察点，第二次重拉。对比两次 `combatHud.vfx.stats` 的 `spawnedProjectiles`、`waterSplashes` 和 `impacts`。
+
+```lua
+local r = require("client.main").runtime
+local result = require("client.rules.sync_client").request_area(r.syncState, r.elapsedSeconds)
+r:send_message(assert(result.message))
+return result.message.requestId
+```
+
+等客户端 `chest` 和 `chestModel` 同时出现 `:chest:1:2` 后再截图。停客户端 `contestProbe`、服务端 `joinProbe`，调用 `require("server.main").botRunner:stop()`，核对只剩 PC 一船。执行 `play stop --wait-idle`，撤下启动片段并关闭机器人开关。
+
+### 互杀和接回复跑
+
+按[隔离双档复跑](#隔离双档复跑)启动试玩和争夺、武器与配件商店探针。甲为 PC，乙为机器人。按场景加载[互杀探针](../tools/e2e/m1_mutual_probe.lua)或[接回探针](../tools/e2e/m1_relay_probe.lua)。例如在服务端用 `return require("server.main").mutualProbe.prepare()` 准备互杀。
+
+```powershell
+& $CLI --editor-instance $target exec --platform server --file tools/e2e/m1_mutual_probe.lua
+& $CLI --editor-instance $target exec --platform server --file tools/e2e/m1_relay_probe.lua
+& $CLI --editor-instance $target exec --platform client --file tools/e2e/m1_relay_probe.lua
+```
+
+1. **互杀**　两船选 10 后调用 `mutualProbe.prepare()`。各从正式账本领 100 万贝里并买入、装备实心弹。双方 `ammo=2`、`wallet=0` 后调用 `arm(false)`，固定射位、80 生命与单舷一门炮。客户端 `contestProbe.remember()` 留存旧船操作。服务端 `contestProbe.interrupt("kill_death_confirm")` 挂起阵亡确认。客户端点按 `cannon_px`，乙延后约 0.25 秒回击。
+2. **断点**　两船沉没后依次切换到 `interrupt("kill_credit")` 和 `interrupt("kill_credit", true)`，最后一次让首笔到账写完后丢回包。每个断点用 `contestProbe.verify()` 回读双档，等 `fresh` 返回后再切换。普通复活后用 `mutualProbe.replay_ledger()` 重交两笔到账和两笔回执。对比前后修订号。同域重进仅重载探针，跳过购弹和摆位，再核对四笔重放。
+3. **离场**　换新域重做第一步，改用 `arm(true)`，省去挂起。乙沉船后下一物理步正式离场。核对 `beforeLeave=true cleared=true`、甲的生命和收益。同域重进后等乙复活，再复核甲的到账和乙的回执。
+4. **失联**　沿用第三步的双档，按[自瞄复跑](#隔离档复跑)模拟持有并开启。客户端 `remember()` 后让服务端 `relayProbe.on_move()`，按 W 触发失联。按甲的坐标 `a` 调 `contestProbe.place("B", a.x-25, a.z+1.6, 90)`，等物理步回读后调 `contestProbe.fire()`。服务端 `relayProbe.relay()` 接回。双端 `relayProbe.read()` 分别核对旧船、连接代次、监听、血量与自动开火。再次 `lose()` 并让乙击沉甲，先 `contestProbe.hold_berths()` 再接回。检查阵亡面板，等泊时核对甲的主档 `revivalSpawn.spawnedConfirmed=false`。
+5. **恢复建船**　停接回探针后，在释放泊位前调用 `runtime:lose_client(player)` 让甲失联。停止机器人，退出试玩。同域重进两次，从 `profileStore:get_active_lease(accountKey).profile.revivalSpawn` 核对 `deathId`、`voyageId`、`spawnConfirmedAtSeconds` 和 `shieldUntilSeconds`。向新船重交旧船的操船包，核对输入序号和船位。
+6. **商店与操船**　另开新域。客户端 `remember()`，服务端 `relayProbe.stale_shop(上局入场号)`。按 W 后失联再接回，客户端 `relayProbe.first_input()` 用独立输入映射器发序号 1，随后 `contestProbe.replay_control()` 重交旧操作。服务端 `relayProbe.stale_shop()` 注入同入场旧代次包和无代次包。核对当前入场、商店版本与余额。按隔离双档的购物步骤在阵亡时买弹、重发和切弹，保持商店打开，失联、接回、重发，再退出并同域重进。
+
+每局依次停止已加载的互杀、接回和其他探针，确认机器人 `clean=true`，再执行 `play stop --wait-idle`。全部结束后恢复默认主档和 `LOCAL_BOT_TEST_ENABLED = false`，重新部署并跑默认冒烟。
+
+### 中途加入与双档回执
+
+本机 `tmp/swarm-b7-c2-40766e3/c2-r5-*/` 保存各局 `summary.json`、`closed-trace.json` 和原图，九局隔离试玩另有 `steps.jsonl`。表中十局退出均为 `FRESH_COMPLETE`，错误、警告和三类代码差异均为零，地图干净。
+
+| 目录后缀与会话 | 回读和画面 |
+| --- | --- |
+| `mid` · `abb461e` | 机器人领取 `:chest:1:1` 并到账后 PC 才登记。首次入场的区域中宝箱数为 0，归属为空。自领取起 180 秒后，区域对象与模型均为 `:chest:1:2`。见[首次入场](m1-playtest/c2-joined.png)、[第二批刷新](m1-playtest/c2-next-chest.png)。 |
+| 同局 `salvo:2` | `1798386520.06` 开炮，满程 1.25 秒，0.497 秒后入视。服务端进度 39.79%，首枚弹首次绘制位置 39.99%。三发在飞，炮口闪光 0 次。落水后重拉两次，累计生成 3 枚、落水 3 次、残弹 0。 |
+| `duel` · `4c1e2b7` | 双方 1 级、80 生命、零经验和余额，各一枚实心弹。乙于 `1798385666.4422` 沉没，余弹在 0.2645 秒后击沉甲。两档各得 60 万贝里。甲先击沉后受罚，复活后 0/100。乙先阵亡后击沉，复活后 50/100。各一条阵亡史、5 秒护盾。见[复活画面](m1-playtest/c2-mutual.png)。 |
+| `back` · `28a70f3` | 互杀首笔到账写后丢回包。同域重进后两笔到账和两笔回执均返回 `replay`，前后修订号甲 20、乙 17。两个阵亡编号、断点和主档见[双档账本](m1-playtest/c2-ledger.json)。其中 `xp` 按经验计，写入日志末列按四分之一经验计。 |
+| `leave` · `743fa0f` | 乙沉船 32 毫秒后离场。余弹及私有发射记录被回收，甲仍有 80 生命。同域重进读到甲 60 万贝里、50 经验，乙回执已确认。 |
+| `relay` · `d6af811` | 原船失联时位移为 0，自瞄开火 0 次，受击 500 → 260。接回保留原船，恢复自瞄。再次失联后被击沉，接回时连接代次为 3，[阵亡面板](m1-playtest/c2-relay-death.png)显示 14 秒。等泊时已写入 `voyage:4`，尚未建船。 |
+| `spawn` · `015f1a8`、`after` · `383ffd7` | 首次重进按原 `voyage:4` 建船，旧输入前后均为 `seq=0`、泊位 `(181.5,0)`。再次重进读回同一条记录，建船和护盾截止分别为 `1798386076.0168`、`1798386081.0168`。 |
+| `shop` · `fd2d186`、`shop-back` · `05e3727` | 旧入场、旧代次及无代次包携带版本 2048，商店仍跟随本人入场，接回后版本 6、钻石 0。阵亡买弹 150 → 50 万贝里，重发只扣一次。[店内接回](m1-playtest/c2-relay-shop.png)仍为实心弹和 50 万贝里，重进读到同一装配及一条阵亡史。 |
+| `default` · `8e173f9` | 恢复默认主档并关闭测试开关。正常入口双端入场、航次一致，首屏可见 500/500 生命与绕岛进度 10。 |
+
+`duel` 的接回复测中，原连接最后序号 7，新连接从 1 起步，同船移动 4.67 米。重交旧控制包后船位与序号均保持。角色晚到与重建见[战斗 HUD 回归](../tests/unit/se_cannon100/combat_hud_test.lua)，乱序、漏包与视距见[区域同步回归](../tests/unit/se_cannon100/combat_sync_test.lua)，双档八处断点见[互杀回归](../tests/unit/se_cannon100/m1_mutual_runtime_test.lua)。[三路复活](#720-组离线重放)重放 720 组全部通过，逐组记录在本机 `tmp/swarm-b7-c2-40766e3/c2-revival-720.csv`。
+
 ## M1-A5、A6 实弹与航行实测
 
 基线 `28b776f` 的 PC 会话 `96fa4c8` 已驶出西北门。正常入口的火炮和鱼雷均返回 `hook=nil accepted=false reason=weapon_unhandled`。修复版使用协议 3。以下目录均相对于本机回执根目录 `tmp/m1-combat-28b776f-01a2b51c/`。
