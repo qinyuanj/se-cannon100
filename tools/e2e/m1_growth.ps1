@@ -19,10 +19,15 @@ function Invoke-Growth {
   $report.phase = "growth_migration"
   Save-Report
   $legacy = Read-GrowthResult m1_profile_probe.lua M1_PROFILE_PROBE "ok=true"
-  if (-not $legacy.Contains("M1_PROFILE_AFTER ")) { throw "旧档未读回" }
+  if (-not $legacy.Contains("M1_PROFILE_RAW ") -or -not $legacy.Contains("M1_PROFILE_AFTER ")) {
+    throw "旧档原始形状或升级读回记录缺失"
+  }
   $report.phase = "growth_sail"
   $result = Read-GrowthResult m2_growth_probe.lua M2_GROWTH "stage=complete passed=true"
   $server = Read-ProbeFields $result M2_GROWTH
+  if ($server.disabledHull -cne "10.000,3,80,5" -or $server.enabledHull -cne "13.000,4,80,5") {
+    throw "隔离档建船后的位移或开火参数异常 $result"
+  }
   $preview = Invoke-Probe client (Join-Path $scriptDir "m2_growth_probe.lua")
   if (-not $preview.ok) { throw "客户端属性预览失败 $($preview.text)" }
   $report.growth.preview = $preview.text.Trim()

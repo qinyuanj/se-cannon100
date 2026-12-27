@@ -67,7 +67,9 @@ end
 local function acquire()
   store = bridge.new({ testScope = "m2_sail_probe", testAccountAlias = key }).store
   assert(store.persistent, "需要隔离 DataStore")
-  ledger = growth_ledger.new({ profileStore = store, maxLevel = growth.MAX_LEVEL })
+  ledger = growth_ledger.new({
+    profileStore = store, maxLevel = growth.MAX_LEVEL, is_cannon_ammo = weapons.is_cannon_ammo,
+  })
   entry = { accountKey = key, entryId = game:GenerateGUID(), ownerId = game:GenerateGUID() }
   return check(store:acquire_entry(entry, world:GetServerTime()))
 end
@@ -130,6 +132,52 @@ local function verify(label, data, level, balance, speed)
   assert(equipment.is_owned(data.equipment.owned, 7) == (balance == 20), label)
 end
 
+-- 在独立会话中从读回的主档建船。临时船体只推进一个操控步，武器只检查发射快照。
+local function verify_voyage(label, profile, expectedSpeed)
+  stage = label
+  local registry = require("server.rules.session_registry")
+  local schema = require("server.rules.profile_schema")
+  local battle = require("server.rules.battle")
+  local protocol = require("common.m0.protocol")
+  local scene = require("common.m1.scene_config").get_scene()
+  local now = world:GetServerTime()
+  local origin = { x = -72, y = scene.sea.y, z = 90 }
+  local sessions = registry.new({
+    runId = key, spawnPoints = { { id = "probe", capacity = 1, position = origin } },
+  })
+  registry.register_player(sessions, { accountKey = key, requiresRecovery = true }, now)
+  local restored = registry.complete_recovery(sessions, key, schema.to_session_profile_data(profile), now)
+  assert(restored.action == "spawned" and protocol.validate_sync_snapshot(restored.message), "恢复快照无效")
+  local session = restored.session
+  local body = require("server.host.ship_body").create()
+  local ok, result = pcall(function()
+    local ship, unit = body:spawn_for_session(session)
+    assert(unit and ship.baseSpeed == expectedSpeed, "前桅属性未用于实船")
+    local input = protocol.build_control_input({
+      entryId = session.entryId, voyageId = session.voyageId, inputSeq = 1, dirZ = 1, throttle = 1,
+    })
+    assert(body:submit_input(session, input).accepted, "操船请求被拒")
+    local dt = 0.1
+    body:step_simulation(dt)
+    local position = unit:GetPivot().Position
+    local speed = (position.z - origin.z) / dt
+    assert(math.abs(speed - expectedSpeed) < 0.001, "实船位移不符 " .. speed)
+    registry.update_ship_pose(sessions, key, { x = position.x, y = position.y, z = position.z }, ship.headingDeg)
+    local decision = battle.fire(battle.new({ scene = scene }), registry.get_session(sessions, key),
+      { weapon = "cannon", aimMode = "tap" }, now)
+    local shot = assert(decision.shot, decision.reason)
+    assert(shot.count == (expectedSpeed == 13 and 4 or 3) and shot.damage == 80 and shot.cooldown == 5,
+      "重进后开火属性不符")
+    return string.format("%s=%.3f,%d,%d,%d", label, speed, shot.count, shot.damage, shot.cooldown)
+  end)
+  body:cleanup_for_session(session)
+  registry.leave_session(sessions, key, world:GetServerTime())
+  assert(not body:get_ship_unit(key) and #body:list_ship_poses() == 0 and sessions.occupiedCapacity == 0,
+    "隔离船体或泊位未释放")
+  assert(ok, result)
+  report[#report + 1] = result
+end
+
 local function test()
   stage = "new"
   local fresh = acquire()
@@ -153,12 +201,15 @@ local function test()
   verify("disabled", demoted, 2, 20, 10)
   release()
   stage = "reentry"
-  verify("reentry", acquire(), 2, 20, 10)
+  local reentry = acquire()
+  verify("reentry", reentry, 2, 20, 10)
+  verify_voyage("disabledHull", reentry, 10)
   verify("enabled", learn_sail("relearn27"), 3, 20, 13)
   release()
   stage = "readback"
   local readback = acquire()
   verify("readback", readback, 3, 20, 13)
+  verify_voyage("enabledHull", readback, 13)
   assert(describe_upgrade(bought) == describe_upgrade(readback), "重进属性与首次购买不符")
   release()
 end

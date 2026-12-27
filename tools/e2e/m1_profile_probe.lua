@@ -232,6 +232,10 @@ local function run_probe(runId)
 
   local handle2, openErr2 = datastore_bridge.open_se_datastore_handle(PROBE_DATASTORE_NAME, PROBE_TEST_SCOPE)
   assert(handle2 ~= nil, "隔离 DataStore 新句柄不可用: " .. tostring(openErr2))
+  local stored = assert(handle2.get(storageKey, { UseCache = false }))
+  local rawShape = string.format("M1_PROFILE_RAW skills=%s history=%s owned=%s levelType=%s",
+    tostring(stored.growth.skills.__count), tostring(stored.deathHistory.__count),
+    tostring(stored.equipment.owned.__count), math.type(stored.growth.level))
   local bridge2 = datastore_bridge.new({
     storage = handle2,
     mapId = PROBE_MAP_ID,
@@ -282,6 +286,7 @@ local function run_probe(runId)
       runId
     ),
     firstPass.beforeLine,
+    rawShape,
     string.format(
       "M1_PROFILE_WRITE first=%s second=%s replay=%s purchase=%s equip=%s",
       tostring(firstPass.firstMutated),
