@@ -48,6 +48,35 @@ local function make_default_raw_item(businessId)
   }
 end
 
+local function make_default_raw_items()
+  return {
+    [catalog.BUSINESS_IDS.AUTO_AIM] = make_default_raw_item(catalog.BUSINESS_IDS.AUTO_AIM),
+    [catalog.BUSINESS_IDS.DIAMOND_100] = make_default_raw_item(catalog.BUSINESS_IDS.DIAMOND_100),
+  }
+end
+
+-- 换入场时清空旧入场的商店投影，代次与版本都按新入场重新计数。
+local function reset_entry_view(state)
+  state.lastShopSyncVersion = 0
+  state.hasShopSync = false
+  state.reconciling = false
+  state.pendingReconcile = false
+  state.confirmedProgress = 0
+  state.diamondBalance = 0
+  state.activePanel = nil
+  state.lastRejectReason = nil
+  state.lastBlockReason = nil
+  state.connectionEpoch = nil
+  state.rawItems = make_default_raw_items()
+end
+
+-- 旧服务端快照也带代次，但商店包不带代次；只有收到带代次的商店包才视为明确代次服务端。
+local function accepts_unstamped_shop_packet(state)
+  return state.hasExplicitShopEpoch ~= true
+    or state.connectionEpoch == nil
+    or state.connectionEpoch <= 1
+end
+
 local function compute_item_status(state, rawItem)
   if state.recoveryStatus == constants.RECOVERY_STATUS.TIMED_OUT
     or state.recoveryStatus == constants.RECOVERY_STATUS.FAILED then
@@ -126,8 +155,11 @@ end
 function shop_view.new()
   return {
     entryId = nil,
+    connectionEpoch = nil,
     lastShopSyncVersion = 0,
     hasShopSync = false,
+    hasExplicitShopEpoch = false,
+    closedEntryIds = {},
     recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
     reconciling = false,
     pendingReconcile = false,
@@ -136,34 +168,42 @@ function shop_view.new()
     activePanel = nil,
     lastRejectReason = nil,
     lastBlockReason = nil,
-    rawItems = {
-      [catalog.BUSINESS_IDS.AUTO_AIM] = make_default_raw_item(catalog.BUSINESS_IDS.AUTO_AIM),
-      [catalog.BUSINESS_IDS.DIAMOND_100] = make_default_raw_item(catalog.BUSINESS_IDS.DIAMOND_100),
-    },
+    rawItems = make_default_raw_items(),
   }
 end
 
 function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
+  if type(snapshot) == "table" then
+    local snapshotEntryId = type(snapshot.entryId) == "string" and #snapshot.entryId > 0
+      and snapshot.entryId or nil
+    if snapshotEntryId ~= nil then
+      if state.closedEntryIds[snapshotEntryId] then
+        return { action = "ignored_entry" }
+      end
+      if state.entryId ~= snapshotEntryId then
+        if state.entryId ~= nil then
+          state.closedEntryIds[state.entryId] = true
+        end
+        state.entryId = snapshotEntryId
+        reset_entry_view(state)
+      end
+    end
+    if type(snapshot.connectionEpoch) == "number" then
+      if state.connectionEpoch ~= nil and snapshot.connectionEpoch < state.connectionEpoch then
+        return { action = "ignored_stale_connection" }
+      end
+      if state.connectionEpoch ~= nil and state.connectionEpoch ~= snapshot.connectionEpoch then
+        state.activePanel = nil
+      end
+      state.connectionEpoch = snapshot.connectionEpoch
+    end
+  end
   state.recoveryStatus = recoveryStatus or constants.RECOVERY_STATUS.RECOVERING
   if state.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
     or state.recoveryStatus == constants.RECOVERY_STATUS.READY then
     state.lastRejectReason = nil
   end
   if type(snapshot) == "table" then
-    if type(snapshot.entryId) == "string" and #snapshot.entryId > 0 then
-      if state.entryId ~= snapshot.entryId then
-        state.entryId = snapshot.entryId
-        state.lastShopSyncVersion = 0
-        state.activePanel = nil
-        state.connectionEpoch = nil
-      end
-    end
-    if type(snapshot.connectionEpoch) == "number" then
-      if state.connectionEpoch ~= nil and state.connectionEpoch ~= snapshot.connectionEpoch then
-        state.activePanel = nil
-      end
-      state.connectionEpoch = snapshot.connectionEpoch
-    end
     if type(snapshot.confirmedProgress) == "number" then
       state.confirmedProgress = snapshot.confirmedProgress
     end
@@ -204,20 +244,35 @@ function shop_view.apply_shop_state_sync(state, payload)
   if not ok then
     return { action = "ignored_invalid" }
   end
-  if payload.connectionEpoch ~= nil and state.connectionEpoch ~= nil
-    and payload.connectionEpoch < state.connectionEpoch then
-    return { action = "ignored_stale_connection" }
+  if payload.connectionEpoch ~= nil then
+    state.hasExplicitShopEpoch = true
   end
-  if state.entryId == payload.entryId and payload.snapshotVersion < state.lastShopSyncVersion then
-    return { action = "ignored_stale_version" }
+  if state.closedEntryIds[payload.entryId] then
+    return { action = "ignored_entry" }
   end
   if state.entryId ~= payload.entryId then
-    state.activePanel = nil
+    -- 新入场的 epoch 与版本都从 1 重新计数，不能与旧入场比较数值。
+    if state.entryId ~= nil then
+      state.closedEntryIds[state.entryId] = true
+    end
+    state.entryId = payload.entryId
+    reset_entry_view(state)
+  else
+    if payload.connectionEpoch == nil and not accepts_unstamped_shop_packet(state) then
+      return { action = "ignored_stale_connection" }
+    end
+    if payload.connectionEpoch ~= nil and state.connectionEpoch ~= nil
+      and payload.connectionEpoch < state.connectionEpoch then
+      return { action = "ignored_stale_connection" }
+    end
   end
-  if payload.connectionEpoch ~= nil and payload.connectionEpoch ~= state.connectionEpoch then
-    state.activePanel = nil
+  if payload.snapshotVersion < state.lastShopSyncVersion then
+    return { action = "ignored_stale_version" }
   end
   if payload.connectionEpoch ~= nil then
+    if payload.connectionEpoch ~= state.connectionEpoch then
+      state.activePanel = nil
+    end
     state.connectionEpoch = payload.connectionEpoch
   end
 
@@ -297,8 +352,17 @@ function shop_view.handle_open_panel_result(state, payload)
   if not ok then
     return { action = "ignored_invalid" }
   end
+  if payload.connectionEpoch ~= nil then
+    state.hasExplicitShopEpoch = true
+  end
+  if state.closedEntryIds[payload.entryId] then
+    return { action = "ignored_entry" }
+  end
   if state.entryId ~= nil and payload.entryId ~= state.entryId then
     return { action = "ignored_entry" }
+  end
+  if payload.connectionEpoch == nil and not accepts_unstamped_shop_packet(state) then
+    return { action = "ignored_stale_connection" }
   end
   if payload.connectionEpoch ~= nil and state.connectionEpoch ~= nil
     and payload.connectionEpoch ~= state.connectionEpoch then
@@ -350,8 +414,8 @@ function shop_view.request_toggle_auto_aim(state, enabled, syncState)
     enabled = enabled == true,
     message = protocol.build_auto_aim_toggle_request({
       entryId = state.entryId,
-      connectionEpoch = syncState and syncState.currentSnapshot
-        and syncState.currentSnapshot.connectionEpoch or state.connectionEpoch,
+      connectionEpoch = state.connectionEpoch or (syncState and syncState.currentSnapshot
+        and syncState.currentSnapshot.connectionEpoch),
       enabled = enabled == true,
       operationId = syncState and sync_client.next_operation_id(syncState),
     }),
