@@ -84,7 +84,12 @@ local function read_without_cache(store, storageKey)
     WithKeyInfo = true,
   })
   if not ok then
-    return false, tostring(recordOrErr), nil
+    return false, tostring(recordOrErr), nil, "read_failed"
+  end
+  if recordOrErr ~= nil then
+    local upgraded, reason = profile_schema.upgrade_profile(recordOrErr)
+    if not upgraded then return false, recordOrErr, keyInfo, reason end
+    recordOrErr = upgraded
   end
   return true, recordOrErr, profile_schema.deep_copy(keyInfo)
 end
@@ -116,9 +121,17 @@ local function execute_update_with_retry(store, storageKey, runTransform)
           attempts = attempt,
         }
       end
+      local record, reason = profile_schema.upgrade_profile(updatedOrErr)
+      if not record then
+        return {
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = reason,
+          attempts = attempt,
+        }
+      end
       return {
         status = profile_schema.COMMIT_STATUS.COMMITTED,
-        record = profile_schema.clone_profile(updatedOrErr),
+        record = record,
         keyInfo = profile_schema.deep_copy(keyInfo),
         decision = lastDecision,
         attempts = attempt,
@@ -985,49 +998,15 @@ function StoreMethods:read_account_profile(params)
   assert(is_non_empty_string(params.accountKey), "accountKey required")
   local actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER
   local storageKey = profile_schema.build_storage_key(params.accountKey, actorKind)
-  local okRead, recordOrErr, keyInfo = read_without_cache(self, storageKey)
-  if not okRead then
-    return {
-      ok = false,
-      found = false,
-      reason = "read_failed",
-      error = tostring(recordOrErr),
-      storageKey = storageKey,
-    }
-  end
-  if recordOrErr == nil then
-    return {
-      ok = true,
-      found = false,
-      record = nil,
-      storageKey = storageKey,
-      keyInfo = keyInfo,
-    }
-  end
-  if type(recordOrErr) ~= "table" then
-    return {
-      ok = false,
-      found = true,
-      reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
-      storageKey = storageKey,
-      keyInfo = keyInfo,
-    }
-  end
-  local upgraded, invalidReason = profile_schema.upgrade_profile(recordOrErr)
-  if not upgraded then
-    return {
-      ok = false,
-      found = true,
-      reason = invalidReason,
-      rawRecord = profile_schema.clone_profile(recordOrErr),
-      storageKey = storageKey,
-      keyInfo = keyInfo,
-    }
-  end
+  local okRead, record, keyInfo, reason = read_without_cache(self, storageKey)
+  local readFailed = reason == "read_failed"
   return {
-    ok = true,
-    found = true,
-    record = upgraded,
+    ok = okRead,
+    found = not readFailed and record ~= nil,
+    reason = reason,
+    error = readFailed and record or nil,
+    record = okRead and record or nil,
+    rawRecord = not okRead and type(record) == "table" and profile_schema.clone_profile(record) or nil,
     storageKey = storageKey,
     keyInfo = keyInfo,
   }

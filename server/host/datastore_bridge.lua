@@ -85,13 +85,6 @@ function datastore_bridge.new(config)
     else
       openErr = "injected storage handle must provide get and update"
     end
-  elseif type(cfg.storageFactory) == "function" then
-    local okFactory, factoryHandleOrErr = pcall(cfg.storageFactory, isolation)
-    if okFactory and type(factoryHandleOrErr) == "table" then
-      storageHandle = factoryHandleOrErr
-    else
-      openErr = tostring(factoryHandleOrErr)
-    end
   else
     storageHandle, openErr = open_se_datastore_handle(isolation.dataStoreName, isolation.testScope)
   end

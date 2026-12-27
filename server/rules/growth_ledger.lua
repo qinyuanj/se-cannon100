@@ -1,18 +1,13 @@
--- 服务端 M1 主档业务记账：成长与万贝里入账、万贝里消费、买弹换弹与待处理阵亡冻结。
--- 升级、技能选择和复活惩罚由 M2 规则计算；本模块只把结果按事件类型和业务编号原子写入主档。
 local profile_schema = require("server.rules.profile_schema")
+local growth = require("common.m2.growth")
+local equipment = require("common.m2.equipment")
+local ship_stats = require("common.m1.ship_stats")
 
 local growth_ledger = {
-  QUARTERS_PER_XP = 4,
-  DEFAULT_AMMO_PRICES = {
-    [1] = 0,
-    [2] = 100,
-    [3] = 200,
-    [4] = 400,
-    [5] = 800,
-  },
   EVENT_TYPE = {
     BERI_SPEND = "beri_spend",
+    CHOOSE_SKILL = "choose_skill",
+    EQUIPMENT_PURCHASE = "equipment_purchase",
     AMMO_PURCHASE = "ammo_purchase",
     AMMO_EQUIP = "ammo_equip",
     DEATH_FREEZE = "death_freeze",
@@ -55,21 +50,11 @@ local function checked_add(base, delta)
   return total
 end
 
-local function contains_integer(list, target)
-  for index = 1, #list do
-    if list[index] == target then
-      return true
-    end
+local function same_ids(a, b)
+  if #a ~= #b then return false end
+  for index, id in ipairs(a) do
+    if id ~= b[index] then return false end
   end
-  return false
-end
-
-local function insert_unique_sorted(list, value)
-  if contains_integer(list, value) then
-    return false
-  end
-  list[#list + 1] = value
-  table.sort(list)
   return true
 end
 
@@ -135,22 +120,56 @@ end
 function growth_ledger.new(config)
   assert(type(config) == "table", "config must be a table")
   assert(type(config.profileStore) == "table", "profileStore must be a table")
-  local ammoPrices = {}
-  for ammoId, price in pairs(growth_ledger.DEFAULT_AMMO_PRICES) do
-    ammoPrices[ammoId] = price
-  end
-  if type(config.ammoPrices) == "table" then
-    for ammoId, price in pairs(config.ammoPrices) do
-      ammoPrices[ammoId] = price
-    end
-  end
   return setmetatable({
     profileStore = config.profileStore,
-    ammoPrices = ammoPrices,
+    maxLevel = config.maxLevel or ship_stats.M1_LEVEL_CAP,
+    rng = config.rng,
   }, LedgerMethods)
 end
 
--- 同次提交本级经验增量、万贝里增量与操作回执；升级结算由主线程 M2 规则负责。
+-- 抽卡在 UpdateAsync 之外执行一次。冲突重试可沿用同一手牌，但不能覆盖已变化的成长档。
+local function plan_growth(ledger, params, eventType, resolve)
+  local lease = ledger.profileStore:get_active_lease(params.accountKey)
+  if not lease or lease.entryId ~= params.entryId then return nil end
+  local opId = profile_schema.make_event_op_id(eventType, params.businessId)
+  if lease.profile.processedOps[opId] then return nil end
+  local before = lease.profile.growth
+  return { before = before, result = resolve(before) }
+end
+
+local function apply_growth(draft, plan)
+  if not plan then return false, "growth_changed" end
+  local current, before = draft.growth, plan.before
+  if current.level ~= before.level or current.xpQuarters ~= before.xpQuarters
+    or not same_ids(current.skills, before.skills) or not same_ids(current.choices, before.choices) then
+    return false, "growth_changed"
+  end
+  local result = plan.result
+  if not result.ok then return false, result.reason end
+  current.level, current.xpQuarters = result.growth.level, result.growth.xpQuarters
+  current.skills = profile_schema.deep_copy(result.growth.skills)
+  current.choices = profile_schema.deep_copy(result.growth.choices)
+  return true
+end
+
+function LedgerMethods:choose_skill(params, nowSeconds)
+  local eventType = growth_ledger.EVENT_TYPE.CHOOSE_SKILL
+  local plan = plan_growth(self, params, eventType, function(value)
+    if params.choiceNumber ~= #value.skills + 1 then return { ok = false, reason = "stale_choice" } end
+    return growth.choose(value, params.skillId, self.rng)
+  end)
+  local result = self.profileStore:apply_business_event({
+    accountKey = params.accountKey, entryId = params.entryId, eventType = eventType, businessId = params.businessId,
+    mutator = function(draft)
+      if draft.pendingDeath then return false, "pending_death" end
+      local ok, reason = apply_growth(draft, plan)
+      if not ok then return false, reason end
+      return true, { choiceNumber = params.choiceNumber, skillId = params.skillId, choices = draft.growth.choices }
+    end,
+  }, nowSeconds)
+  return normalize_result(self.profileStore, result, params.accountKey)
+end
+
 function LedgerMethods:credit_reward(params, nowSeconds)
   assert(type(params) == "table", "reward params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -166,6 +185,12 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     assert(is_non_negative_integer(params.hitOrder), "hitOrder must be a non-negative integer")
   end
   local metadata = profile_schema.deep_copy(params.metadata)
+  local plan
+  if xpQuarters > 0 then
+    plan = plan_growth(self, params, params.eventType, function(value)
+      return growth.grant_xp(value, math.floor(xpQuarters), self.rng, self.maxLevel)
+    end)
+  end
 
   local result = self.profileStore:apply_business_event({
     accountKey = params.accountKey,
@@ -195,23 +220,22 @@ function LedgerMethods:credit_reward(params, nowSeconds)
 
       local xpBefore = draft.growth.xpQuarters
       local beriBefore = draft.wallet.beriBalance
-      local xpAfter = checked_add(xpBefore, xpQuarters)
       local beriAfter = checked_add(beriBefore, beri)
-      if not xpAfter then
-        return false, "xp_overflow"
-      end
       if not beriAfter then
         return false, "balance_overflow"
       end
-      -- 仅累加本级四分之一整数；达到门槛后的升级与跨级补选由主线程按 M2 升级表处理。
-      draft.growth.xpQuarters = xpAfter
+      if xpQuarters > 0 then
+        local ok, reason = apply_growth(draft, plan)
+        if not ok then return false, reason end
+      end
       draft.wallet.beriBalance = beriAfter
       return true, {
         eventType = params.eventType,
         businessId = params.businessId,
         deferredUntilRevival = false,
         xpQuartersBefore = xpBefore,
-        xpQuartersAfter = xpAfter,
+        xpQuartersAfter = draft.growth.xpQuarters,
+        levelAfter = draft.growth.level,
         xpQuartersDelta = xpQuarters,
         beriBefore = beriBefore,
         beriAfter = beriAfter,
@@ -257,16 +281,16 @@ function LedgerMethods:spend_beri(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
-function LedgerMethods:purchase_ammo(params, nowSeconds)
+function LedgerMethods:purchase(params, nowSeconds)
   assert(type(params) == "table", "purchase params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
   assert(is_non_empty_string(params.entryId), "entryId required")
   assert(is_non_empty_string(params.businessId), "businessId required")
-  local ammoId = params.ammoId
-  assert(is_positive_integer(ammoId) and ammoId <= 5, "ammoId must be an integer in 1..5")
-  local price = self.ammoPrices[ammoId]
-  assert(is_non_negative_integer(price), "ammo price missing")
-  local eventType = growth_ledger.EVENT_TYPE.AMMO_PURCHASE
+  local itemId = params.itemId
+  local item = equipment.item_info(itemId)
+  if not item then return { ok = false, reason = "invalid_item" } end
+  local eventType = item.category == "ammo" and growth_ledger.EVENT_TYPE.AMMO_PURCHASE
+    or growth_ledger.EVENT_TYPE.EQUIPMENT_PURCHASE
 
   local result = self.profileStore:apply_business_event({
     accountKey = params.accountKey,
@@ -274,20 +298,18 @@ function LedgerMethods:purchase_ammo(params, nowSeconds)
     eventType = eventType,
     businessId = params.businessId,
     mutator = function(draft)
-      if contains_integer(draft.equipment.owned, ammoId) then
-        return false, "ammo_already_owned"
-      end
       local balance = draft.wallet.beriBalance
-      if balance < price then
-        return false, "insufficient_beri"
+      local purchase = equipment.purchase(draft.equipment, itemId, draft.growth, balance)
+      if not purchase.ok then
+        return false, purchase.reason == "insufficient_balance" and "insufficient_beri" or purchase.reason
       end
-      draft.wallet.beriBalance = balance - price
-      insert_unique_sorted(draft.equipment.owned, ammoId)
+      draft.wallet.beriBalance = purchase.balance
+      draft.equipment = purchase.equipment
       return true, {
         eventType = eventType,
         businessId = params.businessId,
-        ammoId = ammoId,
-        costBeri = price,
+        itemId = itemId,
+        costBeri = purchase.cost,
         beriBefore = balance,
         beriAfter = draft.wallet.beriBalance,
         owned = profile_schema.deep_copy(draft.equipment.owned),
@@ -295,7 +317,7 @@ function LedgerMethods:purchase_ammo(params, nowSeconds)
     end,
   }, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey, {
-    ammo_already_owned = true,
+    already_owned = true,
   })
 end
 
@@ -314,14 +336,13 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
     eventType = eventType,
     businessId = params.businessId,
     mutator = function(draft)
-      if not contains_integer(draft.equipment.owned, ammoId) then
-        return false, "ammo_not_owned"
-      end
+      local selected = equipment.select_ammo(draft.equipment, ammoId)
+      if not selected.ok then return false, selected.reason end
       if draft.equipment.ammoId == ammoId then
         return false, "ammo_already_equipped"
       end
       local previous = draft.equipment.ammoId
-      draft.equipment.ammoId = ammoId
+      draft.equipment = selected.equipment
       return true, {
         eventType = eventType,
         businessId = params.businessId,
@@ -335,7 +356,6 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
   })
 end
 
--- 冻结阵亡时刻的成长快照与倒计时，不立刻降级；后续惩罚和复活由主线程接线。
 function LedgerMethods:record_pending_death(params, nowSeconds)
   assert(type(params) == "table", "death params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")

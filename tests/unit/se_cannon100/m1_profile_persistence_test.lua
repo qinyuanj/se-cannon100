@@ -170,6 +170,35 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_false(profile_schema.validate_profile(holePending))
   end)
 
+  it("SE 读回非空数组带 __count，重进、追加和操作回执仍为稠密数组", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "writer")
+    local account = "u_count"
+    local stored = acquire(store, account, "initial", "owner", 100).profile
+    stored.growth.choices.__count = 3
+    stored.equipment.owned.__count = 4
+    stored.processedOps.earlier = { result = { owned = { 1, 6, 14, 20, __count = 4 } } }
+    stored.extra = { __count = 1, name = "persist" }
+    local draft = assert(profile_schema.upgrade_profile(stored))
+    assert.are.same({ 1, 10, 23 }, draft.growth.choices)
+    assert.are.same({ 1, 6, 14, 20 }, draft.processedOps.earlier.result.owned)
+    assert.are.same(stored.extra, draft.extra)
+    assert.are.equal(3, stored.growth.choices.__count)
+    stored.growth.choices.__count = 4
+    assert.is_nil(profile_schema.upgrade_profile(stored))
+    stored.growth.choices.__count = 3
+    backend:seed_raw("se_cannon100_m1_profile_test", "m1_profile_scope", account, stored)
+    local nextStore = open_test_store(backend, "second")
+    assert.is_true(acquire(nextStore, account, "again", "owner-2", 170).ok)
+    local ledger = growth_ledger.new({ profileStore = nextStore })
+    local selected = ledger:choose_skill({
+      accountKey = account, entryId = "again", businessId = "select", choiceNumber = 1, skillId = 10,
+    }, 171)
+    assert.is_true(selected.ok)
+    assert.are.same({ 10 }, selected.profile.growth.skills)
+    assert.are.same({}, selected.profile.growth.choices)
+  end)
+
   it("M0 schemaVersion=1 旧档连续加载两次保持进度、钻石、永久自瞄开关、操作与商品累计份数并保留未知字段", function()
     local backend = datastore_fixture.new()
     local legacy = legacy_v1_profile("u_veteran", base_isolation("test_alpha"))
@@ -356,11 +385,11 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     }, 102)
     assert.is_true(seeded.ok)
 
-    local buyAmmo2 = ledger:purchase_ammo({
+    local buyAmmo2 = ledger:purchase({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
       businessId = "buy-ammo-2-attempt-1",
-      ammoId = 2,
+      itemId = 2,
     }, 103)
     assert.is_true(buyAmmo2.ok)
     assert.is_true(buyAmmo2.mutated)
@@ -368,41 +397,41 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.same({ 1, 2, 6, 14, 20 }, buyAmmo2.profile.equipment.owned)
     assert.are.same({ sailId = 6, armorId = 10, skinKey = "skin_02" }, buyAmmo2.profile.equipment.effective)
 
-    local replayBuy = ledger:purchase_ammo({
+    local replayBuy = ledger:purchase({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
       businessId = "buy-ammo-2-attempt-1",
-      ammoId = 2,
+      itemId = 2,
     }, 104)
     assert.is_true(replayBuy.idempotentReplay)
     assert.are.equal(400, replayBuy.profile.wallet.beriBalance)
 
-    local duplicateRequest = ledger:purchase_ammo({
+    local duplicateRequest = ledger:purchase({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
       businessId = "buy-ammo-2-attempt-2",
-      ammoId = 2,
+      itemId = 2,
     }, 105)
     assert.is_true(duplicateRequest.ok)
     assert.is_true(duplicateRequest.duplicateNoop)
     assert.is_false(duplicateRequest.mutated)
     assert.are.equal(400, duplicateRequest.profile.wallet.beriBalance)
 
-    local buyAmmo3 = ledger:purchase_ammo({
+    local buyAmmo3 = ledger:purchase({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
       businessId = "buy-ammo-3",
-      ammoId = 3,
+      itemId = 3,
     }, 106)
     assert.is_true(buyAmmo3.ok)
     assert.are.equal(200, buyAmmo3.profile.wallet.beriBalance)
     assert.are.same({ 1, 2, 3, 6, 14, 20 }, buyAmmo3.profile.equipment.owned)
 
-    local insufficient = ledger:purchase_ammo({
+    local insufficient = ledger:purchase({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
       businessId = "buy-ammo-4",
-      ammoId = 4,
+      itemId = 4,
     }, 107)
     assert.is_false(insufficient.ok)
     assert.are.equal("insufficient_beri", insufficient.reason)
@@ -731,6 +760,72 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_nil(store:get_active_lease("u_late").profile.processedOps["late_notification:late:1"])
   end)
 
+  it("M1 升级先抽一次再提交，冲突、回包丢失与重进沿用同一批候选", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "writer")
+    local account, entry = "u_learn", "entry-1"
+    assert.is_true(acquire(store, account, entry, "owner", 100).ok)
+    local draws = 0
+    local ledger = growth_ledger.new({ profileStore = store, rng = function(first)
+      draws = draws + 1
+      return first
+    end })
+    local choice = { accountKey = account, entryId = entry, businessId = "pick-1", choiceNumber = 1, skillId = 10 }
+    assert.is_true(ledger:choose_skill(choice, 101).ok)
+    local reward = {
+      accountKey = account, entryId = entry, eventType = "test_reward", businessId = "xp-1",
+      beri = 320, xpQuarters = 250 * 4,
+    }
+    backend:queue_update_fault(account, { kind = "version_conflict" })
+    backend:queue_update_fault(account, { kind = "unknown_after_commit" })
+    local result = ledger:credit_reward(reward, 102)
+    assert.is_true(result.ok)
+    assert.is_true(result.recoveredFromUnknown)
+    assert.are.same({ level = 2, xpQuarters = 600, skills = { 10 }, choices = { 1, 2, 6 } }, result.profile.growth)
+    assert.are.equal(3, draws)
+    assert.is_true(ledger:credit_reward(reward, 103).idempotentReplay)
+    assert.are.equal(3, draws)
+    choice.businessId, choice.skillId = "old-pick", 1
+    assert.are.equal("stale_choice", ledger:choose_skill(choice, 104).reason)
+    choice.choiceNumber, choice.skillId = 2, 19
+    assert.are.equal("hidden_choice", ledger:choose_skill(choice, 105).reason)
+    assert.is_true(store:release_entry({ accountKey = account, entryId = entry }, 106).ok)
+    local restored = acquire(open_test_store(backend, "second"), account, "entry-2", "owner-2", 107)
+    assert.are.same(result.profile.growth, restored.profile.growth)
+    assert.are.equal(320, restored.profile.wallet.beriBalance)
+  end)
+
+  it("M2 从二级主档升阶、补买前桅并重放，回读余额与实际航速", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "m2")
+    local account, entry = "u_sail", "sail"
+    assert.is_true(acquire(store, account, entry, "owner", 100).ok)
+    local seeded = store:apply_business_event({
+      accountKey = account, entryId = entry, eventType = "test", businessId = "seed",
+      mutator = function(draft)
+        draft.growth = { level = 2.0, xpQuarters = 0.0, skills = { 10.0, 19.0 }, choices = {} }
+        draft.wallet.beriBalance = 320.0
+        return true
+      end,
+    }, 101)
+    assert.is_true(seeded.ok)
+    local ledger = growth_ledger.new({ profileStore = store, maxLevel = 32 })
+    local xp = ledger:credit_reward({
+      accountKey = account, entryId = entry, eventType = "test", businessId = "xp", xpQuarters = 600,
+    }, 102)
+    assert.are.equal(3, xp.profile.growth.level)
+    local choice = { accountKey = account, entryId = entry, businessId = "learn", choiceNumber = 3, skillId = 27 }
+    assert.is_true(ledger:choose_skill(choice, 103).ok)
+    assert.is_true(ledger:choose_skill(choice, 104).idempotentReplay)
+    local buy = { accountKey = account, entryId = entry, businessId = "buy", itemId = 7 }
+    local bought = ledger:purchase(buy, 105)
+    assert.is_true(bought.ok)
+    assert.is_true(ledger:purchase(buy, 106).idempotentReplay)
+    local persisted = store:read_account_profile({ accountKey = account }).record
+    assert.are.equal(20, persisted.wallet.beriBalance)
+    assert.are.equal(13, require("common.m2.ship_stats").resolve(persisted).speed)
+  end)
+
   it("读失败与未知新版进入保护恢复且不覆盖存储，双档对账数组可完整读回", function()
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "srv-recovery")
@@ -804,7 +899,6 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.equal(2, reconciliationReadback.profile.reconciliation.incomingKills[1].hitOrder)
     assert.are.equal("death-a", reconciliationReadback.profile.reconciliation.outgoingDeaths[1].deathId)
     assert.are.equal("u_killer", reconciliationReadback.profile.reconciliation.outgoingDeaths[1].killerAccountKey)
-    assert.are.same(reconciliationReadback.profile.reconciliation, reconciliationReadback.profile.reconciliation)
     local reread = store2:read_account_profile({ accountKey = "u_reconcile" })
     assert.is_true(reread.ok)
     assert.are.same(reconciliationReadback.profile.reconciliation, reread.record.reconciliation)

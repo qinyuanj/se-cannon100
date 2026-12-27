@@ -1,6 +1,8 @@
 -- 服务端账号主档结构、M0 兼容升级、五项存储隔离元数据与按键隔离规则（纯 Lua，零引擎依赖）。
 -- 不变式：所有公开构造/拷贝/升级函数均返回深拷贝；升级只补缺失字段并保留未知字段，绝不静默覆盖旧档。
 local constants = require("common.m0.constants")
+local growth_rules = require("common.m2.growth")
+local equipment_rules = require("common.m2.equipment")
 
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
@@ -21,15 +23,8 @@ local profile_schema = {
   DEFAULT_MAX_CONFLICT_RETRIES = 5,
   DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS = 30,
 
-  MAX_LEVEL = 32,
-  QUARTERS_PER_XP = 4,
+  MAX_LEVEL = growth_rules.MAX_LEVEL,
   MAX_SAFE_INTEGER = 9007199254740991,
-
-  DEFAULT_GROWTH_LEVEL = 1,
-  DEFAULT_XP_QUARTERS = 0,
-  DEFAULT_GROWTH_CHOICES = { 1, 10, 23 },
-  DEFAULT_EQUIPMENT_OWNED = { 1, 6, 14, 20 },
-  DEFAULT_AMMO_ID = 1,
 
   BOT_STORAGE_KEY_PREFIX = "bot_",
 
@@ -142,37 +137,26 @@ local function encode_storage_key(value)
   return encoded
 end
 
-function profile_schema.deep_copy(value)
+function profile_schema.deep_copy(value, fromStorage)
   if type(value) ~= "table" then
     return value
   end
   local copy = {}
   for key, item in pairs(value) do
-    copy[profile_schema.deep_copy(key)] = profile_schema.deep_copy(item)
+    copy[profile_schema.deep_copy(key)] = profile_schema.deep_copy(item, fromStorage)
+  end
+  -- SE 回读的非空数组附带 __count。只移除与连续下标相符的长度标记。
+  if fromStorage and #copy > 0 and copy.__count == #copy then
+    copy.__count = nil
+    if not is_dense_sequence(copy) then copy.__count = value.__count end
   end
   return copy
-end
-
-function profile_schema.default_growth()
-  return {
-    level = profile_schema.DEFAULT_GROWTH_LEVEL,
-    xpQuarters = profile_schema.DEFAULT_XP_QUARTERS,
-    skills = {},
-    choices = profile_schema.deep_copy(profile_schema.DEFAULT_GROWTH_CHOICES),
-  }
 end
 
 function profile_schema.default_wallet()
   return {
     diamondBalance = 0,
     beriBalance = 0,
-  }
-end
-
-function profile_schema.default_equipment()
-  return {
-    owned = profile_schema.deep_copy(profile_schema.DEFAULT_EQUIPMENT_OWNED),
-    ammoId = profile_schema.DEFAULT_AMMO_ID,
   }
 end
 
@@ -274,9 +258,9 @@ function profile_schema.create_new_profile(params)
     },
     testProgress = 0,
     processedOps = {},
-    growth = profile_schema.default_growth(),
+    growth = growth_rules.new(),
     wallet = profile_schema.default_wallet(),
-    equipment = profile_schema.default_equipment(),
+    equipment = equipment_rules.new(),
     deathHistory = {},
     reconciliation = profile_schema.default_reconciliation(),
     entitlements = {
@@ -319,7 +303,7 @@ local function validate_pending_death(pending)
     and is_unique_positive_integer_sequence(pending.skills)
     and is_unique_positive_integer_sequence(pending.choices)
     and (pending.growthSnapshot == nil or validate_growth_fields(pending.growthSnapshot))
-    and validate_post_death_rewards(pending.postDeathRewards or {})
+    and (pending.postDeathRewards == nil or validate_post_death_rewards(pending.postDeathRewards))
     and (pending.reviveAtSeconds == nil or is_finite_number(pending.reviveAtSeconds))
     and (pending.frozenAtSeconds == nil or is_finite_number(pending.frozenAtSeconds))
     and (pending.hitOrder == nil or is_non_negative_integer(pending.hitOrder))
@@ -458,80 +442,65 @@ local function ensure_table_field(container, field)
   end
 end
 
+local function fill_missing(record, field, defaults)
+  local value = record[field]
+  if value == nil then
+    record[field] = defaults
+    return
+  end
+  for key, item in pairs(defaults) do
+    if value[key] == nil then value[key] = item end
+  end
+end
+
+-- DataStore 可能以浮点数返回整数。只在整数字段通过校验后转换，保留时间戳与未知字段。
+local function normalize_indices(values)
+  for index, id in ipairs(values) do values[index] = math.floor(id) end
+end
+
+local function normalize_growth(value)
+  value.level = math.floor(value.level)
+  value.xpQuarters = math.floor(value.xpQuarters)
+  normalize_indices(value.skills)
+  normalize_indices(value.choices)
+end
+
 function profile_schema.upgrade_profile(record)
-  local valid, reason = profile_schema.validate_profile(record)
+  local draft = profile_schema.deep_copy(record, true)
+  local valid, reason = profile_schema.validate_profile(draft)
   if not valid then
     return nil, reason
   end
 
-  local draft = profile_schema.deep_copy(record)
-  if type(draft.wallet) ~= "table" then
-    draft.wallet = {}
-  end
-  if draft.wallet.diamondBalance == nil then
-    draft.wallet.diamondBalance = 0
-  end
-  if draft.wallet.beriBalance == nil then
-    draft.wallet.beriBalance = 0
-  end
-
-  if type(draft.entitlements) ~= "table" then
-    draft.entitlements = {}
-  end
-  draft.entitlements.autoAimOwned = draft.entitlements.autoAimOwned == true
-  draft.entitlements.autoAimEnabled = draft.entitlements.autoAimEnabled == true
-  ensure_table_field(draft.entitlements, "creditedCounts")
-  ensure_table_field(draft.entitlements, "deliveryEvidence")
-  ensure_table_field(draft.entitlements, "pendingVerifications")
-  ensure_table_field(draft.entitlements, "revocationRecords")
-  draft.entitlements.pendingReconcile = draft.entitlements.pendingReconcile == true
-
-  if draft.growth == nil then
-    draft.growth = profile_schema.default_growth()
-  else
-    if draft.growth.level == nil then
-      draft.growth.level = profile_schema.DEFAULT_GROWTH_LEVEL
-    end
-    if draft.growth.xpQuarters == nil then
-      draft.growth.xpQuarters = profile_schema.DEFAULT_XP_QUARTERS
-    end
-    ensure_table_field(draft.growth, "skills")
-    if draft.growth.choices == nil then
-      draft.growth.choices = profile_schema.deep_copy(profile_schema.DEFAULT_GROWTH_CHOICES)
-    end
-  end
-
-  if draft.equipment == nil then
-    draft.equipment = profile_schema.default_equipment()
-  else
-    if draft.equipment.owned == nil then
-      draft.equipment.owned = profile_schema.deep_copy(profile_schema.DEFAULT_EQUIPMENT_OWNED)
-    end
-    if draft.equipment.ammoId == nil then
-      draft.equipment.ammoId = profile_schema.DEFAULT_AMMO_ID
-    end
-  end
-
-  if draft.deathHistory == nil then
-    draft.deathHistory = {}
-  end
-  if draft.reconciliation == nil then
-    draft.reconciliation = profile_schema.default_reconciliation()
-  else
-    ensure_table_field(draft.reconciliation, "incomingKills")
-    ensure_table_field(draft.reconciliation, "outgoingDeaths")
-  end
-  if draft.pendingDeath ~= nil then
-    if draft.pendingDeath.status == nil then
+  if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then
+    fill_missing(draft, "wallet", profile_schema.default_wallet())
+    fill_missing(draft, "growth", growth_rules.new())
+    fill_missing(draft, "equipment", equipment_rules.new())
+    fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
+    ensure_table_field(draft, "deathHistory")
+    ensure_table_field(draft, "entitlements")
+    local entitlements = draft.entitlements
+    entitlements.autoAimOwned = entitlements.autoAimOwned == true
+    entitlements.autoAimEnabled = entitlements.autoAimEnabled == true
+    ensure_table_field(entitlements, "creditedCounts")
+    ensure_table_field(entitlements, "deliveryEvidence")
+    ensure_table_field(entitlements, "pendingVerifications")
+    ensure_table_field(entitlements, "revocationRecords")
+    entitlements.pendingReconcile = entitlements.pendingReconcile == true
+    if draft.pendingDeath and draft.pendingDeath.status == nil then
       draft.pendingDeath.status = "pending"
     end
-    ensure_table_field(draft.pendingDeath, "postDeathRewards")
+    draft.schemaVersion = profile_schema.SCHEMA_VERSION
+    local upgraded, invalidReason = profile_schema.validate_profile(draft)
+    if not upgraded then return nil, invalidReason end
   end
-
-  draft.schemaVersion = profile_schema.SCHEMA_VERSION
-  local upgraded, invalidReason = profile_schema.validate_profile(draft)
-  if not upgraded then
-    return nil, invalidReason
+  normalize_growth(draft.growth)
+  draft.wallet.beriBalance = math.floor(draft.wallet.beriBalance)
+  draft.equipment.ammoId = math.floor(draft.equipment.ammoId)
+  normalize_indices(draft.equipment.owned)
+  if draft.pendingDeath then
+    normalize_growth(draft.pendingDeath)
+    ensure_table_field(draft.pendingDeath, "postDeathRewards")
   end
   return draft, nil
 end
@@ -574,8 +543,6 @@ function profile_schema.to_session_profile_data(record)
   if type(record) ~= "table" then
     return nil
   end
-  -- 进入此处的主档已由 upgrade_profile 规范化并校验，不再复制第二套默认值或重复校验。
-  -- 只传 session 需要的跨次资产、成长、装配、待结算阵亡和 M0 权益；对账线索由主线程按需读取。
   return {
     confirmedProgress = record.testProgress,
     growth = profile_schema.deep_copy(record.growth),

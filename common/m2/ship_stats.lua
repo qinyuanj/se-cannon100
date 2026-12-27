@@ -3,7 +3,7 @@ local constants = require("common.m0.constants")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
 
-local ship_stats = { MAX_LEVEL = growth.MAX_LEVEL }
+local ship_stats = { MAX_LEVEL = growth.MAX_LEVEL, level_info = growth.level_info }
 local columns = { 3, 4, 4, 5, 5, 6, 6 }
 local decks = { 1, 1, 2, 2, 2, 2, 3 }
 local reinforcementPercents = { 10, 20, 35, 50 }
@@ -47,10 +47,6 @@ local function legacy_sail_limit(tier)
     end
   end
   return result
-end
-
-function ship_stats.level_info(level)
-  return growth.level_info(level)
 end
 
 function ship_stats.gun_columns(tier)

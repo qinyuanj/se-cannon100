@@ -225,6 +225,14 @@ describe("M2 成长与选卡规则", function()
     assert.are.equal("invalid_level_cap", growth.grant_xp(base, 100, nil, 33).reason)
   end)
 
+  it("大额奖励在累加前封顶，低级联调配置拒绝接管已超限档", function()
+    local value = { level = 3, xpQuarters = 4, skills = { 10, 19, 27 }, choices = {} }
+    local full = growth.grant_xp(value, math.maxinteger).growth
+    assert.are.same({ 32, 0 }, { full.level, full.xpQuarters })
+    assert.are.equal("invalid_level_cap", growth.grant_xp(value, 100, nil, 2).reason)
+    assert.are.equal("invalid_xp", growth.grant_xp_fraction(value, math.maxinteger, 1).reason)
+  end)
+
   it("普通复活一级只清本级经验，多级降一级移除最后学会项并重发含必出的候选", function()
     local levelOne = { level = 1, xpQuarters = 300, skills = { 10 }, choices = {} }
     local revivedOne = growth.apply_death_penalty(levelOne, first_index).growth

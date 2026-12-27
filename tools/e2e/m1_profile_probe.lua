@@ -47,6 +47,12 @@ if not okTask or not taskService or type(taskService.Spawn) ~= "function" then
   return line
 end
 
+local function check_write(result, operation, replay)
+  assert(result.ok and result.idempotentReplay == replay, string.format(
+    "%s失败 status=%s reason=%s detail=%s error=%s replay=%s", operation, tostring(result.status),
+    tostring(result.reason), tostring(result.detail), tostring(result.error), tostring(result.idempotentReplay)))
+end
+
 local function run_probe(runId)
   assert(PROBE_DATASTORE_NAME ~= profile_schema.DEFAULT_DATASTORE_NAME, "探针不得使用普通主档集合")
   assert(PROBE_TEST_SCOPE ~= profile_schema.DEFAULT_TEST_SCOPE, "探针不得使用默认测试作用域")
@@ -139,16 +145,16 @@ local function run_probe(runId)
       ownerId = owner1,
       testAccountAlias = testAccountAlias,
     }, now1)
-  assert(acquired.ok == true, "旧档读入失败: " .. tostring(acquired.reason))
-  assert(acquired.createdNew == false, "旧档不得被当成新档")
-  assert(acquired.profile.schemaVersion == profile_schema.SCHEMA_VERSION, "旧档未升级到当前格式")
-  assert(acquired.profile.testProgress == 7, "旧测试进度丢失")
-  assert(acquired.profile.wallet.diamondBalance == 275, "旧钻石余额丢失")
-  assert(acquired.profile.entitlements.autoAimOwned == true, "旧永久自瞄丢失")
-  assert(acquired.profile.entitlements.autoAimEnabled == false, "旧自瞄开关被改写")
-  assert(acquired.profile.legacyNote == "keep_unknown_v1_field", "旧档未知字段丢失")
-  assert(acquired.profile.processedOps["legacy:island:1"] ~= nil, "旧操作回执丢失")
-  assert(acquired.profile.entitlements.creditedCounts.diamond_100 == 2, "旧商品累计份数丢失")
+    assert(acquired.ok == true, "旧档读入失败 " .. tostring(acquired.reason))
+    assert(acquired.createdNew == false, "旧档不得被当成新档")
+    assert(acquired.profile.schemaVersion == profile_schema.SCHEMA_VERSION, "旧档未升级到当前格式")
+    assert(acquired.profile.testProgress == 7, "旧测试进度丢失")
+    assert(acquired.profile.wallet.diamondBalance == 275, "旧钻石余额丢失")
+    assert(acquired.profile.entitlements.autoAimOwned == true, "旧永久自瞄丢失")
+    assert(acquired.profile.entitlements.autoAimEnabled == false, "旧自瞄开关被改写")
+    assert(acquired.profile.legacyNote == "keep_unknown_v1_field", "旧档未知字段丢失")
+    assert(acquired.profile.processedOps["legacy:island:1"] ~= nil, "旧操作回执丢失")
+    assert(acquired.profile.entitlements.creditedCounts.diamond_100 == 2, "旧商品累计份数丢失")
 
     local beforeLine = string.format(
       "M1_PROFILE_BEFORE schema=%s revision=%s progress=%d diamond=%d beri=%d level=%d xpQuarters=%d ammo=%d",
@@ -164,47 +170,47 @@ local function run_probe(runId)
 
     local ledger1 = growth_ledger.new({ profileStore = bridge1.store })
     local firstRefresh = ledger1:credit_reward({
-    accountKey = accountKey,
-    entryId = entry1,
-    eventType = "island_refresh",
-    businessId = runId .. ":refresh:1",
-    xpQuarters = 100,
-    beri = 300,
-    metadata = { source = "isolated_probe" },
+      accountKey = accountKey,
+      entryId = entry1,
+      eventType = "island_refresh",
+      businessId = runId .. ":refresh:1",
+      xpQuarters = 100,
+      beri = 300,
+      metadata = { source = "isolated_probe" },
     }, bridge1:_now())
-    assert(firstRefresh.ok == true and firstRefresh.mutated == true, "第一次刷新入账失败")
+    check_write(firstRefresh, "第一次刷新入账", false)
     local secondRefresh = ledger1:credit_reward({
-    accountKey = accountKey,
-    entryId = entry1,
-    eventType = "island_refresh",
-    businessId = runId .. ":refresh:2",
-    xpQuarters = 100,
-    beri = 300,
+      accountKey = accountKey,
+      entryId = entry1,
+      eventType = "island_refresh",
+      businessId = runId .. ":refresh:2",
+      xpQuarters = 100,
+      beri = 300,
     }, bridge1:_now())
-    assert(secondRefresh.ok == true and secondRefresh.mutated == true, "第二次刷新入账失败")
+    check_write(secondRefresh, "第二次刷新入账", false)
     local replayRefresh = ledger1:credit_reward({
-    accountKey = accountKey,
-    entryId = entry1,
-    eventType = "island_refresh",
-    businessId = runId .. ":refresh:1",
-    xpQuarters = 100,
-    beri = 300,
+      accountKey = accountKey,
+      entryId = entry1,
+      eventType = "island_refresh",
+      businessId = runId .. ":refresh:1",
+      xpQuarters = 100,
+      beri = 300,
     }, bridge1:_now())
-    assert(replayRefresh.ok == true and replayRefresh.idempotentReplay == true, "同编号重放未幂等")
-    local purchase = ledger1:purchase_ammo({
-    accountKey = accountKey,
-    entryId = entry1,
-    businessId = runId .. ":purchase:ammo2",
-    ammoId = 2,
+    check_write(replayRefresh, "同编号重放", true)
+    local purchase = ledger1:purchase({
+      accountKey = accountKey,
+      entryId = entry1,
+      businessId = runId .. ":purchase:ammo2",
+      itemId = 2,
     }, bridge1:_now())
-    assert(purchase.ok == true and purchase.mutated == true, "购买实心弹失败")
+    check_write(purchase, "购买实心弹", false)
     local equip = ledger1:equip_ammo({
-    accountKey = accountKey,
-    entryId = entry1,
-    businessId = runId .. ":equip:ammo2",
-    ammoId = 2,
+      accountKey = accountKey,
+      entryId = entry1,
+      businessId = runId .. ":equip:ammo2",
+      ammoId = 2,
     }, bridge1:_now())
-    assert(equip.ok == true and equip.mutated == true, "换装实心弹失败")
+    check_write(equip, "换装实心弹", false)
 
     local released = bridge1.store:release_entry({
       accountKey = accountKey,

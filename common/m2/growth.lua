@@ -237,11 +237,12 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
     or math.type(currentQuarters) ~= "integer" or currentQuarters < 0 then
     return { ok = false, reason = "invalid_xp" }
   end
-  if math.type(targetMax) ~= "integer" or targetMax < 1 or targetMax > growth.MAX_LEVEL then
+  if math.type(targetMax) ~= "integer" or targetMax < level or targetMax > growth.MAX_LEVEL then
     return { ok = false, reason = "invalid_level_cap" }
   end
   local result = copy_growth(value)
-  result.xpQuarters = currentQuarters + quarters
+  local maxQuarters = totalXp[growth.MAX_LEVEL] * 4
+  result.xpQuarters = math.min(currentQuarters, maxQuarters) + math.min(quarters, maxQuarters)
   local levelsGained = 0
   while result.level < targetMax do
     local neededQuarters = growth.level_info(result.level).xpToNext * 4
@@ -252,10 +253,7 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
     result.level = result.level + 1
     levelsGained = levelsGained + 1
   end
-  if result.level == growth.MAX_LEVEL then
-    result.level = growth.MAX_LEVEL
-    result.xpQuarters = 0
-  elseif result.level == targetMax then
+  if result.level == targetMax then
     local capQuarters = growth.level_info(result.level).xpToNext * 4
     result.xpQuarters = math.min(result.xpQuarters, capQuarters)
   end
@@ -268,12 +266,17 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
 end
 
 function growth.grant_xp_fraction(value, numerator, denominator, rng, maxLevel)
+  local level = value and value.level or 1
   if math.type(numerator) ~= "integer" or numerator < 0
+    or math.type(level) ~= "integer" or not totalXp[level]
     or math.type(denominator) ~= "integer" or denominator <= 0 then
     return { ok = false, reason = "invalid_xp" }
   end
-  local level = math.min(growth.MAX_LEVEL, math.max(1, value and value.level or 1))
-  local quarters = growth.level_info(level).xpToNext * 4 * numerator // denominator
+  local required = growth.level_info(level).xpToNext * 4
+  if required > 0 and numerator > math.maxinteger // required then
+    return { ok = false, reason = "invalid_xp" }
+  end
+  local quarters = required * numerator // denominator
   return growth.grant_xp(value, quarters, rng, maxLevel)
 end
 

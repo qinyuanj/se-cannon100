@@ -2,6 +2,7 @@ local combat = require("common.m1.combat_protocol")
 local scene = require("common.m1.scene_config").get_scene()
 local fixture = require("tests.support.combat_runtime_fixture")
 local registry = require("server.rules.session_registry")
+local schema = require("server.rules.profile_schema")
 local control = require("server.rules.ship_control")
 local protocol = require("common.m0.protocol")
 
@@ -23,12 +24,17 @@ describe("战舰动作", function()
       requiresRecovery = function() return true end,
       combat = { scene = scene, sweep = function() end },
     })
-    local data = {
-      confirmedProgress = 10,
-      growth = { level = 2, xpQuarters = 301, skills = { 10, 19 }, choices = {} },
-      wallet = { beriBalance = 320 },
-      equipment = { ammoId = 2, owned = { 1, 6, 14, 20, 2 } },
-    }
+    local record = schema.create_new_profile({
+      accountKey = "alpha", ownerId = "owner", nowSeconds = 5,
+      isolation = { mapId = "m1", environment = "studio_test", testScope = "test", dataStoreName = "test",
+        testAccountAlias = "alpha" },
+    })
+    record.testProgress = 10
+    record.growth = { level = 2.0, xpQuarters = 301.0, skills = { 10.0, 19.0 }, choices = {} }
+    record.wallet.beriBalance = 320.0
+    record.equipment = { ammoId = 2.0, owned = { 1.0, 6.0, 14.0, 20.0, 2.0 } }
+    local restored = assert(schema.upgrade_profile(record))
+    local data = schema.to_session_profile_data(restored)
     bus.server:complete_recovery("alpha", data)
     local snapshot = bus.client.syncState.currentSnapshot
     local combatState = snapshot.combat

@@ -1,9 +1,7 @@
 -- M2 28 件弹药与配件目录、跨档补差购买与当前生效状态。余额与价格单位均为万贝里。
 local growth = require("common.m2.growth")
 
-local equipment = {
-  DEFAULT_OWNED = { 1, 6, 14, 20 },
-}
+local equipment = {}
 
 local items = {}
 local firstInCategory = {
@@ -221,17 +219,8 @@ function equipment.quote(current, itemId, value, balance)
   if row.category == "sail" and growth.hull_tier(skills, level) < row.minHullTier then
     return { ok = false, reason = "hull_tier_required", itemId = itemId }
   end
-  if row.category == "ram" then
-    local hasRamSkill = false
-    for index = 1, #skills do
-      if skills[index] == 1 then
-        hasRamSkill = true
-        break
-      end
-    end
-    if not hasRamSkill then
-      return { ok = false, reason = "skill_required", skillId = 1, itemId = itemId }
-    end
+  if row.category == "ram" and not contains(skills, 1) then
+    return { ok = false, reason = "skill_required", skillId = 1, itemId = itemId }
   end
 
   local added, cost = {}, 0
@@ -272,15 +261,14 @@ function equipment.purchase(current, itemId, value, balance)
     owned[#owned + 1] = id
   end
   table.sort(owned)
-  local result = quoted
-  result.equipment = copy_with_owned(current, owned)
-  result.balance = quoted.balanceAfter
-  return result
+  quoted.equipment = copy_with_owned(current, owned)
+  quoted.balance = quoted.balanceAfter
+  return quoted
 end
 
 function equipment.select_ammo(current, ammoId)
   current = current or {}
-  if ammoId ~= 1 and ammoId ~= 2 and ammoId ~= 3 and ammoId ~= 4 and ammoId ~= 5 then
+  if not items[ammoId] or items[ammoId].category ~= "ammo" then
     return { ok = false, reason = "invalid_ammo" }
   end
   if not equipment.is_owned(current.owned, ammoId) then
