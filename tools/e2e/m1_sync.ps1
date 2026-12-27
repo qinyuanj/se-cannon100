@@ -102,7 +102,7 @@ try {
       throw "$side 运行编号、操作回执或同号补发收包次数异常"
     }
   }
-  if ($clientEnd.pending -ne "false" -or $clientEnd.reason -ne "weapon_unhandled" -or
+  if ($clientEnd.pending -ne "false" -or $clientEnd.reason -ne "in_harbor" -or $serverEnd.reason -ne "in_harbor" -or
       $serverEnd.version -ne $clientEnd.version -or [int]$clientEnd.version -le [int]$clientStart.version) {
     throw "本人裁定或补发后的版本不一致"
   }

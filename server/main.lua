@@ -1,7 +1,8 @@
--- 服务端正常入口：自动启动 M0 同步、船体操控、账号主档持久化、绕岛航线、两件样品商品与 Studio 本地机器人（默认关闭）。
 local constants = require("common.m0.constants")
+local scene = require("common.m1.scene_config").get_scene()
 local runtime = require("server.host.runtime")
 local ship_body = require("server.host.ship_body")
+local projectile_cast = require("server.host.projectile_cast")
 local datastore_bridge = require("server.host.datastore_bridge")
 local route_tracker = require("server.host.route_tracker")
 local commodity_bridge = require("server.host.commodity_bridge")
@@ -9,7 +10,7 @@ local bot_runner = require("server.host.bot_runner")
 
 local LOCAL_BOT_TEST_ENABLED = false
 
-local shipBody = ship_body.create()
+local shipBody = ship_body.create({ seaBounds = scene.sea })
 local profileBridge = datastore_bridge.new()
 local routeTracker = route_tracker.new({
   profileBridge = profileBridge,
@@ -21,6 +22,7 @@ local baseHooks = datastore_bridge.create_runtime_hooks(
 )
 local botRunner = nil
 local composedHooks = commodity_bridge.compose_runtime_hooks(commodityBridge, baseHooks)
+composedHooks.combat = { scene = scene, sweep = projectile_cast.new(scene) }
 local origOnSimulationStep = composedHooks.onSimulationStep
 composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
   if type(origOnSimulationStep) == "function" then

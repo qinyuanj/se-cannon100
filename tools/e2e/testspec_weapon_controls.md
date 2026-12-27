@@ -97,7 +97,7 @@ Start-UiSwipe '1635,277' '1520,313' 5.4
 
 ### 回执与收尾
 
-在单人试玩中先记下双端最近的操作编号。有效松手应只增加一个 `INTENT`，等客户端 `syncStats` 和服务端 `weaponReceipts` 都返回该 `operationId` 与 `weapon_unhandled`。读到上笔编号或 `pending` 时继续回读。取消后应同时满足 `intents` 未增加、双端仍为原编号。实弹与伤害归 #29。
+单人试玩时先记下双端最近的操作编号。每次有效松手应只增加一个 `INTENT`。等客户端 `syncStats` 和服务端 `weaponReceipts` 收到同一 `operationId`。港内应返回 `in_harbor`，出港且装填完成后应收到 `accepted=true` 和齐射编号。装填期间再次开火应返回 `cooldown`。读到上笔编号或 `pending` 时继续回读。取消后应同时满足 `intents` 未增加、双端仍为原编号。
 
 ```powershell
 & $CLI @pc exec --platform client "local s = require('client.main').runtime.syncStats return tostring(s.operationId) .. ' ' .. tostring(s.reason)"
@@ -106,7 +106,12 @@ local rt = require('server.main').runtime
 local id = rt.syncStats.operationId
 for _, session in pairs(rt.registry.sessionsByAccount) do
   local receipt = session.weaponReceipts and session.weaponReceipts[id]
-  if receipt then return receipt.operationId .. ' ' .. tostring(receipt.reason) end
+  if receipt then
+    local salvo = receipt.salvo
+    return string.format('op=%s accepted=%s reason=%s salvo=%s count=%d ready=%s',
+      receipt.operationId, tostring(receipt.accepted), tostring(receipt.reason),
+      salvo and salvo.id or 'none', salvo and #salvo.inFlight or 0, tostring(receipt.cooldownUntil))
+  end
 end
 return 'pending'
 '@

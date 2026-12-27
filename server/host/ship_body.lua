@@ -2,14 +2,11 @@
 local constants = require("common.m0.constants")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local host_utils = require("server.host.host_utils")
-local session_registry = require("server.rules.session_registry")
 local ship_control = require("server.rules.ship_control")
 
 local ship_body = {}
 
-local SHIP_HULL_WIDTH_METERS = 3.2
-local SHIP_HULL_HEIGHT_METERS = 1.4
-local SHIP_HULL_LENGTH_METERS = 5.6
+local HULL_SIZE = constants.SHIP_HULL_SIZE
 local SHORE_CAST_SKIN_METERS = 0.08
 local DIRECTION_EPSILON = constants.SHIP_DIRECTION_EPSILON
 local deckOffset = migrated_manifest.resolve_ship_appearance(migrated_manifest.DEFAULT_SHIP_KEY).calibration.deckOffset
@@ -83,7 +80,7 @@ function ship_body.create(options)
     -- BasePart.Size 为渲染层派生只读属性（无模型时为 nil），简化船体显式使用 Scale 与可选 RenderMeshId。
     local unitProps = {
       Name = constants.SHIP_UNIT_NAME_PREFIX .. tostring(session.voyageId),
-      Scale = Vector3.New(SHIP_HULL_WIDTH_METERS, SHIP_HULL_HEIGHT_METERS, SHIP_HULL_LENGTH_METERS),
+      Scale = Vector3.New(HULL_SIZE.x, HULL_SIZE.y, HULL_SIZE.z),
       BodyType = Enums.BodyType.Kinematic,
       CanCollide = true,
       CanQuery = true,
@@ -95,6 +92,7 @@ function ship_body.create(options)
     end
     local unit = world:CreateUnit("WorldUnit", unitProps)
     if unit then
+      manager.unitsByAccount[session.accountKey] = unit
       if unit.SetNetworkOwner then
         unit:SetNetworkOwner(nil)
       end
@@ -183,6 +181,13 @@ function ship_body.create(options)
       self.unitsByAccount[session.accountKey] = nil
     end
 
+    local ok, unit = pcall(create_hull_unit, session)
+    if not ok or not unit then
+      destroy_unit_safely(self.unitsByAccount[session.accountKey])
+      self.unitsByAccount[session.accountKey] = nil
+      print(string.format("[se-cannon100] 建船失败 voyage=%s reason=%s", session.voyageId, tostring(unit)))
+      return nil
+    end
     local reg = ship_control.register_ship(self.controller, {
       accountKey = session.accountKey,
       entryId = session.entryId,
@@ -191,8 +196,6 @@ function ship_body.create(options)
       headingDeg = session.shipHeadingDeg,
     }, read_server_time())
 
-    local unit = create_hull_unit(session)
-    self.unitsByAccount[session.accountKey] = unit
     self.lastAppliedHeading[session.accountKey] = reg.ship.headingDeg
     return reg.ship, unit
   end
@@ -235,15 +238,34 @@ function ship_body.create(options)
         or math.abs(shipSnap.headingDeg - prevHeading) > DIRECTION_EPSILON
       if shipSnap.moved or headingChanged then
         apply_pose_to_unit(shipSnap, runtimeInstance)
-        if runtimeInstance and type(runtimeInstance.update_ship_pose) == "function" then
-          runtimeInstance:update_ship_pose(shipSnap.accountKey, shipSnap.position, shipSnap.headingDeg)
-        elseif runtimeInstance and runtimeInstance.registry then
-          session_registry.update_ship_pose(
-            runtimeInstance.registry,
-            shipSnap.accountKey,
-            shipSnap.position,
-            shipSnap.headingDeg
-          )
+        shipSnap.poseChanged = true
+      end
+    end
+    self.pendingStep = stepResult
+    return stepResult
+  end
+
+  function manager:finish_simulation(runtimeInstance)
+    local stepResult = self.pendingStep
+    if not stepResult then return end
+    self.pendingStep = nil
+    for _, snap in ipairs(stepResult.ships) do
+      local ship = self.controller.shipsByAccount[snap.accountKey]
+      local unit = self.unitsByAccount[snap.accountKey]
+      if unit and ship and ship.voyageId == snap.voyageId then
+        local pivot = unit:GetPivot()
+        local pos, look = pivot.Position, pivot.LookVector
+        local heading = math.deg(math.atan(look.x, look.z)) % 360
+        if snap.poseChanged or math.abs(pos.x - snap.position.x) > DIRECTION_EPSILON
+          or math.abs(pos.z - snap.position.z) > DIRECTION_EPSILON
+          or math.abs(pos.y - snap.position.y) > DIRECTION_EPSILON
+          or math.abs(heading - snap.headingDeg) > DIRECTION_EPSILON then
+          snap.position = { x = pos.x, y = pos.y, z = pos.z }
+          snap.headingDeg = heading
+          ship.position = { x = pos.x, y = pos.y, z = pos.z }
+          ship.headingDeg = heading
+          self.lastAppliedHeading[snap.accountKey] = heading
+          runtimeInstance:update_ship_pose(snap.accountKey, snap.position, heading)
         end
       end
     end
@@ -294,9 +316,14 @@ function ship_body.create(options)
     end,
     onSessionSpawned = function(_runtimeInstance, session, player)
       local _, unit = manager:spawn_for_session(session)
-      if unit and player then
+      if not unit then return false end
+      if player then
         place_on_deck(player, unit:GetPivot())
       end
+      return true
+    end,
+    onShipSunk = function(_runtimeInstance, death)
+      manager:cleanup_for_session(death.victim)
     end,
     onSessionDisconnected = function(_runtimeInstance, disc, _player)
       manager:handle_disconnected(disc)
@@ -309,6 +336,9 @@ function ship_body.create(options)
     end,
     onSimulationStep = function(runtimeInstance, deltaTimeSim)
       manager:step_simulation(deltaTimeSim, runtimeInstance)
+    end,
+    onPostSimulation = function(runtimeInstance)
+      manager:finish_simulation(runtimeInstance)
     end,
   }
 
