@@ -254,15 +254,15 @@ local function run_case()
 
   -- 前一外观完整回收后才加载目标预设，使峰值场景内始终只有一个预设根。
   phase = "switch_from_plan"
-  local fromAdapter, fromPlan = presentation_module.create_manifest_appearance_adapter({
+  local presentation = presentation_module.create({
     shipKey = fromKey,
     fallbackShipKey = fromKey,
     tenKillScaled = tenKillScaled,
     manifest = all,
   })
-  check(fromPlan.mode == manifest_module.APPEARANCE_MODES.PRESET and fromPlan.resolvedKey == fromKey,
-    "from_plan_fallback", tostring(fromPlan.resolvedKey))
-  check(fromPlan.presetUri ~= expectedPresetUri, "from_preset_not_distinct")
+  local fromAdapter = presentation:get_appearance_adapter()
+  check(fromAdapter.presetUri == manifest_module.get_entry(fromKey, all).prefabUri, "from_plan_fallback")
+  check(fromAdapter.presetUri ~= expectedPresetUri, "from_preset_not_distinct")
 
   phase = "switch_from_attach"
   attach_and_check(fromAdapter, "from", voyageId)
@@ -271,13 +271,23 @@ local function run_case()
   detach_active()
 
   phase = "target_plan"
-  local targetAdapter, plan = presentation_module.create_manifest_appearance_adapter({
+  local ownSnapshot = {
+    entryId = "m2_hull_probe_entry", voyageId = voyageId, connectionEpoch = 1,
+    combat = { hullTier = ship.hullTier, skin = ship.skinKey },
+  }
+  presentation.hooks.onSnapshotApplied({}, ownSnapshot)
+  local targetAdapter = presentation:get_appearance_adapter()
+  presentation.hooks.onSnapshotApplied({}, ownSnapshot)
+  check(presentation:get_appearance_adapter() == targetAdapter, "snapshot_reattached")
+  presentation:stop()
+  local plan = require("client.rules.ship_appearance_resolver").resolve({
     shipKey = modelKey,
     fallbackShipKey = baseKey,
     tenKillScaled = tenKillScaled,
     manifest = all,
   })
-  check(plan.mode == manifest_module.APPEARANCE_MODES.PRESET
+  check(targetAdapter.presetUri == expectedPresetUri and targetAdapter.id == plan.adapterId
+    and plan.mode == manifest_module.APPEARANCE_MODES.PRESET
     and plan.adapterKind == "preset"
     and plan.requestedKey == modelKey
     and plan.resolvedKey == modelKey
@@ -308,7 +318,7 @@ local function run_case()
 
   local pose = {
     accountKey = "m2_hull_probe_account",
-    entryId = "m2_hull_probe_entry",
+    entryId = ownSnapshot.entryId,
     voyageId = voyageId,
     position = { x = 20, y = 0.5, z = -30 },
     headingDeg = 0,

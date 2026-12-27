@@ -25,6 +25,12 @@ function Invoke-Growth {
   $report.phase = "growth_sail"
   $result = Read-GrowthResult m2_growth_probe.lua M2_GROWTH "stage=complete passed=true"
   $server = Read-ProbeFields $result M2_GROWTH
+  if ($server.source -cne "m1_ledger" -or $server.rewards -cne "simulated" -or
+      $server.m1Balances -cne "300,200,260,320" -or $server.restored -notmatch '^2,0,320,1,10,\d+$' -or
+      $server.load1 -cne $server.restored -or $server.load2 -cne $server.restored -or
+      $server.oldReward -cne $server.restored) {
+    throw "M1 逐笔余额、跨阶段回读或旧奖励重放异常 $result"
+  }
   if ($server.disabledHull -cne "10.000,3,80,5" -or $server.enabledHull -cne "13.000,4,80,5") {
     throw "隔离档建船后的位移或开火参数异常 $result"
   }
