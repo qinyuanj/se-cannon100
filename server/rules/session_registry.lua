@@ -145,11 +145,11 @@ function session_registry.apply_profile(state, accountKey, entryId, profile)
   current.maxHp, current.hullTier = after.maxHp, after.hullTier
   current.growth, current.equipment, current.skin = restored.growth, restored.equipment, restored.skin
   current.ownedAmmo, current.ammoId = restored.ownedAmmo, restored.ammoId
-  if profile.wallet and profile.wallet.diamondBalance then
-    session.entitlements.diamondBalance = profile.wallet.diamondBalance
-  end
+  local diamonds = profile.wallet and profile.wallet.diamondBalance
+  local changed = diamonds ~= nil and diamonds ~= session.entitlements.diamondBalance
+  if changed then session.entitlements.diamondBalance = diamonds end
   session.snapshotVersion = session.snapshotVersion + 1
-  return build_snapshot_message(session)
+  return build_snapshot_message(session), changed
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds, voyageId)

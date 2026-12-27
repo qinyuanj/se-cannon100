@@ -236,6 +236,12 @@ describe("拾取回执与个人主档", function()
     assert.are.equal(200, snapshot.entitlements.diamondBalance)
     assert.are.equal(200, bus:record().wallet.diamondBalance)
     assert.are.equal(1, shopUpdates)
+
+    collect(flow, bus, "chest", 3, 85)
+    collect(flow, bus, "chest", 3, 85)
+    bus:drain()
+    assert.are.equal(300, bus:record().wallet.diamondBalance)
+    assert.are.equal(2, shopUpdates)
   end)
 
   it("两批百分比奖励各给 37.5 经验，双端与主档合计 175 经验", function()

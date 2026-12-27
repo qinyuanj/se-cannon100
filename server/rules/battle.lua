@@ -343,6 +343,7 @@ local function sink_ship(frame, ship, time, attribution)
     victim = session,
     attacker = attribution and attribution.attacker or nil,
     attackerEntryId = attribution and attribution.attackerEntryId or nil,
+    attackerVoyageId = attribution and attribution.attackerVoyageId or nil,
     salvoId = attribution and attribution.salvoId or nil,
     shotIndex = attribution and attribution.shotIndex or nil,
     time = time,
@@ -405,6 +406,7 @@ local function projectile_damage(frame, event, ship)
     sink_ship(frame, ship, event.time, {
       attacker = shot.accountKey,
       attackerEntryId = shot.entryId,
+      attackerVoyageId = shot.salvo.voyageId,
       salvoId = shot.salvo.id,
       shotIndex = event.index,
       cause = "projectile",
@@ -457,6 +459,7 @@ local function resolve_ignite_tick(frame, ship, bucket, layer)
         sink_ship(frame, ship, tick.time, {
           attacker = tick.accountKey,
           attackerEntryId = tick.entryId,
+          attackerVoyageId = tick.voyageId,
           salvoId = tick.salvoId,
           shotIndex = tick.shotIndex,
           cause = "ignite",
@@ -598,6 +601,7 @@ local function resolve_ram(state, frame, candidate, rammedThisFrame)
       sink_ship(frame, ship, candidate.time, {
         attacker = attackerSession.accountKey,
         attackerEntryId = attackerSession.entryId,
+        attackerVoyageId = attackerSession.voyageId,
         cause = "ram",
       })
     end
