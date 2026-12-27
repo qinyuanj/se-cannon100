@@ -553,20 +553,27 @@ function runtime.start(hooks)
     end
   end
 
-  function instance:prepare_leave(session)
-    if revival then revival:connection(self, session, false, true) end
-    if loot then return loot:prepare_leave(session) end
+  function instance.prepare_leave(_, session)
+    local finishDeath, prerequisite
+    if revival then finishDeath, prerequisite = revival:prepare_leave(session) end
+    local finishLoot = loot and loot:prepare_leave(session)
+    if not finishDeath then return finishLoot end
+    if not finishLoot then return finishDeath, prerequisite end
+    return function(now)
+      return finishDeath(now) or finishLoot(now)
+    end, prerequisite
   end
 
   local function cleanup_session(accountKey, player)
     local session = session_registry.get_session(registry, accountKey)
-    local beforeRelease = session and instance:prepare_leave(session)
+    local beforeRelease, prerequisite
+    if session then beforeRelease, prerequisite = instance:prepare_leave(session) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
       area.leave(field, cleanup.entryId, cleanup.voyageId)
-      cleanup.beforeRelease = beforeRelease
+      cleanup.beforeRelease, cleanup.prerequisite = beforeRelease, prerequisite
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
-      cleanup.beforeRelease = nil
+      cleanup.beforeRelease, cleanup.prerequisite = nil, nil
     end
     return cleanup
   end

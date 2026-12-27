@@ -370,14 +370,25 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   end
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
-  local beforeRelease = cleanup.beforeRelease
-  self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
-    local failure = finish_writes(self, beforeRelease)
-    local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure)
-    self.inFlightSaveTasks[taskInfo.taskKey] = nil
-    self:_notify_save_listeners(taskInfo.taskKey, result)
-  end)
-  self:_pump_account_queue(cleanup.accountKey)
+  local beforeRelease, prerequisite = cleanup.beforeRelease, cleanup.prerequisite
+  local function schedule_release(priorFailure)
+    self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
+      local failure = priorFailure or finish_writes(self, beforeRelease)
+      local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure)
+      self.inFlightSaveTasks[taskInfo.taskKey] = nil
+      self:_notify_save_listeners(taskInfo.taskKey, result)
+    end)
+    self:_pump_account_queue(cleanup.accountKey)
+  end
+  if prerequisite then
+    -- 互杀时先各自完成登记，再投递对方的离场任务，两个账号队列互不等待。
+    self.store:enqueue_account_task(prerequisite.accountKey, prerequisite.entryId, taskInfo.taskKey, function()
+      schedule_release(finish_writes(self, prerequisite.write))
+    end)
+    self:_pump_account_queue(prerequisite.accountKey)
+  else
+    schedule_release()
+  end
   return taskInfo
 end
 
@@ -390,11 +401,12 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   game:BindToClose(function(closeReason)
     local activeSessions = runtimeInstance and session_registry.list_active_sessions(runtimeInstance.registry) or {}
     for _, session in ipairs(activeSessions) do
+      local beforeRelease, prerequisite = runtimeInstance:prepare_leave(session)
       self:schedule_leave_save({
         accountKey = session.accountKey,
         entryId = session.entryId,
         actorKind = session.actorKind,
-        beforeRelease = runtimeInstance:prepare_leave(session),
+        beforeRelease = beforeRelease, prerequisite = prerequisite,
       })
     end
 

@@ -77,15 +77,51 @@ function Methods:recover(runtime, session, profile)
   self.kills:reconcile_session(runtime, session)
 end
 
-function Methods:connection(runtime, session, connected, leaving)
+function Methods:connection(runtime, session, connected)
   local entry = self.entries[session.entryId]
   if entry and session.combat and session.combat.death and not entry.spawn then
     pause(self, runtime, session, entry, { offline = not connected })
   end
-  if connected and not leaving then
-    self.kills:reconcile_session(runtime, session)
-  end
-  if leaving then self.entries[session.entryId] = nil end
+  if connected then self.kills:reconcile_session(runtime, session) end
+end
+
+function Methods:prepare_leave(session)
+  local entry = self.entries[session.entryId]
+  self.entries[session.entryId] = nil
+  local finishKills, prerequisite = self.kills:prepare_leave(session, entry and entry.awaitingKillConfirm)
+  if not finishKills and not entry then return end
+  return function(now)
+    local lease = self.progression.bridge.store:get_active_lease(session.accountKey)
+    if not lease or lease.entryId ~= session.entryId then return end
+    if finishKills then
+      local failure = finishKills(lease, now)
+      if failure then return failure end
+    end
+    if not entry then return end
+    local ledger = self.progression:ledger_for(lease.profile.growth)
+    if entry.spawn then
+      if not entry.confirmAt or lease.profile.revivalSpawn.spawnedConfirmed then return end
+      local result = ledger:confirm_revival_spawn({
+        accountKey = session.accountKey, entryId = session.entryId, voyageId = entry.spawn.voyageId,
+      }, entry.confirmAt)
+      if not result.ok then return { opId = entry.spawn.voyageId, reason = result.reason } end
+      return
+    end
+    local death, source = kill_settlement.find_victim_death(lease.profile, entry.deathId)
+    if source == "deathHistory" then return end
+    local flow = entry.awaitingKillConfirm
+    if not death and (not flow or flow.cancelled) then
+      if not entry.freezeData then return end
+      local frozen = entry.freezeData
+      frozen.accountKey, frozen.entryId = session.accountKey, session.entryId
+      local result = ledger:record_pending_death(frozen, now)
+      if not result.ok then return { opId = entry.deathId, reason = result.reason } end
+    end
+    local result = ledger:set_revival_pause({
+      accountKey = session.accountKey, entryId = session.entryId, deathId = entry.deathId, offline = true,
+    }, now)
+    if not result.ok then return { opId = entry.deathId, reason = result.reason } end
+  end, prerequisite
 end
 
 local function freeze(self, runtime, session, entry, now)
