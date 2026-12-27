@@ -246,6 +246,26 @@ describe("出船后的武器控件", function()
     assert.are.equal("tap", scene.shots[1].aimMode)
   end)
 
+  it("窗口失焦后漏掉旧抬起，同号触点重按并右拖，松手只提交一次", function()
+    local scene = make_scene()
+    local button = scene.nodes["btn_火炮"]
+    local preview = scene.presentation.weaponPreview
+    local center = button.Position
+    local left = vec(center.x - 42, center.y)
+    button.OnTouchBegan:Fire({ TouchID = 0, BeganPosition = center })
+    assert.are.equal("tap", preview:now().aimMode)
+    scene.input.WindowFocusReleased:Fire()
+
+    button.OnTouchBegan:Fire({ TouchID = 0, BeganPosition = left })
+    button.OnTouchMoved:Fire({ TouchID = 0, MovedPosition = center })
+    local aim = preview:now()
+    assert.are.equal("drag", aim.aimMode)
+    assert.are.same({ x = 1, z = 0 }, aim.direction)
+    assert.are.equal(0, #scene.shots)
+    button.OnTouchEnded:Fire({ TouchID = 0, EndedPosition = center })
+    assert.are.same({ aim }, scene.shots)
+  end)
+
   it("读取失焦信号返回 nil 或抛错时仍可用 Esc 取消，再次点按正常提交", function()
     for _, focusMode in ipairs({ "missing", "throws" }) do
       local scene = make_scene(nil, nil, focusMode)
