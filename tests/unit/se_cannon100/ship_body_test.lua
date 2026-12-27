@@ -55,6 +55,8 @@ describe("服务端实船扫掠", function()
     local character = {}
     local player = { UserId = 1, Character = character }
     local hull = {}
+    function hull:PivotTo(pivot) self.pivot = pivot end
+    function hull:GetPivot() return self.pivot end
     local services = {
       World = { GetServerTime = function() return 1 end, CreateUnit = function() return hull end },
       Players = { GetPlayers = function() return { player } end },
@@ -70,6 +72,7 @@ describe("服务端实船扫掠", function()
     local env = setmetatable({
       game = { GetService = function(_, name) return services[name] end },
       Vector3 = { New = vector },
+      CFrame = { LookAlong = function(pos, look) return { Position = pos, LookVector = look } end },
       RaycastParams = { New = function() return {} end },
       Enums = { RaycastFilterType = { Exclude = 0 }, BodyType = { Kinematic = 1 } },
       type = function(value)
@@ -103,6 +106,27 @@ describe("服务端实船扫掠", function()
     body:step_simulation(1 / 60)
     return body:get_ship_pose("1")
   end
+
+  it("物理步回读保留本步真实船头，下一步应用间隔内收到的转向", function()
+    local body, sender = create_body({})
+    local headings = {}
+    local runtime = {
+      update_ship_pose = function(_, _, _, heading)
+        headings[#headings + 1] = heading
+      end,
+    }
+    submit_and_step(body, sender, 1, 0)
+    local turn = protocol.build_control_input({
+      entryId = "e1", voyageId = "v1", inputSeq = 2, dirX = 0, dirZ = -1, throttle = 1,
+    })
+    assert.is_true(body:submit_input(sender, turn, 1).accepted)
+    body:finish_simulation(runtime)
+    body:step_simulation(1 / 60)
+    body:finish_simulation(runtime)
+    assert.is_near(90, headings[1], 1e-6)
+    assert.is_near(180, headings[2], 1e-6)
+    assert.is_near(-1 / 6, body:get_ship_pose("1").position.z, 1e-6)
+  end)
 
   it("排除 SE 玩家和船体，按接触时的球心行程停在岸前", function()
     local body, sender = create_body({ plane(0, 1, 0.12) })

@@ -247,6 +247,24 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill
 
 两池 1～100 的全部取值与同刻争夺轮换见[拾取规则用例](../tests/unit/se_cannon100/m1_pickup_rules_test.lua)和[战斗用例](../tests/unit/se_cannon100/m1_pickup_battle_test.lua)。[击沉回归](../tests/unit/se_cannon100/m1_kill_coordinator_test.lua)覆盖断点和迟到补账。M2 三路复活重放 720 组全过，逐组记录在本机 `tmp/swarm-b3-b6-6c0b5ba/revival-720.csv`。
 
+## M1-B7 自主机器人与七步剧本
+
+### 争宝七步
+
+在 [隔离双档复跑](#隔离双档复跑) 的新测试域部署。用未写过检查点的输出目录。开局会校验主档、入场与出船编号，任一步失败会保留最近一次通过的 `summary.json`。
+
+```powershell
+pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance "百人海战大乱斗" -Contest -OutDir tmp/m1-b7-story
+```
+
+[七步脚本](../tools/e2e/m1_contest.ps1) 点击首选、商店、武器和升级选项，用 WASD 驶离西北门。[航行探针](../tools/e2e/m1_story_probe.lua) 在后续航段给甲的客户端摇杆映射与乙的操船接口提供方向和油门，把第一只可控漂流瓶放在航线交点，固定奖励抽数，记录双方齐射与致命时刻。每一步留存甲、乙和 PC 快照、写入编号、余额前后值、截图和恢复条件。
+
+第七步直接回读双档，单独写出 `step7.json`，内含两次阵亡编号和末步快照。留给 M2 的域在此退出并封存。两条反杀分支各用一个新域重跑。离场前分支加 `-KeepPlaying`，等脚本还原输入与抽数后在同一局继续。测完调用服务端 `contestProbe.stop()`，等 `clean=true` 后执行 `play stop --wait-idle`。离场后分支在新会话沿用它自己的域。中断后先按 `summary.json` 的 `phase`、`steps`、`deaths` 核对最后成功的操作和当前主档。仍在同局的未决请求沿用原号重试，重建七步换新域和新目录。
+
+构建 `m1-b7-r1`，会话 `b559203`，回执目录 `tmp/swarm-b7-c2-40766e3/b7-story-b/`。两船首选 10，满血 500。乙先拾第 11 行得 50 万贝里，甲先开炮约 0.166 秒，领第 2 行宝箱 300 万贝里。PC 显示两次归属，宝箱模型回收，下一批在领取后 180 秒刷新。买弹原号重交后余额 200，切弹沿用原装填。两发霰弹使甲 500 → 460 → 420。
+
+第一次击沉后甲 50/100、余额 260。第二次击沉后从 2、6、19 中选 19，甲升至 2 级、0/150、520/600、余额 320、赏金 120、连杀 2、赏格 105，火炮装填 5 秒。乙两次复活截止均为致命命中后 15 秒，新船护盾各 5 秒。回读甲修订 22，持实心弹、技能 10 和 19，已收两笔。乙修订 23，余额 50，两次阵亡和两笔已确认待发。清理后仅剩 PC 一船一泊位。退出 `FRESH_COMPLETE`，零错误、零警告，地图干净，三类代码差异为零。
+
 ## M1-A5、A6 实弹与航行实测
 
 基线 `28b776f` 的 PC 会话 `96fa4c8` 已驶出西北门。正常入口的火炮和鱼雷均返回 `hook=nil accepted=false reason=weapon_unhandled`。修复版使用协议 3。以下目录均相对于本机回执根目录 `tmp/m1-combat-28b776f-01a2b51c/`。

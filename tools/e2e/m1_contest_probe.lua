@@ -89,6 +89,7 @@ local function state_fields(current, add)
   add("moved", pickup and pickup.moved)
   add("wallet", state.growth and state.growth.balance)
   add("progress", state.growth and state.growth.experience)
+  add("goal", state.growth and require("common.m2.growth").level_info(state.growth.level).xpToNext)
   add("diamondView", current.entitlements and current.entitlements.diamondBalance)
   add("cannon", state.cooldowns.cannon)
   add("torpedo", state.cooldowns.torpedo)
@@ -117,6 +118,7 @@ function probe.read(side)
   if server then
     add("bodies", #main.shipBody:list_ship_poses())
     add("occupied", runtime.registry.occupiedCapacity)
+    add("scope", main.profileBridge.isolation.testScope)
     add("clean", probe.clean)
     add("failedSpawn", probe.failedSpawn)
     local pickups = runtime.pickups
@@ -133,6 +135,17 @@ function probe.read(side)
       add("x", pose and pose.x)
       add("z", pose and pose.z)
       add("heading", current.shipHeadingDeg)
+      local ship = main.shipBody:get_ship_pose(current.accountKey)
+      add("inputSeq", ship and ship.lastInputSeq)
+      add("moving", ship and ship.isMoving)
+      if probe.story then
+        local operations = {}
+        for id, receipt in pairs(current.weaponReceipts) do
+          if receipt and receipt.accepted then operations[#operations + 1] = id end
+        end
+        table.sort(operations)
+        add("operations", table.concat(operations, ","))
+      end
       local effects = runtime.effectsByAccount[current.accountKey]
       if effects then
         add("speed", require("server.rules.continuous_effects").speed_multiplier(
@@ -171,6 +184,18 @@ function probe.read(side)
   return table.concat(fields, " ")
 end
 
+function probe.island_mark(heading, state)
+  local center = require("common.m1.scene_config").get_scene().island.chest
+  local pose = { headingDeg = heading, position = { x = 0, y = 0, z = 0 } }
+  local stats = require("common.m1.ship_stats").resolve(state)
+  local shot = require("common.m1.ballistics").project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0)
+  local angle = math.rad(heading)
+  local dx, dz = math.sin(angle), math.cos(angle)
+  -- 满程前 1.75 米时炮弹下降到箱体高度。
+  local range, origin = shot.range - 1.75, shot.salvo.origin
+  return { x = center.x - origin.x - range * dx, z = center.z - origin.z - range * dz, dx = dx, dz = dz }
+end
+
 if not server then
   local previous = runtime.hooks.onPickupClaim
   local function watch(instance, claim)
@@ -200,6 +225,7 @@ if not server then
   end
 
   function probe.stop()
+    if probe.story then probe.story.stop() end
     if runtime.hooks.onPickupClaim == watch then runtime.hooks.onPickupClaim = previous end
     main.contestProbe = nil
     return "stopped"
@@ -217,6 +243,7 @@ local runner = require("server.host.bot_runner").new({
 local joined = runner:spawn_bot(botId, { displayName = "试航乙" })
 assert(joined.ok and joined.identity.accountKey == botKey, joined.reason or "机器人入场失败")
 
+probe.runner, probe.botId, probe.session = runner, botId, session
 local store = main.profileStore
 local area = require("server.rules.area_sync")
 local sea = runtime.pickups
@@ -297,17 +324,10 @@ function probe.duel()
 end
 
 function probe.island(swap)
-  local center = require("common.m1.scene_config").get_scene().island.chest
   for _, side in ipairs({ "A", "B" }) do
     local heading = (side == "A") ~= (swap == true) and 45 or -45
-    local pose = { headingDeg = heading, position = { x = 0, y = 0, z = 0 } }
-    local stats = require("common.m1.ship_stats").resolve(session(side).combat)
-    local shot = require("common.m1.ballistics").project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0)
-    local origin = shot.salvo.origin
-    local angle = math.rad(heading)
-    local range = shot.range - 1.75
-    probe.place(side, center.x - origin.x - range * math.sin(angle),
-      center.z - origin.z - range * math.cos(angle), heading)
+    local point = probe.island_mark(heading, session(side).combat)
+    probe.place(side, point.x, point.z, heading)
   end
   return probe.read()
 end
@@ -400,6 +420,7 @@ function probe.replay()
 end
 
 function probe.stop()
+  if probe.story then probe.story.stop() end
   fault = nil
   if capacities then probe.release_berths() end
   if spawnHook then runtime.hooks.onSessionSpawned = spawnHook end

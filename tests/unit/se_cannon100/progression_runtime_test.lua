@@ -339,13 +339,7 @@ describe("拾取回执与个人主档", function()
 end)
 
 describe("正式齐射、击沉双档与回港", function()
-  local function duel()
-    local bus, _, service, bridge = start(function(profile)
-      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
-      profile.equipment.owned = { 1, 2, 6, 14, 20 }
-      profile.equipment.ammoId = 2
-      profile.wallet.beriBalance = 200
-    end)
+  local function join_opponent(bus, service, bridge)
     local candidates = { 2, 3, 6 }
     service.ledger.rng = function(index) return candidates[index] end
     local bot = bus.server:register_bot({ accountKey = "bot_bravo", requiresRecovery = true }).session
@@ -362,6 +356,16 @@ describe("正式齐射、击沉双档与回港", function()
       return bridge.store:get_active_lease(bot.accountKey).profile
     end
     bus:drain()
+  end
+
+  local function duel()
+    local bus, _, service, bridge = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+      profile.equipment.owned = { 1, 2, 6, 14, 20 }
+      profile.equipment.ammoId = 2
+      profile.wallet.beriBalance = 200
+    end)
+    join_opponent(bus, service, bridge)
     bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
     bus.server:update_combat_state(bus:session(), { hp = 420, cooldowns = {} })
     bus:step(0)
@@ -380,8 +384,10 @@ describe("正式齐射、击沉双档与回港", function()
     return bot
   end
 
-  local function fire_back(bus, bot)
-    local msg = assert(combat.build_weapon_intent(bot.entryId, bot.voyageId, "fire", aim("cannon"), bot.connectionEpoch))
+  local function fire_back(bus, bot, operation)
+    local msg = assert(combat.build_weapon_intent(
+      bot.entryId, bot.voyageId, operation or "fire", aim("cannon"), bot.connectionEpoch
+    ))
     assert.is_true(bus.server:submit_weapon_intent(bot, msg).message.accepted)
     assert.are.equal("replay", bus.server:submit_weapon_intent(bot, msg).action)
   end
@@ -391,6 +397,102 @@ describe("正式齐射、击沉双档与回港", function()
     bus:drain()
     bus:drain()
   end
+
+  it("争宝七步从双船满血到两次普通复活，实心弹、连杀和双档奖励各记一次", function()
+    local draws = { 160, 70 }
+    local bus, _, service, bridge = start(nil, {
+      pickups = { idPrefix = "contest", random = function(low) return table.remove(draws, 1) or low end },
+    })
+    local pickups = require("server.rules.pickups")
+    pickups.set_roll(bus.server.pickups, "chest", 1)
+    pickups.set_roll(bus.server.pickups, "bottle", 1)
+    join_opponent(bus, service, bridge)
+    local function act(intent)
+      local msg = assert(bus.client:send_ship_action(intent))
+      bus:step(0)
+      bus:drain()
+      return msg
+    end
+    local function approach(ax, az, ah, bx, bz, bh)
+      bus.server:update_ship_pose("alpha", { x = ax, y = 0, z = az }, ah)
+      bus.server:update_ship_pose("bot_bravo", { x = bx, y = 0, z = bz }, bh)
+      bus:step(0)
+    end
+    local sunkAt
+    bus.server.hooks.onShipSunk = function(_, event) sunkAt = event.time end
+    act({ action = "choose_skill", choiceNumber = 1, skillId = 10 })
+    for _, session in ipairs({ bus:session(), bus:opponent() }) do
+      local state = session.combat
+      assert.are.same({ 500, 0, { 10 } }, { state.hp, state.growth.balance, state.growth.skills })
+    end
+    approach(154, 70, 90, 162, 70, 270)
+    bus:step(5)
+    bus:drain()
+    assert.are.same({ 0, 50, 11 }, {
+      bus:record().wallet.beriBalance, bus:other_record().wallet.beriBalance, bus:opponent().combat.pickup.row,
+    })
+
+    approach(132.395, 133.951, 45, 166.049, 132.395, 315)
+    assert(bus.client:send_weapon_intent(aim("cannon")))
+    bus:step(0)
+    local reload = bus:session().combat.cooldowns.cannon
+    bus:step(0.15)
+    fire_back(bus, bus:opponent(), "contest")
+    bus:step(1.25)
+    bus:drain()
+    assert.are.same({ 300, 50, 2 }, {
+      bus:record().wallet.beriBalance, bus:other_record().wallet.beriBalance, bus:session().combat.pickup.row,
+    })
+    local purchase = act({ action = "purchase_ammo", ammoId = 2 })
+    bus.remote:FireServer(purchase)
+    bus:step(0)
+    bus:drain()
+    act({ action = "select_ammo", ammoId = 2 })
+    assert.are.same({ 200, 2, reload }, {
+      bus:record().wallet.beriBalance, bus:session().combat.ammoId, bus:session().combat.cooldowns.cannon,
+    })
+    approach(135, 114, 90, 165.65, 114, 270)
+    bus:step(6)
+    fire_back(bus, bus:opponent(), "duel")
+    bus:step(1.25)
+    assert.are.equal(420, bus.client.syncState.currentSnapshot.combat.hp)
+    for count = 1, 2 do
+      approach(135, 114, 90, 160, 114, 270)
+      local bot = bus:opponent()
+      assert(bus.client:send_weapon_intent(aim("cannon")))
+      assert(bus.client:send_weapon_intent(aim("torpedo")))
+      bus:step(0)
+      bus:step(6)
+      assert.are.equal(160, bus:opponent().combat.hp)
+      assert(bus.client:send_weapon_intent(aim("cannon")))
+      bus:step(0)
+      bus:step(1.25)
+      bus:drain()
+      local sunk = bus:opponent()
+      local death = assert(sunk.combat.death)
+      assert.are.equal(sunkAt + 15, death.reviveAt)
+      local view = bus.client.syncState.currentSnapshot.combat
+      assert.are.equal(200 + 60 * count, view.growth.balance)
+      assert.are.equal(count == 1 and 50 or 0, view.growth.experience)
+      assert.are.equal(death.id, bus:record().reconciliation.incomingKills[count].deathId)
+      if count == 2 then
+        assert.are.same({ 2, 6, 19 }, view.growth.choices)
+        act({ action = "choose_skill", choiceNumber = 2, skillId = 19 })
+      end
+      revive(bus, sunk)
+      local restored = bus:opponent()
+      assert.are_not.equal(bot.voyageId, restored.voyageId)
+      assert.are.same({ 500, 50, bus.now + 5, count }, {
+        restored.combat.hp, restored.combat.growth.balance, restored.combat.shieldUntil, #bus:other_record().deathHistory,
+      })
+      bus:step(5)
+    end
+    local final = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 2, 520, 600, 320, 120, 2, 105, 2, { 10, 19 } }, {
+      final.growth.level, final.hp, final.maxHp, final.growth.balance, final.bountyEarned,
+      final.streak, final.bounty, final.ammoId, bus:record().growth.skills,
+    })
+  end)
 
   it("开箱在阵亡前，故障重试跨过阵亡或普通复活都按开箱时刻清零经验", function()
     for _, afterRevive in ipairs({ false, true }) do

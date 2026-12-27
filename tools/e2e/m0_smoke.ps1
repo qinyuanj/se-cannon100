@@ -1,5 +1,5 @@
 # M0 实机冒烟：经 editor-cli 在 SE 试玩中核对服务端权威状态、客户端同步与样品商店 UI、有效截图与零错误日志。
-# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-FirstSkill 10] [-Assets] [-Voyage|-Duel] [-Growth] [-Hulls] [-KeepPlaying]
+# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-FirstSkill 10] [-Assets] [-Voyage|-Duel|-Contest] [-Growth] [-Hulls] [-KeepPlaying]
 # -Assets 检查清单装配，可用 -ReopenDir 指定保存重开回执目录。-Voyage 会按正常航行规则增加测试进度。
 # 退出码：0 全部通过 / 1 有断言失败 / 3 外部工具或探针缺失。
 param(
@@ -14,6 +14,7 @@ param(
   [string]$PreviewDir = "tmp/asset-previews",
   [switch]$Voyage,
   [switch]$Duel,
+  [switch]$Contest,
   [switch]$Growth,
   [switch]$Hulls,
   [switch]$KeepPlaying
@@ -34,9 +35,16 @@ if ($Assets) {
   $required += Join-Path $scriptDir "ship_assembly_probe.lua"
   $required += Join-Path $scriptDir "world_asset_probe.lua"
 }
-if ($Voyage -or $Duel) {
+if ($Voyage -or $Duel -or $Contest) {
   $required += Join-Path $scriptDir "m0_voyage.ps1"
   $required += Join-Path $scriptDir "voyage_probe.lua"
+}
+if ($Contest) {
+  if ($Voyage -or $Duel -or $FirstSkill -ne 10) { throw "七步剧本需要独立新航次和首选 10" }
+  foreach ($file in "m1_contest.ps1", "m1_duel.ps1", "m1_contest_probe.lua", "m1_story_probe.lua",
+      "m1_weapon_probe.lua", "m1_shop_probe.lua", "m1_combat_probe.lua", "m1_progression_probe.lua") {
+    $required += Join-Path $scriptDir $file
+  }
 }
 if ($Duel) {
   if ($Voyage) { throw "绕岛与双船交火分别需要一轮新航次" }
@@ -60,8 +68,9 @@ foreach ($probe in $required) {
   }
 }
 if ($Assets) { . (Join-Path $scriptDir "m0_assets.ps1") }
-if ($Voyage -or $Duel) { . (Join-Path $scriptDir "m0_voyage.ps1") }
-if ($Duel) { . (Join-Path $scriptDir "m1_duel.ps1") }
+if ($Voyage -or $Duel -or $Contest) { . (Join-Path $scriptDir "m0_voyage.ps1") }
+if ($Duel -or $Contest) { . (Join-Path $scriptDir "m1_duel.ps1") }
+if ($Contest) { . (Join-Path $scriptDir "m1_contest.ps1") }
 if ($Growth) { . (Join-Path $scriptDir "m1_growth.ps1") }
 if ($Hulls) { . (Join-Path $scriptDir "m2_hulls.ps1") }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -219,7 +228,10 @@ function Capture-ValidShot {
 $stInit = Get-EditorStatus
 if (-not $stInit.running) { Write-Error "编辑器实例未运行" -ErrorAction Continue; exit 3 }
 $preflight = [ordered]@{}
-$checkExit = $Duel -or $Growth -or $Hulls
+$checkExit = $Duel -or $Contest -or $Growth -or $Hulls
+if ($Contest -and (Test-Path -LiteralPath (Join-Path $OutDir "summary.json"))) {
+  throw "目录中已有剧本检查点。先核对 summary.json 与原隔离档，再用新目录重建剧本。"
+}
 if ($Assets -or $Voyage -or $checkExit) {
   . (Join-Path $scriptDir "playtest_workspace.ps1")
   Confirm-PlaytestWorkspace $stInit { param($cliArgs) (Invoke-CliJson -CliArgs $cliArgs).Data } $preflight
@@ -239,7 +251,7 @@ $report = [ordered]@{
   git_head          = $head
   worktree_dirty    = $worktreeDirty
   requested         = [ordered]@{
-    assets = [bool]$Assets; voyage = [bool]$Voyage; duel = [bool]$Duel; growth = [bool]$Growth; hulls = [bool]$Hulls
+    assets = [bool]$Assets; voyage = [bool]$Voyage; duel = [bool]$Duel; contest = [bool]$Contest; growth = [bool]$Growth; hulls = [bool]$Hulls
   }
   preflight         = $preflight
   editor_instance   = $EditorInstance
@@ -289,6 +301,7 @@ try {
     Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
   }
 
+  if ($Contest) { Confirm-ContestStart }
   Confirm-FirstSkill
   $serverRes = Invoke-Probe -Platform "server" -FilePath $serverProbe
   $report.server_probe = $serverRes.text
@@ -327,6 +340,7 @@ try {
     Invoke-Voyage
   }
   if ($smokeOk -and $Duel) { Invoke-Duel }
+  if ($smokeOk -and $Contest) { Invoke-Contest }
   if ($smokeOk -and $Growth) { Invoke-Growth }
   if ($smokeOk -and $Hulls) {
     $report.phase = "hulls"
@@ -362,7 +376,8 @@ try {
   }
   Write-Host ("[M0] logs session={0} clientErrors={1} serverErrors={2}" -f $session, $clientErrors.Count, $serverErrors.Count)
   $report.all_passed = $smokeOk -and $clientErrors.Count -eq 0 -and $serverErrors.Count -eq 0
-  if (($Duel -and -not $report.duel.passed) -or ($Growth -and -not $report.growth.passed) -or
+  if (($Duel -and -not $report.duel.passed) -or ($Contest -and -not $report.contest.passed) -or
+      ($Growth -and -not $report.growth.passed) -or
       ($Hulls -and -not $report.hulls.passed) -or
       ($checkExit -and $traceSummary.errorCount -ne 0)) { $report.all_passed = $false }
 } catch {
