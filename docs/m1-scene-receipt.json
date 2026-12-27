@@ -1,0 +1,40 @@
+{
+  "issue": 24,
+  "date": "2026-12-26",
+  "scope": "SE 编辑态固定场景，主线程在新进程重开同一草稿并执行 Check 与 Inspect",
+  "rawDirectory": "tmp/m1-a1-a4-1226/scene/",
+  "initial": { "dirty": false, "roots": 7, "prefabs": 92, "spawnCapacities": [1, 1] },
+  "applied": { "addedRoots": ["Folder|harbor_east"], "removedRoots": [], "prefabDiff": 0 },
+  "rollback": { "originalObjects": 69, "restoredObjects": 69, "changed": 0 },
+  "repeatedApply": { "firstObjects": 503, "secondObjects": 503, "changed": 0 },
+  "save": { "success": true, "dirty": false },
+  "reopen": {
+    "initialAttempt": "MAP_REOPEN_START_FAILED",
+    "retry": "已登录启动器按同一草稿重试成功",
+    "newProcess": true,
+    "bindingMatched": true,
+    "state": "idle",
+    "se": true,
+    "dirty": false,
+    "codeDiff": { "differs": 0, "only-on-map": 0, "only-local": 0 },
+    "comparison": {
+      "objects": { "applied": 503, "reopened": 503, "changed": 0, "dirty": false, "evidence": "reopened_all/delta-built.json" },
+      "repeatedObjects": { "applied": 503, "reopened": 503, "changed": 0, "dirty": false, "evidence": "reopened_all/delta-repeated.json" },
+      "roots":   { "applied": 8,  "reopened": 8,  "changed": 0 },
+      "prefabs": { "applied": 92, "reopened": 92, "changed": 0 },
+      "poses":   { "applied": 31, "reopened": 31, "changed": 0 },
+      "checks":  { "applied": 23, "reopened": 23, "changed": 0 }
+    }
+  },
+  "geometry": {
+    "berthsXZ": [[181.5, 0], [193.5, 0]],
+    "gateProjectedWidths": [10.061, 10.061, 10.061, 10.061],
+    "island": { "rocks": 5, "trees": 8, "trunkSegments": 40, "chestXYZ": [150, 1.2, 150] },
+    "trunkClearance": [
+      { "muzzleXZ": [135, 135], "gap": 1.665 },
+      { "muzzleXZ": [165, 135], "gap": 2.108 },
+      { "muzzleXZ": [140, 130], "gap": -0.347, "blocker": "06_椰子树76_树干_3" }
+    ]
+  },
+  "editorScreenshots": ["AH9_overview.png", "AG5_overview.png", "AG5_north.png", "AG5_bow.png"]
+}

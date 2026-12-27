@@ -114,16 +114,18 @@ local function make_fixture()
     end,
   }
   local parts = {}
+  local rightGunZ = { [16] = -0.545, [23] = 0.001, [37] = 0.549 }
   for index = 1, 62 do
     local localPosition = vector(
       ((index - 1) % 5 - 2) * 0.45,
       ((index - 1) % 4) * 0.3 - 0.1,
       ((index - 1) % 7 - 3) * 0.45
     )
-    if index == 1 then
-      localPosition = vector(0.795, 0.16, 0.001)
+    if rightGunZ[index] then
+      localPosition = vector(0.795, 0.16, rightGunZ[index])
     end
-    parts[index] = make_part(string.format("%03d_中式龙炮炮身", index), shipPivot * make_cframe(localPosition.x, localPosition.y, localPosition.z))
+    parts[index] = make_part(string.format("%02d_中式龙炮炮身", index),
+      shipPivot * make_cframe(localPosition.x, localPosition.y, localPosition.z))
   end
   local descendants = { table.unpack(parts) }
   descendants[#descendants + 1] = { Name = "PresetLink" }
@@ -136,9 +138,14 @@ local function make_fixture()
     GetDescendants = function()
       return descendants
     end,
+    FindFirstChild = function(_, name)
+      for _, part in ipairs(parts) do
+        if part.Name == name then return part end
+      end
+    end,
   }
   local presetUri = "map://preset/1a8bb20849a34b45875609a3889ef5d8"
-  local adapter = { id = "ship_preset:ship_lv1", presetUri = presetUri }
+  local adapter = { id = "ship_preset:ship_lv1", presetUri = presetUri, muzzleOffset = vector(1.10, 0.32, 0) }
   local handle = {
     adapterId = adapter.id,
     presetUri = presetUri,
@@ -165,6 +172,7 @@ local function make_fixture()
     shipPresentation = {
       state = {
         shipUnit = shipUnit,
+        character = make_part("角色", shipPivot * make_cframe(0, 0.60, -1.57)),
         boundVoyageId = "voyage-1",
         controllable = true,
         appearanceAdapter = adapter,
@@ -183,6 +191,7 @@ local function make_fixture()
   }
   local services = {
     RunService = {
+      IsClient = function() return true end,
       IsStudio = function()
         return true
       end,
@@ -196,7 +205,18 @@ local function make_fixture()
       return services[name]
     end,
   }
+  local function read_voyage()
+    local env = setmetatable({
+      game = game, Vector3 = { New = vector }, CFrame = { New = make_cframe },
+      require = function(name)
+        if name == "client.main" then return main end
+        return require(name)
+      end,
+    }, { __index = _G })
+    return assert(loadfile("tools/e2e/voyage_probe.lua", "t", env))()
+  end
   return {
+    read_voyage = read_voyage,
     main = main,
     game = game,
     shipUnit = shipUnit,

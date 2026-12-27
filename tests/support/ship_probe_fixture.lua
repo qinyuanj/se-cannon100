@@ -12,6 +12,7 @@ function vector_mt.__index(self, key)
   if key == "Magnitude" then return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
 end
 function vector_mt.__sub(lhs, rhs) return vec(lhs.x - rhs.x, lhs.y - rhs.y, lhs.z - rhs.z) end
+function vector_mt.__add(lhs, rhs) return vec(lhs.x + rhs.x, lhs.y + rhs.y, lhs.z + rhs.z) end
 function vector_mt.__mul(value, scale) return vec(value.x * scale, value.y * scale, value.z * scale) end
 
 local function rotate(x, y, z, yaw)

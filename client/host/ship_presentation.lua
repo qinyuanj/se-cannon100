@@ -3,6 +3,10 @@
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
 local input_mapper = require("client.rules.input_mapper")
+-- 上游镜像由仓库清单校验，EmmyLua 工作区忽略了整个 common/packages。
+---@diagnostic disable-next-line: unresolved-require
+local spoke = require("common.packages.spoke.api")
+local weapon_controls = require("client.host.weapon_controls")
 local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 
 local ship_presentation = {}
@@ -292,6 +296,14 @@ function ship_presentation.create(options)
     pendingShipLookup = false,
   }
 
+  local weapons
+  local function destroy_weapons()
+    if weapons then
+      weapons:Destroy()
+      weapons = nil
+    end
+  end
+
   local function detach_current_appearance()
     if state.appearanceHandle and state.appearanceAdapter and state.appearanceAdapter.detach then
       state.appearanceAdapter.detach(state.appearanceHandle, state.shipUnit)
@@ -354,8 +366,10 @@ function ship_presentation.create(options)
       return false
     end
 
-    local isNewShip = state.boundVoyageId ~= state.targetVoyageId or state.shipUnit ~= shipUnit
+    local isNewShip = state.boundEntryId ~= state.targetEntryId
+      or state.boundVoyageId ~= state.targetVoyageId or state.shipUnit ~= shipUnit
     if isNewShip then
+      destroy_weapons()
       detach_current_appearance()
       state.shipUnit = shipUnit
       state.boundEntryId = state.targetEntryId
@@ -369,8 +383,33 @@ function ship_presentation.create(options)
     return true
   end
 
-  local function sample_raw_input()
+  local function sample_camera()
     local raw = {}
+    local camera = read_active_camera(cameraService, world)
+    if camera and camera.CFrame then
+      local look = camera.CFrame.LookVector
+      local right = camera.CFrame.RightVector
+      if look then
+        raw.cameraForward = { x = look.x, z = look.z }
+      end
+      if right then
+        raw.cameraRight = { x = right.x, z = right.z }
+      end
+    elseif camera and type(camera.Yaw) == "number" then
+      raw.cameraYawDeg = camera.Yaw
+    end
+    return raw
+  end
+
+  local function aim_view()
+    local view = sample_camera()
+    local ship = state.shipUnit --[[@as SpaceUnit]]
+    view.shipForward = ship:GetPivot().LookVector
+    return view
+  end
+
+  local function sample_raw_input()
+    local raw = sample_camera()
     if userInputService then
       if userInputService.GetJoystickMoveVector and userInputService.GetJoystickMoveLength then
         local joyVec = userInputService:GetJoystickMoveVector()
@@ -394,25 +433,13 @@ function ship_presentation.create(options)
       end
     end
 
-    local camera = read_active_camera(cameraService, world)
-    if camera and camera.CFrame then
-      local look = camera.CFrame.LookVector
-      local right = camera.CFrame.RightVector
-      if look then
-        raw.cameraForward = { x = look.x, z = look.z }
-      end
-      if right then
-        raw.cameraRight = { x = right.x, z = right.z }
-      end
-    elseif camera and type(camera.Yaw) == "number" then
-      raw.cameraYawDeg = camera.Yaw
-    end
-
     return raw
   end
 
   local instance = {
     state = state,
+    weaponPreview = spoke.State.new(),
+    weaponReleased = spoke.Trigger.new(),
   }
 
   function instance:set_appearance_adapter(adapter)
@@ -433,12 +460,14 @@ function ship_presentation.create(options)
   end
 
   function instance:stop()
+    destroy_weapons()
     detach_current_appearance()
     input_mapper.unbind_ship(self.state.mapper)
     self.state.shipUnit = nil
     self.state.character = nil
     self.state.boundEntryId = nil
     self.state.boundVoyageId = nil
+    self.state.connectionEpoch = nil
     self.state.targetEntryId = nil
     self.state.targetVoyageId = nil
     self.state.controllable = false
@@ -452,10 +481,13 @@ function ship_presentation.create(options)
       end
       local wasControllable = state.controllable
       state.controllable = snapshot.controllable == true
+      local changed = state.boundVoyageId ~= snapshot.voyageId or state.boundEntryId ~= snapshot.entryId
+      if changed or state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
+        destroy_weapons()
+      end
+      state.connectionEpoch = snapshot.connectionEpoch
       if snapshot.entryId and snapshot.voyageId then
-        if state.boundVoyageId ~= snapshot.voyageId then
-          state.pendingShipLookup = true
-        end
+        if changed then state.pendingShipLookup = true end
         state.targetEntryId = snapshot.entryId
         state.targetVoyageId = snapshot.voyageId
         input_mapper.bind_ship(state.mapper, snapshot.entryId, snapshot.voyageId)
@@ -468,10 +500,20 @@ function ship_presentation.create(options)
       end
     end,
 
+    onInputInterrupted = function()
+      if weapons then weapons:cancel() end
+    end,
+
+    onCharacterRemoving = function()
+      state.character = nil
+      destroy_weapons()
+    end,
+
     onBindPresentation = function(_runtimeInstance, bindInfo, character)
       if not bindInfo then
         return
       end
+      if state.character ~= character then destroy_weapons() end
       state.character = character
       state.targetEntryId = bindInfo.entryId
       state.targetVoyageId = bindInfo.voyageId
@@ -479,7 +521,7 @@ function ship_presentation.create(options)
       try_resolve_and_attach_ship()
     end,
 
-    onHeartbeat = function(runtimeInstance, _deltaTime, elapsedSeconds)
+    onHeartbeat = function(runtimeInstance, deltaTime, elapsedSeconds)
       if state.pendingShipLookup or (state.targetVoyageId and state.boundVoyageId ~= state.targetVoyageId) then
         try_resolve_and_attach_ship()
       end
@@ -489,6 +531,19 @@ function ship_presentation.create(options)
       if not state.controllable then
         return
       end
+      if weapons and weapons.disconnected then destroy_weapons() end
+      if not weapons and state.shipUnit and state.character and not state.pendingShipLookup then
+        weapons = weapon_controls.Init(instance.weaponPreview, aim_view, function(intent)
+          local message, reason
+          if runtimeInstance.send_weapon_intent then
+            message, reason = runtimeInstance:send_weapon_intent(intent)
+          end
+          instance.weaponReleased:invoke({
+            intent = intent, operationId = message and message.operationId, reason = reason,
+          })
+        end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked)
+      end
+      if weapons then weapons:update(userInputService, deltaTime) end
       local rawInput = sample_raw_input()
       local res = input_mapper.sample(state.mapper, rawInput, elapsedSeconds)
       if res.action == "send_control_input" and runtimeInstance and runtimeInstance.send_control_input then

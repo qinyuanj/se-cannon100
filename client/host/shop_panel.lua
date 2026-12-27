@@ -169,13 +169,20 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
     ButtonTextColor = self.colors.buttonText,
     ButtonTextFontSize = FONT_SIZE_BUTTON,
     TouchEnabled = true,
+    SwallowTouchEnabled = true,
     Disabled = true,
     Visible = true,
   })
   if btn then
     self.childNodes[#self.childNodes + 1] = btn
+    if self.interruptInput then
+      self.connections[#self.connections + 1] = btn.OnTouchBegan:Connect(self.interruptInput)
+    end
     if btn.OnClicked and type(onClicked) == "function" then
-      self.connections[#self.connections + 1] = btn.OnClicked:Connect(onClicked)
+      self.connections[#self.connections + 1] = btn.OnClicked:Connect(function()
+        safe_call(self.interruptInput)
+        onClicked()
+      end)
     end
   end
   return btn
@@ -199,6 +206,9 @@ function PanelMethods:_ensure_ui()
     Size = Vector2.New(PANEL_WIDTH, PANEL_HEIGHT),
     Image = PANEL_IMAGE,
     Color = self.colors.background,
+    TouchEnabled = true,
+    SwallowTouchEnabled = true,
+    LocalZOrder = 10,
     Visible = true,
   })
   if not container then
@@ -206,6 +216,9 @@ function PanelMethods:_ensure_ui()
   end
 
   self.rootNode = container
+  if self.interruptInput then
+    self.connections[#self.connections + 1] = container.OnTouchBegan:Connect(self.interruptInput)
+  end
   self.headerLabel = self:_create_label(
     container,
     "m0_shop_header",
@@ -437,6 +450,7 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
   if payload.type == constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
     local action = shop_view.handle_open_panel_result(self.viewState, payload)
     if action.action == "show_purchase_panel" then
+      safe_call(self.interruptInput)
       local localPlayer = self:_get_local_player()
       local opened = false
       if localPlayer and self.commodityService and self.commodityService.ShowGoodsPurchasePanel then
@@ -478,6 +492,14 @@ end
 function shop_panel.compose_runtime_hooks(panel, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
   local composed = shallow_copy_hooks(base)
+
+  panel.interruptInput = function()
+    safe_call(base.onInputInterrupted, panel.runtimeInstance)
+  end
+  composed.isWeaponInputBlocked = function(point)
+    local root = panel.rootNode
+    return (root and root.Visible and root:HitTest(point)) or safe_call(base.isWeaponInputBlocked, point)
+  end
 
   composed.onSnapshotApplied = function(runtimeInstance, snapshot)
     panel.runtimeInstance = runtimeInstance
