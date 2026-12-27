@@ -6,28 +6,44 @@ local scene = require("common.m1.scene_config").get_scene()
 local constants = require("common.m0.constants")
 local progression = require("server.host.progression")
 
-local function start(seed)
+local function start(seed, config)
+  local cfg = type(config) == "table" and config or {}
   local bus
   local tasks, receipts = {}, {}
+  local backendFixture = backend.new()
+  local guidSeq = 0
   local services = {
     World = { GetServerTime = function() return bus.now end },
     Task = { Spawn = function(_, fn) tasks[#tasks + 1] = fn end },
     RunService = { IsStudio = function() return true end },
   }
   local env = setmetatable({
-    game = { GetService = function(_, name) return services[name] end },
+    game = {
+      GetService = function(_, name) return services[name] end,
+      GenerateGUID = function()
+        guidSeq = guidSeq + 1
+        return "bridge-guid-" .. guidSeq
+      end,
+    },
     print = function() end,
   }, { __index = _G })
-  local bridge = assert(loadfile("server/host/datastore_bridge.lua", "t", env))().new({
-    storage = backend.new():open_handle("progression", "test", "world"),
+  local datastore_bridge = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
+  local bridge = datastore_bridge.new({
+    storage = backendFixture:open_handle("progression", "test", "world"),
     leaseTtlSeconds = 300,
   })
   local service = progression.new(bridge)
-  bus = fixture.start({
+  local serverHooks = {
     combat = { scene = scene, sweep = function() end },
     progression = service,
     requiresRecovery = function() return true end,
-  }, { onWeaponReceipt = function(_, msg) receipts[#receipts + 1] = msg end })
+  }
+  if cfg.deferredRecovery then
+    serverHooks = datastore_bridge.create_runtime_hooks(bridge, serverHooks)
+  end
+  bus = fixture.start(serverHooks, {
+    onWeaponReceipt = function(_, msg) receipts[#receipts + 1] = msg end,
+  })
   function bus:session()
     return registry.get_session(self.server.registry, "alpha")
   end
@@ -37,6 +53,9 @@ local function start(seed)
   end
   function bus:record()
     return bridge.store:get_active_lease("alpha").profile
+  end
+  if cfg.deferredRecovery then
+    return bus, receipts, service, bridge, tasks, backendFixture
   end
   local session = bus:session()
   local acquired = bridge.store:acquire_entry({
@@ -54,7 +73,7 @@ local function start(seed)
     assert.is_true(acquired.ok)
   end
   bus.server:complete_recovery("alpha", acquired.sessionProfileData)
-  return bus, receipts, service
+  return bus, receipts, service, bridge, tasks, backendFixture
 end
 
 describe("主档与战斗的双端入口", function()
@@ -318,5 +337,122 @@ describe("阵亡后的同一入场", function()
       assert.are.equal(1, #bus:record().deathHistory)
       assert.are.equal(1, bus:record().reviveCounts[other])
     end
+  end)
+end)
+
+describe("宿主恢复、重连与离线暂停", function()
+  it("恢复任务返回前掉线保持恢复态，真实重连后再完成并只出一次船", function()
+    local bus, _, service, bridge = start(nil, { deferredRecovery = true })
+    local entry = bus:session()
+    local acquired = bridge.store:acquire_entry({
+      accountKey = "alpha", entryId = entry.entryId, actorKind = constants.ACTOR_KINDS.PLAYER,
+      ownerId = "seed", testAccountAlias = "alpha",
+    }, bus.now)
+    assert.is_true(acquired.ok)
+    local frozen = service.ledger:record_pending_death({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "persisted-death",
+      voyageId = "persisted-voyage", frozenBounty = 10, reviveAtSeconds = bus.now + 5,
+    }, bus.now)
+    assert.is_true(frozen.ok)
+    local paused = service.ledger:set_revival_pause({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "persisted-death", offline = true,
+    }, bus.now)
+    assert.is_true(paused.ok)
+    assert.is_true(paused.pauseReasons.offline)
+    assert.is_true(bridge.store:release_entry({
+      accountKey = "alpha", entryId = entry.entryId,
+    }, bus.now).ok)
+
+    bus.player.LoseClient:emit()
+    assert.are.equal(constants.SESSION_STATE.DISCONNECTED, bus:session().state)
+    bus:drain()
+    assert.are.equal(constants.SESSION_STATE.DISCONNECTED, bus:session().state)
+    assert.are.equal(constants.RECOVERY_STATUS.RECOVERING, bus:session().recoveryStatus)
+    assert.is_nil(bus:session().voyageId)
+    assert.are.equal(0, registry.get_occupied_capacity(bus.server.registry))
+
+    bus:step(16)
+    bus:drain()
+    assert.are.equal(constants.SESSION_STATE.DISCONNECTED, bus:session().state)
+    assert.is_nil(bus:session().voyageId)
+    assert.are.equal(0, registry.get_occupied_capacity(bus.server.registry))
+
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.equal(constants.SESSION_STATE.ACTIVE, bus:session().state)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, bus:session().recoveryStatus)
+    assert.is_nil(bus:session().voyageId)
+    assert.is_false(bus:session().combat.death.paused)
+    assert.are.same({}, bus:record().pendingDeath.pauseReasons)
+
+    bus:step(1)
+    bus:drain()
+    bus:drain()
+    local revived = bus:session()
+    assert.are.equal(constants.SESSION_STATE.ACTIVE, revived.state)
+    assert.is_not_nil(revived.voyageId)
+    assert.are_not.equal("persisted-voyage", revived.voyageId)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.is_true(bus:record().revivalSpawn.spawnedConfirmed)
+    assert.are.equal(bus.now + 5, revived.combat.shieldUntil)
+    bus:step(2)
+    bus:drain()
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+  end)
+
+  it("读档失败后掉线，再请同步会重新发起恢复并出船", function()
+    local bus, _, _, _, _, backendFixture = start(nil, { deferredRecovery = true })
+    backendFixture:queue_get_fault("alpha", { message = "service_unavailable" })
+    bus:drain()
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, bus:session().recoveryStatus)
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, bus.client.syncState.recoveryStatus)
+    assert.is_nil(bus:session().voyageId)
+
+    bus.player.LoseClient:emit()
+    assert.are.equal(constants.SESSION_STATE.DISCONNECTED, bus:session().state)
+    bus.client:retry_sync()
+    bus:drain()
+    local recovered = bus:session()
+    assert.are.equal(constants.SESSION_STATE.ACTIVE, recovered.state)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, recovered.recoveryStatus)
+    assert.is_not_nil(recovered.voyageId)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+    assert.are.equal(constants.RECOVERY_STATUS.READY, bus.client.syncState.recoveryStatus)
+  end)
+
+  it("离线暂停写失败按重试完成保存，重连后不提前结算且只扣一次", function()
+    local bus, _, _, _, _, backendFixture = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    local previous = sink(bus)
+    backendFixture:queue_update_fault("alpha", {
+      kind = "before_transform_error",
+      message = "service_unavailable",
+    })
+    bus.player.LoseClient:emit()
+    bus:drain()
+    assert.is_not_true(bus:record().pendingDeath.pauseReasons.offline)
+
+    bus:step(35)
+    bus:drain()
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+
+    bus.player.OnRelay:emit()
+    bus:drain()
+    bus:drain()
+    assert.are.equal(previous.voyageId, bus:session().voyageId)
+    assert.is_truthy(bus:record().pendingDeath)
+    assert.is_nil(bus:record().deathHistory[1])
+    assert.is_not_true(bus:record().pendingDeath.pauseReasons.offline)
+
+    bus:step(1)
+    bus:drain()
+    bus:drain()
+    assert.are_not.equal(previous.voyageId, bus:session().voyageId)
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(2, registry.get_occupied_capacity(bus.server.registry))
+    assert.is_true(bus:record().revivalSpawn.spawnedConfirmed)
   end)
 end)

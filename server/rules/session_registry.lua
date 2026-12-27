@@ -359,6 +359,13 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
   if not session then
     return { action = "missing_session", reason = constants.REJECT_REASON.STALE_ENTRY }
   end
+  if session.state == constants.SESSION_STATE.DISCONNECTED then
+    return {
+      action = "ignored",
+      reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE,
+      session = clone_session_view(session),
+    }
+  end
 
   if type(profileData) == "table" then
     if profileData.confirmedProgress ~= nil then
@@ -491,12 +498,15 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
     session.updatedAtSeconds = nowSeconds
     retryRecovery = true
   elseif session.state == constants.SESSION_STATE.DISCONNECTED then
+    local resumeRecovery = session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
+      and session.voyageId == nil
     replace_connection(session, sender.connectionId)
     session.state = session.recoveryStatus == constants.RECOVERY_STATUS.READY
       and constants.SESSION_STATE.ACTIVE
       or constants.SESSION_STATE.RECOVERING
     session.snapshotVersion = session.snapshotVersion + 1
     session.updatedAtSeconds = nowSeconds
+    retryRecovery = resumeRecovery
   end
 
   session.lastRequestId = payload.requestId

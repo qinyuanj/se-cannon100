@@ -349,6 +349,11 @@ function runtime.start(hooks)
         fire_to_account(accountKey, result.message)
         if revival then revival:connection(instance, result.session, true) end
       end
+      if result.action == "reconnected"
+        and result.session.state == constants.SESSION_STATE.RECOVERING
+        and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+        safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+      end
     end)
   end
 
@@ -511,10 +516,13 @@ function runtime.start(hooks)
             elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
               safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
             end
-          elseif revival and previous.state == constants.SESSION_STATE.DISCONNECTED then
-            revival:connection(instance, result.session, true)
-          elseif result.retryRecovery == true then
-            safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+          else
+            if revival and previous.state == constants.SESSION_STATE.DISCONNECTED then
+              revival:connection(instance, result.session, true)
+            end
+            if result.retryRecovery == true then
+              safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+            end
           end
         end
         if result.message then
