@@ -13,17 +13,39 @@ end
 local function waiting(session)
   return {
     accountKey = session.accountKey, entryId = session.entryId, deathId = session.combat.death.id,
-    requests = {}, retryAt = 0,
+    requests = {}, retryAt = 0, pauses = {}, pauseWriting = false, pauseRetryAt = 0,
   }
 end
 
-local function pause(self, runtime, session, changes, complete)
-  changes.deathId = session.combat.death.id
+local function write_pause(self, runtime, session, entry)
+  local pending = entry.pauses[1]
+  if not pending then return end
+  entry.pauseWriting = true
   self.progression:write(runtime, session, function(ledger, params, now)
     return ledger:set_revival_pause(params, now)
-  end, changes, function(result)
+  end, pending.params, function(result)
+    entry.pauseWriting = false
+    local complete = pending.complete
+    pending.complete = nil
+    if self.entries[entry.entryId] ~= entry then return end
     if complete then complete({ accepted = result.ok, reason = result.reason }) end
+    if result.ok then
+      if entry.pauses[1] == pending then table.remove(entry.pauses, 1) end
+      entry.pauseRetryAt = 0
+      if #entry.pauses > 0 then write_pause(self, runtime, session, entry) end
+    else
+      entry.pauseRetryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+    end
   end)
+end
+
+local function pause(self, runtime, session, entry, changes, complete)
+  changes.deathId = session.combat.death.id
+  entry.pauses[#entry.pauses + 1] = { params = changes, complete = complete }
+  if #entry.pauses == 1 and not entry.writing and not entry.pauseWriting
+    and self.progression.bridge:_now() >= entry.pauseRetryAt then
+    write_pause(self, runtime, session, entry)
+  end
 end
 
 function Methods:recover(runtime, session, profile)
@@ -32,7 +54,7 @@ function Methods:recover(runtime, session, profile)
   if session.combat.death.settling then
     entry.spawn = profile.revivalSpawn
   elseif session.combat.death.paused then
-    pause(self, runtime, session, { pauseReasons = {} })
+    pause(self, runtime, session, entry, { offline = false })
   end
 end
 
@@ -40,7 +62,7 @@ function Methods:connection(runtime, session, connected, leaving)
   local entry = self.entries[session.entryId]
   if not entry then return end
   if session.combat.death and not entry.spawn then
-    pause(self, runtime, session, { offline = not connected })
+    pause(self, runtime, session, entry, { offline = not connected })
   end
   if leaving then self.entries[session.entryId] = nil end
 end
@@ -100,7 +122,7 @@ function Methods:submit(runtime, session, intent, complete)
     return complete({ accepted = false, reason = "death_already_settled" })
   end
   if intent.action == "shop" then
-    return pause(self, runtime, session, { shopOpen = intent.open }, complete)
+    return pause(self, runtime, session, entry, { shopOpen = intent.open }, complete)
   end
   entry.requests[#entry.requests + 1] = {
     route = intent.route, requestId = intent.operationId, deathId = intent.deathId,
@@ -121,6 +143,12 @@ local function settle(self, runtime, session, entry, now)
     entry.writing = false
     if result.ok and result.settled then
       entry.spawn = result.profile.revivalSpawn
+      for _, pending in ipairs(entry.pauses) do
+        if pending.complete then pending.complete({ accepted = false, reason = "death_already_settled" }) end
+      end
+      entry.pauses = {}
+      entry.pauseWriting = false
+      entry.pauseRetryAt = 0
     elseif not result.ok then
       entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
     end
@@ -170,17 +198,26 @@ end
 function Methods:step(runtime, now)
   for _, entry in pairs(self.entries) do
     local session = registry.get_session(runtime.registry, entry.accountKey)
-    if session and session.entryId == entry.entryId and session.state == constants.SESSION_STATE.ACTIVE
-      and not entry.writing and now >= entry.retryAt then
-      local death = session.combat.death
-      if entry.freeze then
+    if session and session.entryId == entry.entryId then
+      local active = session.state == constants.SESSION_STATE.ACTIVE
+      local disconnected = session.state == constants.SESSION_STATE.DISCONNECTED
+      local death = session.combat and session.combat.death
+      if (active or disconnected) and not entry.writing and entry.freeze and now >= entry.retryAt then
         freeze(self, runtime, session, entry, now)
-      elseif entry.confirmAt then
-        confirm_spawn(self, runtime, session, entry, now)
-      elseif entry.spawn then
-        try_spawn(self, runtime, session, entry, now)
-      elseif #entry.requests > 0 or (death and not death.paused and now >= death.reviveAt) then
-        settle(self, runtime, session, entry, now)
+      end
+      if #entry.pauses > 0 and not entry.writing and not entry.pauseWriting and not entry.freeze
+        and now >= entry.pauseRetryAt then
+        write_pause(self, runtime, session, entry)
+      end
+      if active and not entry.writing and not entry.pauseWriting and #entry.pauses == 0
+        and now >= entry.retryAt then
+        if entry.confirmAt then
+          confirm_spawn(self, runtime, session, entry, now)
+        elseif entry.spawn then
+          try_spawn(self, runtime, session, entry, now)
+        elseif #entry.requests > 0 or (death and not death.paused and now >= death.reviveAt) then
+          settle(self, runtime, session, entry, now)
+        end
       end
     end
   end
