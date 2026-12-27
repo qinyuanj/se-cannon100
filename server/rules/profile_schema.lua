@@ -145,12 +145,50 @@ function profile_schema.deep_copy(value, fromStorage)
   for key, item in pairs(value) do
     copy[profile_schema.deep_copy(key)] = profile_schema.deep_copy(item, fromStorage)
   end
-  -- SE 回读的非空数组附带 __count。只移除与连续下标相符的长度标记。
+  -- SE 回读的非空数组附带 __count。空数组形状与业务对象相同，只在已知序列槽位归一化。
   if fromStorage and #copy > 0 and copy.__count == #copy then
     copy.__count = nil
     if not is_dense_sequence(copy) then copy.__count = value.__count end
   end
   return copy
+end
+
+local function normalize_empty_counted_sequence(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local firstKey = next(value)
+  if firstKey == "__count" and value[firstKey] == 0 and next(value, firstKey) == nil then
+    return {}
+  end
+  return value
+end
+
+local function normalize_sequence_field(container, field)
+  if type(container) ~= "table" or container[field] == nil then
+    return
+  end
+  container[field] = normalize_empty_counted_sequence(container[field])
+end
+
+-- 只处理 schema 已知的数组槽位，避免把带 __count=0 的未知业务对象误判为空数组。
+local function normalize_stored_empty_sequences(draft)
+  if type(draft) ~= "table" then
+    return
+  end
+  normalize_sequence_field(draft, "deathHistory")
+  normalize_sequence_field(draft.growth, "skills")
+  normalize_sequence_field(draft.growth, "choices")
+  normalize_sequence_field(draft.equipment, "owned")
+  normalize_sequence_field(draft.reconciliation, "incomingKills")
+  normalize_sequence_field(draft.reconciliation, "outgoingDeaths")
+  if type(draft.pendingDeath) == "table" then
+    normalize_sequence_field(draft.pendingDeath, "skills")
+    normalize_sequence_field(draft.pendingDeath, "choices")
+    normalize_sequence_field(draft.pendingDeath, "postDeathRewards")
+    normalize_sequence_field(draft.pendingDeath.growthSnapshot, "skills")
+    normalize_sequence_field(draft.pendingDeath.growthSnapshot, "choices")
+  end
 end
 
 function profile_schema.default_wallet()
@@ -469,6 +507,7 @@ end
 
 function profile_schema.upgrade_profile(record)
   local draft = profile_schema.deep_copy(record, true)
+  normalize_stored_empty_sequences(draft)
   local valid, reason = profile_schema.validate_profile(draft)
   if not valid then
     return nil, reason
