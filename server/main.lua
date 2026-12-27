@@ -10,6 +10,8 @@ local commodity_bridge = require("server.host.commodity_bridge")
 local bot_runner = require("server.host.bot_runner")
 
 local LOCAL_BOT_TEST_ENABLED = false
+-- 测试开关打开时默认跑自主机器人；需要旧 A8 演练时改为 "drill"。
+local LOCAL_BOT_AUTO_MODE = "autonomous"
 
 local shipBody = ship_body.create({ seaBounds = scene.sea })
 local profileBridge = datastore_bridge.new()
@@ -51,7 +53,8 @@ botRunner = bot_runner.new({
   commodityBridge = commodityBridge,
 }, {
   testEnabled = LOCAL_BOT_TEST_ENABLED,
-  autoDrill = LOCAL_BOT_TEST_ENABLED,
+  autoDrill = LOCAL_BOT_TEST_ENABLED and LOCAL_BOT_AUTO_MODE == "drill",
+  autoAutonomous = LOCAL_BOT_TEST_ENABLED and LOCAL_BOT_AUTO_MODE == "autonomous",
 })
 
 return {
