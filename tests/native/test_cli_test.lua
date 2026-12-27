@@ -5,7 +5,7 @@ describe("tools.test 车道驱动", function()
     assert.are.equal("fast", test_tool.DEFAULT_LANE)
     local names = {}
     for _, lane in ipairs(test_tool.LANES) do names[#names + 1] = lane.name; assert.is_string(lane.summary) end
-    assert.are.same({ "fast", "full" }, names)
+    assert.are.same({ "fast", "game", "tools", "full" }, names)
     local cfg = dofile(".busted")
     for _, lane in ipairs(names) do
       assert.is_table(cfg[lane])
@@ -13,8 +13,10 @@ describe("tools.test 车道驱动", function()
     end
   end)
 
-  it("parse 接受 fast/full、--compact 与 -- 之后原样参数", function()
+  it("parse 接受 fast/game/tools/full、--compact 与 -- 之后原样参数", function()
     assert.are.same({ lane = "fast", compact = false, rest = {} }, test_tool.parse({}))
+    assert.are.same({ lane = "game", compact = false, rest = {} }, test_tool.parse({ "game" }))
+    assert.are.same({ lane = "tools", compact = false, rest = {} }, test_tool.parse({ "tools" }))
     assert.are.same({ lane = "full", compact = true, rest = {} }, test_tool.parse({ "full", "--compact" }))
     assert.are.same({ lane = "fast", compact = false, rest = { "--filter=x", "-v" } },
       test_tool.parse({ "--", "--filter=x", "-v" }))
@@ -40,11 +42,11 @@ describe("tools.test 车道驱动", function()
     assert.is_nil(test_tool.summary_of("no summary here"))
   end)
 
-  it("usage 列出 fast/full、--compact、-- 与退出码", function()
+  it("usage 列出 fast/game/tools/full、--compact、-- 与退出码", function()
     local text = test_tool.usage()
     assert.matches("用法", text)
-    assert.is_truthy(text:find("fast", 1, true))
-    assert.is_truthy(text:find("full", 1, true))
+    assert.is_truthy(text:find("test [fast|game|tools|full] [--compact]", 1, true))
+    assert.is_truthy(text:find("缺省车道 fast", 1, true))
     assert.is_truthy(text:find("--compact", 1, true))
     assert.is_truthy(text:find("退出码", 1, true))
   end)
