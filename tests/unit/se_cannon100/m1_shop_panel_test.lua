@@ -211,6 +211,33 @@ local function make_scene()
 end
 
 describe("M1 配件商店 EUI 面板", function()
+  it("新客户端从本人快照确定入场，迟到的陌生旧入场不能顶掉本局商店", function()
+    local s = make_scene()
+    local protocol = require("common.m0.protocol")
+    local function deliver(entryId, epoch, version, diamonds)
+      local payload = protocol.build_shop_state_sync({
+        entryId = entryId, connectionEpoch = epoch, snapshotVersion = version,
+        recoveryStatus = "ready", diamondBalance = diamonds,
+      })
+      assert.is_true(s.hooks.onCustomMessage(s.runtime, payload))
+    end
+
+    s.apply_snapshot({ entryId = "new" })
+    deliver("new", 1, 3, 100)
+    deliver("old", 3, 10, 900)
+    local view = s.panel.viewState
+    assert.are.equal("new", view.entryId)
+    assert.are.equal(1, view.connectionEpoch)
+    assert.are.equal(100, view.diamondBalance)
+    deliver("new", 1, 4, 200)
+    assert.are.equal(200, view.diamondBalance)
+
+    s.apply_snapshot({ entryId = "next" })
+    deliver("next", 1, 1, 50)
+    assert.are.equal("next", view.entryId)
+    assert.are.equal(50, view.diamondBalance)
+  end)
+
   it("保留 M0 商店节点与入口，对外开关接口控制同一配件商店面板", function()
     local s = make_scene()
     s.apply_snapshot({})

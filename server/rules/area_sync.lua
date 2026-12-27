@@ -28,7 +28,7 @@ local function same_position(first, second)
 end
 
 local function same_public_ship(previous, current)
-  return previous ~= nil and previous.kind == "ship" and current.kind == "ship"
+  return previous ~= nil and previous.kind == "ship"
     and previous.hp == current.hp and previous.hullTier == current.hullTier
     and previous.skin == current.skin and previous.maxHp == current.maxHp
     and previous.shieldUntil == current.shieldUntil
@@ -36,9 +36,7 @@ end
 
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
 function area.publish_ship(field, voyageId, position, state)
-  local last = field.objects[voyageId]
-  if last and last.hp == state.hp and last.hullTier == state.hullTier and last.skin == state.skin
-    and last.maxHp == state.maxHp and last.shieldUntil == state.shieldUntil then
+  if same_public_ship(field.objects[voyageId], state) then
     area.move_ship(field, voyageId, position)
     return false
   end
@@ -220,7 +218,7 @@ function area.refresh(field, session, now, request, hits, claims)
     if nearby(session.shipPosition, object, field.distance, now) then
       visible[id] = object
       local previous = view.visible[id]
-      if previous == nil or (previous ~= object and not same_public_ship(previous, object)) then
+      if previous ~= object and (object.kind ~= "ship" or not same_public_ship(previous, object)) then
         changes[id] = object
       end
     end

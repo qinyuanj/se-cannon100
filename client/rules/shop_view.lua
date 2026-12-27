@@ -56,7 +56,9 @@ local function make_default_raw_items()
 end
 
 -- 换入场时清空旧入场的商店投影，代次与版本都按新入场重新计数。
-local function reset_entry_view(state)
+local function switch_entry(state, entryId)
+  if state.entryId then state.closedEntryIds[state.entryId] = true end
+  state.entryId = entryId
   state.lastShopSyncVersion = 0
   state.hasShopSync = false
   state.reconciling = false
@@ -181,11 +183,7 @@ function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
         return { action = "ignored_entry" }
       end
       if state.entryId ~= snapshotEntryId then
-        if state.entryId ~= nil then
-          state.closedEntryIds[state.entryId] = true
-        end
-        state.entryId = snapshotEntryId
-        reset_entry_view(state)
+        switch_entry(state, snapshotEntryId)
       end
     end
     if type(snapshot.connectionEpoch) == "number" then
@@ -244,19 +242,11 @@ function shop_view.apply_shop_state_sync(state, payload)
   if not ok then
     return { action = "ignored_invalid" }
   end
-  if payload.connectionEpoch ~= nil then
-    state.hasExplicitShopEpoch = true
-  end
   if state.closedEntryIds[payload.entryId] then
     return { action = "ignored_entry" }
   end
   if state.entryId ~= payload.entryId then
-    -- 新入场的 epoch 与版本都从 1 重新计数，不能与旧入场比较数值。
-    if state.entryId ~= nil then
-      state.closedEntryIds[state.entryId] = true
-    end
-    state.entryId = payload.entryId
-    reset_entry_view(state)
+    switch_entry(state, payload.entryId)
   else
     if payload.connectionEpoch == nil and not accepts_unstamped_shop_packet(state) then
       return { action = "ignored_stale_connection" }
@@ -270,13 +260,13 @@ function shop_view.apply_shop_state_sync(state, payload)
     return { action = "ignored_stale_version" }
   end
   if payload.connectionEpoch ~= nil then
+    state.hasExplicitShopEpoch = true
     if payload.connectionEpoch ~= state.connectionEpoch then
       state.activePanel = nil
     end
     state.connectionEpoch = payload.connectionEpoch
   end
 
-  state.entryId = payload.entryId
   state.lastShopSyncVersion = payload.snapshotVersion
   state.hasShopSync = true
   state.recoveryStatus = payload.recoveryStatus
@@ -352,12 +342,6 @@ function shop_view.handle_open_panel_result(state, payload)
   if not ok then
     return { action = "ignored_invalid" }
   end
-  if payload.connectionEpoch ~= nil then
-    state.hasExplicitShopEpoch = true
-  end
-  if state.closedEntryIds[payload.entryId] then
-    return { action = "ignored_entry" }
-  end
   if state.entryId ~= nil and payload.entryId ~= state.entryId then
     return { action = "ignored_entry" }
   end
@@ -368,6 +352,7 @@ function shop_view.handle_open_panel_result(state, payload)
     and payload.connectionEpoch ~= state.connectionEpoch then
     return { action = "ignored_stale_connection" }
   end
+  if payload.connectionEpoch ~= nil then state.hasExplicitShopEpoch = true end
   if not payload.allowed then
     state.lastBlockReason = payload.reason
     state.activePanel = nil
