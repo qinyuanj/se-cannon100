@@ -202,6 +202,7 @@ describe("client.rules.ship_appearance_resolver", function()
     local function install_host_stub(opts)
       local loadedUnits = opts and opts.loadedUnits or {}
       local shipUnit = opts and opts.shipUnit or nil
+      local ships = opts and opts.ships
 
       _G.Vector3 = {
         New = function(x, y, z)
@@ -227,6 +228,9 @@ describe("client.rules.ship_appearance_resolver", function()
                 if shipUnit and shipUnit.Name == targetName then
                   return shipUnit
                 end
+                if ships and ships[targetName] then
+                  return ships[targetName]
+                end
                 return nil
               end,
             }
@@ -234,6 +238,9 @@ describe("client.rules.ship_appearance_resolver", function()
             return {
               LoadUnitAssetByData = function(_svc, uri, overrides)
                 assert.are.same(_G.Vector3.New(0, 0, 0), overrides.Position)
+                if type(loadedUnits[uri]) == "function" then
+                  return loadedUnits[uri]()
+                end
                 return loadedUnits[uri]
               end,
             }
@@ -246,6 +253,193 @@ describe("client.rules.ship_appearance_resolver", function()
         end,
       }
     end
+
+    local function make_hull_unit(voyageId)
+      local hull = {
+        Name = "m0_ship_" .. voyageId,
+        ModelVisible = true,
+      }
+      function hull:GetPivot()
+        return make_cframe(0, 0, 0, 0)
+      end
+      return hull
+    end
+
+    local function make_root_factory(roots)
+      return function()
+        local root = {
+          ModelVisible = true,
+        }
+        function root:GetDescendants()
+          return {}
+        end
+        function root:PivotTo(cf)
+          self.lastPivot = cf
+        end
+        function root:Destroy()
+          self.destroyed = true
+        end
+        roots[#roots + 1] = root
+        return { root }
+      end
+    end
+
+    it("本人重进与升阶换肤按快照切换预设，并清理旧航次外观", function()
+      local presentation = require("client.host.ship_presentation")
+      local manifest = migrated_manifest.get_manifest()
+      local function uriOf(key)
+        return migrated_manifest.get_entry(key, manifest).prefabUri
+      end
+
+      local ship1 = make_hull_unit("v1")
+      local ship2 = make_hull_unit("v2")
+      local ships = { [ship1.Name] = ship1 }
+      local rootsLv4, rootsSkin03, rootsLv7 = {}, {}, {}
+      install_host_stub({
+        ships = ships,
+        loadedUnits = {
+          [uriOf("ship_lv4")] = make_root_factory(rootsLv4),
+          [uriOf("skin_03")] = make_root_factory(rootsSkin03),
+          [uriOf("ship_lv7")] = make_root_factory(rootsLv7),
+        },
+      })
+
+      local pres = presentation.create({ manifest = manifest })
+      local runtime = { elapsedSeconds = 0 }
+      local snap1 = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 4, skin = "skin_03" },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snap1)
+      pres.hooks.onBindPresentation(runtime, snap1, {})
+      pres.hooks.onHeartbeat(runtime, 0.016, 1)
+
+      assert.are.equal("ship_preset:skin_03", pres:get_appearance_adapter().id)
+      assert.are.equal(1, #rootsSkin03)
+      assert.is_false(ship1.ModelVisible)
+
+      local snap2 = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 4 },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snap2)
+
+      assert.are.equal("ship_preset:ship_lv4", pres:get_appearance_adapter().id)
+      assert.is_true(rootsSkin03[1].destroyed)
+      assert.are.equal(1, #rootsLv4)
+      assert.is_false(ship1.ModelVisible)
+
+      local snap3 = {
+        entryId = "e2", voyageId = "v2", connectionEpoch = 2, controllable = false,
+        combat = { hullTier = 7 },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snap3)
+
+      assert.is_true(rootsLv4[1].destroyed)
+      assert.is_true(ship1.ModelVisible)
+      assert.are.equal(0, #rootsLv7)
+
+      ships[ship2.Name] = ship2
+      pres.hooks.onBindPresentation(runtime, snap3, {})
+      pres.hooks.onHeartbeat(runtime, 0.016, 2)
+
+      assert.are.equal("ship_preset:ship_lv7", pres:get_appearance_adapter().id)
+      assert.are.equal(1, #rootsLv7)
+      assert.is_false(ship2.ModelVisible)
+      assert.is_true(ship1.ModelVisible)
+      assert.are.equal(1, #rootsLv4)
+    end)
+
+    it("同船重复快照不反复挂载，无皮肤或未迁入皮肤回退同阶且缺字段保持原外观", function()
+      local presentation = require("client.host.ship_presentation")
+      local manifest = make_pending(migrated_manifest.get_manifest(), "skin_04")
+      local function uriOf(key)
+        return migrated_manifest.get_entry(key, manifest).prefabUri
+      end
+
+      local ship1 = make_hull_unit("v1")
+      local rootsLv2, rootsLv5, rootsSkin03 = {}, {}, {}
+      install_host_stub({
+        shipUnit = ship1,
+        loadedUnits = {
+          [uriOf("ship_lv2")] = make_root_factory(rootsLv2),
+          [uriOf("ship_lv5")] = make_root_factory(rootsLv5),
+          [uriOf("skin_03")] = make_root_factory(rootsSkin03),
+        },
+      })
+
+      local pres = presentation.create({ manifest = manifest })
+      local runtime = { elapsedSeconds = 0 }
+      local function apply(combat)
+        local snapshot = {
+          entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+          combat = combat,
+        }
+        pres.hooks.onSnapshotApplied(runtime, snapshot)
+        pres.hooks.onHeartbeat(runtime, 0.016, 1)
+      end
+
+      local first = { entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false, combat = { hullTier = 2 } }
+      pres.hooks.onSnapshotApplied(runtime, first)
+      pres.hooks.onBindPresentation(runtime, first, {})
+      apply({ hullTier = 2 })
+      assert.are.equal("ship_preset:ship_lv2", pres:get_appearance_adapter().id)
+      assert.are.equal(1, #rootsLv2)
+
+      apply({ hullTier = 2 })
+      apply({ hullTier = 2, skin = "" })
+      apply({ hp = 500 })
+      apply(nil)
+      assert.are.equal("ship_preset:ship_lv2", pres:get_appearance_adapter().id)
+      assert.are.equal(1, #rootsLv2)
+      assert.is_falsy(rootsLv2[1].destroyed)
+
+      apply({ hullTier = 2, skin = "skin_03" })
+      apply({ hullTier = 2, skin = "skin_03" })
+      assert.are.equal(1, #rootsSkin03)
+      assert.is_true(rootsLv2[1].destroyed)
+
+      apply({ hullTier = 2, skin = "skin_04" })
+      assert.are.equal("ship_preset:ship_lv2", pres:get_appearance_adapter().id)
+      assert.are.equal(uriOf("ship_lv2"), pres:get_appearance_adapter().presetUri)
+      assert.is_true(rootsSkin03[1].destroyed)
+      assert.are.equal(2, #rootsLv2)
+
+      apply({ hullTier = 2, skin = "skin_04" })
+      apply({ hullTier = 2, skin = "skin_99" })
+      assert.are.equal(2, #rootsLv2)
+
+      apply({ hullTier = 5, skin = "skin_99" })
+      assert.are.equal("ship_preset:ship_lv5", pres:get_appearance_adapter().id)
+      assert.is_true(rootsLv2[2].destroyed)
+      assert.are.equal(1, #rootsLv5)
+    end)
+
+    it("显式 appearanceAdapter 与 set_appearance_adapter 不被快照覆盖", function()
+      local presentation = require("client.host.ship_presentation")
+      local ship1 = make_hull_unit("v1")
+      install_host_stub({ shipUnit = ship1 })
+      local snapshot = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 7, skin = "skin_03" },
+      }
+
+      local explicitAdapter = presentation.create_simplified_hull_adapter({ id = "explicit_simplified" })
+      local pres = presentation.create({ appearanceAdapter = explicitAdapter })
+      pres.hooks.onSnapshotApplied({ elapsedSeconds = 0 }, snapshot)
+      pres.hooks.onBindPresentation(nil, snapshot, {})
+      pres.hooks.onHeartbeat({ elapsedSeconds = 0 }, 0.016, 1)
+      assert.are.equal(explicitAdapter, pres:get_appearance_adapter())
+      assert.are.equal("explicit_simplified", pres.state.appearanceHandle.adapterId)
+
+      local pres2 = presentation.create()
+      pres2:set_appearance_adapter(explicitAdapter)
+      pres2.hooks.onSnapshotApplied({ elapsedSeconds = 0 }, snapshot)
+      pres2.hooks.onBindPresentation(nil, snapshot, {})
+      pres2.hooks.onHeartbeat({ elapsedSeconds = 0 }, 0.016, 1)
+      assert.are.equal(explicitAdapter, pres2:get_appearance_adapter())
+      assert.are.equal("explicit_simplified", pres2.state.appearanceHandle.adapterId)
+    end)
 
     it("预设根无法移动时回收实例并保留简化船体", function()
       local presentation = require("client.host.ship_presentation")
