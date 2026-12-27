@@ -121,6 +121,11 @@ function sync_client.retry_sync(state, nowSeconds)
   return begin_new_request(state, nowSeconds)
 end
 
+function sync_client.next_operation_id(state)
+  state.operationSeq = state.operationSeq + 1
+  return string.format("%s:op:%d", state.runId, state.operationSeq)
+end
+
 local function queue_intent(state, intent, nowSeconds, build)
   local snapshot = state.currentSnapshot
   if not state.readiness.network or not snapshot or snapshot.recoveryStatus ~= constants.RECOVERY_STATUS.READY then
@@ -134,8 +139,7 @@ local function queue_intent(state, intent, nowSeconds, build)
   elseif not state.hasAuthorizedShip or (not snapshot.controllable and (action ~= "choose_skill" or death)) then
     return { action = "blocked", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
   end
-  state.operationSeq = state.operationSeq + 1
-  local id = string.format("%s:op:%d", state.runId, state.operationSeq)
+  local id = sync_client.next_operation_id(state)
   local message, reason = build(snapshot.entryId, snapshot.voyageId, id, intent, snapshot.connectionEpoch)
   if not message then
     return { action = "blocked", reason = reason }

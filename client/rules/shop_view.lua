@@ -3,6 +3,7 @@
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local sync_client = require("client.rules.sync_client")
 
 local shop_view = {}
 
@@ -130,7 +131,6 @@ function shop_view.new()
     recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
     reconciling = false,
     pendingReconcile = false,
-    autoAimToggleSeq = 0,
     confirmedProgress = 0,
     diamondBalance = 0,
     activePanel = nil,
@@ -315,7 +315,7 @@ function shop_view.handle_panel_cancelled(state, businessId)
   }
 end
 
-function shop_view.request_toggle_auto_aim(state, enabled)
+function shop_view.request_toggle_auto_aim(state, enabled, syncState)
   local view = project_item_view(state, catalog.BUSINESS_IDS.AUTO_AIM)
   if not view.canToggleAutoAim or type(state.entryId) ~= "string" or #state.entryId == 0 then
     return {
@@ -323,14 +323,13 @@ function shop_view.request_toggle_auto_aim(state, enabled)
       reason = constants.REJECT_REASON.ENTITLEMENT_NOT_OWNED,
     }
   end
-  state.autoAimToggleSeq = (state.autoAimToggleSeq or 0) + 1
   return {
     action = "send_auto_aim_toggle",
     enabled = enabled == true,
     message = protocol.build_auto_aim_toggle_request({
       entryId = state.entryId,
       enabled = enabled == true,
-      operationId = string.format("auto_aim_toggle:%s:%d", state.entryId, state.autoAimToggleSeq),
+      operationId = syncState and sync_client.next_operation_id(syncState),
     }),
   }
 end

@@ -82,7 +82,9 @@ local function make_client_env()
     node.HitTest = function() return true end
     node.GetWorldPosition = function(self)
       local p = self.Position or { x = 0, y = 0 }
-      return { x = p.x + (self.Size and self.Size.x or 0) * 0.5, y = p.y + (self.Size and self.Size.y or 0) * 0.5 }
+      local parent = self.Parent
+      if not parent or not parent.Position then return p end
+      return { x = parent.Position.x + p.x, y = parent.Position.y - parent.Size.y + p.y }
     end
     return node
   end
@@ -135,7 +137,7 @@ local function make_client_env()
   local runtime = {
     elapsedSeconds = 0,
     sentMessages = {},
-    syncState = { currentSnapshot = snapshot },
+    syncState = { currentSnapshot = snapshot, runId = "cli-first", operationSeq = 0 },
     hooks = nil,
     send_message = function(self, msg)
       self.sentMessages[#self.sentMessages + 1] = msg
@@ -279,13 +281,12 @@ describe("M1 #39 自动自瞄探针脚本", function()
     assert.matches("statusLabel=已拥有", text, 1, true)
     local probe = client_main.autoAimProbe
     assert.matches("自瞄:_开启", probe.read(), 1, true)
-    assert.is_falsy(probe.positions():find("toggle_px=none", 1, true))
-    assert.matches("toggle_px=", probe.positions(), 1, true)
+    assert.matches("toggle_px=508,316", probe.positions(), 1, true)
 
     local off = probe.toggle(false)
     assert.matches("action=send_auto_aim_toggle", off, 1, true)
     assert.is_equal(1, #client_main.runtime.sentMessages)
-    assert.is_equal("auto_aim_toggle:entry-1:1", client_main.runtime.sentMessages[1].operationId)
+    assert.is_equal("cli-first:op:1", client_main.runtime.sentMessages[1].operationId)
     assert.is_false(client_main.runtime.sentMessages[1].enabled)
 
     ledger:set_auto_aim_enabled({
@@ -293,8 +294,22 @@ describe("M1 #39 自动自瞄探针脚本", function()
     })
     push_sync(2, false)
     assert.matches("自瞄:_关闭", probe.read(), 1, true)
+    local _, rejoined = make_client_env()
+    local nextRuntime = rejoined.runtime
+    nextRuntime.syncState.runId = "cli-reconnected"
+    local snapshot = nextRuntime.syncState.currentSnapshot
+    snapshot.recoveryStatus = constants.RECOVERY_STATUS.READY
+    snapshot.entitlements.autoAimOwned = true
+    rejoined.hooks.onSnapshotApplied(nextRuntime, snapshot)
+    local reenable = rejoined.shopPanel:request_toggle_auto_aim(true)
+    assert.is_equal("entry-1", reenable.message.entryId)
+    assert.is_equal("cli-reconnected:op:1", reenable.message.operationId)
+    client_main.shopPanel:request_reconcile()
+    assert.matches("labelText=自瞄:_核对中", probe.read(), 1, true)
     push_sync(3, true)
     assert.matches("核对中", probe.read(), 1, true)
+    push_sync(4, false)
+    assert.matches("labelText=自瞄:_已拥有", probe.read(), 1, true)
 
     services.RunService.Heartbeat:Fire(0.1)
     assert.is_true(#probe.events > 0)

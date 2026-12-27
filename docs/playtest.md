@@ -265,6 +265,40 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance "百人海战大乱
 
 第一次击沉后甲 50/100、余额 260。第二次击沉后从 2、6、19 中选 19，甲升至 2 级、0/150、520/600、余额 320、赏金 120、连杀 2、赏格 105，火炮装填 5 秒。乙两次复活截止均为致命命中后 15 秒，新船护盾各 5 秒。回读甲修订 22，持实心弹、技能 10 和 19，已收两笔。乙修订 23，余额 50，两次阵亡和两笔已确认待发。清理后仅剩 PC 一船一泊位。退出 `FRESH_COMPLETE`，零错误、零警告，地图干净，三类代码差异为零。
 
+### 自主模式
+
+在全新隔离域将 `server/main.lua` 中的 `LOCAL_BOT_TEST_ENABLED` 设为 `true`，保持 `LOCAL_BOT_AUTO_MODE = "autonomous"`。按隔离双档流程部署，用 `-FirstSkill 10 -KeepPlaying` 启动。在服务端加载 [自主探针](../tools/e2e/m1_autonomous_probe.lua)，它会接管主入口已创建的 `auto_1`。用 `return require("server.main").autonomousProbe.read()` 查看射位、目标、开火、受击与复活计数。
+
+1. 调用 `passive()`，让玩家留在港内。查看机器人自动选 10、出港、开箱和拾瓶。可用 `require("server.rules.pickups").set_roll(require("server.main").runtime.pickups, "bottle", 1)` 固定下一次拾瓶奖励。核对 `sessionsByAccount.bot_auto_1.combat.pickup` 与 `growth.balance`。
+2. 将玩家船驶到机器人 70 米内的开阔水域，调用 `engage(88)`。追击到 16 米内时，让玩家用火炮与鱼雷反击。实测把玩家船摆在机器人侧方约 38 米处，客户端按复制到的船体中心提交拖瞄请求，机器人自主寻路、瞄准、开火。
+3. 核对 `sinks`、`respawns` 和新航次，调用 `stop()` 后轮询 `read()` 至 `residualClean=true`。退出试玩，恢复默认主档和 `LOCAL_BOT_TEST_ENABLED = false` 并重新部署。
+
+`tmp/swarm-b7-c2-40766e3/b7-auto-main/`（`ed80ef1`）与 `b7-auto-final/`（`016d612`）均完成出港、寻宝、拾瓶、追击和复活，退出 `FRESH_COMPLETE`，零错误、零警告，地图干净，三类代码差异为零。后者构建 `m1-b7-c1-r5`，第 2 行宝箱后余额 300，第 11 行漂流瓶后 350。交火中机器人生命 500 → 280 → 160 → 0，普通复活后 `voyage:3` 满血出港。航行中停用自主模式，`isMoving` 当场由真变假。清理后只剩 PC 的一船、一泊位、一份监听。见 `steps.jsonl`、`chase.png`、`wounded.png`、`sunk.png`。
+
+## M1-C1 永久自瞄与两件样品
+
+### 隔离档复跑
+
+用[隔离双档复跑](#隔离双档复跑)的独立域和 `-KeepPlaying` 入口，依次加载双端 `m1_contest_probe.lua`、客户端 `m1_weapon_probe.lua` 和双端 [自瞄探针](../tools/e2e/m1_auto_aim_probe.lua)。在相应端用 `return require("server.main").autoAimProbe.read()` 或 `return require("client.main").autoAimProbe.read()` 读状态。写入和回读用服务端调用，每次等 `poll()` 结束再继续。
+
+1. 在新档点 `toggle_px`，查看客户端 `trace()`。服务端 `inject_auto_aim()` 通过永久道具账本模拟持有，读回后再次点击开关。按当前屏幕回报的按钮中心操作。
+2. 关闭时用 `place("A",120,60,270)` 与 `place("B",80,60,90)` 摆位，开启后查看 `trace(8)` 和乙的生命。移乙入港，等两件武器装填完。让目标在手动火炮送达当步进入射程，比较两条受理记录的 `now`。可在 [离线战斗用例](../tests/unit/se_cannon100/auto_aim_combat_test.lua) 重放同一步、等距目标、树干、门线与失联。
+3. 关闭开关。依次 `diamond_step(1)`、`diamond_step(2)`，两次 `spend_diamonds(100,"c1_spend_1")`，再 `read_back()`。先停双端自瞄探针，随后按争夺流程清理并退出。沿用同一隔离域重进，重新挂探针并回读。
+4. 另开全新域跑 `diamond_sequence()`。等 `pass=true`，查 `contestProbe.writes()` 的五笔累计入账、第六份拒绝和扣款记录。清理后恢复默认主档再部署。
+
+### 实测回执
+
+证据目录 `tmp/swarm-b7-c2-40766e3/`。构建 `m1-b7-c1-r2`、`r3`、`r4`。四局退出均为 `FRESH_COMPLETE`，零错误与警告，地图干净，三类代码差异为零。
+
+| 会话 | 操作和结果 |
+| --- | --- |
+| `c1-aim-a` · `468688f` | 未持有点按返回 `entitlement_not_owned`，另发开启请求后服务端仍关闭。隔离解锁后 40 米仅发鱼雷，乙 500 → 400。用一次性监听在收到正式火炮点按的物理步回读前把乙置于 24 米处。时间 `1798379352.997` 同时受理手动炮 `op:2` 与自动雷，齐射号 2、3。下一轮自动炮在 6.006 秒后受理。目标持盾与甲被封印时均停火。关自瞄后领取两份，消费 100 并同号重放，主档剩 100。 |
+| `c1-back` · `5d5839d` | 同域重新进场，永久自瞄仍持有、开关关闭、已记 2 份、余额 100。点核对后在客户端暂留一份商店同步，界面显示核对中，放行后恢复已拥有。 |
+| `c1-gems` · `44053a2` | 累计 0、1、1、2、1、2 依次增加 0、100、0、100、0、0。累计至 5 份共 500 钻石，第 6 份返回 `limit_reached_blocked`，花完再读 6、5、2、1 均增加 0。主档与 PC 余额均为 0，已计份数 5。 |
+| `c1-final` · `5779b19` | 重进用新客户端运行号的 `op:1` 开启。在 `1798380317.143` 同步受理手动炮 `op:2` 与自动雷，个人快照带回两份装填截止。`op:3` 再次关闭，余额 100。 |
+
+两件样品使用隔离依据。[目录](../common/m0/catalog.lua)三套环境的 `rawId`、`productId`、`commodityId` 为空，`commodityInfos` 无映射。真实购买和回调待绑定后核对消耗方式、永久及单次限购、`CommodityNum`、跨局累计份数、`GoodsPurchaseCompleted` 与 `CommodityObtain` 的触发和携入标记。
+
 ## M1-A5、A6 实弹与航行实测
 
 基线 `28b776f` 的 PC 会话 `96fa4c8` 已驶出西北门。正常入口的火炮和鱼雷均返回 `hook=nil accepted=false reason=weapon_unhandled`。修复版使用协议 3。以下目录均相对于本机回执根目录 `tmp/m1-combat-28b776f-01a2b51c/`。

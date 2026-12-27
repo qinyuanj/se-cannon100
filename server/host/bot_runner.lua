@@ -526,6 +526,11 @@ function RunnerMethods:stop_autonomous(reason)
     return { ok = true, stopped = true, phase = record.state.phase }
   end
   self.autoAutonomous = false
+  local session = self.runtime and session_registry.get_session(self.runtime.registry, record.accountKey)
+  local pose = self.shipBody and self.shipBody:get_ship_pose(record.accountKey)
+  if session and pose then
+    self:_stop_autonomous_control(record, session, pose, self:_now())
+  end
   record.stopped = true
   autonomous_bot.cancel(record.state, reason or "stopped")
   self:_log_autonomous("stopped", record)
@@ -845,6 +850,7 @@ function RunnerMethods:_step_autonomous(nowSeconds)
           position = { x = position.x, y = position.y, z = position.z },
           headingDeg = otherPose and otherPose.headingDeg or otherSession.shipHeadingDeg or 0,
           hp = otherSession.combat.hp,
+          shieldUntil = otherSession.combat.shieldUntil,
           isMoving = otherPose and otherPose.isMoving == true or false,
           moveDirX = otherPose and otherPose.moveDirX or nil,
           moveDirZ = otherPose and otherPose.moveDirZ or nil,

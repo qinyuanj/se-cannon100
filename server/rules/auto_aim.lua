@@ -3,7 +3,6 @@ local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
 local combat_protocol = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m2.weapons")
 local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
 local continuous_effects = require("server.rules.continuous_effects")
@@ -63,27 +62,13 @@ function auto_aim.select_target(state, session, weapon, now, sessions)
     return nil, "cooldown", cooldownDeadline
   end
 
-  local shot, reason = weapons.snapshot(ship_stats.resolve(session.combat), weapon, now)
-  if not shot then
-    return nil, reason
-  end
-
   local ship = ship_stats.resolve(session.combat)
-  local pose = {
-    accountKey = session.accountKey,
-    entryId = session.entryId,
-    voyageId = session.voyageId,
-    position = session.shipPosition,
-    headingDeg = session.shipHeadingDeg or 0,
-  }
-  -- 基准炮口到船心的水平径向偏移左右对称，用于不丢可达候选的粗筛。
-  local reference = ballistics.project(ship, pose, { weapon = weapon, aimMode = "tap" }, now, nil)
-  local muzzleRadius = 0
-  if reference and reference.salvo and reference.salvo.origin then
-    local origin = reference.salvo.origin
-    muzzleRadius = math.sqrt(horizontal_distance_squared(origin, session.shipPosition))
-  end
-  local coarseLimit = shot.range + muzzleRadius
+  local pose = { position = session.shipPosition, headingDeg = session.shipHeadingDeg or 0 }
+  local reference, reason = ballistics.project(ship, pose, { weapon = weapon, aimMode = "tap" }, now)
+  if not reference then return nil, reason end
+  -- 左右两舷的炮口到船心等距，粗筛时要额外留出这段距离。
+  local muzzleRadius = math.sqrt(horizontal_distance_squared(reference.salvo.origin, session.shipPosition))
+  local coarseLimit = reference.range + muzzleRadius
   local coarseLimitSquared = coarseLimit * coarseLimit
 
   local candidates = {}

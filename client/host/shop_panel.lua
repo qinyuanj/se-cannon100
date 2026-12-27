@@ -622,6 +622,8 @@ end
 function PanelMethods:request_reconcile(businessId)
   local res = shop_view.request_reconcile(self.viewState, businessId, "manual_refresh")
   if res.action == "send_reconcile_request" and self.runtimeInstance and self.runtimeInstance.send_message then
+    self.viewState.reconciling = true
+    self:render()
     self.runtimeInstance:send_message(res.message)
   end
   return res
@@ -644,7 +646,8 @@ function PanelMethods:request_open_purchase_panel(businessId)
 end
 
 function PanelMethods:request_toggle_auto_aim(enabled)
-  local res = shop_view.request_toggle_auto_aim(self.viewState, enabled)
+  local sync = self.runtimeInstance and self.runtimeInstance.syncState
+  local res = shop_view.request_toggle_auto_aim(self.viewState, enabled, sync)
   if res.action == "send_auto_aim_toggle" and self.runtimeInstance and self.runtimeInstance.send_message then
     self.runtimeInstance:send_message(res.message)
   end

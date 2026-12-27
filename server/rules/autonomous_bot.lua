@@ -7,6 +7,7 @@ local combat_protocol = require("common.m1.combat_protocol")
 local harbor_geometry = require("common.m1.harbor_geometry")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m2.weapons")
+local continuous_effects = require("server.rules.continuous_effects")
 
 local autonomous_bot = {}
 
@@ -38,7 +39,6 @@ autonomous_bot.LIMITS = {
   DEPART_LEG_COUNT = 5,
   WAYPOINT_TOLERANCE_METERS = 0.25,
   DEPART_TOLERANCE_METERS = 0.25,
-  STAGING_TOLERANCE_METERS = 0.1,
   SPOT_TOLERANCE_METERS = 0.05,
   STAGING_RUN_METERS = 10,
   NORTH_HEADING_TOLERANCE_DEG = 0.75,
@@ -572,7 +572,8 @@ local function enemy_list(snapshot)
   local harbor = snapshot.scene and snapshot.scene.harbor or nil
   local function attackable(enemy)
     return type(enemy) == "table" and (not enemy.voyageId or enemy.voyageId ~= snapshot.voyageId)
-      and point_valid(enemy.position)
+      and (enemy.hp or 1) > 0 and point_valid(enemy.position)
+      and not continuous_effects.is_shielded(enemy, snapshot.now)
       and not (harbor and harbor_geometry.in_harbor(harbor, enemy.position))
   end
   if type(snapshot.enemies) == "table" then
@@ -595,6 +596,7 @@ local function enemy_list(snapshot)
         position = object.position,
         headingDeg = 0,
         hp = object.hp,
+        shieldUntil = object.shieldUntil,
         isMoving = false,
       }
       if attackable(enemy) then
@@ -786,7 +788,7 @@ local function step_chest(state, snapshot, chest, nowSeconds)
   }
   local runUp = candidate.center.z - snapshot.pose.position.z
   if state.stagedChestKey == key and state.alignedChestKey ~= key
-    and (math.abs(snapshot.pose.position.x - staging.x) > 1.5
+    and (math.abs(snapshot.pose.position.x - staging.x) > autonomous_bot.LIMITS.SPOT_TOLERANCE_METERS
       or runUp < -2
       or runUp > autonomous_bot.LIMITS.STAGING_RUN_METERS + 2) then
     state.stagedChestKey = nil
@@ -799,7 +801,7 @@ local function step_chest(state, snapshot, chest, nowSeconds)
         staging,
         autonomous_bot.PHASES.SAILING_CHEST,
         fields,
-        autonomous_bot.LIMITS.STAGING_TOLERANCE_METERS
+        autonomous_bot.LIMITS.SPOT_TOLERANCE_METERS
       )
       if plan then
         plan.reason = "chest_approach"
@@ -813,25 +815,6 @@ local function step_chest(state, snapshot, chest, nowSeconds)
     end
 
     local remainingZ = candidate.center.z - snapshot.pose.position.z
-    local horizontalError = math.abs(snapshot.pose.position.x - staging.x)
-    if horizontalError > autonomous_bot.LIMITS.STAGING_TOLERANCE_METERS then
-      local plan, routeReason = navigate(
-        state,
-        snapshot,
-        staging,
-        autonomous_bot.PHASES.SAILING_CHEST,
-        fields,
-        autonomous_bot.LIMITS.STAGING_TOLERANCE_METERS
-      )
-      if plan then
-        plan.reason = "chest_line_up"
-        return plan
-      end
-      if routeReason ~= "arrived" then
-        fields.reason = routeReason
-        return base_plan(state, snapshot, autonomous_bot.PHASES.HOLDING, "stop", fields)
-      end
-    end
     if remainingZ > autonomous_bot.LIMITS.SPOT_TOLERANCE_METERS then
       local baseSpeed = finite(snapshot.pose.baseSpeed) and snapshot.pose.baseSpeed > 0
         and snapshot.pose.baseSpeed or constants.SHIP_BASE_SPEED

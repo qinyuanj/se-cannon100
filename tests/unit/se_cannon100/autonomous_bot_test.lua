@@ -288,6 +288,25 @@ describe("server.rules.autonomous_bot 行为状态机", function()
     assert.is_false(state.pendingRespawn)
   end)
 
+  it("自主对位时先消除横向误差，不能以偏出射位的航线直行", function()
+    local chest = chest_object()
+    local current = snapshot({ pose = pose_at(166.18, 124.453, 0), objects = { [chest.id] = chest } })
+    local plan = autonomous_bot.step(autonomous_bot.new(), current, 1)
+    assert.are.equal("turn", plan.action)
+    assert.is_true(plan.dirX < 0)
+  end)
+
+  it("自主追击遇护盾先解除锁定，护盾截止时再开火", function()
+    local state = autonomous_bot.new()
+    local enemy = { voyageId = "target", hp = 500, position = { x = 120, y = 0, z = 100 } }
+    local current = snapshot({ pose = pose_at(110, 100, 90), enemies = { enemy } })
+    assert.are.equal("fire", autonomous_bot.step(state, current, 1).action)
+    enemy.shieldUntil = 8
+    assert.are_not.equal("fire", autonomous_bot.step(state, current, 7.99).action)
+    assert.is_nil(state.enemyVoyageId)
+    assert.are.equal("fire", autonomous_bot.step(state, current, 8).action)
+  end)
+
   it("首次技能尚未选定时只等待，不提交操控或开火", function()
     local state = autonomous_bot.new()
     local current = snapshot({

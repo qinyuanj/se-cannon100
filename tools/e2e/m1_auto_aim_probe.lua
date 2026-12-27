@@ -470,13 +470,13 @@ local function log(kind, text)
 end
 
 local function coordinates(name, node)
-  if not node or type(node.GetWorldPosition) ~= "function" then
-    return string.format("%s_px=none,none", name)
-  end
-  local ok, ui = pcall(function() return node:GetWorldPosition() end)
-  if not ok or not ui or not input then return string.format("%s_px=none,none", name) end
-  local ok_screen, screen = pcall(input.ConvertUIToScreenPosition, input, ui)
-  if not ok_screen or not screen then return string.format("%s_px=none,none", name) end
+  if not node then return name .. "_px=none,none" end
+  local anchor = node:GetWorldPosition()
+  local ui = Vector2.New(
+    anchor.x + (0.5 - node.Anchor.x) * node.Size.x,
+    anchor.y + (0.5 - node.Anchor.y) * node.Size.y
+  )
+  local screen = input:ConvertUIToScreenPosition(ui)
   return string.format("%s_ui=%.1f,%.1f %s_px=%.0f,%.0f", name, ui.x, ui.y, name, screen.x, screen.y)
 end
 
@@ -489,14 +489,6 @@ function probe.positions()
     coordinates("buy", widgets.buyButton),
     coordinates("reconcile", panel.reconcileButton),
   }
-  local ok_ammo, ammo_positions = pcall(function() return panel:get_ammo_shop_positions() end)
-  if ok_ammo and ammo_positions then
-    local buy2 = ammo_positions.buy_2
-    local switch2 = ammo_positions.switch_2
-    fields[#fields + 1] = string.format("buy2_px=%s,%s switch2_px=%s,%s",
-      buy2 and num(buy2.px) or "none", buy2 and num(buy2.py) or "none",
-      switch2 and num(switch2.px) or "none", switch2 and num(switch2.py) or "none")
-  end
   return table.concat(fields, " ")
 end
 

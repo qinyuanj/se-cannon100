@@ -622,6 +622,9 @@ describe("server.host.bot_runner 自主模式入场、首选与回收", function
     assert.are.equal(10, explicit.skillId)
     assert.are.equal(1, explicit.choiceNumber)
 
+    assert.is_true(runner:get_bot_status("auto_1").pose.isMoving)
+    runner:stop_autonomous()
+    assert.is_false(runner:get_bot_status("auto_1").pose.isMoving)
     runner:stop()
     bus:flush_tasks()
     status = runner:get_bot_status("auto_1")
