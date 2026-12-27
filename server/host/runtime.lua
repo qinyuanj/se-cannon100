@@ -446,35 +446,59 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.LoseClient:Connect(function()
-      if instance.playerConnections[accountKey] ~= conns then return end
-      local disc = session_registry.mark_disconnected(registry, accountKey, server_now())
-      if disc.action == "disconnected" then
-        if revival then revival:connection(instance, disc.session, false) end
-        safe_call(instance.hooks.onSessionDisconnected, instance, disc, player)
-      end
+      if instance.playerConnections[accountKey] ~= conns or instance.playersByAccount[accountKey] ~= player then return end
+      return instance:lose_client(player)
     end)
 
     conns[#conns + 1] = player.OnRelay:Connect(function()
-      if instance.playerConnections[accountKey] ~= conns then return end
-      budgets[accountKey] = nil
-      instance.connectionSeq = instance.connectionSeq + 1
-      local result = session_registry.register_player(registry, {
-        accountKey = accountKey,
-        displayName = player:GetName(),
-        actorKind = constants.ACTOR_KINDS.PLAYER,
-        connectionId = string.format("%s:conn:%d", runId, instance.connectionSeq),
-        requiresRecovery = false,
-      }, server_now())
-      if result.message then
-        fire_to_account(accountKey, result.message)
-        if revival then revival:connection(instance, result.session, true) end
-      end
-      if result.action == "reconnected"
-        and result.session.state == constants.SESSION_STATE.RECOVERING
-        and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
-        safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
-      end
+      if instance.playerConnections[accountKey] ~= conns or instance.playersByAccount[accountKey] ~= player then return end
+      return instance:relay_client(player)
     end)
+  end
+
+  function instance:lose_client(player)
+    if not player then return { action = "ignored", reason = "missing_player" } end
+    local accountKey = tostring(player.UserId)
+    if self.playersByAccount[accountKey] ~= player then
+      return { action = "ignored", reason = "stale_player" }
+    end
+    local disc = session_registry.mark_disconnected(registry, accountKey, server_now())
+    if disc.action == "disconnected" then
+      if revival then revival:connection(instance, disc.session, false) end
+      safe_call(self.hooks.onSessionDisconnected, self, disc, player)
+    end
+    return disc
+  end
+
+  function instance:relay_client(player)
+    if not player then return { action = "ignored", reason = "missing_player" } end
+    local accountKey = tostring(player.UserId)
+    if self.playersByAccount[accountKey] ~= player then
+      return { action = "ignored", reason = "stale_player" }
+    end
+    -- 顶号接回后旧回调闭包失效，迟到的旧 LoseClient/OnRelay 不再误伤新连接。
+    bind_player_signals(accountKey, player)
+    self.connectionSeq = self.connectionSeq + 1
+    local result = session_registry.register_player(registry, {
+      accountKey = accountKey,
+      displayName = player:GetName(),
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      connectionId = string.format("%s:conn:%d", runId, self.connectionSeq),
+      requiresRecovery = safe_call(activeHooks.requiresRecovery, accountKey, player) == true,
+    }, server_now())
+    if result.message then
+      self:send_message(accountKey, result.message)
+      if revival then revival:connection(instance, result.session, true) end
+    end
+    if result.action == "spawned" then
+      result = spawned(result, player)
+      safe_call(self.hooks.onPlayerJoined, self, player, result.session)
+    elseif (result.action == "reconnected" or result.action == "rebound")
+      and result.session.state == constants.SESSION_STATE.RECOVERING
+      and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+      safe_call(self.hooks.onPlayerJoined, self, player, result.session)
+    end
+    return result
   end
 
   local function handle_player_added(player)
@@ -512,6 +536,10 @@ function runtime.start(hooks)
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     elseif result.action == "rebound" then
       fire_to_account(accountKey, result.message)
+      if result.session.state == constants.SESSION_STATE.RECOVERING
+        and result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
+        safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+      end
     elseif result.action == "recovering" or result.action == "reconnected" then
       if revival and result.action == "reconnected" then revival:connection(instance, result.session, true) end
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
@@ -611,7 +639,7 @@ function runtime.start(hooks)
             return
           end
           local okAuth = session_registry.validate_action_authority(
-            registry, sender, payload.entryId, payload.voyageId
+            registry, sender, payload.entryId, payload.voyageId, payload.connectionEpoch
           )
           if not okAuth then
             return

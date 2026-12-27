@@ -248,6 +248,7 @@ function protocol.build_control_input(fields)
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     voyageId = fields.voyageId,
+    connectionEpoch = fields.connectionEpoch or 1,
     inputSeq = fields.inputSeq,
     dirX = fields.dirX or 0,
     dirZ = fields.dirZ or 0,
@@ -272,6 +273,7 @@ function protocol.validate_control_input(payload, authorityAccountKey, authority
   end
   if not is_non_empty_string(payload.entryId)
     or not is_non_empty_string(payload.voyageId)
+    or not is_positive_integer(payload.connectionEpoch)
     or not is_positive_integer(payload.inputSeq)
     or not is_finite_number(payload.dirX)
     or not is_finite_number(payload.dirZ)
@@ -288,6 +290,7 @@ function protocol.build_shop_open_panel_request(fields)
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
+    connectionEpoch = fields.connectionEpoch or 1,
     businessId = fields.businessId,
   }
 end
@@ -306,7 +309,8 @@ function protocol.validate_shop_open_panel_request(payload, authorityAccountKey,
     or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
-  if not is_non_empty_string(payload.entryId) or not catalog.is_valid_business_id(payload.businessId) then
+  if not is_non_empty_string(payload.entryId) or not is_positive_integer(payload.connectionEpoch)
+    or not catalog.is_valid_business_id(payload.businessId) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   return true, nil
@@ -318,6 +322,7 @@ function protocol.build_shop_open_panel_result(fields)
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
+    connectionEpoch = fields.connectionEpoch,
     businessId = fields.businessId,
     allowed = fields.allowed == true,
     rawId = is_non_empty_string(fields.rawId) and fields.rawId or nil,
@@ -339,6 +344,7 @@ function protocol.validate_shop_open_panel_result(payload)
     return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
   end
   if not is_non_empty_string(payload.entryId)
+    or (payload.connectionEpoch ~= nil and not is_positive_integer(payload.connectionEpoch))
     or not catalog.is_valid_business_id(payload.businessId)
     or type(payload.allowed) ~= "boolean"
     or not is_finite_number(payload.showTimeSeconds)
@@ -357,6 +363,7 @@ function protocol.build_shop_reconcile_request(fields)
     type = constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
+    connectionEpoch = fields.connectionEpoch or 1,
     businessId = fields.businessId,
     trigger = fields.trigger or "client_report",
   }
@@ -376,7 +383,8 @@ function protocol.validate_shop_reconcile_request(payload, authorityAccountKey, 
     or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
-  if not is_non_empty_string(payload.entryId) or not is_non_empty_string(payload.trigger) then
+  if not is_non_empty_string(payload.entryId) or not is_positive_integer(payload.connectionEpoch)
+    or not is_non_empty_string(payload.trigger) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if payload.businessId ~= nil and not catalog.is_valid_business_id(payload.businessId) then
@@ -391,6 +399,7 @@ function protocol.build_auto_aim_toggle_request(fields)
     type = constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
+    connectionEpoch = fields.connectionEpoch or 1,
     enabled = fields.enabled == true,
     operationId = fields.operationId,
   }
@@ -410,7 +419,8 @@ function protocol.validate_auto_aim_toggle_request(payload, authorityAccountKey,
     or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
-  if not is_non_empty_string(payload.entryId) or type(payload.enabled) ~= "boolean"
+  if not is_non_empty_string(payload.entryId) or not is_positive_integer(payload.connectionEpoch)
+    or type(payload.enabled) ~= "boolean"
     or (payload.operationId ~= nil and (not is_non_empty_string(payload.operationId)
       or #payload.operationId > 160)) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
@@ -444,6 +454,7 @@ function protocol.build_shop_state_sync(fields)
     type = constants.MESSAGE_TYPES.SHOP_STATE_SYNC,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
+    connectionEpoch = fields.connectionEpoch,
     snapshotVersion = fields.snapshotVersion or 1,
     recoveryStatus = fields.recoveryStatus,
     reconciling = fields.reconciling == true,
@@ -484,6 +495,7 @@ function protocol.validate_shop_state_sync(payload)
     return false, constants.REJECT_REASON.PROTOCOL_MISMATCH
   end
   if not is_non_empty_string(payload.entryId)
+    or (payload.connectionEpoch ~= nil and not is_positive_integer(payload.connectionEpoch))
     or not is_positive_integer(payload.snapshotVersion)
     or not VALID_RECOVERY_STATUS[payload.recoveryStatus]
     or type(payload.reconciling) ~= "boolean"

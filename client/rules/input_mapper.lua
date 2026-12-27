@@ -113,6 +113,7 @@ function input_mapper.new(config)
       and cfg.keepAliveSeconds or constants.CONTROL_INPUT_KEEPALIVE_SECONDS,
     entryId = nil,
     voyageId = nil,
+    connectionEpoch = nil,
     inputSeq = 0,
     lastSentMoving = false,
     lastSentDirX = 0,
@@ -122,10 +123,18 @@ function input_mapper.new(config)
   }
 end
 
-function input_mapper.bind_ship(state, entryId, voyageId)
+function input_mapper.set_connection_epoch(state, connectionEpoch)
+  if type(connectionEpoch) == "number" and connectionEpoch >= 1 and math.type(connectionEpoch) == "integer" then
+    state.connectionEpoch = connectionEpoch
+  end
+  return state.connectionEpoch
+end
+
+function input_mapper.bind_ship(state, entryId, voyageId, connectionEpoch)
   if not is_non_empty_string(entryId) or not is_non_empty_string(voyageId) then
     return { action = "invalid_binding" }
   end
+  input_mapper.set_connection_epoch(state, connectionEpoch)
   if state.entryId == entryId and state.voyageId == voyageId then
     return { action = "kept", entryId = entryId, voyageId = voyageId, inputSeq = state.inputSeq }
   end
@@ -144,6 +153,7 @@ end
 function input_mapper.unbind_ship(state)
   state.entryId = nil
   state.voyageId = nil
+  state.connectionEpoch = nil
   state.inputSeq = 0
   state.lastSentMoving = false
   state.lastSentDirX = 0
@@ -169,6 +179,7 @@ function input_mapper.submit_stop(state, nowSeconds)
     message = protocol.build_control_input({
       entryId = state.entryId,
       voyageId = state.voyageId,
+      connectionEpoch = state.connectionEpoch,
       inputSeq = seq,
       dirX = 0,
       dirZ = 0,
@@ -228,6 +239,7 @@ function input_mapper.sample(state, rawInput, nowSeconds)
     message = protocol.build_control_input({
       entryId = state.entryId,
       voyageId = state.voyageId,
+      connectionEpoch = state.connectionEpoch,
       inputSeq = seq,
       dirX = dirX,
       dirZ = dirZ,

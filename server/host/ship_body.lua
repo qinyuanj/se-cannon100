@@ -351,7 +351,8 @@ function ship_body.create(options)
     onSessionCleanup = function(_runtimeInstance, cleanup, _player)
       manager:cleanup_for_session(cleanup)
     end,
-    onControlInput = function(_runtimeInstance, sender, payload, _session)
+    onControlInput = function(_runtimeInstance, sender, payload, session)
+      if session and payload.connectionEpoch ~= session.connectionEpoch then return end
       manager:submit_input(sender, payload)
     end,
     onSimulationStep = function(runtimeInstance, deltaTimeSim)
