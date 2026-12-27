@@ -50,6 +50,7 @@ describe("M1 奖励视图纯规则", function()
             local prefix = row >= 13 and "漂流瓶 · 已生效 · " or "漂流瓶 · 已到账 · "
             assert.are.equal(prefix .. value, reward_view.describe(view, 100).pickupLine)
             assert.is_truthy(event.text:find("已生效", 1, true) or row < 13)
+            if row >= 13 then assert.are.equal("", reward_view.describe(view, 111).pickupLine) end
         end
         local xp_view = reward_view.new()
         reward_view.apply_snapshot(xp_view, snapshot("e1", { hp = 500 }), 99)
@@ -177,14 +178,14 @@ describe("M1 奖励视图纯规则", function()
         assert.is_nil(duplicate_event)
         assert.are.equal("duplicate_claim", duplicate_reason)
         local bottle = reward_view.apply_claim(view, claim("b1", "bottle", 4, "v2", 100), "v1", "e1", 100)
-        assert.are.equal("对手拾取漂流瓶 · 5 秒后补回", bottle.text)
+        assert.are.equal("对手拾取漂流瓶 · 每 5 秒刷新", bottle.text)
         assert.are.equal("stale_claim",
             select(2, reward_view.apply_claim(view, claim("b2", "bottle", 5, "v2", 80), "v1", "e1", 100)))
         assert.are.equal("invalid_claim",
             select(2, reward_view.apply_claim(view, { id = "x", item = "chest", batch = 1 }, "v1", "e1", 100)))
         assert.are.equal("stale_entry",
             select(2, reward_view.apply_claim(view, claim("c3", "chest", 9, "v2", 100), "v1", "e2", 100)))
-        assert.are.equal("对手拾取漂流瓶 · 5 秒后补回",
+        assert.are.equal("对手拾取漂流瓶 · 每 5 秒刷新",
             reward_view.apply_claim(view, claim("c1", "bottle", 1, "v2", 100), nil, "e1", 100).text)
         assert.are.equal("self_claim",
             select(2, reward_view.apply_claim(view, claim("b9", "bottle", 9, "v1", 100), nil, "e1", 100)))
@@ -253,6 +254,16 @@ describe("M1 奖励视图纯规则", function()
         assert.is_false(dead_desc.panelVisible)
         assert.are.equal("", dead_desc.effectsLineA)
         assert.are.equal("", dead_desc.effectsLineB)
+    end)
+
+    it("迟到的风暴快照只显示尚余的减速时间", function()
+        local view = reward_view.new()
+        reward_view.apply_snapshot(view, snapshot("e1", {
+            hp = 500, stormUntil = 110, rainUntil = 102,
+        }), 105)
+        local desc = reward_view.describe(view, 105)
+        assert.are.equal(0, desc.rainRemaining)
+        assert.are.equal("风暴 5.0s", desc.effectsLineB)
     end)
 
     it("复活换出船编号清临时表现与暴雨，保留入场统计，新航次旧回包不复活", function()
@@ -528,6 +539,8 @@ describe("M1 奖励宿主表现与生命周期", function()
         local chest_model = model_by_id(models, "chest_a")
         assert.are.equal("official://mesh/56715", chest_model.meshUri)
         assert.are.equal("official://mesh/55502", model_by_id(models, "bottle_b").meshUri)
+        local bottle_unit = find_unit(h.state, model_by_id(models, "bottle_b").unitName)
+        assert.are.equal(0.12, bottle_unit.Scale.x)
         local chest_unit = find_unit(h.state, chest_model.unitName)
         assert.are.equal("RenderUnit", chest_unit.Kind)
         assert.is_false(chest_unit.CanCollide)
@@ -598,7 +611,7 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.is_false(find_unit(h.state, "panel_奖励提示").Visible)
 
         hooks.onPickupClaim(h.runtime, claim("bottle_2", "bottle", 5, "v2", 102.3))
-        assert.are.equal("对手拾取漂流瓶 · 5 秒后补回", h.presenter:get_notice().text)
+        assert.are.equal("对手拾取漂流瓶 · 每 5 秒刷新", h.presenter:get_notice().text)
         h.tick(2.3)
         assert.is_nil(h.presenter:get_notice())
         apply_snapshot(h, hooks, {
@@ -623,7 +636,7 @@ describe("M1 奖励宿主表现与生命周期", function()
         h.tick(2.8)
         assert.are.equal("击沉收益待核对：60 万贝里 + 50 经验", h.presenter:get_notice().text)
         h.tick(2.7)
-        assert.are.equal("双杀！ · 赏格 105 万贝里 · 本局赏金 120 万贝里", h.presenter:get_notice().text)
+        assert.are.equal("双杀！", h.presenter:get_notice().text)
         h.tick(2.6)
         assert.is_nil(h.presenter:get_notice())
 
@@ -796,6 +809,25 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(0, alive_count(h.state, "EffectUnit"))
     end)
 
+    it("击沉到账触发升级时，排队的双杀提示沿用最新赏格栏", function()
+        local h = make_host(1280, 720)
+        local hooks = h.hooks_with({})
+        apply_snapshot(h, hooks, { hp = 420, streak = 1, bounty = 60, bountyEarned = 60 })
+        apply_snapshot(h, hooks, {
+            hp = 420, streak = 2, bounty = 90, bountyEarned = 60,
+            killReward = { deathId = "d2", status = "pending", beri = 60, xpQuarters = 200 },
+        })
+        apply_snapshot(h, hooks, {
+            hp = 520, streak = 2, bounty = 105, bountyEarned = 120,
+            killReward = { deathId = "d2", status = "confirmed", beri = 60, xpQuarters = 200 },
+        })
+        h.tick(3)
+        assert.are.equal("双杀！", h.presenter:get_notice().text)
+        assert.are.equal("赏格 105 万贝里 · 连杀 2", h.presenter.labels.summary.Text)
+        assert.are.equal("本局赏金 120 万贝里", h.presenter.labels.earned.Text)
+        hooks.onStop(h.runtime)
+    end)
+
     it("先后确认两笔收益时，屏幕和队列中对应的待核对提示都及时替换", function()
         local h = make_host(1920, 1080)
         local hooks = h.hooks_with({})
@@ -814,11 +846,16 @@ describe("M1 奖励宿主表现与生命周期", function()
         end
         assert.is_true(panel.Size.y > initialHeight)
         assert.is_true(labels.earned.Position.y > labels.kill.Position.y)
-        assert.is_true(labels.kill.Position.y > labels.pickup.Position.y)
+        assert.is_false(labels.pickup.Visible)
+        assert.is_true(labels.kill.Visible)
         h.tick(3)
         assert.are.equal("击沉收益已到账：105 万贝里 + 75 经验", h.presenter:get_notice().text)
+        assert.is_true(labels.pickup.Visible)
+        assert.is_false(labels.kill.Visible)
         h.tick(3)
         assert.is_nil(h.presenter:get_notice())
+        assert.is_true(labels.kill.Visible)
+        assert.is_true(labels.kill.Position.y > labels.pickup.Position.y)
         hooks.onStop(h.runtime)
     end)
 

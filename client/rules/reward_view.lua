@@ -2,6 +2,7 @@
 local reward_view = {}
 
 local RAIN_SECONDS = 2.0
+local PICKUP_NOTICE_SECONDS = 2.8
 local CLAIM_MAX_AGE = 12.0
 local MAX_SEEN = 2048
 
@@ -105,6 +106,7 @@ local function parse_pickup(raw)
     return {
         id = raw.id, row = raw.row, status = raw.status, at = raw.at,
         xpQuarters = xpQuarters, moved = moved, title = title, statusText = statusText, value = value,
+        noticeUntil = effect and raw.at + PICKUP_NOTICE_SECONDS or nil,
         text = title .. " · " .. statusText .. " · " .. value,
     }
 end
@@ -175,7 +177,8 @@ local function pickup_event(pickup, key, baseline)
         key = key,
         kind = confirmed and "confirmed" or "pending",
         text = pickup.title .. "奖励" .. pickup.statusText .. "：" .. pickup.value,
-        duration = confirmed and 2.8 or 2.6,
+        duration = confirmed and PICKUP_NOTICE_SECONDS or 2.6,
+        noticeUntil = pickup.noticeUntil,
     }
 end
 
@@ -216,6 +219,7 @@ function reward_view.apply_snapshot(state, snapshot, now)
     local pickup = parse_pickup(combat.pickup)
     if pickup then
         local key = pickup_key(pickup)
+        pickup.key = key
         local stale = state.pickup ~= nil and pickup.at < state.pickup.at
         if not state.seen["x|" .. key] and not stale then
             local previous = state.seen[key] or 0
@@ -236,6 +240,7 @@ function reward_view.apply_snapshot(state, snapshot, now)
     local kill = parse_kill_reward(combat.killReward)
     if kill then
         local key = "k|" .. kill.deathId
+        kill.key = key
         if not state.seen["x|" .. key] then
             local previous = state.seen[key] or 0
             local rank = kill.status == "confirmed" and 2 or 1
@@ -266,9 +271,12 @@ function reward_view.apply_snapshot(state, snapshot, now)
             local label = STREAK_LABEL[summary.streak]
                 or (summary.streak > 10 and ("超神 " .. summary.streak .. " 连杀") or (summary.streak .. " 连杀"))
             local parts = { label }
-            if summary.bounty ~= nil then parts[#parts + 1] = "赏格 " .. format_beri(summary.bounty) end
-            if summary.bountyEarned ~= nil and (not kill or kill.status ~= "pending" or earnedUp) then
-                parts[#parts + 1] = "本局赏金 " .. format_beri(summary.bountyEarned)
+            -- 击沉回执可能先于升级到账，排队期间的金额由实时状态栏展示。
+            if not kill then
+                if summary.bounty ~= nil then parts[#parts + 1] = "赏格 " .. format_beri(summary.bounty) end
+                if summary.bountyEarned ~= nil then
+                    parts[#parts + 1] = "本局赏金 " .. format_beri(summary.bountyEarned)
+                end
             end
             text = table.concat(parts, " · ")
         elseif earnedUp then
@@ -300,7 +308,8 @@ function reward_view.apply_snapshot(state, snapshot, now)
         local rainUntil, stormUntil = deadlines.rainUntil, deadlines.stormUntil
         local trigger = (rainUntil ~= nil and rainUntil > now
                 and (baseline or rainUntil > (previousDeadlines.rainUntil or 0)))
-            or (stormUntil ~= nil and stormUntil > now and stormUntil > (previousDeadlines.stormUntil or 0))
+            or (rainUntil == nil and stormUntil ~= nil and stormUntil > now
+                and stormUntil > (previousDeadlines.stormUntil or 0))
         if trigger then
             local endsAt = now + RAIN_SECONDS
             if rainUntil ~= nil and rainUntil > now then endsAt = math.min(endsAt, rainUntil) end
@@ -345,7 +354,7 @@ function reward_view.apply_claim(state, claim, selfVoyageId, entryId, now)
         key = key,
         kind = "claim",
         text = claim.item == "chest" and "对手开启宝箱 · 180 秒后刷新"
-            or "对手拾取漂流瓶 · 5 秒后补回",
+            or "对手拾取漂流瓶 · 每 5 秒刷新",
         duration = 2.2,
     }
 end
@@ -373,7 +382,8 @@ function reward_view.describe(state, now)
         if storm > 0.05 then effects_b[#effects_b + 1] = string.format("风暴 %.1fs", storm) end
         if sealed > 0.05 then effects_b[#effects_b + 1] = string.format("封印 %.1fs", sealed) end
         if state.killReward then killLine = state.killReward.text end
-        if state.pickup then pickupLine = state.pickup.text end
+        local pickup = state.pickup
+        if pickup and (not pickup.noticeUntil or now < pickup.noticeUntil) then pickupLine = pickup.text end
     end
     local summary = state.summary or {}
     local parts = {}

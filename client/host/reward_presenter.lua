@@ -10,7 +10,7 @@ Methods.__index = Methods
 local IMAGE_PANEL = "official://image/11017"
 local PICKUP_CATALOG_KEY = { chest = "scene_island_chest", bottle = "scene_drift_bottle" }
 local PICKUP_LABEL = { chest = "宝箱", bottle = "漂流瓶" }
-local PICKUP_SCALE = 1.0
+local PICKUP_SCALE = { chest = 1.0, bottle = 0.12 }
 local MODEL_Y_OFFSET = 0.15
 local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
 local RAIN_Y_OFFSET = 6.0
@@ -291,9 +291,9 @@ function Methods:_pump_notice(now)
     end
     while self.currentNotice == nil and #self.noticeQueue > 0 do
         local nextNotice = table.remove(self.noticeQueue, 1)
-        if nextNotice then
+        if not nextNotice.noticeUntil or now < nextNotice.noticeUntil then
             nextNotice.startedAt = now
-            nextNotice.expiresAt = now + nextNotice.duration
+            nextNotice.expiresAt = nextNotice.noticeUntil or now + nextNotice.duration
             self.currentNotice = nextNotice
         end
     end
@@ -312,7 +312,8 @@ function Methods:_enqueue_events(events, now)
             self.noticeQueue[#self.noticeQueue + 1] = notice
         end
         notice.text, notice.kind, notice.duration = event.text, event.kind, event.duration
-        if notice == self.currentNotice then notice.expiresAt = now + event.duration end
+        notice.noticeUntil = event.noticeUntil
+        if notice == self.currentNotice then notice.expiresAt = event.noticeUntil or now + event.duration end
     end
     self:_pump_notice(now)
 end
@@ -348,14 +349,17 @@ function Methods:_render_ui(runtimeInstance, nowSeconds)
     local lines = {
         { "summary", desc.summaryLine, colors.gold },
         { "earned", desc.earnedLine, colors.text },
-        { "kill", desc.killLine, killColor },
-        { "pickup", desc.pickupLine, pickupColor },
+        { "kill", desc.killLine, killColor, desc.killReward },
+        { "pickup", desc.pickupLine, pickupColor, desc.pickup },
         { "effectsA", desc.effectsLineA, colors.cyan },
         { "effectsB", desc.effectsLineB, colors.cyan },
     }
     local count = 0
     for _, item in ipairs(lines) do
-        if item[2] and item[2] ~= "" then count = count + 1 end
+        local receipt = item[4]
+        local showingReceipt = showNotice and receipt and receipt.key == notice.key
+        item.visible = item[2] ~= nil and item[2] ~= "" and not showingReceipt
+        if item.visible then count = count + 1 end
     end
     local height = count * ROW_HEIGHT + 2 * PANEL_PADDING
     local panel = self.panelNode
@@ -367,7 +371,7 @@ function Methods:_render_ui(runtimeInstance, nowSeconds)
     for _, item in ipairs(lines) do
         local label = self.labels[item[1]]
         if label then
-            label.Visible = item[2] ~= nil and item[2] ~= ""
+            label.Visible = item.visible
             label.Text = item[2] or ""
             label.TextColor = item[3]
             if label.Visible then
@@ -393,7 +397,7 @@ function Methods:_create_model(object)
     local entry = official_catalog.get_entry(PICKUP_CATALOG_KEY[object.item])
     local meshUri = entry and entry.assetUri
     if not meshUri then return nil end
-    local scale = PICKUP_SCALE
+    local scale = PICKUP_SCALE[object.item]
     local name = "pickup_" .. PICKUP_LABEL[object.item] .. "_" .. tostring(object.id)
     local unit = safe_call(function()
         return self.world:CreateUnit("RenderUnit", {
