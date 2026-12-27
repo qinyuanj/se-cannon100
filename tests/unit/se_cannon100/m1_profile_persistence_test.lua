@@ -170,6 +170,42 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_false(profile_schema.validate_profile(holePending))
   end)
 
+  it("写档前挡住本人快照无法传输的皮肤、阵亡编号和非整数进度", function()
+    local store = open_test_store(datastore_fixture.new(), "wire")
+    local data = acquire(store, "wire", "entry", "owner", 100).profile
+    for _, invalid in ipairs({ 99, 1.5, "", false, {}, string.rep("s", 161) }) do
+      data.equipment.skinKey = invalid
+      assert.is_nil(profile_schema.upgrade_profile(data))
+    end
+    data.equipment.skinKey = "skin_10"
+    data.testProgress = 7.5
+    assert.is_nil(profile_schema.upgrade_profile(data))
+    data.testProgress = 7.0
+    data.pendingDeath = {
+      deathId = string.rep("d", 160), status = "pending", level = 1, xpQuarters = 0,
+      skills = {}, choices = { 1, 10, 23 },
+    }
+    assert.is_table(profile_schema.upgrade_profile(data))
+    data.pendingDeath.deathId = data.pendingDeath.deathId .. "d"
+    assert.is_nil(profile_schema.upgrade_profile(data))
+    local result = growth_ledger.new({ profileStore = store }):record_pending_death({
+      accountKey = "wire", entryId = "entry", deathId = data.pendingDeath.deathId,
+    }, 101)
+    assert.is_false(result.ok)
+    assert.is_nil(store:get_active_lease("wire").profile.pendingDeath)
+    assert.are.equal(1, store:get_active_lease("wire").profile.revision)
+  end)
+
+  it("缺少权益标记的旧档补默认值，格式异常的标记进入保护恢复", function()
+    local legacy = legacy_v1_profile("wire", base_isolation())
+    legacy.entitlements.autoAimEnabled = nil
+    local restored = assert(profile_schema.upgrade_profile(legacy))
+    assert.is_false(restored.entitlements.autoAimEnabled)
+    legacy.entitlements.autoAimOwned = 1
+    assert.is_nil(profile_schema.upgrade_profile(legacy))
+    assert.are.equal(1, legacy.entitlements.autoAimOwned)
+  end)
+
   it("SE 读回非空数组带 __count，重进、追加和操作回执仍为稠密数组", function()
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "writer")

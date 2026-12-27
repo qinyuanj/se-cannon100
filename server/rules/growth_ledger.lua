@@ -72,7 +72,6 @@ local function should_defer_during_death(pendingDeath, params)
   if type(pendingDeath) ~= "table" or pendingDeath.status ~= growth_ledger.DEATH_STATUS.PENDING then
     return false
   end
-  -- 只有明确早于或等于冻结时刻的命中可归入阵亡前收益。
   return params.hitOrder == nil or pendingDeath.hitOrder == nil or params.hitOrder > pendingDeath.hitOrder
 end
 

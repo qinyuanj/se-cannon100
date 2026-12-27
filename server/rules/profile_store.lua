@@ -757,7 +757,6 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         }
       end
     end
-    -- 回读无法确认续约成功时仍在有效期内也停止新增写入，避免凭旧租约继续提交。
     active.renewFailed = true
     return {
       ok = false,

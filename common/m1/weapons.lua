@@ -1,4 +1,3 @@
--- M1 开火快照入口；共享全量数值由 common.m2.weapons 计算，M1 正常入口仍只放行弹种 1、2。
 local ship_stats = require("common.m1.ship_stats")
 local shared = require("common.m2.weapons")
 

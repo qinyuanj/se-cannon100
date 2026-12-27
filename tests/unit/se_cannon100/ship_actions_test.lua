@@ -30,16 +30,19 @@ describe("战舰动作", function()
       isolation = { mapId = "m1", environment = "studio_test", testScope = "test", dataStoreName = "test",
         testAccountAlias = "alpha" },
     })
-    record.testProgress = 10
+    record.testProgress = 10.0
     record.growth = { level = 2.0, xpQuarters = 301.0, skills = { 10.0, 19.0 }, choices = {} }
     record.wallet.beriBalance = 320.0
-    record.equipment = { ammoId = 2.0, owned = { 1.0, 6.0, 14.0, 20.0, 2.0 } }
+    record.equipment = { ammoId = 2.0, owned = { 1.0, 6.0, 14.0, 20.0, 2.0 }, skinKey = 1.0 }
     local restored = assert(schema.upgrade_profile(record))
     local data = schema.to_session_profile_data(restored)
+    assert.are.equal("integer", math.type(data.confirmedProgress))
+    assert.are.equal(11, require("common.m2.ship_stats").resolve(data).speed)
     bus.server:complete_recovery("alpha", data)
     local snapshot = bus.client.syncState.currentSnapshot
     local combatState = snapshot.combat
     assert.are.equal(10, snapshot.confirmedProgress)
+    assert.are.equal("skin_01", combatState.skin)
     assert.are.same({ 600, 600, 2 }, { combatState.hp, combatState.maxHp, combatState.ammoId })
     assert.are.same({ 1, 2 }, combatState.ownedAmmo)
     assert.are.same({

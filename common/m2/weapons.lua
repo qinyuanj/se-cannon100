@@ -1,4 +1,3 @@
--- M2 五弹六炮与五档鱼雷的发射快照计算。仅算发射时锁定值，不推进持续效果。
 local ship_stats = require("common.m2.ship_stats")
 local equipment = require("common.m2.equipment")
 local growth = require("common.m2.growth")

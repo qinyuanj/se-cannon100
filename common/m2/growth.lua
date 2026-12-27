@@ -1,12 +1,10 @@
--- M2 等级经验、32 技能选卡与普通复活惩罚。纯 Lua，不依赖引擎与服务端。
 local growth = {
   MAX_LEVEL = 32,
   SKILL_COUNT = 32,
   HULL_SKILL_IDS = { 27, 28, 29, 30, 31, 32 },
 }
 
--- 《升级表》B 列是升到下一级的累计门槛，这里按进入本级的经验存放。
-local totalXp = {
+local levelStartXp = {
   0, 100, 250, 450, 700, 1000, 1350, 1750,
   2200, 2700, 3250, 3850, 4500, 5200, 5950, 6750,
   7600, 8500, 9450, 10450, 11550, 12750, 14050, 15450,
@@ -81,8 +79,8 @@ local function legal_with_set(id, learned, dealLevel)
 end
 
 function growth.level_info(level)
-  local xp = assert(totalXp[level], "玩家等级超出升级表")
-  local xpToNext = (totalXp[level + 1] or xp) - xp
+  local xp = assert(levelStartXp[level], "玩家等级超出升级表")
+  local xpToNext = (levelStartXp[level + 1] or xp) - xp
   return {
     level = level,
     totalXp = xp,
@@ -241,7 +239,7 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
     return { ok = false, reason = "invalid_level_cap" }
   end
   local result = copy_growth(value)
-  local maxQuarters = totalXp[growth.MAX_LEVEL] * 4
+  local maxQuarters = levelStartXp[growth.MAX_LEVEL] * 4
   result.xpQuarters = math.min(currentQuarters, maxQuarters) + math.min(quarters, maxQuarters)
   local levelsGained = 0
   while result.level < targetMax do
@@ -268,7 +266,7 @@ end
 function growth.grant_xp_fraction(value, numerator, denominator, rng, maxLevel)
   local level = value and value.level or 1
   if math.type(numerator) ~= "integer" or numerator < 0
-    or math.type(level) ~= "integer" or not totalXp[level]
+    or math.type(level) ~= "integer" or not levelStartXp[level]
     or math.type(denominator) ~= "integer" or denominator <= 0 then
     return { ok = false, reason = "invalid_xp" }
   end

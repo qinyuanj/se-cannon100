@@ -77,7 +77,6 @@ function datastore_bridge.new(config)
 
   local storageHandle, openErr
   if cfg.storage ~= nil then
-    -- 测试或临时探针可注入独立句柄；仍使用下方同一 profile_store、租约与重试实现。
     if type(cfg.storage) == "table"
       and type(cfg.storage.get) == "function"
       and type(cfg.storage.update) == "function" then

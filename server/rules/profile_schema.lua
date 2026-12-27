@@ -1,8 +1,8 @@
--- 服务端账号主档结构、M0 兼容升级、五项存储隔离元数据与按键隔离规则（纯 Lua，零引擎依赖）。
--- 不变式：所有公开构造/拷贝/升级函数均返回深拷贝；升级只补缺失字段并保留未知字段，绝不静默覆盖旧档。
 local constants = require("common.m0.constants")
+local combat_protocol = require("common.m1.combat_protocol")
 local growth_rules = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
+local ship_stats = require("common.m2.ship_stats")
 
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
@@ -171,7 +171,6 @@ local function normalize_sequence_field(container, field)
   container[field] = normalize_empty_counted_sequence(container[field])
 end
 
--- 只处理 schema 已知的数组槽位，避免把带 __count=0 的未知业务对象误判为空数组。
 local function normalize_stored_empty_sequences(draft)
   if type(draft) ~= "table" then
     return
@@ -202,6 +201,18 @@ function profile_schema.default_reconciliation()
   return {
     incomingKills = {},
     outgoingDeaths = {},
+  }
+end
+
+local function default_entitlements()
+  return {
+    autoAimOwned = false,
+    autoAimEnabled = false,
+    creditedCounts = {},
+    deliveryEvidence = {},
+    pendingVerifications = {},
+    revocationRecords = {},
+    pendingReconcile = false,
   }
 end
 
@@ -301,15 +312,7 @@ function profile_schema.create_new_profile(params)
     equipment = equipment_rules.new(),
     deathHistory = {},
     reconciliation = profile_schema.default_reconciliation(),
-    entitlements = {
-      autoAimOwned = false,
-      autoAimEnabled = false,
-      creditedCounts = {},
-      deliveryEvidence = {},
-      pendingVerifications = {},
-      revocationRecords = {},
-      pendingReconcile = false,
-    },
+    entitlements = default_entitlements(),
   }
 end
 
@@ -335,7 +338,7 @@ end
 
 local function validate_pending_death(pending)
   return type(pending) == "table"
-    and is_non_empty_string(pending.deathId)
+    and combat_protocol.valid_identifier(pending.deathId)
     and pending.status == "pending"
     and is_positive_integer(pending.level)
     and pending.level <= profile_schema.MAX_LEVEL
@@ -377,6 +380,7 @@ end
 local function validate_equipment(equipment)
   return type(equipment) == "table"
     and is_unique_positive_integer_sequence(equipment.owned)
+    and (equipment.skinKey == nil or combat_protocol.valid_identifier(ship_stats.normalize_skin_key(equipment.skinKey)))
     and is_integer_number(equipment.ammoId)
     and equipment.ammoId >= 1
     and equipment.ammoId <= 5
@@ -407,7 +411,7 @@ function profile_schema.validate_profile(record)
   if record.lease.ownerId ~= nil and not is_non_empty_string(record.lease.ownerId) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
-  if not is_finite_number(record.testProgress) or record.testProgress < 0 then
+  if not is_non_negative_integer(record.testProgress) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.processedOps) ~= "table" then
@@ -519,15 +523,7 @@ function profile_schema.upgrade_profile(record)
     fill_missing(draft, "equipment", equipment_rules.new())
     fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
     ensure_table_field(draft, "deathHistory")
-    ensure_table_field(draft, "entitlements")
-    local entitlements = draft.entitlements
-    entitlements.autoAimOwned = entitlements.autoAimOwned == true
-    entitlements.autoAimEnabled = entitlements.autoAimEnabled == true
-    ensure_table_field(entitlements, "creditedCounts")
-    ensure_table_field(entitlements, "deliveryEvidence")
-    ensure_table_field(entitlements, "pendingVerifications")
-    ensure_table_field(entitlements, "revocationRecords")
-    entitlements.pendingReconcile = entitlements.pendingReconcile == true
+    fill_missing(draft, "entitlements", default_entitlements())
     if draft.pendingDeath and draft.pendingDeath.status == nil then
       draft.pendingDeath.status = "pending"
     end
@@ -536,6 +532,7 @@ function profile_schema.upgrade_profile(record)
     if not upgraded then return nil, invalidReason end
   end
   normalize_growth(draft.growth)
+  draft.testProgress = math.floor(draft.testProgress)
   draft.wallet.beriBalance = math.floor(draft.wallet.beriBalance)
   draft.equipment.ammoId = math.floor(draft.equipment.ammoId)
   normalize_indices(draft.equipment.owned)

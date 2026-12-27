@@ -1,4 +1,3 @@
--- M1 战舰属性入口；公式与 M2 共用 common.m2.ship_stats，联调上限仍由 M1_LEVEL_CAP 标识。
 local shared = require("common.m2.ship_stats")
 
 local ship_stats = {

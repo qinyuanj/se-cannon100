@@ -17,6 +17,8 @@ local function identifier(value)
   return type(value) == "string" and #value > 0 and #value <= MAX_ID_BYTES
 end
 
+combat.valid_identifier = identifier
+
 local function only_fields(value, allowed)
   if type(value) ~= "table" then return false end
   for key in pairs(value) do

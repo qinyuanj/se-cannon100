@@ -20,8 +20,8 @@ local skinModifiers = {
   skin_10 = { solidDamage = 20 },
 }
 
-local function normalized_skin_key(skinKey)
-  if math.type(skinKey) == "integer" and skinKey >= 1 and skinKey <= 10 then
+function ship_stats.normalize_skin_key(skinKey)
+  if type(skinKey) == "number" and skinKey >= 1 and skinKey <= 10 and skinKey % 1 == 0 then
     return string.format("skin_%02d", skinKey)
   end
   return skinKey
@@ -62,7 +62,7 @@ function ship_stats.torpedo_count(tier)
 end
 
 function ship_stats.skin_modifiers(skinKey)
-  local key = normalized_skin_key(skinKey)
+  local key = ship_stats.normalize_skin_key(skinKey)
   local source = skinModifiers[key] or {}
   return {
     hp = source.hp or 0,
@@ -117,7 +117,7 @@ function ship_stats.resolve(profile)
   end
 
   local ammoId = (equipmentInput and equipmentInput.ammoId) or profile.ammoId or 1
-  local skinKey = normalized_skin_key(profile.skinKey or profile.skin)
+  local skinKey = ship_stats.normalize_skin_key(profile.skinKey or profile.skin or ownedEquipment.skinKey)
   local skin = ship_stats.skin_modifiers(skinKey)
   local resolvedMaxHp = max_hp(baseHp + armorHpValue + skin.hp, bonus)
   local repairHealRank = learned[10] and growth.chain_rank(learned, level, { 11, 12, 13, 14 }) or 0
@@ -167,7 +167,6 @@ function ship_stats.adjust_hp(hp, before, after)
   local previousMax = max_hp(after.baseHp + before.armorHp + before.skinHp, before.reinforcement)
   local upgradedMax = max_hp(after.baseHp + after.armorHp + before.skinHp, after.reinforcement)
   local upgradedHp = math.min(upgradedMax, leveledHp + (upgradedMax - previousMax))
-  -- 换肤保留精确比例，仅在界面显示时取整。
   return upgradedHp * after.maxHp / upgradedMax
 end
 
