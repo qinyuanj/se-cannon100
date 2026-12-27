@@ -3,6 +3,7 @@ local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
 local ship_stats = require("common.m1.ship_stats")
 local m1_weapons = require("common.m1.weapons")
+local revival_rules = require("server.rules.revival")
 
 local growth_ledger = {
   EVENT_TYPE = {
@@ -41,6 +42,14 @@ end
 
 local function is_positive_integer(value)
   return is_integer_number(value) and value >= 1
+end
+
+local function is_non_negative_number(value)
+  return type(value) == "number"
+    and value == value
+    and value ~= math.huge
+    and value ~= -math.huge
+    and value >= 0
 end
 
 local function checked_add(base, delta)
@@ -199,7 +208,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
   local plan
   if xpQuarters > 0 then
     plan = plan_growth(self, params, params.eventType, function(value)
-      return growth.grant_xp(value, math.floor(xpQuarters), self.rng, self.maxLevel)
+      return growth.grant_xp(value, math.floor(xpQuarters), self.rng, math.max(self.maxLevel, value.level))
     end)
   end
 
@@ -382,11 +391,17 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
   if params.hitOrder ~= nil then
     assert(is_non_negative_integer(params.hitOrder), "hitOrder must be a non-negative integer")
   end
+  if params.voyageId ~= nil then
+    assert(is_non_empty_string(params.voyageId), "voyageId must be a non-empty string")
+  end
+  if params.frozenBounty ~= nil then
+    assert(is_non_negative_integer(params.frozenBounty), "frozenBounty must be a non-negative integer")
+  end
   if params.reviveDelaySeconds ~= nil then
-    assert(is_non_negative_integer(params.reviveDelaySeconds), "reviveDelaySeconds must be non-negative")
+    assert(is_non_negative_number(params.reviveDelaySeconds), "reviveDelaySeconds must be non-negative number")
   end
   if params.reviveAtSeconds ~= nil then
-    assert(is_non_negative_integer(params.reviveAtSeconds), "reviveAtSeconds must be non-negative")
+    assert(is_non_negative_number(params.reviveAtSeconds), "reviveAtSeconds must be non-negative number")
   end
   local eventType = growth_ledger.EVENT_TYPE.DEATH_FREEZE
   local businessId = params.businessId or params.deathId
@@ -413,6 +428,8 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
         deathId = params.deathId,
         status = growth_ledger.DEATH_STATUS.PENDING,
         hitOrder = params.hitOrder,
+        voyageId = params.voyageId,
+        entryId = params.entryId,
         level = draft.growth.level,
         xpQuarters = draft.growth.xpQuarters,
         skills = profile_schema.deep_copy(draft.growth.skills),
@@ -420,6 +437,10 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
         growthSnapshot = profile_schema.deep_copy(draft.growth),
         frozenAtSeconds = nowSeconds,
         reviveAtSeconds = reviveAtSeconds,
+        remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
+        timerAnchorSeconds = nowSeconds,
+        pauseReasons = {},
+        frozenBounty = params.frozenBounty,
         postDeathRewards = {},
       }
       return true, {
@@ -431,6 +452,26 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
     end,
   }, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
+end
+
+function LedgerMethods:settle_revival(params, nowSeconds)
+  return revival_rules.settle(self, params, nowSeconds)
+end
+
+function LedgerMethods:tick_revival(params, nowSeconds)
+  return revival_rules.tick(self, params, nowSeconds)
+end
+
+function LedgerMethods:set_revival_pause(params, nowSeconds)
+  return revival_rules.set_pause(self, params, nowSeconds)
+end
+
+function LedgerMethods:confirm_revival_spawn(params, nowSeconds)
+  return revival_rules.confirm_spawn(self, params, nowSeconds)
+end
+
+function LedgerMethods:credit_revive_count(params, nowSeconds)
+  return revival_rules.credit_count(self, params, nowSeconds)
 end
 
 return growth_ledger
