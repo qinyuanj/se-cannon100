@@ -9,10 +9,11 @@ local function make_sender(accountKey, actorKind)
   }
 end
 
-local function make_input(entryId, voyageId, seq, dirX, dirZ, throttle, isStop)
+local function make_input(entryId, voyageId, seq, dirX, dirZ, throttle, isStop, connectionEpoch)
   return protocol.build_control_input({
     entryId = entryId,
     voyageId = voyageId,
+    connectionEpoch = connectionEpoch,
     inputSeq = seq,
     dirX = dirX,
     dirZ = dirZ,
@@ -286,6 +287,152 @@ describe("server.rules.ship_control 权威操控与碰撞校正规则", function
     assert.are.equal(-20, currentShip.position.z)
     assert.are.equal(180, currentShip.headingDeg)
     assert.are.equal(0, currentShip.lastInputSeq)
+  end)
+
+  it("新客户端接管失联同船后以新代次 seq=1 操船，旧代次与同代次回放均不改变当前船", function()
+    local ctrl = ship_control.new()
+    ship_control.register_ship(ctrl, {
+      accountKey = "u1",
+      entryId = "run:entry:1",
+      voyageId = "run:voyage:1",
+      position = { x = 0, y = 0, z = 0 },
+      headingDeg = 0,
+    }, 0)
+
+    local sender = make_sender("u1")
+    assert.is_true(ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 1, 1, 0, 1, false, 1), 0.1
+    ).accepted)
+    assert.is_true(ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 2, 1, 0, 1, false, 1), 0.2
+    ).accepted)
+    local stopped = ship_control.stop_ship(ctrl, "u1", "disconnected").ship
+    assert.is_false(stopped.isMoving)
+
+    -- 新客户端序号从 1 开始，首个移动包即可生效。
+    local takeover = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 1, 0, 1, 1, false, 2), 0.3
+    )
+    assert.is_true(takeover.accepted)
+    assert.are.equal("moving", takeover.action)
+    assert.are.equal(2, takeover.ship.lastInputEpoch)
+    assert.are.equal(1, takeover.ship.lastInputSeq)
+    assert.is_near(0, takeover.ship.headingDeg, 1e-6)
+    assert.is_true(takeover.ship.isMoving)
+
+    local current = ship_control.get_ship(ctrl, "u1")
+    local duplicate = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 1, 0, 0, 0, true, 2), 0.35
+    )
+    assert.is_false(duplicate.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_INPUT_SEQ, duplicate.reason)
+    assert.are.same(current, ship_control.get_ship(ctrl, "u1"))
+
+    assert.is_true(ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 3, 1, 0, 1, false, 2), 0.4
+    ).accepted)
+    current = ship_control.get_ship(ctrl, "u1")
+    local rollback = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 2, 0, 0, 0, true, 2), 0.45
+    )
+    assert.is_false(rollback.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_INPUT_SEQ, rollback.reason)
+    assert.are.same(current, ship_control.get_ship(ctrl, "u1"))
+
+    local staleAfterTakeover = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 100, 0, -1, 1, false, 1), 0.5
+    )
+    assert.is_false(staleAfterTakeover.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_CONNECTION, staleAfterTakeover.reason)
+    assert.are.same(current, ship_control.get_ship(ctrl, "u1"))
+
+    ship_control.step(ctrl, 0.1, 0.5)
+    local moved = ship_control.get_ship(ctrl, "u1")
+    assert.is_near(1, moved.position.x, 1e-6)
+    assert.is_near(0, moved.position.z, 1e-6)
+    assert.is_near(90, moved.headingDeg, 1e-6)
+  end)
+
+  it("顶号后新客户端以新代次 seq=1 停住旧连接的运动，旧代次不能恢复移动", function()
+    local ctrl = ship_control.new()
+    ship_control.register_ship(ctrl, {
+      accountKey = "u1",
+      entryId = "run:entry:1",
+      voyageId = "run:voyage:1",
+      position = { x = 0, y = 0, z = 0 },
+      headingDeg = 0,
+    }, 0)
+
+    local sender = make_sender("u1")
+    assert.is_true(ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 10, 1, 0, 1, false, 1), 0.1
+    ).accepted)
+    assert.is_true(ship_control.get_ship(ctrl, "u1").isMoving)
+
+    local stop = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 1, 0, 0, 0, true, 2), 0.15
+    )
+    assert.is_true(stop.accepted)
+    assert.are.equal("stopped", stop.action)
+    assert.is_false(stop.ship.isMoving)
+    local stopped = ship_control.get_ship(ctrl, "u1")
+
+    local staleMove = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 11, 0, 1, 1, false, 1), 0.2
+    )
+    assert.is_false(staleMove.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_CONNECTION, staleMove.reason)
+    assert.are.same(stopped, ship_control.get_ship(ctrl, "u1"))
+
+    ship_control.step(ctrl, 0.2, 0.35)
+    assert.are.same(stopped, ship_control.get_ship(ctrl, "u1"))
+  end)
+
+  it("原客户端同船顶号接回沿用该客户端的递增序号，旧代次高序号不能改写新运动", function()
+    local ctrl = ship_control.new()
+    ship_control.register_ship(ctrl, {
+      accountKey = "u1",
+      entryId = "run:entry:1",
+      voyageId = "run:voyage:1",
+      position = { x = 0, y = 0, z = 0 },
+      headingDeg = 0,
+    }, 0)
+
+    local sender = make_sender("u1")
+    assert.is_true(ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 10, 0, 1, 1, false, 1), 0.1
+    ).accepted)
+
+    local resumed = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 11, 1, 0, 1, false, 2), 0.15
+    )
+    assert.is_true(resumed.accepted)
+    assert.are.equal("moving", resumed.action)
+    assert.are.equal(2, resumed.ship.lastInputEpoch)
+    assert.are.equal(11, resumed.ship.lastInputSeq)
+    assert.is_near(90, resumed.ship.headingDeg, 1e-6)
+    assert.is_true(resumed.ship.isMoving)
+    local current = ship_control.get_ship(ctrl, "u1")
+
+    local replayedSeq = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 10, 0, 0, 0, true, 2), 0.2
+    )
+    assert.is_false(replayedSeq.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_INPUT_SEQ, replayedSeq.reason)
+    assert.are.same(current, ship_control.get_ship(ctrl, "u1"))
+
+    local staleMove = ship_control.submit_input(
+      ctrl, sender, make_input("run:entry:1", "run:voyage:1", 999, 0, -1, 1, false, 1), 0.2
+    )
+    assert.is_false(staleMove.accepted)
+    assert.are.equal(constants.REJECT_REASON.STALE_CONNECTION, staleMove.reason)
+    assert.are.same(current, ship_control.get_ship(ctrl, "u1"))
+
+    ship_control.step(ctrl, 0.1, 0.25)
+    local moved = ship_control.get_ship(ctrl, "u1")
+    assert.is_near(1, moved.position.x, 1e-6)
+    assert.is_near(0, moved.position.z, 1e-6)
+    assert.is_near(90, moved.headingDeg, 1e-6)
   end)
 
   it("大步长卡顿被钳制且子步扫掠不穿透薄岸墙，本地机器人与玩家共用同一操控校验", function()
