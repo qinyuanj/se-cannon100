@@ -163,6 +163,11 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
     or state.snapshotVersion
   if type(combat.growth) == "table" and finite_number(combat.growth.balance) then
     state.balance = combat.growth.balance
+    local notice = state.notice
+    if notice and notice.reason == "insufficient_beri"
+      and state.balance >= (ammo_shop.PRICES[notice.ammoId] or math.huge) then
+      state.notice = nil
+    end
   end
   if type(combat.ownedAmmo) == "table" then
     state.ownedSet = copy_owned_set(combat.ownedAmmo)

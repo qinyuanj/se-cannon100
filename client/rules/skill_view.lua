@@ -160,9 +160,9 @@ end
 
 local function skill_description(info, rank)
   if info.group == "ram" then
-    return "对外伤害 40% 最大生命，自损 30%，冷却 2 秒"
+    return "造成最大生命 40% 的伤害\n自损 30%    冷却 2 秒"
   elseif info.group == "repair" then
-    return "清除控制与持续伤害，立即并随后 9 次恢复，冷却 60 秒"
+    return "清除点燃和链弹，回复 10 次\n每次 10 点    冷却 60 秒"
   elseif info.group == "torpedo_speed" then
     return string.format("鱼雷速度 +%d", GROUP_DESCRIPTIONS[info.group][rank])
   elseif info.group == "torpedo_reload" then
@@ -197,6 +197,7 @@ function skill_view.skill_meta(skillId)
     rank = rank,
     name = name,
     description = skill_description(info, rank),
+    icon = entry and (entry.assetUri or entry.temporaryFallbackUri),
   }
 end
 
@@ -472,7 +473,7 @@ function skill_view.project(state, nowSeconds)
           rank = meta.rank,
           description = meta.description,
           enabled = ready and pendingCount > 0 and not chooseLocked,
-          label = string.format("%d  %s\n%s", slot, meta.name, meta.description),
+          icon = meta.icon,
         }
       end
     end
@@ -526,9 +527,9 @@ function skill_view.project(state, nowSeconds)
   elseif not ready then
     statusLabel = "等待主档与航次恢复"
   elseif firstChoice then
-    statusLabel = "港内首选：选择后解锁出港"
+    statusLabel = "港内首选    选一项技能后即可出港"
   elseif pendingCount > 0 then
-    statusLabel = "海上升级：可收起选卡，继续交战"
+    statusLabel = "选一项技能，或先收起面板继续战斗"
   else
     statusLabel = "当前没有待选技能"
   end

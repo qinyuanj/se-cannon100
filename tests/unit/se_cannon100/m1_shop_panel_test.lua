@@ -350,6 +350,7 @@ describe("M1 配件商店 EUI 面板", function()
 
     s.apply_snapshot({ balance = 300, snapshotVersion = 2 })
     assert.are.equal("可购买", w.items[2].statusLabel.Text)
+    assert.is_nil(w.statusLabel.Text:find("余额不足", 1, true))
     w.items[2].buyButton.OnClicked:Fire()
     assert.are.equal(2, #s.runtime.sentActions)
     s.hooks.onWeaponReceipt(s.runtime, {

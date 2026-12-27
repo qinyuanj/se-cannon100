@@ -2,7 +2,10 @@
 local run = game:GetService("RunService")
 assert(run:IsStudio(), "仅允许 Studio 试玩")
 local manifest = require("common.assets.migrated_manifest")
-local calibration = manifest.resolve_ship_appearance(manifest.DEFAULT_SHIP_KEY).calibration
+local function appearance_for(combat)
+  local base = string.format("ship_lv%d", combat.hullTier or 1)
+  return manifest.resolve_ship_appearance(combat.skin or base, { fallbackShipKey = base })
+end
 local POSE_TOLERANCE = 0.005
 local BERTH_TOLERANCE_METERS = 0.05
 local NORTH_PROBE_MARGIN_METERS = 1
@@ -11,7 +14,7 @@ local function vector(offset)
   return Vector3.New(offset.x, offset.y, offset.z)
 end
 
-local function check_deck(pivot, character)
+local function check_deck(pivot, character, calibration)
   local relative = pivot:ToObjectSpace(character:GetPivot())
   local errorMeters = (relative.Position - vector(calibration.deckOffset)).Magnitude
   assert(errorMeters < POSE_TOLERANCE and (relative.LookVector - Vector3.New(0, 0, 1)).Magnitude < POSE_TOLERANCE,
@@ -26,12 +29,15 @@ if run:IsClient() then
   local root = state.appearanceHandle.rootUnit
   local snapshot = main.runtime.syncState.currentSnapshot
   assert(snapshot.voyageId == state.boundVoyageId and not state.shipUnit.ModelVisible, "外观未绑定当前航次")
-  local deckError = check_deck(ship, state.character)
+  local combat = snapshot.combat or {}
+  local appearance = appearance_for(combat)
+  local calibration = appearance.calibration
+  local deckError = check_deck(ship, state.character, calibration)
   local model = ship:ToObjectSpace(root:GetPivot())
   assert(model.Position.Magnitude < POSE_TOLERANCE and (model.LookVector - Vector3.New(0, 0, 1)).Magnitude < POSE_TOLERANCE,
     "样船模型未跟随权威枢轴")
   local ballistics = require("common.m1.ballistics")
-  local stats = require("common.m1.ship_stats").resolve({})
+  local stats = require("common.m1.ship_stats").resolve(combat)
   local pose = { position = { x = 0, y = 0, z = 0 }, headingDeg = 0 }
   local salvo = ballistics.project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0).salvo
   local function gun_error(name, index)
@@ -42,15 +48,27 @@ if run:IsClient() then
     local tip = gun:GetPivot():ToObjectSpace(muzzle).Position
     return (tip - Vector3.New(0.305, 0.16, -0.001)).Magnitude
   end
-  local muzzleError = gun_error("23_中式龙炮炮身", 2)
-  local frontError = gun_error("37_中式龙炮炮身", 1)
   local offset = state.appearanceAdapter.muzzleOffset
-  assert(muzzleError < POSE_TOLERANCE and (vector(calibration.muzzleOffset) - vector(offset)).Magnitude < POSE_TOLERANCE,
-    "炮口偏离右舷中炮")
-  assert(frontError < POSE_TOLERANCE, "基准炮偏离右舷前炮")
-  return string.format("M0_POSE entry=%s voyage=%s x=%.6f z=%.6f dx=%.6f dz=%.6f progress=%d deck=%.6f muzzle=%.6f front=%.6f",
+  local mountError = (vector(calibration.muzzleOffset) - vector(offset)).Magnitude
+  assert(mountError < POSE_TOLERANCE, "炮口挂点偏离当前外观标定")
+  local detail
+  if appearance.resolvedKey == manifest.DEFAULT_SHIP_KEY then
+    local muzzleError = gun_error("23_中式龙炮炮身", 2)
+    local frontError = gun_error("37_中式龙炮炮身", 1)
+    assert(muzzleError < POSE_TOLERANCE, "炮口偏离右舷中炮")
+    assert(frontError < POSE_TOLERANCE, "基准炮偏离右舷前炮")
+    detail = string.format("muzzle=%.6f front=%.6f", muzzleError, frontError)
+  else
+    local front = vector(ballistics.sample(salvo, 1, 0))
+    local rear = vector(ballistics.sample(salvo, stats.columns, 0))
+    local base = manifest.get_entry("ship_lv" .. stats.hullTier).calibration
+    local centerError = ((front + rear) * 0.5 - vector(base.muzzleOffset)).Magnitude
+    assert(centerError < POSE_TOLERANCE, "炮列中心偏离当前舰体标定")
+    detail = string.format("mount=%.6f gunCenter=%.6f", mountError, centerError)
+  end
+  return string.format("M0_POSE entry=%s voyage=%s x=%.6f z=%.6f dx=%.6f dz=%.6f progress=%d deck=%.6f %s",
     snapshot.entryId, state.boundVoyageId, ship.Position.x, ship.Position.z, ship.LookVector.x, ship.LookVector.z,
-    snapshot.confirmedProgress, deckError, muzzleError, frontError)
+    snapshot.confirmedProgress, deckError, detail)
 end
 
 assert(run:IsServer(), "需要游戏端")
@@ -71,8 +89,9 @@ else
 end
 local account = pose.accountKey
 local character = main.runtime.playersByAccount[account].Character
-local deckError = check_deck(main.shipBody:get_ship_unit(account):GetPivot(), character)
 local session = require("server.rules.session_registry").get_session(main.runtime.registry, account)
+local calibration = appearance_for(session.combat).calibration
+local deckError = check_deck(main.shipBody:get_ship_unit(account):GetPivot(), character, calibration)
 local route = main.routeTracker:get_route()
 local progress = main.routeTracker:get_progress(account)
 local berths = require("common.m1.scene_config").get_scene().harbor.berths

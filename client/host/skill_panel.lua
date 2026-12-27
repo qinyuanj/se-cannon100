@@ -91,7 +91,7 @@ function skill_panel.create()
       darkText = Color.New(13, 34, 54, 255),
       panel = Color.New(15, 38, 62, 238),
       backdrop = Color.New(5, 12, 22, 188),
-      button = Color.New(48, 126, 158, 248),
+      button = Color.New(255, 255, 255, 255),
       buttonPressed = Color.New(255, 210, 90, 255),
       buttonDisabled = Color.New(92, 111, 128, 235),
       gold = Color.New(255, 210, 90, 255),
@@ -116,7 +116,6 @@ function skill_panel.create()
     statusLabel = nil,
     learnedLabel = nil,
     passiveLabel = nil,
-    promptLabel = nil,
     feedbackLabel = nil,
     collapseButton = nil,
     pendingButton = nil,
@@ -265,7 +264,6 @@ function PanelMethods:_clear_refs()
   self.statusLabel = nil
   self.learnedLabel = nil
   self.passiveLabel = nil
-  self.promptLabel = nil
   self.feedbackLabel = nil
   self.collapseButton = nil
   self.pendingButton = nil
@@ -342,23 +340,21 @@ local function compute_layout(screenWidth, screenHeight)
     padding = padding,
     gap = gap,
     choiceWidth = choiceWidth,
-    choiceTop = math.max(146, 272 * scale),
-    choiceHeight = math.max(86, 190 * scale),
+    choiceTop = 146 * scale,
+    choiceHeight = 325 * scale,
     collapseWidth = collapseWidth,
     collapseHeight = collapseHeight,
     collapseLeft = collapseLeft,
     headerCenterY = headerCenterY,
     headerHeight = math.max(24, 40 * scale),
     headerWidth = math.max(120, collapseLeft - padding - math.max(8, 14 * scale)),
-    statusCenterY = math.max(52, 104 * scale),
+    statusCenterY = math.max(48, 99 * scale),
     statusHeight = math.max(20, 28 * scale),
-    learnedCenterY = math.max(78, 154 * scale),
+    learnedCenterY = 504 * scale,
     learnedHeight = math.max(22, 32 * scale),
-    passiveCenterY = math.max(104, 196 * scale),
+    passiveCenterY = 555 * scale,
     passiveHeight = math.max(20, 28 * scale),
-    promptCenterY = math.max(130, 242 * scale),
-    promptHeight = math.max(18, 24 * scale),
-    feedbackCenterY = math.max(292, 584 * scale),
+    feedbackCenterY = 621 * scale,
     feedbackHeight = math.max(22, 34 * scale),
     repairSize = repairSize,
     repairLeft = repairCenterX - repairSize * 0.5,
@@ -373,8 +369,8 @@ local function compute_layout(screenWidth, screenHeight)
     toastHeight = toastHeight,
     fontHeader = math.max(15, math.floor(28 * scale + 0.5)),
     fontBody = math.max(13, math.floor(20 * scale + 0.5)),
-    fontSmall = math.max(12, math.floor(17 * scale + 0.5)),
-    fontChoice = math.max(14, math.floor(22 * scale + 0.5)),
+    fontSmall = math.max(12, math.floor(19 * scale + 0.5)),
+    fontChoice = math.max(15, math.floor(28 * scale + 0.5)),
     fontButton = math.max(13, math.floor(19 * scale + 0.5)),
   }
 end
@@ -442,6 +438,7 @@ function PanelMethods:_ensure_ui()
     Size = Vector2.New(screenWidth, screenHeight),
     Image = PANEL_IMAGE,
     Color = self.colors.backdrop,
+    Opacity = 0.55,
     TouchEnabled = true,
     SwallowTouchEnabled = true,
     LocalZOrder = 40,
@@ -457,7 +454,8 @@ function PanelMethods:_ensure_ui()
   end)
 
   local card = self:_create_unit("EUIImage", {
-    Parent = backdrop,
+    Parent = root,
+    LocalZOrder = 41,
     Name = "m1_skill_panel",
     Anchor = Vector2.New(0.5, 0.5),
     Position = Vector2.New(screenWidth * 0.5, screenHeight * 0.5),
@@ -466,7 +464,7 @@ function PanelMethods:_ensure_ui()
     Color = self.colors.panel,
     TouchEnabled = true,
     SwallowTouchEnabled = true,
-    Visible = true,
+    Visible = false,
   })
   if not card then
     self:_destroy_ui()
@@ -530,19 +528,6 @@ function PanelMethods:_ensure_ui()
     self.colors.gold,
     cardHeight
   )
-  self.promptLabel = self:_create_label(
-    card,
-    "m1_skill_prompt",
-    layout.padding,
-    layout.promptCenterY - layout.promptHeight * 0.5,
-    layout.cardWidth - layout.padding * 2,
-    layout.promptHeight,
-    "",
-    layout.fontSmall,
-    Enums.EUITextHorizontalAlignment.Center,
-    self.colors.muted,
-    cardHeight
-  )
   self.feedbackLabel = self:_create_label(
     card,
     "m1_skill_feedback",
@@ -568,7 +553,7 @@ function PanelMethods:_ensure_ui()
     cardHeight
   )
   if not self.headerLabel or not self.statusLabel or not self.learnedLabel
-    or not self.passiveLabel or not self.promptLabel or not self.feedbackLabel
+    or not self.passiveLabel or not self.feedbackLabel
     or not self.collapseButton then
     self:_destroy_ui()
     return false
@@ -598,24 +583,29 @@ function PanelMethods:_ensure_ui()
       self:_destroy_ui()
       return false
     end
+    local iconSize = 86 * layout.scale
+    local icon = self:_create_unit("EUIImage", {
+      Parent = button, Name = "m1_skill_icon_" .. index, Anchor = Vector2.New(0.5, 0.5),
+      Position = Vector2.New(layout.choiceWidth * 0.5, layout.choiceHeight * 0.76),
+      Size = Vector2.New(iconSize, iconSize), TouchEnabled = false,
+    })
     local label = self:_create_label(
-      button,
-      "m1_skill_choice_label_" .. tostring(index),
-      math.max(8, 12 * layout.scale),
-      layout.choiceHeight * 0.16,
-      layout.choiceWidth - math.max(16, 24 * layout.scale),
-      layout.choiceHeight * 0.68,
-      "",
-      layout.fontChoice,
-      Enums.EUITextHorizontalAlignment.Center,
-      self.colors.white,
-      layout.choiceHeight
+      button, "m1_skill_choice_label_" .. index, 0, layout.choiceHeight * 0.40,
+      layout.choiceWidth, layout.choiceHeight * 0.13, "", layout.fontChoice,
+      Enums.EUITextHorizontalAlignment.Center, self.colors.darkText, layout.choiceHeight
     )
-    if not label then
+    local description = self:_create_label(
+      button, "m1_skill_description_" .. index, layout.gap, layout.choiceHeight * 0.53,
+      layout.choiceWidth - 2 * layout.gap, layout.choiceHeight * 0.30, "", layout.fontSmall,
+      Enums.EUITextHorizontalAlignment.Center, self.colors.darkText, layout.choiceHeight
+    )
+    if not icon or not label or not description then
       self:_destroy_ui()
       return false
     end
-    self.choiceWidgets[index] = { button = button, label = label }
+    label.OutlineEnabled = false
+    description.OutlineEnabled = false
+    self.choiceWidgets[index] = { button = button, label = label, description = description, icon = icon }
     self:_listen(button.OnTouchBegan, function()
       self:_interrupt_input()
     end)
@@ -770,7 +760,7 @@ local function choice_labels_key(view)
   local parts = {}
   for index = 1, MAX_CHOICES do
     local choice = view.choices[index]
-    parts[index] = choice and (tostring(choice.enabled) .. ":" .. choice.label) or "-"
+    parts[index] = choice and (tostring(choice.enabled) .. ":" .. choice.skillId) or "-"
   end
   return table.concat(parts, "|")
 end
@@ -821,11 +811,12 @@ function PanelMethods:_render(view)
   end
   if self.backdropNode then
     self.backdropNode.Visible = view.open
+    self.cardNode.Visible = view.open
   end
 
   if self.headerLabel then
     self.headerLabel.Text = string.format(
-      "技能选择  |  Lv.%d 经验 %s  |  余额 %d  |  待选 %d",
+      "技能选择    Lv.%d    经验 %s    余额 %d 万贝里    待选 %d",
       view.level,
       view.experienceLabel,
       view.balance,
@@ -841,15 +832,6 @@ function PanelMethods:_render(view)
   end
   if self.passiveLabel then
     self.passiveLabel.Text = view.passiveLabel
-  end
-  if self.promptLabel then
-    if view.firstChoice then
-      self.promptLabel.Text = "请选择第一项技能，首选完成前留在港内"
-    elseif view.needsPrompt then
-      self.promptLabel.Text = "选择一项技能；也可先收起继续战斗"
-    else
-      self.promptLabel.Text = ""
-    end
   end
   if self.feedbackLabel then
     self.feedbackLabel.Visible = view.open and view.feedback ~= nil
@@ -875,8 +857,9 @@ function PanelMethods:_render(view)
       if choice then
         set_button_enabled(widget.button, choice.enabled)
         widget.button.ButtonNormalColor = choice.enabled and self.colors.button or self.colors.buttonDisabled
-        widget.label.Text = choice.label
-        widget.label.TextColor = choice.enabled and self.colors.white or self.colors.muted
+        widget.icon.Image = choice.icon
+        widget.label.Text = choice.name
+        widget.description.Text = choice.description
       end
     end
   end

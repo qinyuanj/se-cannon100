@@ -24,24 +24,28 @@ function Methods:build()
   local parent = manager and manager:GetRootNode()
   if not parent then return end
   local screen = parent.Size
-  local scale = math.min(1, screen.x / 840, screen.y / 540)
+  local scale = math.min(1, screen.x / 960, screen.y / 540)
   local function size(x, y) return Vector2.New(x * scale, y * scale) end
   local center = Vector2.New(0.5, 0.5)
   local world = game:GetService("World")
-  local shade = world:CreateUnit("EUIImage", {
-    Parent = parent, Name = "revival_shade", Image = "official://image/11017",
-    Anchor = Vector2.New(0, 0), Size = screen, Position = Vector2.New(0, 0),
-    LocalZOrder = 90, Color = Color.New(5, 19, 36, 155), TouchEnabled = true, SwallowTouchEnabled = true,
+  local root = world:CreateUnit("EUILayout", {
+    Parent = parent, Name = "revival_root", Anchor = Vector2.New(0, 0), Size = screen,
+    Position = Vector2.New(0, 0), LocalZOrder = 90, TouchEnabled = false,
   })
-  self.renderedDeath, self.root = nil, shade
+  world:CreateUnit("EUIImage", {
+    Parent = root, Name = "revival_shade", Image = "official://image/11017",
+    Anchor = Vector2.New(0, 0), Size = screen, Position = Vector2.New(0, 0),
+    Opacity = 0.6, Color = Color.New(5, 19, 36, 255), TouchEnabled = true, SwallowTouchEnabled = true,
+  })
+  self.renderedDeath, self.root = nil, root
   local panel = world:CreateUnit("EUIImage", {
-    Parent = shade, Name = "revival_panel", Image = "official://image/11017",
-    Anchor = center, Size = size(756, 448), Position = Vector2.New(screen.x / 2, screen.y / 2),
+    Parent = root, Name = "revival_panel", Image = "official://image/11017", LocalZOrder = 1,
+    Anchor = center, Size = size(892, 448), Position = Vector2.New(screen.x / 2, screen.y / 2),
     Color = Color.New(14, 39, 61, 245), TouchEnabled = true, SwallowTouchEnabled = true,
   })
   local function label(name, text, y, font, color)
     return world:CreateUnit("EUITextLabel", {
-      Parent = panel, Name = name, Anchor = center, Position = size(378, y), Size = size(708, font + 16),
+      Parent = panel, Name = name, Anchor = center, Position = size(446, y), Size = size(840, font + 16),
       Text = text, TextColor = color, FontSize = math.floor(font * scale),
       TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
       TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center, TouchEnabled = false,
@@ -64,8 +68,8 @@ function Methods:build()
   self.penalty = label("revival_penalty", "", 321, 24, white)
   self.hint = label("revival_hint", "", 266, 21, cyan)
   for index, route in ipairs(routes) do
-    local x = index == 1 and 205 or 551
-    self.buttons[route.id] = button(route.id, "", x, 190, 318, index == 1 and cyan or gold, function()
+    local x = index == 1 and 237 or 655
+    self.buttons[route.id] = button(route.id, "", x, 190, 392, index == 1 and cyan or gold, function()
       self:use(route)
     end)
     world:CreateUnit("EUIImage", {
@@ -74,11 +78,11 @@ function Methods:build()
       Image = assets.get_entry("icon_goods_" .. route.id).assetUri,
     })
   end
-  self.shopButton = button("revival_shop", "配件商店", 378, 78, 244, white, function()
+  self.shopButton = button("revival_shop", "配件商店", 446, 78, 244, white, function()
     self.shop:open_ammo_shop()
     self:update()
   end)
-  self.connections[#self.connections + 1] = shade.Destroying:Connect(function() self.root = nil end)
+  self.connections[#self.connections + 1] = root.Destroying:Connect(function() self.root = nil end)
 end
 
 function Methods:use(route)
@@ -107,7 +111,7 @@ function Methods:update()
   for _, route in ipairs(routes) do
     local available = death[route.count] or 0
     local node = self.buttons[route.id]
-    node.ButtonText = "      " .. route.label .. "  " .. (available > 0 and "使用 1 次" or route.price)
+    node.ButtonText = "    " .. route.label .. "  " .. (available > 0 and ("剩 " .. available .. " 次") or route.price)
     set_button_enabled(node, self.pending == nil and available > 0 and not death.settling)
   end
   set_button_enabled(self.shopButton, self.pending == nil and not death.settling)
