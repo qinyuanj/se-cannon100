@@ -236,6 +236,7 @@ function runtime.start(hooks)
 
   function instance:send_weapon_intent(intent)
     local result = sync_client.weapon_intent(self.syncState, intent, self.elapsedSeconds)
+    if result.message then safe_call(self.hooks.onPlayInput, self) end
     send_message(result.message)
     return result.message, result.reason
   end
@@ -248,6 +249,7 @@ function runtime.start(hooks)
 
   function instance:send_control_input(inputFields)
     local msg = protocol.build_control_input(inputFields)
+    if not msg.isStop and msg.throttle > 0 then safe_call(self.hooks.onPlayInput, self) end
     if self.remoteEvent then
       self.remoteEvent:FireServer(msg)
     end

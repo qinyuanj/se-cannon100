@@ -302,6 +302,58 @@ describe("M1 配件商店 EUI 面板", function()
     assert.are.same({ action = "shop", open = false }, s.runtime.sentActions[4])
   end)
 
+  it("系统购买窗与配件商店重叠时只在最后关闭的一层恢复倒计时", function()
+    local s = make_scene()
+    local catalog = require("common.m0.catalog")
+    local business = catalog.BUSINESS_IDS.AUTO_AIM
+    local show = require("common.m0.protocol").build_shop_open_panel_result({
+      entryId = "entry-1", businessId = business, rawId = "panel", allowed = true,
+    })
+    s.apply_snapshot({})
+    s.panel.commodityService = { ShowGoodsPurchasePanel = function() end }
+    s.panel:handle_server_message(s.runtime, show)
+    assert.are.equal(0, #s.runtime.sentActions)
+    s.apply_snapshot({ snapshotVersion = 2, hp = 0, death = { id = "d", reviveAt = 120 } })
+    assert.are.same({ { action = "shop", open = true } }, s.runtime.sentActions)
+    s.panel:open_ammo_shop()
+    s.panel:notify_panel_cancelled(business)
+    assert.are.equal(1, #s.runtime.sentActions)
+    s.panel:close_ammo_shop()
+    assert.are.same({ action = "shop", open = false }, s.runtime.sentActions[2])
+
+    s.panel:handle_server_message(s.runtime, show)
+    assert.are.same({ action = "shop", open = true }, s.runtime.sentActions[3])
+    s.panel:notify_panel_cancelled(catalog.BUSINESS_IDS.DIAMOND_100)
+    assert.are.equal(3, #s.runtime.sentActions)
+    s.panel:notify_panel_cancelled(business)
+    assert.are.same({ action = "shop", open = false }, s.runtime.sentActions[4])
+
+    s.panel.commodityService = nil
+    s.panel:handle_server_message(s.runtime, show)
+    assert.are.equal(4, #s.runtime.sentActions)
+    assert.is_false(s.panel:is_purchase_panel_open())
+  end)
+
+  it("限时购买窗到期自动返回，航行中恢复操作后阵亡不会误停", function()
+    local s = make_scene()
+    s.apply_snapshot({})
+    local show = require("common.m0.protocol").build_shop_open_panel_result({
+      entryId = "entry-1", businessId = require("common.m0.catalog").BUSINESS_IDS.AUTO_AIM,
+      rawId = "panel", allowed = true, showTimeSeconds = 5,
+    })
+    s.panel.commodityService = { ShowGoodsPurchasePanel = function() end }
+    s.panel:handle_server_message(s.runtime, show)
+    s.hooks.onPlayInput(s.runtime)
+    s.apply_snapshot({ snapshotVersion = 2, hp = 0, death = { id = "d", reviveAt = 120 } })
+    assert.are.equal(0, #s.runtime.sentActions)
+    s.panel:handle_server_message(s.runtime, show)
+    assert.is_true(s.runtime.sentActions[1].open)
+    s.runtime.elapsedSeconds = 5
+    s.hooks.onHeartbeat(s.runtime, 5, 5)
+    assert.is_false(s.runtime.sentActions[2].open)
+    assert.is_false(s.panel:is_purchase_panel_open())
+  end)
+
   it("死亡后从复活入口打开同一商店会发送 open=true，重进自动收起", function()
     local s = make_scene()
     s.apply_snapshot({

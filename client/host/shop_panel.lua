@@ -486,9 +486,17 @@ function PanelMethods:_send_ammo_ship_action(intent)
   return true, msg
 end
 
+function PanelMethods:is_purchase_panel_open()
+  return self.viewState.activePanel ~= nil
+end
+
 function PanelMethods:_sync_death_shop_notice()
+  local active = self.viewState.activePanel
+  if active and active.expiresAt and self:_get_clock() >= active.expiresAt then
+    shop_view.handle_panel_cancelled(self.viewState, active.businessId)
+  end
   local state = self.ammoShopState
-  local shouldNotify = state.open and state.dead
+  local shouldNotify = state.dead and (state.open or self:is_purchase_panel_open())
   if shouldNotify and not state.deathShopNotified then
     local sent = self:_send_ammo_ship_action({ action = "shop", open = true })
     if sent then
@@ -621,6 +629,7 @@ end
 
 function PanelMethods:notify_panel_cancelled(businessId)
   local res = shop_view.handle_panel_cancelled(self.viewState, businessId)
+  self:_sync_death_shop_notice()
   self:render()
   return res
 end
@@ -672,8 +681,11 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
       end
       if not opened then
         shop_view.handle_panel_cancelled(self.viewState, action.businessId)
+      elseif action.showTimeSeconds > 0 then
+        self.viewState.activePanel.expiresAt = self:_get_clock() + action.showTimeSeconds
       end
     end
+    self:_sync_death_shop_notice()
     self:render()
     return true
   end
@@ -713,6 +725,11 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
 
   panel.interruptInput = function()
     safe_call(base.onInputInterrupted, panel.runtimeInstance)
+  end
+  -- 系统购买窗没有关闭信号。恢复驾驶或开火时，清除之前的开窗状态。
+  composed.onPlayInput = function(runtimeInstance)
+    if panel:is_purchase_panel_open() then panel:notify_panel_cancelled() end
+    safe_call(base.onPlayInput, runtimeInstance)
   end
   composed.isWeaponInputBlocked = function(point)
     local root = panel.rootNode
