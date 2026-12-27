@@ -74,6 +74,7 @@ function runtime.start(hooks)
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
+      if intent.action then return battle.ship_action(session, intent, now) end
       return battle.fire(fighting, session, intent, now)
     end
   end
@@ -208,7 +209,7 @@ function runtime.start(hooks)
         return rule(self, session, intent, nowSeconds)
       end
     )
-    if result.action == "receipt" and result.message.accepted then
+    if result.action == "receipt" and result.message.salvo then
       area.publish(field, result.message.salvo, result.shot)
     end
     if result.action == "receipt" and self.playersByAccount[sender.accountKey] then
@@ -390,8 +391,9 @@ function runtime.start(hooks)
           end
           return
         end
-        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then
-          stats.weapons = stats.weapons + 1
+        if type(payload) == "table" and (payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT
+          or payload.type == constants.MESSAGE_TYPES.SHIP_ACTION) then
+          if payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT then stats.weapons = stats.weapons + 1 end
           local known = session_registry.check_weapon_intent(registry, sender, payload)
           if known then
             fire_to_account(accountKey, known.message)

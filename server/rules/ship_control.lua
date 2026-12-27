@@ -3,6 +3,7 @@
 -- 历史已关闭入场/出船与非严格递增输入序号一律拒绝，不污染当前船位与航向。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local sprint = require("common.m1.ship_stats").resolve({}).sprint
 
 local ship_control = {}
 
@@ -448,7 +449,15 @@ local function resolve_shore_and_bounds(state, x, z, radius, startX, startZ)
   return rx, rz, hitShore
 end
 
-function ship_control.step(state, dtSeconds, nowSeconds, externalResolver)
+local function travel_distance(ship, session, now, dt)
+  local speed = ship.baseSpeed * ship.throttle
+  local expiry = session and session.voyageId == ship.voyageId and session.combat.sprintUntil
+  if not expiry then return speed * dt end
+  local sprintTime = math.min(expiry, now) - math.max(expiry - sprint.duration, now - dt)
+  return speed * (dt + math.max(0, sprintTime) * (sprint.speedMultiplier - 1))
+end
+
+function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessions)
   local rawDt = is_finite_number(dtSeconds) and dtSeconds or 0
   local dt = rawDt > 0 and math.min(rawDt, state.maxStepSeconds) or 0
   local now = is_finite_number(nowSeconds) and nowSeconds or 0
@@ -476,7 +485,7 @@ function ship_control.step(state, dtSeconds, nowSeconds, externalResolver)
     local dx = 0
     local dz = 0
     if dt > 0 and ship.isMoving then
-      local dist = ship.baseSpeed * ship.throttle * dt
+      local dist = travel_distance(ship, sessions and sessions[ship.accountKey], now, dt)
       dx = ship.moveDirX * dist
       dz = ship.moveDirZ * dist
       local stepLimit = math.max(ship.radius * 0.5, 0.25)

@@ -58,6 +58,73 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     return res
   end
 
+  local function seed_legacy_shop(backend)
+    backend:seed_raw(TEST_ISOLATION.dataStoreName, TEST_ISOLATION.testScope, "account_a", {
+      schemaVersion = 1.0, revision = 8.0, testProgress = 7.0, processedOps = {},
+      accountKey = "account_a", lease = { epoch = 3.0, expiresAtSeconds = 0 },
+      wallet = { diamondBalance = 275.0 },
+      entitlements = {
+        autoAimOwned = true, autoAimEnabled = false,
+        creditedCounts = { auto_aim = 1.0, diamond_100 = 2.0, ["diamond_100:10002"] = 2.0 },
+        pendingVerifications = { __count = 0 }, revocationRecords = { __count = 0 },
+      },
+    })
+  end
+
+  it("旧档浮点整数份数可同步到客户端，补发第三份只增 100 钻", function()
+    local backend, store, _, goods, ledger = create_harness()
+    seed_legacy_shop(backend)
+    acquire_account(store, "account_a", "entry", "owner", 100)
+    local view = shop_view.new()
+    local function check_shop(count, balance)
+      local snapshot = ledger:build_account_shop_state({
+        accountKey = "account_a", entryId = "entry", snapshotVersion = count,
+        runtimeGoods = goods:get_goods(),
+      })
+      assert.are.equal("applied", shop_view.apply_shop_state_sync(view, snapshot).action)
+      assert.are.equal(count, shop_view.get_item_view(view, "diamond_100").creditedCount)
+      assert.is_true(shop_view.get_item_view(view, "auto_aim").owned)
+      assert.are.equal(balance, view.diamondBalance)
+      assert.are.equal("integer", math.type(view.diamondBalance))
+    end
+    check_shop(2, 275)
+    goods:set_commodity_count("account_a", 10002, 3)
+    local result = ledger:reconcile_business_item({
+      accountKey = "account_a", entryId = "entry", businessId = "diamond_100",
+      trigger = "GoodsPurchaseCompleted", countBefore = 2, nowSeconds = 101,
+      platformQuery = goods:query_account_commodity("account_a", 10002, true),
+    })
+    assert.are.equal(100, result.deltaDiamonds)
+    check_shop(3, 375)
+  end)
+
+  it("旧档空权益列表追加待核对和撤销记录后，重进仍各有一条且无过期长度标记", function()
+    local backend, store, _, _, ledger, diamonds = create_harness()
+    seed_legacy_shop(backend)
+    acquire_account(store, "account_a", "entry", "owner", 100)
+    local pending = ledger:reconcile_business_item({
+      accountKey = "account_a", entryId = "entry", businessId = "diamond_100",
+      trigger = "GoodsPurchaseCompleted", nowSeconds = 101,
+      platformQuery = {
+        ok = true, hasCommodity = true, count = 3, verificationId = "pending-1",
+        deliveryBasis = diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY,
+        externalEvidence = { receiptRef = "receipt-1" },
+      },
+    })
+    assert.is_true(pending.mutated)
+    assert.is_true(diamonds:record_platform_revocation({
+      accountKey = "account_a", entryId = "entry", revocationId = "revoke-1",
+      revokedUnits = 1, nowSeconds = 102,
+    }).mutated)
+    assert.is_true(store:release_entry({ accountKey = "account_a", entryId = "entry" }, 103).ok)
+    local _, nextStore = create_harness({ dsFixture = backend, writerTag = "srv-2" })
+    local entitlements = acquire_account(nextStore, "account_a", "next", "owner-2", 104).profile.entitlements
+    assert.are.equal("pending-1", entitlements.pendingVerifications[1].verificationId)
+    assert.are.equal("revoke-1", entitlements.revocationRecords[1].revocationId)
+    assert.are.same({ entitlements.pendingVerifications[1] }, entitlements.pendingVerifications)
+    assert.are.same({ entitlements.revocationRecords[1] }, entitlements.revocationRecords)
+  end)
+
   it("初始 0 钻石买第 1 份余额为 100 且单次主档转换原子更新，同笔重放仍为 100，第 2 份漏通知后重进补到 200，乙账号仍为 0", function()
     local dsFixture, store, _, cFixture, ledger = create_harness()
     acquire_account(store, "account_a", "entry-a-1", "owner-1", 100, "account_a")

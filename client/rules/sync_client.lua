@@ -17,6 +17,7 @@ local function can_bind_presentation(state)
     and state.readiness.character
     and state.hasAuthorizedShip
     and state.currentSnapshot ~= nil
+    and not combat.is_sunk(state.currentSnapshot.combat)
 end
 
 local function make_bind_result(state)
@@ -120,14 +121,14 @@ function sync_client.retry_sync(state, nowSeconds)
   return begin_new_request(state, nowSeconds)
 end
 
-function sync_client.weapon_intent(state, intent, nowSeconds)
+local function queue_intent(state, intent, nowSeconds, build)
   local snapshot = state.currentSnapshot
   if not state.readiness.network or not state.hasAuthorizedShip or not snapshot.controllable then
     return { action = "blocked", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
   end
   state.operationSeq = state.operationSeq + 1
   local id = string.format("%s:op:%d", state.runId, state.operationSeq)
-  local message, reason = combat.build_weapon_intent(snapshot.entryId, snapshot.voyageId, id, intent, snapshot.connectionEpoch)
+  local message, reason = build(snapshot.entryId, snapshot.voyageId, id, intent, snapshot.connectionEpoch)
   if not message then
     return { action = "blocked", reason = reason }
   end
@@ -135,6 +136,14 @@ function sync_client.weapon_intent(state, intent, nowSeconds)
     message = combat.copy(message), retries = 0, retryAt = nowSeconds + constants.SYNC_RETRY_INTERVAL_SECONDS,
   }
   return { action = "send_weapon_intent", message = message }
+end
+
+function sync_client.weapon_intent(state, intent, nowSeconds)
+  return queue_intent(state, intent, nowSeconds, combat.build_weapon_intent)
+end
+
+function sync_client.ship_action(state, intent, nowSeconds)
+  return queue_intent(state, intent, nowSeconds, combat.build_ship_action)
 end
 
 function sync_client.request_area(state, nowSeconds)
@@ -214,7 +223,9 @@ local function handle_receipt(state, msg, nowSeconds)
   local snapshot = state.currentSnapshot
   if not pending or not snapshot or msg.entryId ~= snapshot.entryId or msg.voyageId ~= snapshot.voyageId
     or msg.connectionEpoch ~= snapshot.connectionEpoch
-    or msg.weapon ~= pending.message.weapon then return { action = "ignored_receipt" } end
+    or msg.weapon ~= pending.message.weapon or msg.action ~= pending.message.action then
+    return { action = "ignored_receipt" }
+  end
   state.pendingWeapons[msg.operationId] = nil
   local version = msg.snapshotVersion
   if version and version > state.lastSnapshotVersion + 1 and not state.awaitingSnapshot then
@@ -224,7 +235,7 @@ local function handle_receipt(state, msg, nowSeconds)
   if version == state.lastSnapshotVersion + 1 then
     state.lastSnapshotVersion = version
     snapshot.snapshotVersion = version
-    if msg.cooldownUntil then snapshot.combat.cooldowns[msg.weapon] = msg.cooldownUntil end
+    combat.apply_receipt(snapshot.combat, msg)
   end
   return { action = "receipt", receipt = msg }
 end
@@ -288,7 +299,8 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   if payload.type == constants.MESSAGE_TYPES.AREA_SNAPSHOT or payload.type == constants.MESSAGE_TYPES.AREA_DELTA then
     return handle_area(state, payload, nowSeconds)
   end
-  if payload.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT then
+  if payload.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT
+    or payload.type == constants.MESSAGE_TYPES.SHIP_ACTION_RECEIPT then
     return handle_receipt(state, payload, nowSeconds)
   end
   if payload.type == constants.MESSAGE_TYPES.SYNC_REJECTED then

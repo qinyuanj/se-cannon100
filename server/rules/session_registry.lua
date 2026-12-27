@@ -3,7 +3,9 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
-local initialShip = require("common.m1.ship_stats").resolve({})
+local ship_stats = require("common.m1.ship_stats")
+local weapons = require("common.m1.weapons")
+local equipment_rules = require("common.m2.equipment")
 local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
@@ -104,8 +106,44 @@ local function build_snapshot_message(session, requestId)
     entitlements = session.entitlements,
     controllable = session.state == constants.SESSION_STATE.ACTIVE
       and session.recoveryStatus == constants.RECOVERY_STATUS.READY
-      and session.voyageId ~= nil and session.combat.hp ~= 0 and not session.combat.death,
+      and session.voyageId ~= nil and not combat.is_sunk(session.combat),
   })
+end
+
+local function restore_combat(profile, nowSeconds)
+  local growth = profile.growth
+  local equipment = profile.equipment or {}
+  local ownedAmmo, gear = { 1 }, {}
+  for _, id in ipairs(equipment.owned or {}) do
+    local item = equipment_rules.item_info(id)
+    if item and item.category ~= "ammo" then
+      gear[#gear + 1] = id
+    elseif id ~= 1 and weapons.is_cannon_ammo(id) then
+      ownedAmmo[#ownedAmmo + 1] = id
+    end
+  end
+  local result = {
+    cooldowns = {}, ownedAmmo = ownedAmmo,
+    ammoId = equipment_rules.is_owned(ownedAmmo, equipment.ammoId) and equipment.ammoId or 1,
+    equipment = #gear > 0 and { owned = gear } or nil,
+    skin = equipment.skinKey,
+  }
+  if growth then
+    result.growth = {
+      level = growth.level, experience = growth.xpQuarters / 4, balance = profile.wallet.beriBalance,
+      skills = combat.copy(growth.skills), choices = combat.copy(growth.choices),
+      pendingChoices = math.max(0, growth.level - #growth.skills),
+    }
+  end
+  local stats = ship_stats.resolve(result)
+  result.hp, result.maxHp = stats.maxHp, stats.maxHp
+  result.hullTier, result.skin = stats.hullTier, stats.skinKey
+  local death = profile.pendingDeath
+  if death then
+    result.hp = 0
+    result.death = { id = death.deathId, reviveAt = death.reviveAtSeconds or nowSeconds }
+  end
+  return result
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds)
@@ -118,10 +156,7 @@ local function spawn_ship_for_session(state, session, nowSeconds)
 
   session.voyageId = next_voyage_id(state)
   session.weaponReceipts = {}
-  session.combat = {
-    cooldowns = {}, hp = initialShip.maxHp, maxHp = initialShip.maxHp,
-    hullTier = initialShip.hullTier, ammoId = initialShip.ammoId,
-  }
+  session.combat = session.combat or restore_combat({}, nowSeconds)
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
   session.berthPosition = copy_position(position)
@@ -207,7 +242,7 @@ function session_registry.register_player(state, params, nowSeconds)
   if existing then
     if existing.state == constants.SESSION_STATE.DISCONNECTED then
       replace_connection(existing, params.connectionId)
-      existing.state = existing.voyageId ~= nil
+      existing.state = existing.recoveryStatus == constants.RECOVERY_STATUS.READY
         and constants.SESSION_STATE.ACTIVE
         or constants.SESSION_STATE.RECOVERING
       existing.snapshotVersion = existing.snapshotVersion + 1
@@ -298,13 +333,14 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     end
   end
 
-  if session.voyageId ~= nil then
+  if not session.voyageId then session.combat = restore_combat(profileData or {}, nowSeconds) end
+  if session.voyageId or session.combat.death then
     session.recoveryStatus = constants.RECOVERY_STATUS.READY
     session.state = constants.SESSION_STATE.ACTIVE
     session.snapshotVersion = session.snapshotVersion + 1
     session.updatedAtSeconds = nowSeconds
     return {
-      action = "updated",
+      action = session.voyageId and "updated" or "pending_death",
       session = clone_session_view(session),
       message = build_snapshot_message(session, session.lastRequestId),
     }
@@ -420,7 +456,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
     retryRecovery = true
   elseif session.state == constants.SESSION_STATE.DISCONNECTED then
     replace_connection(session, sender.connectionId)
-    session.state = session.voyageId ~= nil
+    session.state = session.recoveryStatus == constants.RECOVERY_STATUS.READY
       and constants.SESSION_STATE.ACTIVE
       or constants.SESSION_STATE.RECOVERING
     session.snapshotVersion = session.snapshotVersion + 1
@@ -532,6 +568,10 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   nextState.maxHp = nextState.maxHp or session.combat.maxHp
   nextState.hullTier = nextState.hullTier or session.combat.hullTier
   nextState.ammoId = nextState.ammoId or session.combat.ammoId
+  nextState.ownedAmmo = nextState.ownedAmmo or session.combat.ownedAmmo
+  nextState.equipment = nextState.equipment or session.combat.equipment
+  nextState.growth = nextState.growth or session.combat.growth
+  nextState.skin = nextState.skin or session.combat.skin
   session.combat = nextState
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)
@@ -539,7 +579,7 @@ end
 
 -- 入队和物理步受理时都核对权限。同号已裁定、正在裁定或被拒绝时直接返回结果。
 function session_registry.check_weapon_intent(state, sender, payload)
-  local valid, reason = combat.validate_weapon_intent(payload)
+  local valid, reason = combat.validate_intent(payload)
   if not valid then return { action = "reject", reason = reason } end
   local authorized, denied = session_registry.validate_action_authority(
     state, sender, payload.entryId, payload.voyageId
@@ -589,9 +629,7 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
   session.snapshotVersion = session.snapshotVersion + 1
   local receipt = combat.build_receipt(payload, session.snapshotVersion, result)
   receipts[id] = combat.copy(receipt)
-  if receipt.cooldownUntil ~= nil then
-    session.combat.cooldowns[receipt.weapon] = receipt.cooldownUntil
-  end
+  combat.apply_receipt(session.combat, receipt)
   return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
 end
 

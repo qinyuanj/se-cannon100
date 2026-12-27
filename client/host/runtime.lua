@@ -237,6 +237,12 @@ function runtime.start(hooks)
     return result.message, result.reason
   end
 
+  function instance:send_ship_action(intent)
+    local result = sync_client.ship_action(self.syncState, intent, self.elapsedSeconds)
+    send_message(result.message)
+    return result.message, result.reason
+  end
+
   function instance:send_control_input(inputFields)
     local msg = protocol.build_control_input(inputFields)
     if self.remoteEvent then
@@ -253,7 +259,10 @@ function runtime.start(hooks)
   end
 
   function instance:stop()
+    if self.stopped then return end
+    self.stopped = true
     disconnect_list(self.connections)
+    safe_call(self.hooks.onStop, self)
   end
 
   return instance

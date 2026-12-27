@@ -1,10 +1,12 @@
 local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
+local combat_protocol = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
 local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
 
 local battle = {}
+local sprint = ship_stats.resolve({}).sprint
 
 function battle.new(options)
   return {
@@ -17,18 +19,30 @@ local function deny(reason, deadline)
   return { accepted = false, reason = reason, cooldownUntil = deadline }
 end
 
+function battle.ship_action(session, intent, now)
+  local combat = session.combat
+  if combat_protocol.is_sunk(combat) then return deny("dead") end
+  if intent.action == "select_ammo" then
+    for _, id in ipairs(combat.ownedAmmo) do
+      if id == intent.ammoId then return { accepted = true, ammoId = id } end
+    end
+    return deny("ammo_locked")
+  end
+  if combat.sealedUntil and now < combat.sealedUntil then return deny("sealed") end
+  local deadline = combat.cooldowns.sprint
+  if deadline and now < deadline then return deny("cooldown", deadline) end
+  return { accepted = true, sprintUntil = now + sprint.duration, cooldownUntil = now + sprint.cooldown }
+end
+
 function battle.fire(state, session, intent, now)
   local combat = session.combat
-  if combat.death or combat.hp == 0 then return deny("dead") end
+  if combat_protocol.is_sunk(combat) then return deny("dead") end
   if geometry.in_harbor(state.scene.harbor, session.shipPosition) then return deny("in_harbor") end
   if combat.sealedUntil and now < combat.sealedUntil then return deny("sealed") end
   local deadline = combat.cooldowns[intent.weapon]
   if deadline and now < deadline then return deny("cooldown", deadline) end
 
-  local growth = combat.growth or {}
-  local ship = ship_stats.resolve({
-    level = growth.level, skills = growth.skills, ammoId = combat.ammoId, skinKey = combat.skin,
-  })
+  local ship = ship_stats.resolve(combat)
   local pose = {
     accountKey = session.accountKey, entryId = session.entryId, voyageId = session.voyageId,
     position = session.shipPosition, headingDeg = session.shipHeadingDeg,

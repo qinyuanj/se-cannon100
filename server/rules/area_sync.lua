@@ -21,9 +21,11 @@ end
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
 function area.publish_ship(field, voyageId, position, state)
   local last = field.objects[voyageId]
-  if last and last.hp == state.hp and last.hullTier == state.hullTier and last.skin == state.skin then return end
+  if last and last.hp == state.hp and last.hullTier == state.hullTier and last.skin == state.skin
+    and last.maxHp == state.maxHp and last.shieldUntil == state.shieldUntil then return end
   area.publish(field, {
     kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
+    maxHp = state.maxHp, shieldUntil = state.shieldUntil,
   })
 end
 

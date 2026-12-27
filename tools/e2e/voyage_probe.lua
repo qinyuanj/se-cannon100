@@ -56,8 +56,19 @@ end
 assert(run:IsServer(), "需要游戏端")
 local main = require("server.main")
 local poses = main.shipBody:list_ship_poses()
-assert(#poses == 1, "试航需要单人单船")
-local pose = poses[1]
+local pose
+if main.duelProbe and #poses == 2 then
+  for _, candidate in ipairs(poses) do
+    if main.runtime.playersByAccount[candidate.accountKey] then
+      assert(not pose, "双船剧本仅允许一名玩家")
+      pose = candidate
+    end
+  end
+  assert(pose, "双船剧本缺少玩家船")
+else
+  assert(#poses == 1, "试航需要单人单船")
+  pose = poses[1]
+end
 local account = pose.accountKey
 local character = main.runtime.playersByAccount[account].Character
 local deckError = check_deck(main.shipBody:get_ship_unit(account):GetPivot(), character)

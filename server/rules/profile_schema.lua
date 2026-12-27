@@ -1,9 +1,13 @@
--- 服务端账号主档结构、五项存储隔离元数据与按键隔离规则（纯 Lua，零引擎依赖）。
--- 不变式：所有公开构造/拷贝函数均返回深拷贝，避免外部引用意外修改持久化主档。
+local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
+local combat_protocol = require("common.m1.combat_protocol")
+local growth_rules = require("common.m2.growth")
+local equipment_rules = require("common.m2.equipment")
+local ship_stats = require("common.m2.ship_stats")
 
 local profile_schema = {
-  SCHEMA_VERSION = 1,
+  LEGACY_SCHEMA_VERSION = 1,
+  SCHEMA_VERSION = 2,
 
   -- SE DataStore 集合名与作用域长度与字符约束（见 EggyAPI Enums.DataStoreErrorCode）。
   MAX_DATASTORE_IDENTIFIER_LENGTH = 50,
@@ -14,11 +18,14 @@ local profile_schema = {
   DEFAULT_MAP_ID = "m0_map",
   DEFAULT_TEST_ACCOUNT_ALIAS = "test_default",
 
-  DEFAULT_LEASE_TTL_SECONDS = 60,
-  DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 20,
+  DEFAULT_LEASE_TTL_SECONDS = 30,
+  DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 10,
   DEFAULT_LEASE_WAIT_RETRY_SECONDS = 1,
   DEFAULT_MAX_CONFLICT_RETRIES = 5,
   DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS = 30,
+
+  MAX_LEVEL = growth_rules.MAX_LEVEL,
+  MAX_SAFE_INTEGER = 9007199254740991,
 
   BOT_STORAGE_KEY_PREFIX = "bot_",
 
@@ -38,6 +45,7 @@ local profile_schema = {
     LEASE_LOST = "lease_lost",
     EPOCH_MISMATCH = "epoch_mismatch",
     LEASE_EXPIRED = "lease_expired",
+    LEASE_RENEW_FAILED = "lease_renew_failed",
     DUPLICATE_OP = "duplicate_op",
     CREATE_NOT_ALLOWED = "create_not_allowed",
     INVALID_PROFILE = "invalid_profile",
@@ -48,6 +56,60 @@ local profile_schema = {
 
 local function is_non_empty_string(value)
   return type(value) == "string" and #value > 0
+end
+
+local function is_finite_number(value)
+  return type(value) == "number"
+    and value == value
+    and value ~= math.huge
+    and value ~= -math.huge
+end
+
+local function is_integer_number(value)
+  return is_finite_number(value)
+    and math.abs(value) <= profile_schema.MAX_SAFE_INTEGER
+    and value == math.floor(value)
+end
+
+local function is_non_negative_integer(value)
+  return is_integer_number(value) and value >= 0
+end
+
+local function is_positive_integer(value)
+  return is_integer_number(value) and value >= 1
+end
+
+local function is_dense_sequence(value, validate_item)
+  if type(value) ~= "table" then
+    return false
+  end
+  local maxIndex = 0
+  for key in pairs(value) do
+    if type(key) ~= "number" or not is_positive_integer(key) then
+      return false
+    end
+    if key > maxIndex then
+      maxIndex = key
+    end
+  end
+  for index = 1, maxIndex do
+    local item = value[index]
+    if item == nil or (validate_item and not validate_item(item)) then
+      return false
+    end
+  end
+  return true
+end
+
+local function is_unique_positive_integer_sequence(value)
+  local seen = {}
+  return is_dense_sequence(value, function(item)
+    if not is_positive_integer(item) or seen[item] then
+      return false
+    end
+    seen[item] = true
+    return true
+  end)
 end
 
 local function is_valid_datastore_identifier(value)
@@ -76,22 +138,99 @@ local function encode_storage_key(value)
   return encoded
 end
 
-local function is_finite_number(value)
-  return type(value) == "number"
-    and value == value
-    and value ~= math.huge
-    and value ~= -math.huge
-end
-
-function profile_schema.deep_copy(value)
+function profile_schema.deep_copy(value, fromStorage)
   if type(value) ~= "table" then
     return value
   end
   local copy = {}
-  for k, v in pairs(value) do
-    copy[profile_schema.deep_copy(k)] = profile_schema.deep_copy(v)
+  for key, item in pairs(value) do
+    copy[profile_schema.deep_copy(key)] = profile_schema.deep_copy(item, fromStorage)
+  end
+  -- SE 回读的非空数组附带 __count。空数组形状与业务对象相同，只在已知序列槽位归一化。
+  if fromStorage and #copy > 0 and copy.__count == #copy then
+    copy.__count = nil
+    if not is_dense_sequence(copy) then copy.__count = value.__count end
   end
   return copy
+end
+
+local function normalize_empty_counted_sequence(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local firstKey = next(value)
+  if firstKey == "__count" and value[firstKey] == 0 and next(value, firstKey) == nil then
+    return {}
+  end
+  return value
+end
+
+local function normalize_sequence_field(container, field)
+  if type(container) ~= "table" or container[field] == nil then
+    return
+  end
+  container[field] = normalize_empty_counted_sequence(container[field])
+end
+
+local function normalize_stored_sequences(draft)
+  if type(draft) ~= "table" then
+    return
+  end
+  normalize_sequence_field(draft, "deathHistory")
+  normalize_sequence_field(draft.growth, "skills")
+  normalize_sequence_field(draft.growth, "choices")
+  normalize_sequence_field(draft.equipment, "owned")
+  normalize_sequence_field(draft.reconciliation, "incomingKills")
+  normalize_sequence_field(draft.reconciliation, "outgoingDeaths")
+  if type(draft.entitlements) == "table" then
+    -- 旧账本向 SE 空数组追加记录后仍可能带着 __count=0。保留已有记录，再校验连续下标。
+    for _, field in ipairs({ "pendingVerifications", "revocationRecords" }) do
+      local entries = draft.entitlements[field]
+      if type(entries) == "table" and entries.__count == 0 then
+        entries.__count = nil
+      end
+    end
+  end
+  if type(draft.pendingDeath) == "table" then
+    normalize_sequence_field(draft.pendingDeath, "skills")
+    normalize_sequence_field(draft.pendingDeath, "choices")
+    normalize_sequence_field(draft.pendingDeath, "postDeathRewards")
+    normalize_sequence_field(draft.pendingDeath.growthSnapshot, "skills")
+    normalize_sequence_field(draft.pendingDeath.growthSnapshot, "choices")
+  end
+end
+
+function profile_schema.default_wallet()
+  return {
+    diamondBalance = 0,
+    beriBalance = 0,
+  }
+end
+
+function profile_schema.default_reconciliation()
+  return {
+    incomingKills = {},
+    outgoingDeaths = {},
+  }
+end
+
+local function default_entitlements()
+  return {
+    autoAimOwned = false,
+    autoAimEnabled = false,
+    creditedCounts = {},
+    deliveryEvidence = {},
+    pendingVerifications = {},
+    revocationRecords = {},
+    pendingReconcile = false,
+  }
+end
+
+function profile_schema.make_event_op_id(eventType, businessId)
+  assert(is_non_empty_string(eventType), "eventType must be a non-empty string")
+  assert(not eventType:find(":", 1, true), "eventType must not contain ':'")
+  assert(is_non_empty_string(businessId), "businessId must be a non-empty string")
+  return eventType .. ":" .. businessId
 end
 
 function profile_schema.build_isolation_metadata(params)
@@ -178,83 +317,259 @@ function profile_schema.create_new_profile(params)
     },
     testProgress = 0,
     processedOps = {},
-    wallet = {
-      diamondBalance = 0,
-    },
-    entitlements = {
-      autoAimOwned = false,
-      autoAimEnabled = false,
-      creditedCounts = {},
-      deliveryEvidence = {},
-      pendingVerifications = {},
-      revocationRecords = {},
-      pendingReconcile = false,
-    },
+    growth = growth_rules.new(),
+    wallet = profile_schema.default_wallet(),
+    equipment = equipment_rules.new(),
+    deathHistory = {},
+    reconciliation = profile_schema.default_reconciliation(),
+    entitlements = default_entitlements(),
   }
+end
+
+local function validate_growth_fields(growth)
+  return type(growth) == "table"
+    and is_positive_integer(growth.level)
+    and growth.level <= profile_schema.MAX_LEVEL
+    and is_non_negative_integer(growth.xpQuarters)
+    and is_unique_positive_integer_sequence(growth.skills)
+    and is_unique_positive_integer_sequence(growth.choices)
+end
+
+local function validate_post_death_rewards(rewards)
+  return is_dense_sequence(rewards, function(entry)
+    return type(entry) == "table"
+      and is_non_negative_integer(entry.xpQuarters)
+      and (entry.beri == nil or is_non_negative_integer(entry.beri))
+      and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
+      and (entry.businessId == nil or is_non_empty_string(entry.businessId))
+      and (entry.eventType == nil or is_non_empty_string(entry.eventType))
+  end)
+end
+
+local function validate_pending_death(pending)
+  return type(pending) == "table"
+    and combat_protocol.valid_identifier(pending.deathId)
+    and pending.status == "pending"
+    and is_positive_integer(pending.level)
+    and pending.level <= profile_schema.MAX_LEVEL
+    and is_non_negative_integer(pending.xpQuarters)
+    and is_unique_positive_integer_sequence(pending.skills)
+    and is_unique_positive_integer_sequence(pending.choices)
+    and (pending.growthSnapshot == nil or validate_growth_fields(pending.growthSnapshot))
+    and (pending.postDeathRewards == nil or validate_post_death_rewards(pending.postDeathRewards))
+    and (pending.reviveAtSeconds == nil or is_finite_number(pending.reviveAtSeconds))
+    and (pending.frozenAtSeconds == nil or is_finite_number(pending.frozenAtSeconds))
+    and (pending.hitOrder == nil or is_non_negative_integer(pending.hitOrder))
+end
+
+local function validate_death_history(history)
+  return is_dense_sequence(history, function(entry)
+    return type(entry) == "table"
+      and is_non_empty_string(entry.deathId)
+      and (entry.settlementMode == nil or is_non_empty_string(entry.settlementMode))
+  end)
+end
+
+local function validate_reconciliation_records(records)
+  return is_dense_sequence(records, function(entry)
+    return type(entry) == "table"
+      and is_non_empty_string(entry.deathId)
+      and (entry.status == nil or is_non_empty_string(entry.status))
+      and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
+      and (entry.xpQuarters == nil or is_non_negative_integer(entry.xpQuarters))
+      and (entry.beri == nil or is_non_negative_integer(entry.beri))
+  end)
+end
+
+local function validate_reconciliation(reconciliation)
+  return type(reconciliation) == "table"
+    and validate_reconciliation_records(reconciliation.incomingKills)
+    and validate_reconciliation_records(reconciliation.outgoingDeaths)
+end
+
+local function validate_equipment(equipment)
+  return type(equipment) == "table"
+    and is_unique_positive_integer_sequence(equipment.owned)
+    and (equipment.skinKey == nil or combat_protocol.valid_identifier(ship_stats.normalize_skin_key(equipment.skinKey)))
+    and is_integer_number(equipment.ammoId)
+    and equipment.ammoId >= 1
+    and equipment.ammoId <= 5
+end
+
+local function is_product_count_key(key)
+  -- 同一商品同时保存累计份数和各版本份数，例如 diamond_100 与 diamond_100:10002。
+  return type(key) == "string" and catalog.is_valid_business_id(key:match("^[^:]+"))
 end
 
 function profile_schema.validate_profile(record)
   if type(record) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
-  if not is_finite_number(record.schemaVersion) or record.schemaVersion < 1 then
+  if not is_integer_number(record.schemaVersion) or record.schemaVersion < 1 then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if record.schemaVersion > profile_schema.SCHEMA_VERSION then
     return false, profile_schema.CANCEL_REASON.UNSUPPORTED_SCHEMA_VERSION
   end
-  if not is_finite_number(record.revision) or record.revision < 1 then
+  if not is_integer_number(record.revision) or record.revision < 1 then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.lease) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
-  if not is_finite_number(record.lease.epoch) or record.lease.epoch < 1 then
+  if not is_integer_number(record.lease.epoch) or record.lease.epoch < 1 then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if not is_finite_number(record.lease.expiresAtSeconds) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
-  if not is_finite_number(record.testProgress) or record.testProgress < 0 then
+  if record.lease.ownerId ~= nil and not is_non_empty_string(record.lease.ownerId) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if not is_non_negative_integer(record.testProgress) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.processedOps) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
+
+  if record.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then
+    if record.wallet ~= nil then
+      if type(record.wallet) ~= "table" then
+        return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+      end
+      if record.wallet.diamondBalance ~= nil and not is_non_negative_integer(record.wallet.diamondBalance) then
+        return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+      end
+      if record.wallet.beriBalance ~= nil and not is_non_negative_integer(record.wallet.beriBalance) then
+        return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+      end
+    end
+    if record.entitlements ~= nil and type(record.entitlements) ~= "table" then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
+    for _, field in ipairs({ "growth", "equipment", "reconciliation", "deathHistory" }) do
+      if record[field] ~= nil and type(record[field]) ~= "table" then
+        return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+      end
+    end
+    if record.pendingDeath ~= nil and type(record.pendingDeath) ~= "table" then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
+    return true, nil
+  end
+
+  if not validate_growth_fields(record.growth) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if type(record.wallet) ~= "table"
+    or not is_non_negative_integer(record.wallet.diamondBalance)
+    or not is_non_negative_integer(record.wallet.beriBalance) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if not validate_equipment(record.equipment) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if not validate_death_history(record.deathHistory) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if not validate_reconciliation(record.reconciliation) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if record.pendingDeath ~= nil and not validate_pending_death(record.pendingDeath) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if type(record.entitlements) ~= "table" then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  local entitlements = record.entitlements
+  if type(entitlements.autoAimOwned) ~= "boolean"
+    or type(entitlements.autoAimEnabled) ~= "boolean"
+    or type(entitlements.creditedCounts) ~= "table"
+    or type(entitlements.deliveryEvidence) ~= "table"
+    or not is_dense_sequence(entitlements.pendingVerifications)
+    or not is_dense_sequence(entitlements.revocationRecords)
+    or type(entitlements.pendingReconcile) ~= "boolean" then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  for key, value in pairs(entitlements.creditedCounts) do
+    if is_product_count_key(key) and not is_non_negative_integer(tonumber(value)) then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
+  end
   return true, nil
 end
 
+local function ensure_table_field(container, field)
+  if container[field] == nil then
+    container[field] = {}
+  end
+end
+
+local function fill_missing(record, field, defaults)
+  local value = record[field]
+  if value == nil then
+    record[field] = defaults
+    return
+  end
+  for key, item in pairs(defaults) do
+    if value[key] == nil then value[key] = item end
+  end
+end
+
+-- DataStore 可能以浮点数返回整数。只在整数字段通过校验后转换，保留时间戳与未知字段。
+local function normalize_indices(values)
+  for index, id in ipairs(values) do values[index] = math.floor(id) end
+end
+
+local function normalize_growth(value)
+  value.level = math.floor(value.level)
+  value.xpQuarters = math.floor(value.xpQuarters)
+  normalize_indices(value.skills)
+  normalize_indices(value.choices)
+end
+
 function profile_schema.upgrade_profile(record)
-  local ok, reason = profile_schema.validate_profile(record)
-  if not ok then
+  local draft = profile_schema.deep_copy(record, true)
+  normalize_stored_sequences(draft)
+  local valid, reason = profile_schema.validate_profile(draft)
+  if not valid then
     return nil, reason
   end
-  local draft = profile_schema.deep_copy(record)
-  if type(draft.wallet) ~= "table" then
-    draft.wallet = {}
+
+  if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then
+    fill_missing(draft, "wallet", profile_schema.default_wallet())
+    fill_missing(draft, "growth", growth_rules.new())
+    fill_missing(draft, "equipment", equipment_rules.new())
+    fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
+    ensure_table_field(draft, "deathHistory")
+    fill_missing(draft, "entitlements", default_entitlements())
+    if draft.pendingDeath and draft.pendingDeath.status == nil then
+      draft.pendingDeath.status = "pending"
+    end
+    draft.schemaVersion = profile_schema.SCHEMA_VERSION
+    local upgraded, invalidReason = profile_schema.validate_profile(draft)
+    if not upgraded then return nil, invalidReason end
   end
-  if not is_finite_number(draft.wallet.diamondBalance) or draft.wallet.diamondBalance < 0 then
-    draft.wallet.diamondBalance = 0
+  normalize_growth(draft.growth)
+  draft.testProgress = math.floor(draft.testProgress)
+  draft.wallet.diamondBalance = math.floor(draft.wallet.diamondBalance)
+  draft.wallet.beriBalance = math.floor(draft.wallet.beriBalance)
+  local counts = draft.entitlements.creditedCounts
+  for key, value in pairs(counts) do
+    if is_product_count_key(key) then counts[key] = math.floor(tonumber(value)) end
   end
-  if type(draft.entitlements) ~= "table" then
-    draft.entitlements = {}
+  draft.equipment.ammoId = math.floor(draft.equipment.ammoId)
+  normalize_indices(draft.equipment.owned)
+  if draft.pendingDeath then
+    normalize_growth(draft.pendingDeath)
+    if draft.pendingDeath.growthSnapshot then normalize_growth(draft.pendingDeath.growthSnapshot) end
+    ensure_table_field(draft.pendingDeath, "postDeathRewards")
+    for _, reward in ipairs(draft.pendingDeath.postDeathRewards) do
+      reward.xpQuarters = math.floor(reward.xpQuarters)
+      if reward.beri then reward.beri = math.floor(reward.beri) end
+    end
   end
-  draft.entitlements.autoAimOwned = draft.entitlements.autoAimOwned == true
-  draft.entitlements.autoAimEnabled = draft.entitlements.autoAimEnabled == true
-  if type(draft.entitlements.creditedCounts) ~= "table" then
-    draft.entitlements.creditedCounts = {}
-  end
-  if type(draft.entitlements.deliveryEvidence) ~= "table" then
-    draft.entitlements.deliveryEvidence = {}
-  end
-  if type(draft.entitlements.pendingVerifications) ~= "table" then
-    draft.entitlements.pendingVerifications = {}
-  end
-  if type(draft.entitlements.revocationRecords) ~= "table" then
-    draft.entitlements.revocationRecords = {}
-  end
-  draft.entitlements.pendingReconcile = draft.entitlements.pendingReconcile == true
-  draft.schemaVersion = profile_schema.SCHEMA_VERSION
   return draft, nil
 end
 
@@ -296,15 +611,17 @@ function profile_schema.to_session_profile_data(record)
   if type(record) ~= "table" then
     return nil
   end
-  local wallet = type(record.wallet) == "table" and record.wallet or {}
-  local entitlements = type(record.entitlements) == "table" and record.entitlements or {}
   return {
-    confirmedProgress = record.testProgress or 0,
+    confirmedProgress = record.testProgress,
+    growth = profile_schema.deep_copy(record.growth),
+    wallet = profile_schema.deep_copy(record.wallet),
+    equipment = profile_schema.deep_copy(record.equipment),
     entitlements = {
-      autoAimOwned = entitlements.autoAimOwned == true,
-      autoAimEnabled = entitlements.autoAimEnabled == true,
-      diamondBalance = wallet.diamondBalance or 0,
+      autoAimOwned = record.entitlements.autoAimOwned,
+      autoAimEnabled = record.entitlements.autoAimEnabled,
+      diamondBalance = record.wallet.diamondBalance,
     },
+    pendingDeath = profile_schema.deep_copy(record.pendingDeath),
   }
 end
 

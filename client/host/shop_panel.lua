@@ -534,6 +534,11 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
     safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
   end
 
+  composed.onStop = function(runtimeInstance)
+    panel:stop()
+    safe_call(base.onStop, runtimeInstance)
+  end
+
   return composed
 end
 

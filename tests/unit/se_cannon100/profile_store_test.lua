@@ -118,11 +118,26 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.same({}, acquired.profile.entitlements.pendingVerifications)
     assert.are.same({
       confirmedProgress = 0,
+      growth = {
+        level = 1,
+        xpQuarters = 0,
+        skills = {},
+        choices = { 1, 10, 23 },
+      },
+      wallet = {
+        diamondBalance = 0,
+        beriBalance = 0,
+      },
+      equipment = {
+        owned = { 1, 6, 14, 20 },
+        ammoId = 1,
+      },
       entitlements = {
         autoAimOwned = false,
         autoAimEnabled = false,
         diamondBalance = 0,
       },
+      pendingDeath = nil,
     }, acquired.sessionProfileData)
   end)
 

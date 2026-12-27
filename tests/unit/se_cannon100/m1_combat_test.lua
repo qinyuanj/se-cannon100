@@ -239,6 +239,20 @@ describe("M1 服务端实弹", function()
     assert.are.equal(500, bus.client.syncState.currentSnapshot.combat.hp)
   end)
 
+  it("旧版生命更新后继续使用本航次学习的装填技能和皮肤", function()
+    local bus = start()
+    bus.server:update_ship_pose("alpha", pos(0, 0), 0)
+    change(bus, "alpha", {
+      skin = "skin_05", maxHp = 600, ammoId = 2, ownedAmmo = { 1, 2 },
+      growth = { level = 2, experience = 0, balance = 320, skills = { 10, 19 }, choices = {} },
+    })
+    local session = registry.get_session(bus.server.registry, "alpha")
+    bus.server:update_combat_state(session, { hp = 493, cooldowns = {} })
+    local receipt = fire(bus, tap("cannon"))
+    assert.are.equal(5, receipt.cooldownUntil - receipt.salvo.firedAt)
+    assert.are.equal(90, bus.server.areaState.shotsBySalvo[receipt.salvo.id].damage)
+  end)
+
   it("同一步致命命中先于新请求，只冻结一次，阵亡船已发出的在途弹继续", function()
     local bus = start()
     target(bus, 0, 25, 180)

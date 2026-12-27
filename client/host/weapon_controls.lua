@@ -63,7 +63,7 @@ local function hide_action_buttons()
   end
 end
 
-function weapon_controls.Init(preview, readView, submit, isBlocked)
+function weapon_controls.Init(preview, readView, submit, isBlocked, options)
   local players = game:GetService("Players")
   local player = players and players.LocalPlayer
   local manager = player and player.PlayerGui and player.PlayerGui.EuiManager
@@ -99,7 +99,18 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
   local gesture = weapon_gesture.new(radius)
   local self = setmetatable({
     root = root, gesture = gesture, preview = preview, readView = readView, connections = {},
+    buttons = { cannon = cannon.button, torpedo = torpedo.button, cancel = cancel },
   }, weapon_controls)
+
+  local function weapon_allowed(weapon)
+    if not options or not options.canUseWeapon then return true end
+    local allowed, reason = options.canUseWeapon(weapon)
+    if allowed == false then
+      if options.onDenied then options.onDenied(weapon, reason) end
+      return false
+    end
+    return true
+  end
 
   ---@param signal Signal
   local function listen(signal, callback)
@@ -152,6 +163,7 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
     watch(button)
     listen(button.OnTouchBegan, function(info)
       if not info.BeganPosition or (isBlocked and isBlocked(info.BeganPosition)) then return end
+      if not weapon_allowed(weapon) then return end
       if gesture:begin(weapon, info.TouchID, info.BeganPosition) then
         self.mouseGesture = input:IsMouseButtonPressed(Enums.UserInputType.MouseButton1)
           and input:GetLastInputType() ~= Enums.UserInputType.Touch
@@ -170,7 +182,7 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
       local point = info.EndedPosition
       local intent = gesture:release(weapon, info.TouchID, point, over_cancel(point), readView())
       if not gesture.active then preview:set(nil) end
-      if intent then submit(intent) end
+      if intent and weapon_allowed(weapon) then submit(intent) end
     end)
   end
 

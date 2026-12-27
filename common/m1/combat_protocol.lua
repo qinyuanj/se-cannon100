@@ -2,6 +2,7 @@
 local constants = require("common.m0.constants")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m1.weapons")
+local equipment = require("common.m2.equipment")
 local MAX_ID_BYTES = 160
 local DIRECTION_LENGTH_SQUARED_TOLERANCE = 0.001
 local types = constants.MESSAGE_TYPES
@@ -15,6 +16,8 @@ end
 local function identifier(value)
   return type(value) == "string" and #value > 0 and #value <= MAX_ID_BYTES
 end
+
+combat.valid_identifier = identifier
 
 local function only_fields(value, allowed)
   if type(value) ~= "table" then return false end
@@ -51,18 +54,24 @@ local function valid_tier(tier)
   return integer(tier) and ship_stats.gun_columns(tier) ~= nil
 end
 
-local function valid_indices(values, limit)
+local function valid_indices(values, limit, accepts)
   if type(values) ~= "table" then return false end
   local seen = {}
   for i, n in pairs(values) do
     if not integer(i) or i < 1 or i > #values or not integer(n) or n < 1 or seen[n] then return false end
     if limit and n > limit then return false end
+    if accepts and not accepts(n) then return false end
     seen[n] = true
   end
   for i = 1, #values do
     if values[i] == nil then return false end
   end
   return true
+end
+
+local function is_gear(id)
+  local item = equipment.item_info(id)
+  return item ~= nil and item.category ~= "ammo"
 end
 
 local salvoFields = {
@@ -86,31 +95,41 @@ end
 local function valid_growth(growth)
   return only_fields(growth, {
     level = true, experience = true, balance = true, skills = true, choices = true, pendingChoices = true,
-  }) and integer(growth.level) and growth.level > 0 and integer(growth.experience) and integer(growth.balance)
+  }) and integer(growth.level) and growth.level > 0 and integer(growth.balance)
+    and finite(growth.experience) and growth.experience >= 0 and growth.experience * 4 % 1 == 0
     and valid_indices(growth.skills) and valid_indices(growth.choices)
     and (growth.pendingChoices == nil or integer(growth.pendingChoices))
 end
 
 local function public_ship_fields(value)
   return (value.hp == nil or (finite(value.hp) and value.hp >= 0))
+    and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
+    and (value.shieldUntil == nil or finite(value.shieldUntil))
     and (value.hullTier == nil or valid_tier(value.hullTier))
     and (value.skin == nil or identifier(value.skin))
+end
+
+function combat.is_sunk(state)
+  return state ~= nil and (state.death ~= nil or state.hp == 0)
 end
 
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
+    ownedAmmo = true, equipment = true, sprintUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
   end
   local death = value.death
   return public_ship_fields(value)
-    and (value.ammoId == nil or value.ammoId == 1 or value.ammoId == 2)
+    and (value.ammoId == nil or weapons.is_cannon_ammo(value.ammoId))
     and (value.sealedUntil == nil or finite(value.sealedUntil))
-    and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
-    and (value.shieldUntil == nil or finite(value.shieldUntil))
+    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, nil, weapons.is_cannon_ammo))
+    and (value.equipment == nil or (only_fields(value.equipment, { owned = true })
+      and valid_indices(value.equipment.owned, nil, is_gear)))
+    and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
     and (value.growth == nil or valid_growth(value.growth))
     and (death == nil or (only_fields(death, { id = true, reviveAt = true })
@@ -129,8 +148,9 @@ local function same_protocol(msg)
   return msg.protocolVersion == constants.PROTOCOL_VERSION and msg.buildTag == constants.BUILD_TAG
 end
 
-local function valid_header(msg)
-  return type(msg) == "table" and same_protocol(msg) and identifier(msg.entryId) and identifier(msg.voyageId)
+local function valid_header(msg, allowNoVoyage)
+  return type(msg) == "table" and same_protocol(msg) and identifier(msg.entryId)
+    and (identifier(msg.voyageId) or (allowNoVoyage and msg.voyageId == nil))
     and integer(msg.connectionEpoch) and msg.connectionEpoch > 0
 end
 
@@ -174,11 +194,46 @@ function combat.build_weapon_intent(entryId, voyageId, operationId, intent, conn
   return copy(msg)
 end
 
+local actionFields = {
+  connectionEpoch = true, type = true, protocolVersion = true, buildTag = true,
+  entryId = true, voyageId = true, operationId = true, action = true, ammoId = true,
+}
+
+function combat.validate_intent(msg)
+  if type(msg) ~= "table" or msg.type ~= types.SHIP_ACTION then return combat.validate_weapon_intent(msg) end
+  if not same_protocol(msg) then return false, reject.PROTOCOL_MISMATCH end
+  if not only_fields(msg, actionFields) or not valid_header(msg) or not identifier(msg.operationId) then
+    return false, reject.INVALID_PAYLOAD
+  end
+  if msg.action == "sprint" and msg.ammoId == nil then return true end
+  if msg.action == "select_ammo" and weapons.is_cannon_ammo(msg.ammoId) then return true end
+  return false, reject.INVALID_PAYLOAD
+end
+
+function combat.build_ship_action(entryId, voyageId, operationId, intent, connectionEpoch)
+  if type(intent) ~= "table" then return nil, reject.INVALID_PAYLOAD end
+  local msg = header(types.SHIP_ACTION, { entryId = entryId, voyageId = voyageId, connectionEpoch = connectionEpoch })
+  msg.operationId, msg.action, msg.ammoId = operationId, intent.action, intent.ammoId
+  local valid, reason = combat.validate_intent(msg)
+  if not valid then return nil, reason end
+  return msg
+end
+
 function combat.valid_receipt(msg)
-  if not valid_header(msg) or msg.type ~= types.WEAPON_RECEIPT or not identifier(msg.operationId)
-    or not weapons.is_known(msg.weapon)
+  if not valid_header(msg) or not identifier(msg.operationId)
     or (msg.snapshotVersion ~= nil and (not integer(msg.snapshotVersion) or msg.snapshotVersion == 0))
     or (msg.cooldownUntil ~= nil and not finite(msg.cooldownUntil)) then return false end
+  if msg.type == types.SHIP_ACTION_RECEIPT then
+    if msg.weapon or msg.salvo or (msg.action ~= "sprint" and msg.action ~= "select_ammo") then return false end
+    if msg.accepted == false then return identifier(msg.reason) and msg.ammoId == nil and msg.sprintUntil == nil end
+    if msg.accepted ~= true or msg.reason ~= nil or msg.snapshotVersion == nil then return false end
+    if msg.action == "sprint" then
+      return msg.ammoId == nil and finite(msg.sprintUntil) and finite(msg.cooldownUntil)
+        and msg.sprintUntil <= msg.cooldownUntil
+    end
+    return msg.sprintUntil == nil and msg.cooldownUntil == nil and weapons.is_cannon_ammo(msg.ammoId)
+  end
+  if msg.type ~= types.WEAPON_RECEIPT or msg.action ~= nil or not weapons.is_known(msg.weapon) then return false end
   if msg.accepted == false then return identifier(msg.reason) and msg.salvo == nil end
   return msg.accepted == true and msg.reason == nil and msg.snapshotVersion ~= nil and msg.cooldownUntil ~= nil
     and valid_salvo(msg.salvo) and msg.salvo.voyageId == msg.voyageId and msg.salvo.weapon == msg.weapon
@@ -186,22 +241,34 @@ end
 
 function combat.build_receipt(intent, version, result)
   if type(result) ~= "table" then result = {} end
-  local receipt = header(types.WEAPON_RECEIPT, intent)
+  local kind = intent.action and types.SHIP_ACTION_RECEIPT or types.WEAPON_RECEIPT
+  local receipt = header(kind, intent)
   receipt.operationId, receipt.weapon = intent.operationId, intent.weapon
+  if intent.action then
+    receipt.action, receipt.ammoId, receipt.sprintUntil = intent.action, result.ammoId, result.sprintUntil
+  end
   receipt.snapshotVersion, receipt.accepted = version, result.accepted
   receipt.reason, receipt.cooldownUntil, receipt.salvo = result.reason, result.cooldownUntil, result.salvo
   if not combat.valid_receipt(receipt) then
     receipt.accepted, receipt.reason = false, "invalid_weapon_result"
-    receipt.cooldownUntil, receipt.salvo = nil, nil
+    receipt.cooldownUntil, receipt.salvo, receipt.ammoId, receipt.sprintUntil = nil, nil, nil, nil
   end
   return copy(receipt)
+end
+
+function combat.apply_receipt(state, receipt)
+  if receipt.cooldownUntil then state.cooldowns[receipt.weapon or receipt.action] = receipt.cooldownUntil end
+  if receipt.action == "sprint" and receipt.accepted then state.sprintUntil = receipt.sprintUntil end
+  if receipt.action == "select_ammo" and receipt.accepted then state.ammoId = receipt.ammoId end
 end
 
 function combat.valid_object(obj)
   if type(obj) ~= "table" or not identifier(obj.id) then return false end
   if obj.kind == "salvo" then return valid_salvo(obj) end
   if obj.kind == "ship" then
-    return only_fields(obj, { kind = true, id = true, position = true, hp = true, hullTier = true, skin = true })
+    return only_fields(obj, {
+      kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
+    })
       and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })
@@ -229,7 +296,8 @@ function combat.build_versions(session, areaVersion)
 end
 
 function combat.valid_versions(msg)
-  return valid_header(msg) and msg.type == types.SYNC_VERSIONS
+  return valid_header(msg, true) and msg.type == types.SYNC_VERSIONS
+    and (msg.voyageId ~= nil or msg.areaVersion == 0)
     and integer(msg.snapshotVersion) and msg.snapshotVersion > 0 and integer(msg.areaVersion)
 end
 

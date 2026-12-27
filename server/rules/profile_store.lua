@@ -84,7 +84,12 @@ local function read_without_cache(store, storageKey)
     WithKeyInfo = true,
   })
   if not ok then
-    return false, tostring(recordOrErr), nil
+    return false, tostring(recordOrErr), nil, "read_failed"
+  end
+  if recordOrErr ~= nil then
+    local upgraded, reason = profile_schema.upgrade_profile(recordOrErr)
+    if not upgraded then return false, recordOrErr, keyInfo, reason end
+    recordOrErr = upgraded
   end
   return true, recordOrErr, profile_schema.deep_copy(keyInfo)
 end
@@ -116,9 +121,17 @@ local function execute_update_with_retry(store, storageKey, runTransform)
           attempts = attempt,
         }
       end
+      local record, reason = profile_schema.upgrade_profile(updatedOrErr)
+      if not record then
+        return {
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = reason,
+          attempts = attempt,
+        }
+      end
       return {
         status = profile_schema.COMMIT_STATUS.COMMITTED,
-        record = profile_schema.clone_profile(updatedOrErr),
+        record = record,
         keyInfo = profile_schema.deep_copy(keyInfo),
         decision = lastDecision,
         attempts = attempt,
@@ -335,6 +348,14 @@ function profile_store.compute_mutation_transition(currentRecord, params)
       detail = opResultOrReason,
     }
   end
+  local validDraft, draftInvalidReason = profile_schema.validate_profile(draft)
+  if not validDraft then
+    return nil, {
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
+      detail = draftInvalidReason or "invalid_mutated_profile",
+    }
+  end
 
   draft.revision = draft.revision + 1
   if params.renewLease ~= false then
@@ -401,6 +422,14 @@ function profile_store.compute_release_transition(currentRecord, params)
           status = profile_schema.COMMIT_STATUS.CANCELLED,
           reason = profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR,
           detail = resOrReason,
+        }
+      end
+      local validDraft, draftInvalidReason = profile_schema.validate_profile(draft)
+      if not validDraft then
+        return nil, {
+          status = profile_schema.COMMIT_STATUS.CANCELLED,
+          reason = profile_schema.CANCEL_REASON.INVALID_PROFILE,
+          detail = draftInvalidReason or "invalid_final_save_profile",
         }
       end
       opResult = profile_schema.deep_copy(resOrReason)
@@ -681,6 +710,7 @@ local function is_lease_lost_reason(reason)
   return reason == profile_schema.CANCEL_REASON.LEASE_LOST
     or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
     or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
+    or reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
 end
 
 function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
@@ -713,6 +743,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         active.profile = profile_schema.clone_profile(latestRecord)
         active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
         active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+        active.renewFailed = false
         return {
           ok = true,
           status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -726,6 +757,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         }
       end
     end
+    active.renewFailed = true
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
@@ -751,6 +783,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   active.profile = outcome.record
   active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
   active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+  active.renewFailed = false
 
   return {
     ok = true,
@@ -796,6 +829,15 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       reason = profile_schema.CANCEL_REASON.LEASE_LOST,
     }
   end
+  if active.renewFailed == true then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+      attempts = 0,
+      opId = params.opId,
+    }
+  end
 
   local function run_mutation_once()
     return execute_update_with_retry(self, active.storageKey, function(currentValue)
@@ -823,6 +865,22 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       local committedOp = latestRecord.processedOps[params.opId]
       if committedOp ~= nil then
         local recovered = profile_schema.clone_profile(latestRecord)
+        local leaseStillOwned = type(recovered.lease) == "table"
+          and recovered.lease.ownerId == active.ownerId
+          and recovered.lease.epoch == active.epoch
+        if not leaseStillOwned then
+          if self.activeLeases[params.accountKey] == active then
+            self.activeLeases[params.accountKey] = nil
+          end
+          return {
+            ok = false,
+            status = profile_schema.COMMIT_STATUS.CANCELLED,
+            reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+            recoveredCommittedOp = true,
+            opId = params.opId,
+            attempts = outcome.attempts,
+          }
+        end
         if self.activeLeases[params.accountKey] == active then
           active.profile = recovered
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
@@ -907,6 +965,49 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     attempts = outcome.attempts,
     profile = profile_schema.clone_profile(active.profile),
     sessionProfileData = profile_schema.to_session_profile_data(active.profile),
+  }
+end
+
+-- 按“事件类型 + 稳定业务编号”组合去重键，余额、成长与结果回执在同一次 UpdateAsync 内提交。
+function StoreMethods:apply_business_event(params, nowSeconds)
+  assert(type(params) == "table", "business event params required")
+  assert(is_non_empty_string(params.eventType), "eventType required")
+  assert(is_non_empty_string(params.businessId), "businessId required")
+  assert(type(params.mutator) == "function", "mutator function required")
+
+  local opId = profile_schema.make_event_op_id(params.eventType, params.businessId)
+  local result = self:apply_account_mutation({
+    accountKey = params.accountKey,
+    entryId = params.entryId,
+    opId = opId,
+    opType = params.eventType,
+    mutator = params.mutator,
+    renewLease = params.renewLease,
+  }, nowSeconds)
+  result.eventType = params.eventType
+  result.businessId = params.businessId
+  result.opId = opId
+  result.dedupKey = opId
+  return result
+end
+
+-- 双档对账读取：始终 UseCache=false；读失败或未知新版返回明确原因，供调用方保留线索。
+function StoreMethods:read_account_profile(params)
+  assert(type(params) == "table", "read params required")
+  assert(is_non_empty_string(params.accountKey), "accountKey required")
+  local actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER
+  local storageKey = profile_schema.build_storage_key(params.accountKey, actorKind)
+  local okRead, record, keyInfo, reason = read_without_cache(self, storageKey)
+  local readFailed = reason == "read_failed"
+  return {
+    ok = okRead,
+    found = not readFailed and record ~= nil,
+    reason = reason,
+    error = readFailed and record or nil,
+    record = okRead and record or nil,
+    rawRecord = not okRead and type(record) == "table" and profile_schema.clone_profile(record) or nil,
+    storageKey = storageKey,
+    keyInfo = keyInfo,
   }
 end
 

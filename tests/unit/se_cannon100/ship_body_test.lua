@@ -56,7 +56,7 @@ describe("服务端实船扫掠", function()
     local player = { UserId = 1, Character = character }
     local hull = {}
     local services = {
-      World = { GetServerTime = function() return 1 end },
+      World = { GetServerTime = function() return 1 end, CreateUnit = function() return hull end },
       Players = { GetPlayers = function() return { player } end },
       PhysicsService = {},
     }
@@ -71,7 +71,7 @@ describe("服务端实船扫掠", function()
       game = { GetService = function(_, name) return services[name] end },
       Vector3 = { New = vector },
       RaycastParams = { New = function() return {} end },
-      Enums = { RaycastFilterType = { Exclude = 0 } },
+      Enums = { RaycastFilterType = { Exclude = 0 }, BodyType = { Kinematic = 1 } },
       type = function(value)
         if value == player then return "Player" end
         return type(value)
@@ -109,6 +109,18 @@ describe("服务端实船扫掠", function()
     local pose = submit_and_step(body, sender, 0, 1)
     assert.is_true(pose.collidedShore)
     assert.is_near(0.04, pose.position.z, 1e-6)
+  end)
+
+  it("按入场时生效的前桅航速操船，降阶后停用，再升阶恢复", function()
+    local body, sender = create_body({})
+    sender.combat = { equipment = { owned = { 6, 7, 14, 20 } } }
+    for _, sample in ipairs({ { 3, 13 }, { 2, 10 }, { 3, 13 } }) do
+      local level, speed = sample[1], sample[2]
+      sender.combat.growth = { level = level, skills = level == 3 and { 10, 19, 27 } or { 10, 19 } }
+      local ship = body:spawn_for_session(sender)
+      assert.are.equal(speed, ship.baseSpeed)
+      assert.is_near(speed / 60, submit_and_step(body, sender, 0, 1).position.z, 1e-6)
+    end
   end)
 
   it("斜向撞岸后沿切线滑行", function()

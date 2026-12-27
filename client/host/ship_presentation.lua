@@ -2,6 +2,7 @@
 -- 不变式：客户端仅观察服务端权威船体位姿，不修改权威船体；外观与权威碰撞完全解耦；
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
+local combat_protocol = require("common.m1.combat_protocol")
 local input_mapper = require("client.rules.input_mapper")
 -- 上游镜像由仓库清单校验，EmmyLua 工作区忽略了整个 common/packages。
 ---@diagnostic disable-next-line: unresolved-require
@@ -101,7 +102,7 @@ local function destroy_unit_safely(unit)
   end
 end
 
-local function find_authoritative_ship(world, voyageId)
+function ship_presentation.find_authoritative_ship(world, voyageId)
   if not world or type(voyageId) ~= "string" or #voyageId == 0 then
     return nil
   end
@@ -257,6 +258,22 @@ function ship_presentation.create_manifest_appearance_adapter(options)
   return ship_presentation.create_adapter_from_plan(plan), plan
 end
 
+local function resolve_snapshot_ship_keys(snapshot)
+  local combat = type(snapshot) == "table" and type(snapshot.combat) == "table" and snapshot.combat or nil
+  if not combat then
+    return nil
+  end
+  local tier = combat.hullTier
+  local hasTier = type(tier) == "number" and tier % 1 == 0 and tier >= 1
+  local skin = combat.skin
+  local hasSkin = type(skin) == "string" and #skin > 0
+  if not hasTier and not hasSkin then
+    return nil
+  end
+  local baseKey = "ship_lv" .. tostring(hasTier and tier or 1)
+  return hasSkin and skin or baseKey, baseKey
+end
+
 function ship_presentation.create(options)
   local opts = type(options) == "table" and options or {}
   local world = game:GetService("World")
@@ -285,6 +302,9 @@ function ship_presentation.create(options)
   local state = {
     mapper = mapper,
     appearanceAdapter = initialAdapter,
+    manifest = opts.manifest,
+    tenKillScaled = opts.tenKillScaled,
+    manualAppearance = opts.appearanceAdapter ~= nil or opts.appearancePlan ~= nil,
     appearanceHandle = nil,
     boundEntryId = nil,
     boundVoyageId = nil,
@@ -309,6 +329,41 @@ function ship_presentation.create(options)
       state.appearanceAdapter.detach(state.appearanceHandle, state.shipUnit)
     end
     state.appearanceHandle = nil
+  end
+
+  local function detach_ship()
+    if state.ancestryConnection then
+      state.ancestryConnection:Disconnect()
+      state.ancestryConnection = nil
+    end
+    destroy_weapons()
+    detach_current_appearance()
+    local camera = read_active_camera(cameraService, world)
+    if state.shipUnit and camera and camera.TrackingUnit == state.shipUnit then
+      camera.TrackingUnit = state.character
+    end
+    state.shipUnit = nil
+    state.boundEntryId = nil
+    state.boundVoyageId = nil
+  end
+
+  local function release_ship()
+    detach_ship()
+    input_mapper.unbind_ship(state.mapper)
+    state.targetEntryId = nil
+    state.targetVoyageId = nil
+    state.pendingShipLookup = false
+    state.controllable = false
+  end
+
+  local function target_ship(entryId, voyageId)
+    if state.targetVoyageId == voyageId and state.targetEntryId == entryId then return end
+    detach_ship()
+    state.targetEntryId = entryId
+    state.targetVoyageId = voyageId
+    state.pendingShipLookup = true
+    state.controllable = false
+    input_mapper.bind_ship(state.mapper, entryId, voyageId)
   end
 
   local function attach_current_appearance()
@@ -356,11 +411,52 @@ function ship_presentation.create(options)
     end
   end
 
+  local function create_snapshot_adapter(shipKey, baseKey)
+    local adapter, plan = ship_presentation.create_manifest_appearance_adapter({
+      shipKey = shipKey,
+      fallbackShipKey = baseKey,
+      manifest = state.manifest,
+      tenKillScaled = state.tenKillScaled,
+    })
+    if plan.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET and shipKey ~= baseKey then
+      return ship_presentation.create_manifest_appearance_adapter({
+        shipKey = baseKey,
+        manifest = state.manifest,
+        tenKillScaled = state.tenKillScaled,
+      })
+    end
+    return adapter
+  end
+
+  local function sync_snapshot_appearance(snapshot)
+    if state.manualAppearance then
+      return
+    end
+    local shipKey, baseKey = resolve_snapshot_ship_keys(snapshot)
+    if not shipKey then
+      return
+    end
+    local adapter = create_snapshot_adapter(shipKey, baseKey)
+    if state.appearanceAdapter and state.appearanceAdapter.id == adapter.id then
+      return
+    end
+
+    local boundToTarget = state.shipUnit ~= nil
+      and state.boundVoyageId == state.targetVoyageId
+      and state.boundEntryId == state.targetEntryId
+    detach_current_appearance()
+    state.appearanceAdapter = adapter
+    if boundToTarget then
+      attach_current_appearance()
+      sync_ship_pose(state.shipUnit)
+    end
+  end
+
   local function try_resolve_and_attach_ship()
     if not state.targetVoyageId then
       return false
     end
-    local shipUnit = find_authoritative_ship(world, state.targetVoyageId)
+    local shipUnit = ship_presentation.find_authoritative_ship(world, state.targetVoyageId)
     if not shipUnit then
       state.pendingShipLookup = true
       return false
@@ -369,9 +465,14 @@ function ship_presentation.create(options)
     local isNewShip = state.boundEntryId ~= state.targetEntryId
       or state.boundVoyageId ~= state.targetVoyageId or state.shipUnit ~= shipUnit
     if isNewShip then
-      destroy_weapons()
-      detach_current_appearance()
+      detach_ship()
       state.shipUnit = shipUnit
+      -- SE 的 Destroying 可能晚于船体离开场景后的第一次心跳。
+      if shipUnit.AncestryChanged then
+        state.ancestryConnection = shipUnit.AncestryChanged:Connect(function(child, parent)
+          if child == state.shipUnit and not parent then release_ship() end
+        end)
+      end
       state.boundEntryId = state.targetEntryId
       state.boundVoyageId = state.targetVoyageId
       attach_current_appearance()
@@ -444,6 +545,7 @@ function ship_presentation.create(options)
 
   function instance:set_appearance_adapter(adapter)
     assert(type(adapter) == "table" and type(adapter.attach) == "function", "appearance adapter must define attach")
+    self.state.manualAppearance = true
     detach_current_appearance()
     self.state.appearanceAdapter = adapter
     if self.state.shipUnit then
@@ -459,45 +561,43 @@ function ship_presentation.create(options)
     return self.state.appearanceAdapter
   end
 
+  function instance.get_weapon_buttons()
+    return weapons and weapons.buttons or nil
+  end
+
   function instance:stop()
-    destroy_weapons()
-    detach_current_appearance()
-    input_mapper.unbind_ship(self.state.mapper)
-    self.state.shipUnit = nil
+    release_ship()
     self.state.character = nil
-    self.state.boundEntryId = nil
-    self.state.boundVoyageId = nil
     self.state.connectionEpoch = nil
-    self.state.targetEntryId = nil
-    self.state.targetVoyageId = nil
-    self.state.controllable = false
-    self.state.pendingShipLookup = false
   end
 
   instance.hooks = {
+    onStop = function()
+      instance:stop()
+    end,
+
     onSnapshotApplied = function(runtimeInstance, snapshot)
       if not snapshot then
         return
       end
+      if not snapshot.entryId or not snapshot.voyageId or combat_protocol.is_sunk(snapshot.combat) then
+        release_ship()
+        return
+      end
+      target_ship(snapshot.entryId, snapshot.voyageId)
       local wasControllable = state.controllable
       state.controllable = snapshot.controllable == true
-      local changed = state.boundVoyageId ~= snapshot.voyageId or state.boundEntryId ~= snapshot.entryId
-      if changed or state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
+      if state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
         destroy_weapons()
       end
       state.connectionEpoch = snapshot.connectionEpoch
-      if snapshot.entryId and snapshot.voyageId then
-        if changed then state.pendingShipLookup = true end
-        state.targetEntryId = snapshot.entryId
-        state.targetVoyageId = snapshot.voyageId
-        input_mapper.bind_ship(state.mapper, snapshot.entryId, snapshot.voyageId)
-      end
       if wasControllable and not state.controllable then
         local stopRes = input_mapper.submit_stop(state.mapper, runtimeInstance.elapsedSeconds)
         if stopRes.action == "send_control_input" and runtimeInstance.send_control_input then
           runtimeInstance:send_control_input(stopRes.message)
         end
       end
+      sync_snapshot_appearance(snapshot)
     end,
 
     onInputInterrupted = function()
@@ -510,14 +610,12 @@ function ship_presentation.create(options)
     end,
 
     onBindPresentation = function(_runtimeInstance, bindInfo, character)
-      if not bindInfo then
+      if not bindInfo or combat_protocol.is_sunk(bindInfo.combat) then
         return
       end
+      target_ship(bindInfo.entryId, bindInfo.voyageId)
       if state.character ~= character then destroy_weapons() end
       state.character = character
-      state.targetEntryId = bindInfo.entryId
-      state.targetVoyageId = bindInfo.voyageId
-      input_mapper.bind_ship(state.mapper, bindInfo.entryId, bindInfo.voyageId)
       try_resolve_and_attach_ship()
     end,
 
@@ -541,7 +639,17 @@ function ship_presentation.create(options)
           instance.weaponReleased:invoke({
             intent = intent, operationId = message and message.operationId, reason = reason,
           })
-        end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked)
+        end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked, {
+          canUseWeapon = function(weapon)
+            local guard = runtimeInstance.hooks and runtimeInstance.hooks.canUseWeapon
+            if type(guard) ~= "function" then return true end
+            return guard(weapon)
+          end,
+          onDenied = function(weapon, reason)
+            local notify = runtimeInstance.hooks and runtimeInstance.hooks.onWeaponDenied
+            if type(notify) == "function" then notify(weapon, reason) end
+          end,
+        })
       end
       if weapons then weapons:update(userInputService, deltaTime) end
       local rawInput = sample_raw_input()
