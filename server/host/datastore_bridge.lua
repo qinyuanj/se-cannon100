@@ -51,6 +51,7 @@ local function open_se_datastore_handle(dataStoreName, testScope)
     end,
   }, nil
 end
+datastore_bridge.open_se_datastore_handle = open_se_datastore_handle
 
 function datastore_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
@@ -74,7 +75,26 @@ function datastore_bridge.new(config)
     testAccountAlias = testAccountAlias,
   })
 
-  local storageHandle, openErr = open_se_datastore_handle(isolation.dataStoreName, isolation.testScope)
+  local storageHandle, openErr
+  if cfg.storage ~= nil then
+    -- 测试或临时探针可注入独立句柄；仍使用下方同一 profile_store、租约与重试实现。
+    if type(cfg.storage) == "table"
+      and type(cfg.storage.get) == "function"
+      and type(cfg.storage.update) == "function" then
+      storageHandle = cfg.storage
+    else
+      openErr = "injected storage handle must provide get and update"
+    end
+  elseif type(cfg.storageFactory) == "function" then
+    local okFactory, factoryHandleOrErr = pcall(cfg.storageFactory, isolation)
+    if okFactory and type(factoryHandleOrErr) == "table" then
+      storageHandle = factoryHandleOrErr
+    else
+      openErr = tostring(factoryHandleOrErr)
+    end
+  else
+    storageHandle, openErr = open_se_datastore_handle(isolation.dataStoreName, isolation.testScope)
+  end
   if not storageHandle then
     print(string.format(
       "[se-cannon100] profile_store fallback=local_snapshot_fallback reason=%s %s",
