@@ -113,6 +113,10 @@ function combat_view.reason_text(reason, cooldownUntil, serverNow, action)
     local text = REASON_TEXTS[reason] or (type(reason) == "string" and reason ~= "" and reason) or "操作被拒绝"
     if action == "sprint" and reason == "cooldown" then
         text = "冲刺冷却中"
+    elseif reason == "cooldown" and action == "cannon" then
+        text = "火炮装填未就绪"
+    elseif reason == "cooldown" and action == "torpedo" then
+        text = "鱼雷装填未就绪"
     elseif action == "sprint" and reason == "sealed" then
         text = "封印中，无法冲刺"
     end

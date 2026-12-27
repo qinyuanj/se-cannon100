@@ -247,16 +247,17 @@ function Test-Crossfire {
   Send-WeaponTouch cannon
   Save-DuelShot salvo
   Send-WeaponTouch cannon
+  $report.duel.reload = Wait-Duel {
+    $sample = Read-Gestures
+    if ($sample.lastReason -eq "cooldown" -and $sample.toast -ceq "火炮装填未就绪" -and
+        [double]$sample.cannonCd -gt 0) { return $sample }
+  } "火炮装填或冷却提示缺失"
+  Save-DuelShot reload
   $cannon = Save-DuelResult cannon 500 420
   $target = [regex]::Escape($berths.bot)
   if ($cannon -notmatch "index=1 target=$target hp=460 " -or $cannon -notmatch "index=2 target=$target hp=420 " -or
       $cannon -notmatch "weapon=cannon accepted=false reason=cooldown") { throw "霰弹逐发命中或冷却回执异常" }
-  $report.duel.reload = Read-Gestures
   $report.duel.reloadView = Confirm-DuelView 420
-  if ([double]$report.duel.reload.cannonCd -le 0 -or $report.duel.reload.lastReason -ne "cooldown") {
-    throw "火炮装填或冷却提示缺失"
-  }
-  Save-DuelShot reload
 
   $report.duel.fire = Read-DuelBot "fire('cannon')"
   Save-DuelShot incoming

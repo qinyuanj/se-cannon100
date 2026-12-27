@@ -107,8 +107,6 @@ function combat_hud.new(options)
         nodes = {},
         overlayNodes = {},
         connections = {},
-        overlayConnections = {},
-        overlayTargets = {},
         ammoWidgets = {},
         ammoFlashUntil = {},
         weaponFlashUntil = {},
@@ -192,7 +190,7 @@ function Methods:_track(node, overlays)
     return node
 end
 
-function Methods:_listen(signal, callback, overlays)
+function Methods:_listen(signal, callback)
     if not signal or not signal.Connect then
         return
     end
@@ -200,8 +198,7 @@ function Methods:_listen(signal, callback, overlays)
         return signal:Connect(callback)
     end)
     if conn then
-        local list = overlays and self.overlayConnections or self.connections
-        list[#list + 1] = conn
+        self.connections[#self.connections + 1] = conn
     end
 end
 
@@ -256,7 +253,6 @@ function Methods:_ensure_ui()
     self.nodes = {}
     self.overlayNodes = {}
     self.connections = {}
-    self.overlayConnections = {}
     self.ammoWidgets = {}
     self.previewDots = {}
 
@@ -278,9 +274,8 @@ function Methods:_ensure_ui()
     self.rootNode = root
     self:_listen(root.Destroying, function()
         if self.rootNode == root then
-            disconnect_all(self.overlayConnections)
+            self:_clear_weapon_overlays()
             disconnect_all(self.connections)
-            self.overlayNodes = {}
             self.nodes = {}
             if self.reticleNode then
                 destroy_scene_node(self.reticleNode)
@@ -544,20 +539,20 @@ function Methods:_clear_ui_refs()
     self.sprintLabel = nil
     self.toastNode, self.toastLabel = nil, nil
     self.ammoWidgets = {}
-    self.overlayTargets = {}
-    self.cannonOverlay, self.torpedoOverlay = nil, nil
-    self.cannonRing, self.cannonText, self.cannonLimit = nil, nil, nil
-    self.torpedoRing, self.torpedoText = nil, nil
     self.reticleNode, self.reticleRing, self.reticleLabel = nil, nil, nil
     self.previewDots = {}
 end
 
-function Methods:destroy_ui()
-    disconnect_all(self.overlayConnections)
+function Methods:_clear_weapon_overlays()
     for index = #self.overlayNodes, 1, -1 do
         destroy_eui(self.overlayNodes[index])
         self.overlayNodes[index] = nil
     end
+    self.cannonOverlay, self.torpedoOverlay = nil, nil
+end
+
+function Methods:destroy_ui()
+    self:_clear_weapon_overlays()
     disconnect_all(self.connections)
     if self.reticleNode then
         destroy_scene_node(self.reticleNode)
@@ -599,8 +594,7 @@ function Methods:_send_ship_action(action)
         return false
     end
     if type(result) == "table" and result.accepted == false then
-        self:notify(combat_view.reason_text(result.reason, result.cooldownUntil, self:_now(runtimeInstance), result.action),
-            result.reason)
+        self:_notify_rejection(result)
         return false
     end
     return true
@@ -629,14 +623,21 @@ function Methods:_request_select_ammo(ammoId)
     return sent
 end
 
-function Methods:notify(text, reason)
+function Methods:notify(text, reason, deadline)
     local now = self:_now(self.runtimeInstance)
     self.lastFeedback = { text = text, reason = reason, at = now }
-    self.toastUntil = now + 2.0
+    self.toastUntil = math.min(now + 2.0, deadline or math.huge)
     self.feedbackLog[#self.feedbackLog + 1] = self.lastFeedback
     if #self.feedbackLog > MAX_FEEDBACK_LOG then
         table.remove(self.feedbackLog, 1)
     end
+end
+
+function Methods:_notify_rejection(msg)
+    local action = msg.action or msg.weapon
+    local text = combat_view.reason_text(msg.reason, nil, self:_now(self.runtimeInstance), action)
+    if action == "select_ammo" then text = "切弹失败：" .. text end
+    self:notify(text, msg.reason, msg.cooldownUntil)
 end
 
 function Methods:on_weapon_denied(weapon, reason)
@@ -697,6 +698,12 @@ function Methods:_apply_view(view)
             status, color = "港内休整 · 禁攻", self.colors.cyan
         elseif view.sprintActive then
             status, color = string.format("冲刺生效 %.1fs", view.sprintRemaining), self.colors.cyan
+        elseif view.cannonCooldown > 0 and view.torpedoCooldown > 0 then
+            status = "炮雷装填中"
+        elseif view.cannonCooldown > 0 then
+            status = "鱼雷就绪"
+        elseif view.torpedoCooldown > 0 then
+            status = "火炮就绪"
         end
         self.statusLabel.Text = status
         self.statusLabel.TextColor = color
@@ -743,7 +750,7 @@ function Methods:_apply_view(view)
         end
         local label = self.sprintLabel
         if label then
-            label.Text = view.sprintActive and "生效" or (view.sprintCooldown > 0 and string.format("%.0fs", view.sprintCooldown) or "冲刺")
+            label.Text = view.sprintActive and "生效" or (view.sprintCooldown > 0 and math.ceil(view.sprintCooldown) .. "s" or "冲刺")
         end
     end
 
@@ -789,38 +796,24 @@ end
 function Methods:_sync_weapon_overlays(view)
     local buttons = self.shipPresentation and self.shipPresentation.get_weapon_buttons
         and self.shipPresentation.get_weapon_buttons() or nil
+    if (self.cannonOverlay and self.cannonOverlay.button ~= (buttons and buttons.cannon))
+        or (self.torpedoOverlay and self.torpedoOverlay.button ~= (buttons and buttons.torpedo)) then
+        self:_clear_weapon_overlays()
+    end
+    if not buttons then return end
     for _, pair in ipairs({
-        { key = "cannon", button = buttons and buttons.cannon, field = "cannonOverlay" },
-        { key = "torpedo", button = buttons and buttons.torpedo, field = "torpedoOverlay" },
+        { key = "cannon", button = buttons.cannon, field = "cannonOverlay" },
+        { key = "torpedo", button = buttons.torpedo, field = "torpedoOverlay" },
     }) do
         local current = self[pair.field]
         if pair.button then
-            if not current or current.button ~= pair.button or not current.root then
-                if current then
-                    local staleNodes = {}
-                    for index = #self.overlayNodes, 1, -1 do
-                        local node = self.overlayNodes[index]
-                        if node == current.root or node == current.ring or node == current.text or node == current.limit then
-                            destroy_eui(node)
-                            staleNodes[node] = true
-                            table.remove(self.overlayNodes, index)
-                        end
-                    end
-                    for index = #self.nodes, 1, -1 do
-                        if staleNodes[self.nodes[index]] then
-                            table.remove(self.nodes, index)
-                        end
-                    end
-                end
+            if not current then
                 current = self:_make_weapon_overlay(pair.key, pair.button)
                 if current then
                     current.button = pair.button
                     self[pair.field] = current
-                else
-                    self[pair.field] = nil
                 end
             end
-            current = self[pair.field]
             if current then
                 local remaining = pair.key == "cannon" and view.cannonCooldown or view.torpedoCooldown
                 local total = pair.key == "cannon" and view.cannonTotal or view.torpedoTotal
@@ -852,9 +845,6 @@ function Methods:_sync_weapon_overlays(view)
                     current.limit.Visible = false
                 end
             end
-        elseif current then
-            if current.root then destroy_eui(current.root) end
-            self[pair.field] = nil
         end
     end
 end
@@ -1003,6 +993,7 @@ function Methods:_check_scope(runtimeInstance, snapshot)
     local key = self:_scope_key(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
         self.vfx:clear()
+        self.lastFeedback = nil
         self.lastAreaObjects = {}
         self.currentPreview = nil
         self.latestAim = nil
@@ -1063,7 +1054,7 @@ function Methods:on_receipt(runtimeInstance, msg)
             end
         else
             self.weaponFlashUntil.sprint = now + 0.45
-            self:notify(combat_view.reason_text(msg.reason, msg.cooldownUntil, now, "sprint"), msg.reason)
+            self:_notify_rejection(msg)
         end
     elseif msg.action == "select_ammo" then
         if msg.accepted then
@@ -1074,13 +1065,13 @@ function Methods:on_receipt(runtimeInstance, msg)
             if type(msg.ammoId) == "number" then
                 self.ammoFlashUntil[msg.ammoId] = now + 0.45
             end
-            self:notify("切弹失败：" .. combat_view.reason_text(msg.reason, msg.cooldownUntil, now), msg.reason)
+            self:_notify_rejection(msg)
         end
     elseif not msg.accepted then
         if msg.weapon == "cannon" or msg.weapon == "torpedo" then
             self.weaponFlashUntil[msg.weapon] = now + 0.45
         end
-        self:notify(combat_view.reason_text(msg.reason, msg.cooldownUntil, now, msg.action), msg.reason)
+        self:_notify_rejection(msg)
     end
     if not self.uiBuilt then self:_ensure_ui() end
     self:_render_now()
@@ -1182,7 +1173,6 @@ function Methods:get_debug_snapshot()
         preview = preview,
         vfx = vfxDebug,
         connectionCount = #self.connections,
-        overlayConnectionCount = #self.overlayConnections,
         previewSubscriptionActive = self.previewSubscription ~= nil and not self.stopped,
         assetSelection = self.assetSelection,
     }

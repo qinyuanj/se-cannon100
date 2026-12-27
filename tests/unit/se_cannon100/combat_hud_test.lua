@@ -457,6 +457,22 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_false(overlay:FindFirstChild("ring_装填遮罩").TouchEnabled)
   end)
 
+  it("战斗面板重建时回收武器按钮下的旧遮罩，每个按钮只留一个", function()
+    local s = make_scene()
+    local buttons = s.shipPresentation.get_weapon_buttons()
+    local old = buttons.cannon:FindFirstChild("overlay_火炮冷却")
+    s.screen:FindFirstChild("panel_战斗HUD", true):Destroy()
+    s.tick(0.1)
+    assert.is_true(old._destroyed)
+    for _, weapon in ipairs({ "cannon", "torpedo" }) do
+      local count = 0
+      for _, node in ipairs(buttons[weapon]:GetChildren()) do
+        if node.Name:find("^overlay_") then count = count + 1 end
+      end
+      assert.are.equal(1, count)
+    end
+  end)
+
   it("装填、冲刺读服务时钟；冷却与港内点按照发请求并由拒绝回执提示", function()
     local s = make_scene()
     s.apply_combat({ cooldowns = { cannon = 105, sprint = 118 }, sprintUntil = 104 })
@@ -476,9 +492,18 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = cannon.Position })
     cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = cannon.Position })
     assert.are.equal(1, #s.state.shots)
-    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 110 })
-    assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("装填未就绪", 1, true))
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 105 })
+    s.tick(0.7)
+    assert.are.equal("3.3", cdText.Text)
+    assert.are.equal("火炮装填未就绪", s.screen:FindFirstChild("label_战斗提示", true).Text)
+    s.tick(3)
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 105 })
+    s.tick(0.4)
+    assert.is_false(cdText.Visible)
+    assert.is_nil(s.combatHud:get_debug_snapshot().toast)
 
+    s.apply_combat({ cooldowns = { cannon = 110 } })
+    assert.is_true(cdText.Visible)
     s.hull:PivotTo(ship_fixture.cframe(187.5, 0, 0, 0))
     s.apply_combat({ cooldowns = {} }, { shipPosition = { x = 187.5, y = 0, z = 0 } })
     assert.are.equal(0, s.combatHud:get_debug_snapshot().cannonCooldown)

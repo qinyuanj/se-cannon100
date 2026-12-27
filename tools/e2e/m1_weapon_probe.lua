@@ -77,6 +77,7 @@ local function describe_hud()
     "cannonCd=" .. tostring(view.cannonCooldown), "torpedoCd=" .. tostring(view.torpedoCooldown),
     "sprintCd=" .. tostring(view.sprintCooldown), "sprintActive=" .. tostring(view.sprintActive),
     "shipActions=" .. tostring(view.shipActionRequests), "lastReason=" .. tostring(view.lastReason),
+    "toast=" .. (hud.toastNode and hud.toastNode.Visible and hud.toastLabel.Text:gsub("%s+", "_") or "none"),
     "bars=" .. tostring(effects.nearbyHpBars), "bullets=" .. tostring(effects.activeProjectileCount),
     "launched=" .. tostring(effects.stats.spawnedProjectiles), "removed=" .. tostring(effects.stats.removedProjectiles),
     "floats=" .. tostring(effects.activeFloatCount), "effects=" .. tostring(effects.activeEffectCount),
