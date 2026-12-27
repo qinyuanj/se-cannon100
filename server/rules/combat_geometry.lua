@@ -23,7 +23,9 @@ local function heading_delta_deg(fromDeg, toDeg)
   return delta
 end
 
-local function world_to_box_local(dx, dz, cosYaw, sinYaw)
+local function world_to_box_local(dx, dz, headingDeg)
+  local yaw = math.rad(headingDeg)
+  local cosYaw, sinYaw = math.cos(yaw), math.sin(yaw)
   local right = dx * cosYaw - dz * sinYaw
   local forward = dx * sinYaw + dz * cosYaw
   return right, forward
@@ -251,12 +253,11 @@ end
 
 function geometry.hull_distance_squared(point, pose, size)
   local pos = pose.position
-  local yaw = math.rad(pose.headingDeg)
-  local lx, lz = world_to_box_local(point.x - pos.x, point.z - pos.z, math.cos(yaw), math.sin(yaw))
+  local lx, lz = world_to_box_local(point.x - pos.x, point.z - pos.z, pose.headingDeg)
   return point_aabb_distance_squared(lx, point.y - pos.y, lz, size.x / 2, size.y / 2, size.z / 2)
 end
 
--- 扣除船体平移，每个转向子步取中点航向，逼近船舷扫过的弧线。
+-- 按子步两端各自的航向转入船体坐标，相邻线段共用端点，转向时才不会漏掉擦舷。
 function geometry.hull_contact(from, to, startPose, endPose, size, radius)
   radius = radius or 0
   local startPos, endPos = startPose.position, endPose.position
@@ -264,23 +265,25 @@ function geometry.hull_contact(from, to, startPose, endPose, size, radius)
   local startHeading, deltaHeading = startPose.headingDeg, heading_delta_deg(startPose.headingDeg, endPose.headingDeg)
   local stepCount = math.max(1, math.ceil(math.abs(deltaHeading) / MAX_TURN_DEGREES))
 
-  if geometry.hull_distance_squared(from, startPose, size) <= radius * radius + EPSILON then
+  local x, y, z = from.x - startPos.x, from.y - startPos.y, from.z - startPos.z
+  local ox, oz = world_to_box_local(x, z, startHeading)
+  if point_aabb_distance_squared(ox, y, oz, hx, hy, hz) <= radius * radius + EPSILON then
     return 0
   end
 
-  local x, y, z = from.x - startPos.x, from.y - startPos.y, from.z - startPos.z
   local dx = (to.x - endPos.x - x) / stepCount
   local dy = (to.y - endPos.y - y) / stepCount
   local dz = (to.z - endPos.z - z) / stepCount
-  for step = 0, stepCount - 1 do
-    local yaw = math.rad(startHeading + deltaHeading * (step + 0.5) / stepCount)
-    local cosYaw, sinYaw = math.cos(yaw), math.sin(yaw)
-    local ox, oz = world_to_box_local(x + step * dx, z + step * dz, cosYaw, sinYaw)
-    local vx, vz = world_to_box_local(dx, dz, cosYaw, sinYaw)
-    local localT = segment_rounded_box_contact(ox, y + step * dy, oz, vx, dy, vz, hx, hy, hz, radius)
+  for step = 1, stepCount do
+    local heading = startHeading + deltaHeading * step / stepCount
+    local ex, ez = world_to_box_local(x + step * dx, z + step * dz, heading)
+    local localT = segment_rounded_box_contact(
+      ox, y + (step - 1) * dy, oz, ex - ox, dy, ez - oz, hx, hy, hz, radius
+    )
     if localT then
-      return clamp_ratio((step + localT) / stepCount)
+      return clamp_ratio((step - 1 + localT) / stepCount)
     end
+    ox, oz = ex, ez
   end
   return nil
 end

@@ -189,6 +189,21 @@ describe("M1 服务端实弹", function()
     end
   end)
 
+  it("鱼雷在射程末端擦到转正的船舷，横向再远一厘米则落空", function()
+    for _, case in ipairs({ { x = 1.70, hp = 400 }, { x = 1.71, hp = 500 } }) do
+      local bus = start()
+      local id = target(bus, case.x, 62, 359)
+      local shot = fire(bus, tap("torpedo"))
+      local lastStep = 1 / 64
+      bus:step(shot.salvo.duration - lastStep)
+      assert.are.equal(0, #bus.hits)
+      bus.server:update_ship_pose("target", pos(case.x, 62), 0)
+      bus:step(lastStep)
+      assert.are.equal(1, #bus.hits)
+      assert.are.equal(case.hp, bus.client.syncState.area.objects[id].hp)
+    end
+  end)
+
   it("门线压线保护，高抛炮和水下雷都在门线终止", function()
     local bus = start()
     local id = target(bus, 169.5, 18)
