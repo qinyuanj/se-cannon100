@@ -33,7 +33,6 @@ local function acquire(store, accountKey, entryId, ownerId, nowSeconds)
   }, nowSeconds)
 end
 
--- 与 slow 枚举相同的局部洗牌定位法，让生产 deal 精确发出指定合法手牌。
 local function scripted_rng(skills, dealLevel, targetHand)
   local growth = require("common.m2.growth")
   local pool, desired = {}, {}

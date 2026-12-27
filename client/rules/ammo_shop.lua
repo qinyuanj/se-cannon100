@@ -1,5 +1,3 @@
--- 配件商店（弹种 2/1/3/4/5）纯 Lua 状态投影、交易请求与回执/重进/迟到回复规则。
--- 余额、已持有弹种与当前装配只取 snapshot.combat，不在本地预扣余额或伪造持有。
 local equipment = require("common.m2.equipment")
 local m1_weapons = require("common.m1.weapons")
 local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
@@ -180,7 +178,6 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   state.cooldownUntil = (type(combat.cooldowns) == "table" and finite_number(combat.cooldowns.cannon))
     and combat.cooldowns.cannon or 0
 
-  -- 主档快照可能先于操作回执到达。先更新持有状态，保留操作号用来核对回执。
   if state.pendingPurchase and state.ownedSet[state.pendingPurchase.ammoId] then
     state.pendingPurchase = nil
   end

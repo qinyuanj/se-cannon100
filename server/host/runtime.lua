@@ -564,7 +564,6 @@ function runtime.start(hooks)
       local batch = weaponQueue
       weaponQueue = {}
       safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
-      -- 已通过身份核对的损管参与本步裁定，在同刻跳伤与新命中之前生效。
       if fighting then
         local repairs = {}
         for _, item in ipairs(batch) do

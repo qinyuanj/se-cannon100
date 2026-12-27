@@ -1,4 +1,3 @@
--- M1 配件商店实机只读/回执探针。客户端注入后挂载 main.shopProbe，重复注入只读回状态。
 -- 用法：exec --platform client --file tools/e2e/m1_shop_probe.lua
 -- 查询点按像素坐标：local p = require("client.main").shopProbe return p.positions()
 -- 结束并还原钩子：require("client.main").shopProbe.stop()

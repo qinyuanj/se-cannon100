@@ -1,4 +1,3 @@
--- 选卡面板的纯 Lua 状态投影与请求门控，不依赖 EUI 或引擎服务。
 local constants = require("common.m0.constants")
 local official_catalog = require("common.assets.official_catalog")
 local growth = require("common.m2.growth")
@@ -7,7 +6,6 @@ local weapons = require("common.m2.weapons")
 
 local skill_view = {}
 
--- 比同步层 10 次重试略晚，正常超时由 onWeaponTimeout 立即处理。
 local REQUEST_TIMEOUT_SECONDS = constants.SYNC_RETRY_INTERVAL_SECONDS
   * (constants.SYNC_MAX_RETRY_COUNT + 1) + 1
 local FEEDBACK_DURATION_SECONDS = 2.5
@@ -731,7 +729,6 @@ function skill_view.handle_receipt(state, receipt, nowSeconds)
   if type(receipt.accepted) ~= "boolean" then
     return { action = "ignored", reason = "invalid_receipt" }
   end
-  -- 正式回执可能只带 accepted、reason、operationId；动作以在途请求为准核对。
   if receipt.action ~= nil and receipt.action ~= operation.action then
     return { action = "ignored", reason = "action_mismatch" }
   end

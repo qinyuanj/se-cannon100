@@ -224,6 +224,8 @@ describe("M2 三路复活规则与持久化边界", function()
     }, 106.5)
     assert.is_true(sameRequestReplay.ok and sameRequestReplay.idempotentReplay and not sameRequestReplay.mutated)
     assert.are.equal(first.newVoyageId, sameRequestReplay.newVoyageId)
+    assert.are.same(first.opResult, sameRequestReplay.opResult)
+    assert.is_true(sameRequestReplay.requestMatched)
 
     local lateLoser = ledger:settle_revival({
       accountKey = "u_revive", entryId = "entry-1", deathId = "death-lv8-1",
@@ -231,6 +233,8 @@ describe("M2 三路复活规则与持久化边界", function()
     }, 105.5)
     assert.is_true(lateLoser.ok and lateLoser.alreadySettled and not lateLoser.mutated)
     assert.are.equal("revive_now", lateLoser.settlementMode)
+    assert.are.same(first.opResult, lateLoser.opResult)
+    assert.is_false(lateLoser.requestMatched)
     assert.are.equal(1, lateLoser.profile.reviveCounts.revive_safe)
     assert.are.equal(0, lateLoser.profile.reviveCounts.revive_now)
     assert.are.equal(callsAfterFirst, #backend.calls)
@@ -505,6 +509,22 @@ describe("M2 三路复活规则与持久化边界", function()
     assert.are.equal(0, creditReplay.creditedUnits)
     assert.are.equal(1, creditReplay.reviveCounts.revive_now)
     assert.are.equal(1, creditReplay.profile.entitlements.creditedCounts.revive_now)
+
+    local callsBeforeReplay = #backend.calls
+    local replay = ledger:settle_revival({
+      accountKey = "u_revive", entryId = "entry-1", deathId = "death-lv8-1",
+      route = "normal", newVoyageId = "reg-d1-ship",
+    }, 152.5)
+    assert.are.same(settledD1.opResult, replay.opResult)
+    assert.are.equal(0, replay.reviveCounts.revive_now)
+    assert.are.equal(1, replay.profile.reviveCounts.revive_now)
+    local timer = ledger:tick_revival({
+      accountKey = "u_revive", entryId = "entry-1", deathId = "death-lv8-1",
+    }, 152.75)
+    assert.is_true(timer.alreadySettled)
+    assert.is_false(timer.settled)
+    assert.are.same(settledD1.opResult, timer.opResult)
+    assert.are.equal(callsBeforeReplay, #backend.calls)
 
     assert.is_false(ledger:credit_revive_count({
       accountKey = "u_revive", entryId = "entry-1", businessId = "diamond_100", operationId = "x1",

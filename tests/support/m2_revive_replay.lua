@@ -1,5 +1,3 @@
--- M2 三路复活 5 事件 120 排列 × 6 切换点（共 720 组）共享离线重放器。
--- 使用生产 profile_store、growth_ledger、revival 规则与 DataStore 存储夹具，每组独立隔离存储与新旧写入者接管。
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
@@ -505,7 +503,6 @@ function M.run_group(spec)
     perform(envA, order[index], step_time(index), "A")
   end
 
-  -- 切换点：释放旧持有者并重建全新 store / ledger / owner / entryId，随后在新所有者上重放全部 5 事件。
   local switchNow = cutPoint == 0 and (M.FREEZE_T + 40) or (step_time(cutPoint) + 0.1)
   local released = storeA:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryA }, switchNow)
   check(released.ok == true and released.released == true, "release_owner_A", released.reason)
@@ -560,7 +557,6 @@ function M.run_group(spec)
     perform(envB, key, step_time(index, replayStart), "B")
   end
 
-  -- 在新所有者上再次重放三路结算请求，验证修订号与账面完全不再变化。
   local revAfterReplay = storeB:get_active_lease(M.ACCOUNT_KEY).profile.revision
   for _, key in ipairs({ "countdown", "use_now", "use_safe" }) do
     perform(envB, key, step_time(#order, replayStart) + 0.5, "B")
@@ -613,7 +609,6 @@ function M.run_group(spec)
   check(deep_equal(rawConfirmed.deathHistory[1], expectedHistory), "confirmed_b_history_full")
   check_revival_spawn(rawConfirmed, expected, expectedSettledAt, true, check, "confirmed_b_persisted")
 
-  -- 建船后再次切换所有者（owner C），核对沿用同一出船编号与原护盾到期时刻、不触发二次结算。
   local releasedB = storeB:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryB }, M.SPAWN_CONFIRM_T + 0.5)
   check(releasedB.ok == true, "release_owner_B_after_build")
   local storeC = open_store(backend, "writer-C")
@@ -834,7 +829,6 @@ local function csv_field(value)
   return tostring(value)
 end
 
--- 导出全部逐组核对结果 CSV，供离线复核或外部表格汇总。
 function M.format_csv_rows(summary)
   local lines = { CSV_HEADER }
   for index, row in ipairs(summary.rows or {}) do

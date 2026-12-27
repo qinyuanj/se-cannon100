@@ -1,4 +1,3 @@
--- 面板点位和主档观测走现有运行实例。只在专用 Studio 测试域提供造档和靶船还击。
 local run = game:GetService("RunService")
 assert(run:IsStudio() and (run:IsServer() or run:IsClient()), "仅限 SE 试玩")
 local isServer = run:IsServer()

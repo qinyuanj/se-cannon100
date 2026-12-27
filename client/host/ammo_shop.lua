@@ -1,4 +1,3 @@
--- 配件商店 EUI 构件层：构建 5 个固定弹位行、按视图投影刷新控件并计算实机点按中心。
 local set_button_enabled = require("client.host.set_button_enabled")
 
 local ammo_shop_eui = {}

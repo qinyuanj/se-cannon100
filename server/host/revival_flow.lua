@@ -54,8 +54,7 @@ function Methods:recover(runtime, session, profile)
   if session.combat.death.settling then
     entry.spawn = profile.revivalSpawn
   elseif session.combat.death.paused then
-    -- 新入场从复活界面开始。原连接的商店和购买弹窗已经销毁，不会再发送关闭事件。
-    pause(self, runtime, session, entry, { pauseReasons = {} })
+    pause(self, runtime, session, entry, { offline = false, shopOpen = false, purchaseOpen = false })
   end
 end
 

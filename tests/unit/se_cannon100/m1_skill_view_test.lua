@@ -148,7 +148,6 @@ describe("M1 选卡视图与请求门控", function()
     assert.are.equal("sent", sent.action)
     assert.are.equal("request_pending", skill_view.request_choice(state, 2, 101).reason)
 
-    -- 正式回执可缺省 action、skillId 与 choiceNumber，只凭 operationId 对单。
     local rejected = skill_view.handle_receipt(state, {
       operationId = "op:1", accepted = false, reason = "hidden_choice",
     }, 102)

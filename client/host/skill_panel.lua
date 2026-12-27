@@ -1089,7 +1089,6 @@ function PanelMethods:on_heartbeat(runtimeInstance)
   self:_bind_runtime(runtimeInstance)
   local now = self:_now(self.runtimeInstance)
   skill_view.prune(self.viewState, now)
-  -- 分辨率变化或根节点被外部销毁时在这里只做一次重建判定；未变化不会重建。
   self:_ensure_ui()
   local view = self:_refresh_view(now)
   if self.uiBuilt then
@@ -1143,6 +1142,7 @@ local function node_ui_rect(node, stopNode)
   }
 end
 
+-- EUI 坐标原点在左下角，设备像素原点在左上角。
 function PanelMethods:_to_device(uiX, uiY)
   local input = self:_get_input_service()
   if input and type(input.ConvertUIToScreenPosition) == "function" then
@@ -1244,7 +1244,6 @@ function PanelMethods:_make_interactable(name, node, visible, enabled, extra)
   return entry
 end
 
--- HitTest 取左下原点的 EUI 坐标，点按探针取左上原点的设备像素。
 function PanelMethods:get_interactables()
   if self.stopped then
     return { screen = { x = 0, y = 0 }, list = {} }

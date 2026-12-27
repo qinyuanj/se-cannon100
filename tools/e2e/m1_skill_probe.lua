@@ -1,5 +1,3 @@
--- M1 选卡 EUI 与真实成长链探针。客户端侧只读主线导出的 skillPanel，不建第二套视图；
--- 服务端侧在隔离测试键上跑真实 ledger，并检查正式协议是否已接入 choose_skill / repair。
 local run = game:GetService("RunService")
 assert(run:IsStudio() and (run:IsServer() or run:IsClient()), "仅限 SE Studio")
 

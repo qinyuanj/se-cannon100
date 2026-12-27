@@ -48,7 +48,7 @@ function ram.first_contact_ratio(fromA, toA, fromB, toB, radius)
   local startX = fromB.position.x - fromA.position.x
   local startZ = fromB.position.z - fromA.position.z
   local radiusSquared = radius * radius
-  -- SE 分离两船后回读的距离可能是 5.000000657 米。只给步首、步末留位姿误差，穿越时刻仍按实际半径求解。
+  -- SE 分离两船后回读的船心距可能为 5.000000657 米。
   local contactLimit = (radius + constants.SHIP_DIRECTION_EPSILON) ^ 2
   if startX * startX + startZ * startZ <= contactLimit then
     return 0

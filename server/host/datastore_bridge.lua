@@ -202,7 +202,6 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
 
     self.inFlightRecoveryEntries[entryId] = nil
 
-    -- 异步返回核对玩家、入场编号与连接中的恢复态：防止离线后激活或污染新入场
     local latestSession = session_registry.get_session(runtimeInstance.registry, accountKey)
     local stillRecovering = latestSession
       and latestSession.entryId == entryId

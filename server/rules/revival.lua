@@ -1,5 +1,3 @@
--- M2 阵亡冻结计时、三路复活（normal / revive_now / revive_safe）与建船恢复规则（纯 Lua，零引擎依赖）。
--- 所有资产、成长与扣次变更均经 profile_store 单次 UpdateAsync 原子提交；转换函数内只做纯计算。
 local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
@@ -276,7 +274,29 @@ local function find_history_entry(profile, deathId)
   return nil
 end
 
--- 单次原子结算：同一 deathId 共用 opId，首个提交者写入全部变更，后续请求由 processedOps 幂等返回原回执。
+local function settlement_result(result, requestedRoute)
+  local receipt = result.opResult
+  result.settled = requestedRoute ~= nil
+  result.won = not result.idempotentReplay
+  result.alreadySettled = result.idempotentReplay
+  result.settlementMode = receipt.settlementMode
+  result.route = receipt.settlementMode
+  result.requestMatched = requestedRoute and receipt.settlementMode == requestedRoute
+  result.newVoyageId = receipt.newVoyageId
+  result.reviveCounts = deep_copy(receipt.reviveCounts or result.profile.reviveCounts)
+  return result
+end
+
+local function replay_settlement(store, params, profile, history)
+  local opId = profile_schema.make_event_op_id(revival.EVENT_TYPE.SETTLE, history.deathId)
+  local committed = profile.processedOps[opId]
+  return attach_current_state(store, params.accountKey, {
+    ok = true, mutated = false, idempotentReplay = true, duplicateNoop = true,
+    reason = "death_already_settled", opId = opId,
+    opResult = deep_copy(committed and committed.result or history),
+  })
+end
+
 function revival.settle(ctx, params, nowSeconds)
   assert(type(params) == "table", "revive params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -312,21 +332,8 @@ function revival.settle(ctx, params, nowSeconds)
     if type(pending) ~= "table" or pending.status ~= "pending" then
       local historyEntry = find_history_entry(draftProfile, params.deathId)
       if historyEntry and historyEntry.settlementMode then
-        local replayResult = {
-          ok = true,
-          settled = true,
-          won = false,
-          alreadySettled = true,
-          mutated = false,
-          idempotentReplay = true,
-          duplicateNoop = true,
-          reason = "death_already_settled",
-          settlementMode = historyEntry.settlementMode,
-          route = historyEntry.settlementMode,
-          newVoyageId = historyEntry.newVoyageId,
-          reviveCounts = deep_copy(draftProfile.reviveCounts),
-        }
-        return attach_current_state(store, params.accountKey, replayResult)
+        local replay = replay_settlement(store, params, draftProfile, historyEntry)
+        return settlement_result(replay, route)
       end
       return fail_without_write(store, params.accountKey, "no_pending_death", { route = route })
     end
@@ -481,16 +488,7 @@ function revival.settle(ctx, params, nowSeconds)
 
     local result = normalize_store_mutation(store, params.accountKey, rawResult)
     if result.ok then
-      local opResult = result.opResult or {}
-      result.settled = true
-      result.won = not result.idempotentReplay
-      result.alreadySettled = result.idempotentReplay
-      result.settlementMode = opResult.settlementMode
-      result.route = opResult.route
-      result.requestMatched = opResult.settlementMode == route
-      result.newVoyageId = opResult.newVoyageId
-      result.reviveCounts = deep_copy(opResult.reviveCounts)
-      return result
+      return settlement_result(result, route)
     end
     if result.reason ~= "revival_state_changed" or attempt >= 3 then
       result.settled = false
@@ -501,7 +499,6 @@ function revival.settle(ctx, params, nowSeconds)
   return fail_without_write(store, params.accountKey, "revival_state_changed", { route = route })
 end
 
--- 计时入口：同刻先按接收序号升序裁定有效主动请求，再考虑已到期的普通复活；只有首路成功提交落盘。
 function revival.tick(ctx, params, nowSeconds)
   assert(type(params) == "table", "tick params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -516,18 +513,15 @@ function revival.tick(ctx, params, nowSeconds)
   local pending = profile.pendingDeath
   if type(pending) ~= "table" or pending.status ~= "pending" then
     local historyEntry = params.deathId and find_history_entry(profile, params.deathId) or nil
-    local result = {
-      ok = true,
-      settled = false,
-      alreadySettled = historyEntry ~= nil,
-      mutated = false,
-      idempotentReplay = false,
-      reason = historyEntry and "death_already_settled" or "no_pending_death",
-      settlementMode = historyEntry and historyEntry.settlementMode or nil,
-      newVoyageId = historyEntry and historyEntry.newVoyageId or nil,
+    if historyEntry and historyEntry.settlementMode then
+      local replay = replay_settlement(store, params, profile, historyEntry)
+      return settlement_result(replay)
+    end
+    return attach_current_state(store, params.accountKey, {
+      ok = true, settled = false, alreadySettled = false, mutated = false,
+      idempotentReplay = false, reason = "no_pending_death",
       reviveCounts = deep_copy(profile.reviveCounts),
-    }
-    return attach_current_state(store, params.accountKey, result)
+    })
   end
 
   local reviveCounts = profile.reviveCounts or profile_schema.default_revive_counts()
@@ -634,13 +628,6 @@ function revival.set_pause(ctx, params, nowSeconds)
       else
         newReasons[reasonKey] = nil
       end
-    end
-  end
-  if type(params.pauseReasons) == "table" then
-    hasReasonInput = true
-    newReasons = {}
-    for key, value in pairs(params.pauseReasons) do
-      if key ~= "__count" and value == true then newReasons[key] = true end
     end
   end
   if not hasReasonInput then
@@ -853,7 +840,6 @@ function revival.credit_count(ctx, params, nowSeconds)
   return result
 end
 
--- 重进与主循环查询：明确区分待结算阵亡、写档后未确认建船、已确认建船三种状态。
 function revival.get_spawn_state(profile, nowSeconds)
   profile = type(profile) == "table" and profile or {}
   local now = is_finite_number(nowSeconds) and nowSeconds or 0

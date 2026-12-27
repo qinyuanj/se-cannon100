@@ -197,7 +197,6 @@ function continuous_effects.clear_all(effect)
     return removed
 end
 
--- 物理步先于到期清理。每层只扣除与本步可移动时间重叠的部分。
 function continuous_effects.chain_slow_seconds(effect, session, startTime, endTime)
     if not effect or effect.voyageId ~= session.voyageId then
         return (session.combat.chainStacks or 0) * CHAIN_SLOW_PER_STACK * (endTime - startTime)

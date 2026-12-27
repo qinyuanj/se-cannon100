@@ -118,7 +118,7 @@ local function restore_combat(profile, nowSeconds)
     result.hp = 0
     result.death = {
       id = death.deathId, reviveAt = death.reviveAtSeconds or nowSeconds,
-      paused = death.pauseReasons and next(death.pauseReasons) ~= nil,
+      paused = (death.pauseReasons or death.pausedAtSeconds) and revival.is_paused(death),
       reviveNow = counts and counts.revive_now, reviveSafe = counts and counts.revive_safe,
     }
   elseif spawn and not spawn.spawnedConfirmed then
@@ -130,7 +130,6 @@ local function restore_combat(profile, nowSeconds)
   return result
 end
 
--- 回执到达时，当前航次可能已受击、换过武器或启动了冷却。
 function session_registry.apply_profile(state, accountKey, entryId, profile)
   local session = state.sessionsByAccount[accountKey]
   if not session or session.entryId ~= entryId or not session.combat then return nil end
@@ -173,7 +172,6 @@ local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
   return true, nil
 end
 
--- 已扣次的阵亡可以反复申请泊位。船体创建成功后才对外发布新航次。
 function session_registry.respawn(state, accountKey, entryId, spawn, nowSeconds, createShip)
   local previous = state.sessionsByAccount[accountKey]
   if not previous or previous.entryId ~= entryId or previous.state ~= constants.SESSION_STATE.ACTIVE then
