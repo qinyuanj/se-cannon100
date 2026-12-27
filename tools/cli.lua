@@ -17,7 +17,7 @@ end
 local M = {}
 
 M.commands = {
-  { name = "test", mod = "tools.test", summary = "运行测试：test [fast|full] [--compact] [--tracked-only] [-- <busted参数>...]，缺省 fast" },
+  { name = "test", mod = "tools.test", summary = "运行测试：test [fast|game|tools|full] [--compact] [--tracked-only] [-- <busted参数>...]，缺省 fast" },
   { name = "deploy", mod = "tools.deploy", summary = "预览或应用仓库三端到编辑器宿主的镜像部署" },
   { name = "sync", mod = "tools.sync", summary = "预览或应用 API 存根与 data/ 从编辑器宿主到仓库的回同步" },
   { name = "docs", mod = "tools.docs", summary = "同步并离线检索 SE 官方手册与 API 存根：docs sync / docs search <查询> / docs get <条目> / docs stub <类型[.成员]>" },

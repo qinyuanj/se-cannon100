@@ -6,15 +6,17 @@ local test_snapshot = require("tools.test_snapshot")
 local M = {}
 
 M.LANES = {
-  { name = "fast", summary = "离线单元与 CLI 测试：tests/native 与 tests/unit/se_cannon100" },
-  { name = "full", summary = "完整车道：fast 加 tests/native/slow 的临时目录 transport 和 Git 索引测试" },
+  { name = "fast", summary = "轻量玩法测试：日常快速反馈" },
+  { name = "game", summary = "玩法完整车道：fast 加玩法慢测，含复活重放与状态枚举" },
+  { name = "tools", summary = "工具车道：CLI、工程守卫、探针、Git 与传输集成测试" },
+  { name = "full", summary = "完整车道：game 与 tools 的并集" },
 }
 M.DEFAULT_LANE = "fast"
 
-local function lane_names()
+local function lane_names(separator)
   local names = {}
   for i, lane in ipairs(M.LANES) do names[i] = lane.name end
-  return table.concat(names, ", ")
+  return table.concat(names, separator or ", ")
 end
 
 local function is_lane(name)
@@ -26,7 +28,7 @@ end
 
 function M.usage()
   local lines = {
-    "用法: lua tools/cli.lua test [fast|full] [--compact] [--tracked-only] [-- <busted参数>...]",
+    "用法: lua tools/cli.lua test [" .. lane_names("|") .. "] [--compact] [--tracked-only] [-- <busted参数>...]",
     "",
     "在仓库根按 .busted 车道驱动 busted 运行测试，通过退出码 0、有失败或错误 1。缺省车道 " .. M.DEFAULT_LANE .. "。",
     "",
