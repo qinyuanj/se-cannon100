@@ -49,7 +49,9 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Voyage -Ou
 
 ## M1-A1～A4 整合实测
 
-2026-12-26（UTC）在 `39bd96f` 用本图 SE 正常入口单人 PC 试玩，协议 3，构建 `m1-a4-r2`。两轮 `summary.json` 均为 `all_passed=true`，双端游戏错误计数和会话 `log trace` 错误数均为 0。六张原图来自 `screenshot game`。
+### 2026-12-26（UTC）绕岛与重进
+
+在 `39bd96f` 用本图 SE 正常入口单人 PC 试玩，协议 3，构建 `m1-a4-r2`。两轮 `summary.json` 均为 `all_passed=true`，双端游戏错误计数和会话 `log trace` 错误数均为 0。六张原图来自 `screenshot game`。
 
 | 会话与目录 | 客户端 run | 服务端 run |
 |---|---|---|
@@ -61,8 +63,17 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Voyage -Ou
 - **#24 场景**　`scene-final/Check.json` 核对了 503 个对象，五项差集均为 0，`dirty=false`。`scene_0.json` 前两条弹道畅通，第三条命中 `06_椰子树76_树干_3`。穿冠 8 处，北岸和西礁均命中，四门各三条船道球扫通过。
 - **#24、#27 绕岛与重进**　[东港出船](m1-playtest/m0_smoke.png)后用 WASD 经西北门绕岛，北、东、南、西依次计入 1～4。20 次采样中，双端甲板、客户端右舷中炮和前炮的最大误差分别为 0.000008、0.000003、0.001001 米。[北岸停船](m1-playtest/voyage_shore.png)余量 0.080 米，返回北点仍为同一笔记账，双端进度 7 → 8。`compared.json` 确认同一隔离身份[正式重进](m1-playtest/reentry.png)后入场与出船编号更新，单船、商店就绪，双端读回 8。
 - **#25、#27 齐射同步**　临时注入齐射，`interop_3.json` 只收到在途弹 1、3。按原发射时刻回放，0.5 秒时各行进 10 米，间距 1.094 米。`hits_3.json`、`hits_4.json` 记录直接结算和先查后结算，两轮各收一包命中，弹序均为 1、2、3，区域版本依次 4～7，齐射清空，探针已撤。离线用例覆盖[战舰属性](../tests/unit/se_cannon100/m1_ship_stats_test.lua)、[换装快照](../tests/unit/se_cannon100/m1_weapons_test.lua)和[弹道边界](../tests/unit/se_cannon100/m1_ballistics_test.lua)。
-- **#26 操船与瞄准**　[按住](m1-playtest/held.png)、[拖动](m1-playtest/drag.png)、[取消](m1-playtest/cancel.png)均使用正式控件。W、S 分别叠加火炮、鱼雷拖动，两种释放顺序各提交一次。摇杆单独滑动。桌面锁屏，真实失焦和触屏双指待验。见[手势复跑、事件与探针补读](../tools/e2e/testspec_weapon_controls.md)。
+- **#26 操船与瞄准**　[按住](m1-playtest/held.png)、[拖动](m1-playtest/drag.png)、[取消](m1-playtest/cancel.png)均使用正式控件。W、S 分别叠加火炮、鱼雷拖动，两种释放顺序各提交一次。摇杆单独滑动。见[手势复跑、事件与探针补读](../tools/e2e/testspec_weapon_controls.md)。
 - **#27 双端回执**　`sync/` 运行 `9df04a7caa9c4c2687527324134cbf08` 的三类代码差异均为 0。双端各监听一次，`op:1` 和模拟漏发后同号补发的 `req:3` 各收一次，本人版本 3 → 4，`pending=false`。`resub` 模拟断连并移除临时对象，点商店重试后同船代次 1 → 2，双端区域版本回到 1，旧对象消失。正常入口明确返回 `weapon_unhandled`，实弹与掉血归 #29。
+
+### 2026-12-27（UTC）CUA 与双端复核
+
+基线 `557464b`（`510f7e3`），修复版 `8cebccc`（`eb84b27`、重进 `e81c412`）。回执根目录为 `tmp/m1-a1-a4-1226/`，按 `cua-<会话>/start.json` 对齐双端运行编号。三局均已停止，同目录 `trace_<会话>-closed.json` 均为 `FRESH_COMPLETE`、`errorCount=0`。
+
+- **#24 场景**　试玩前 `scene-cua-1227/Check.json` 与退出后 `scene-after-cua/Check.json` 的 503 个对象逐项相同，两次五类差集均为 0，`dirty=false`。修复版两局服务端 `scene-now.json` 均为 `ok=true`。前两条弹道畅通，第三条命中 `06_椰子树76_树干_3`。穿冠 8 处，北岸、西礁均命中，四门各三条船道通过半径 2.5 米的球扫。
+- **#24、#27 绕岛与重进**　`cua-eb84b27/voyage/summary.json` 共 20 次采样。北、东、南、西依次计入 1～4，双端进度仅在西检查点由 8 升至 9。北岸停船余量 0.080 米，返回北点仍为同一笔记账。`cua-reentry/summary.json` 与同目录 `compared.json` 确认 `e81c412` 入场、出船编号均已更新，单船、商店就绪，双端读回 9。重进冒烟与 `sync/` 均记录 `8cebccc`，同局 `cua-e81c412/summary.json` 的 `d6bf26d` 仅有离线测试差异。
+- **#26 操船与瞄准**　基线按住武器切到计算器，切回后旧松手误发。`eb84b27` 的火炮和鱼雷均在 `WindowFocusReleased` 时清空预览，旧松手无提交，CUA 首次重按各提交一次。`e81c412` 先松武器和先停移动均只提交一次。持续按 W 拖动火炮期间航行 43.999 米，截图显示[瞄准 32%](m1-playtest/sailing-aim.png)。真实触屏双指和同号重按后旧松手乱序待验。见[CUA 复跑与分局回执](../tools/e2e/testspec_weapon_controls.md#七cua-复跑与实测)。
+- **#27 双端回执**　修复版两局 `sync/` 均通过，三类代码差异均为 0，协议 3，构建 `m1-a4-r2`。双端各监听一次，`op:1` 和漏发后同号补发的 `req:3` 各收一次，本人版本 3 → 4，`pending=false`。正常入口的有效武器意图在客户端和服务端均查到同号 `weapon_unhandled`，实弹与伤害归 #29。
 
 ## 长任务交接
 

@@ -212,14 +212,14 @@ return "armed"
 
 ### 重进后的鼠标拖动与航行
 
-`8cebccc`（`e81c412`）。从各武器中心起拖，CUA 鼠标落点相对游戏画面左上角。下表 `Start-UiSwipe` 示例用 EUI 坐标调用 `ScreenGui:SimulateSwipe`。航行项在西北门外开阔水面复跑，用 CLI `input key` 保持移动。每项结束核对双端回执。
+`8cebccc`（`e81c412`）。从各武器中心起拖，CUA 鼠标落点相对游戏画面左上角。`Start-UiSwipe` 按原命令的 EUI 坐标和秒数调用 `ScreenGui:SimulateSwipe`，日志实收时长还含引擎间隔。航行项在西北门外开阔水面复跑，用 CLI `input key` 保持移动。每项结束核对双端回执。
 
 | 动作与复跑顺序 | `e81c412` 的事件与双端编号 |
 |---|---|
 | CUA 短拖火炮到 `(963,680)`，鱼雷拖入取消区，再短拖鱼雷到 `(933,775)` | 火炮 `drag` 为 `op:2`。取消后 `cancelEnds=1`，仍为 `op:2`。鱼雷 `drag` 为 `op:3`。 |
 | CUA 点商店「重试」、把鱼雷拖到商店 `(120,165)`、单独拖左摇杆 | 收到 `SHOP node=m0_retry_sync_btn` 和摇杆 `start/move/end`，三项均无新 `INTENT`，仍为 `op:3`。 |
 | CLI 保持 W，CUA 拖火炮到 `(970,674)`，先松火炮再松 W | `CONTROL seq=107 moving=true`，提交 `op:4`。短拖只采到 1 帧。 |
-| CLI 保持 S，`Start-UiSwipe '1418,240' '1500,310' 17` 拖鱼雷。拖动中用 CUA 按放 `s`，CLI 释放 S | `seq=169 moving=false` 时仍为 `active=torpedo`、`aimMode=drag`，滑动结束才提交 `op:5`。 |
-| CLI 持续按 W，`Start-UiSwipe '1635,277' '1525,310' 4.5` 拖火炮 | [航行中瞄准 32%](../../docs/m1-playtest/sailing-aim.png)对应 `rangeFraction=0.3151`。`seq=172..201`，259 帧均在移动，累计 43.999 米，松炮提交 `op:6`。 |
+| CLI 保持 S，`Start-UiSwipe '1418,240' '1501,309' 14` 拖鱼雷。拖动中用 CUA 按放 `s`，CLI 释放 S | `seq=169 moving=false` 时仍为 `active=torpedo`、`aimMode=drag`，滑动结束才提交 `op:5`。 |
+| CLI 持续按 W，`Start-UiSwipe '1635,277' '1525,309' 3.7` 拖火炮 | [航行中瞄准 32%](../../docs/m1-playtest/sailing-aim.png)对应 `rangeFraction=0.3151`。`seq=172..201`，259 帧均在移动，累计 43.999 米，松炮提交 `op:6`。 |
 
 PC 鼠标与模拟触摸共用 `TouchID=0`。真实触屏双指同时操船与瞄准的两种释放顺序、同号新按下后旧松手才到达的乱序场景仍待实测。
