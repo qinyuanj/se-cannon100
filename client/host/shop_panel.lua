@@ -5,6 +5,7 @@ local constants = require("common.m0.constants")
 local shop_view = require("client.rules.shop_view")
 local ammo_shop_rules = require("client.rules.ammo_shop")
 local ammo_shop_eui = require("client.host.ammo_shop")
+local set_button_enabled = require("client.host.set_button_enabled")
 
 local shop_panel = {}
 local PanelMethods = {}
@@ -365,10 +366,10 @@ function PanelMethods:render()
     end
   end
   if self.retryButton then
-    self.retryButton.Disabled = not summary.canRetrySync
+    set_button_enabled(self.retryButton, summary.canRetrySync)
   end
   if self.reconcileButton then
-    self.reconcileButton.Disabled = not summary.canReconcile
+    set_button_enabled(self.reconcileButton, summary.canReconcile)
   end
 
   local autoAimView = shop_view.get_item_view(self.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
@@ -378,10 +379,10 @@ function PanelMethods:render()
       autoAimWidgets.label.Text = string.format("自瞄: %s", autoAimView.statusLabel)
     end
     if autoAimWidgets.buyButton then
-      autoAimWidgets.buyButton.Disabled = not autoAimView.canOpenPanel
+      set_button_enabled(autoAimWidgets.buyButton, autoAimView.canOpenPanel)
     end
     if autoAimWidgets.toggleButton then
-      autoAimWidgets.toggleButton.Disabled = not autoAimView.canToggleAutoAim
+      set_button_enabled(autoAimWidgets.toggleButton, autoAimView.canToggleAutoAim)
       autoAimWidgets.toggleButton.ButtonText = autoAimView.autoAimEnabled and "自瞄: 开" or "自瞄: 关"
     end
   end
@@ -398,7 +399,7 @@ function PanelMethods:render()
       )
     end
     if diamondWidgets.buyButton then
-      diamondWidgets.buyButton.Disabled = not diamondView.canOpenPanel
+      set_button_enabled(diamondWidgets.buyButton, diamondView.canOpenPanel)
     end
   end
   self:_render_ammo_shop()

@@ -72,6 +72,7 @@ function runtime.start(hooks)
   local budgets = {}
   local weaponQueue, personalMessages = {}, {}
   local progression = activeHooks.progression
+  local revival = progression and progression.revival
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
@@ -96,6 +97,7 @@ function runtime.start(hooks)
     banner = banner,
     registry = registry,
     areaState = field,
+    effectsByAccount = fighting and fighting.effects.byAccount,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
     playersByAccount = {},
@@ -229,12 +231,69 @@ function runtime.start(hooks)
     return result
   end
 
+  local function flush_personal()
+    local batch = personalMessages
+    personalMessages = {}
+    for _, item in ipairs(batch) do
+      local session = session_registry.get_session(registry, item.accountKey)
+      local msg = item.message
+      if session and session.state == constants.SESSION_STATE.ACTIVE and session.entryId == msg.entryId
+        and session.voyageId == msg.voyageId and session.connectionEpoch == msg.connectionEpoch then
+        fire_to_account(item.accountKey, msg)
+      end
+    end
+  end
+
+  local function begin_repair(requests, sender, payload)
+    local known, session = session_registry.begin_intent(registry, sender, payload)
+    if known then return known end
+    if combat.needs_first_choice(session.combat) then
+      return complete_intent(sender, payload, { accepted = false, reason = "first_choice_required" })
+    end
+    requests[#requests + 1] = {
+      accountKey = sender.accountKey, operationId = payload.operationId, sender = sender, payload = payload,
+    }
+  end
+
+  local function resolve_battle(now, repairs)
+    local frame = battle.advance(fighting, session_registry.list_active_sessions(registry), field, now, repairs)
+    for _, event in ipairs(frame.impacts) do
+      local first = event.victims[1]
+      if first then
+        event.targetVoyageId, event.hp, event.deathId = first.targetVoyageId, first.hp, first.deathId
+      end
+      instance:finish_shot(event.shot.salvo.id, event.index, event)
+      if event.kind == "chest" and field.objects[event.target.id] == event.target then
+        area.remove(field, event.target.id)
+        safe_call(activeHooks.onChestHit, instance, event.target, event)
+      end
+    end
+    for _, session in ipairs(frame.changes) do
+      instance:update_combat_state(session, session.combat, true)
+    end
+    for _, request in ipairs(repairs) do
+      local decision = frame.repairs[request.accountKey][request.operationId]
+      request.result = complete_intent(request.sender, request.payload, decision)
+    end
+    for _, death in ipairs(frame.sunk) do
+      safe_call(activeHooks.onShipSunk, instance, death)
+      if revival then revival:sunk(instance, death) end
+    end
+  end
+
   function instance:submit_weapon_intent(sender, payload, now)
+    if fighting and type(payload) == "table" and payload.action == "repair" then
+      local repairs = {}
+      local known = begin_repair(repairs, sender, payload)
+      if known then return known end
+      resolve_battle(now or server_now(), repairs)
+      return repairs[1].result
+    end
     if progression and type(payload) == "table" and progression.handles(payload.action) then
       local known, session = session_registry.begin_intent(registry, sender, payload)
       if known then return known end
       local result
-      progression:submit(self, session, payload, now or server_now(), function(decision)
+      progression:submit(self, session, payload, function(decision)
         result = complete_intent(sender, payload, decision)
       end)
       return result or { action = "pending" }
@@ -254,38 +313,6 @@ function runtime.start(hooks)
     return result
   end
 
-  local function flush_personal()
-    local batch = personalMessages
-    personalMessages = {}
-    for _, item in ipairs(batch) do
-      local session = session_registry.get_session(registry, item.accountKey)
-      local msg = item.message
-      if session and session.state == constants.SESSION_STATE.ACTIVE and session.entryId == msg.entryId
-        and session.voyageId == msg.voyageId and session.connectionEpoch == msg.connectionEpoch then
-        fire_to_account(item.accountKey, msg)
-      end
-    end
-  end
-
-  local function resolve_battle(now)
-    local frame = battle.advance(fighting, session_registry.list_active_sessions(registry), field, now)
-    for _, event in ipairs(frame.impacts) do
-      local first = event.victims[1]
-      if first then
-        event.targetVoyageId, event.hp, event.deathId = first.targetVoyageId, first.hp, first.deathId
-      end
-      instance:finish_shot(event.shot.salvo.id, event.index, event)
-      if event.kind == "chest" and field.objects[event.target.id] == event.target then
-        area.remove(field, event.target.id)
-        safe_call(activeHooks.onChestHit, instance, event.target, event)
-      end
-    end
-    for _, session in ipairs(frame.changes) do
-      instance:update_combat_state(session, session.combat, true)
-    end
-    for _, death in ipairs(frame.sunk) do safe_call(activeHooks.onShipSunk, instance, death) end
-  end
-
   local function bind_player_signals(accountKey, player)
     budgets[accountKey] = nil
     disconnect_list(instance.playerConnections[accountKey])
@@ -303,6 +330,7 @@ function runtime.start(hooks)
     conns[#conns + 1] = player.LoseClient:Connect(function()
       local disc = session_registry.mark_disconnected(registry, accountKey, server_now())
       if disc.action == "disconnected" then
+        if revival then revival:connection(instance, disc.session, false) end
         safe_call(instance.hooks.onSessionDisconnected, instance, disc, player)
       end
     end)
@@ -319,6 +347,7 @@ function runtime.start(hooks)
       }, server_now())
       if result.message then
         fire_to_account(accountKey, result.message)
+        if revival then revival:connection(instance, result.session, true) end
       end
     end)
   end
@@ -359,6 +388,7 @@ function runtime.start(hooks)
     elseif result.action == "rebound" then
       fire_to_account(accountKey, result.message)
     elseif result.action == "recovering" or result.action == "reconnected" then
+      if revival and result.action == "reconnected" then revival:connection(instance, result.session, true) end
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     end
 
@@ -371,6 +401,8 @@ function runtime.start(hooks)
   end
 
   local function cleanup_session(accountKey, player)
+    local session = session_registry.get_session(registry, accountKey)
+    if revival and session then revival:connection(instance, session, false, true) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
       area.leave(field, cleanup.entryId, cleanup.voyageId)
@@ -466,19 +498,21 @@ function runtime.start(hooks)
           end
         end
 
-        local hadSession = session_registry.get_session(registry, accountKey) ~= nil
+        local previous = session_registry.get_session(registry, accountKey)
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if result.action == "snapshot" and result.session then
           if not bound then
             instance.playersByAccount[accountKey] = player
             bind_player_signals(accountKey, player)
           end
-          if not hadSession then
+          if not previous then
             if result.session.voyageId then
               result = spawned(result, player)
             elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
               safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
             end
+          elseif revival and previous.state == constants.SESSION_STATE.DISCONNECTED then
+            revival:connection(instance, result.session, true)
           elseif result.retryRecovery == true then
             safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
           end
@@ -522,10 +556,20 @@ function runtime.start(hooks)
       local batch = weaponQueue
       weaponQueue = {}
       safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
-      if fighting then resolve_battle(simulatedThrough) end
-      for _, item in ipairs(batch) do
-        instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
+      -- 已通过身份核对的损管参与本步裁定，在同刻跳伤与新命中之前生效。
+      if fighting then
+        local repairs = {}
+        for _, item in ipairs(batch) do
+          if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
+        end
+        resolve_battle(simulatedThrough, repairs)
       end
+      for _, item in ipairs(batch) do
+        if not fighting or item.payload.action ~= "repair" then
+          instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
+        end
+      end
+      if revival then revival:step(instance, simulatedThrough) end
     end)
   end
 
@@ -551,6 +595,9 @@ function runtime.start(hooks)
   function instance:complete_recovery(accountKey, profileData)
     local result = session_registry.complete_recovery(self.registry, accountKey, profileData, server_now())
     local player = self.playersByAccount[accountKey]
+    if revival and result.action == "pending_death" then
+      revival:recover(self, result.session, profileData)
+    end
     if result.action == "spawned" then
       result = spawned(result, player)
       local session = result.session

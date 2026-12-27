@@ -17,7 +17,7 @@ local M = {
   FREEZE_T = 123.456,
   REVIVE_DELAY = 50,
   REVIVE_AT = 173.456,
-  SPAWN_CONFIRM_T = 180.456,
+  SPAWN_CONFIRM_T = 190.456,
   CUT_POINTS = 6,
   EVENT_KEYS = { "countdown", "use_now", "use_safe", "wait_buy_ammo", "inflight_kill" },
   EVENT_LABELS = {
@@ -71,8 +71,9 @@ local function acquire(store, entryId, ownerId, nowSeconds)
   }, nowSeconds)
 end
 
-function M.step_time(index)
-  return M.REVIVE_AT + 0.25 * index
+-- 关店后最少保留 1 秒，下一事件在这一秒走完后再执行。
+local function step_time(index, after)
+  return (after or M.REVIVE_AT) + 1.25 * index
 end
 
 function M.expected_route(order)
@@ -120,14 +121,7 @@ local function execute_event(env, key, atSeconds)
   local base = { accountKey = M.ACCOUNT_KEY, entryId = env.entryId, newVoyageId = M.NEW_VOYAGE_ID }
   if key == "countdown" then
     base.deathId = M.DEATH_ID
-    local lease = env.ledger.profileStore:get_active_lease(M.ACCOUNT_KEY)
-    local pending = lease and lease.profile.pendingDeath or nil
-    local fireAt = atSeconds
-    if pending and pending.status == "pending" and not revival.is_paused(pending)
-      and pending.reviveAtSeconds and pending.reviveAtSeconds > atSeconds then
-      fireAt = pending.reviveAtSeconds
-    end
-    return env.ledger:tick_revival(base, fireAt)
+    return env.ledger:tick_revival(base, atSeconds)
   end
   if key == "use_now" then
     base.deathId = M.DEATH_ID
@@ -152,14 +146,14 @@ local function execute_event(env, key, atSeconds)
     if shopOpen.ok and shopOpen.paused then
       local held = env.ledger:tick_revival({
         accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID,
-      }, atSeconds + 0.02)
+      }, atSeconds + 0.01)
       if held.settled ~= false or (held.remainingSeconds ~= nil and held.remainingSeconds < 1) then
         env.problems[#env.problems + 1] = "shop_failed_to_hold_normal_expiry"
       end
     end
     local buy = env.ledger:purchase({
       accountKey = M.ACCOUNT_KEY, entryId = env.entryId, businessId = "buy-solid-wait-1", itemId = 2,
-    }, atSeconds + 0.01)
+    }, atSeconds + 0.02)
     if buy.ok ~= true then env.problems[#env.problems + 1] = "buy_solid_failed:" .. tostring(buy.reason) end
     local shopClose = env.ledger:set_revival_pause({
       accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID, shopOpen = false,
@@ -246,13 +240,18 @@ function M.run_group(spec)
     "freeze_delay_50_float", pending and pending.reviveAtSeconds)
   check(pending and pending.voyageId == M.SUNK_VOYAGE_ID and pending.entryId == entryA, "freeze_voyage_entry")
 
+  local settlementWrites = 0
+  local function perform(env, key, at)
+    local result = execute_event(env, key, at)
+    if result.settled and result.mutated then settlementWrites = settlementWrites + 1 end
+  end
   local envA = { ledger = ledgerA, entryId = entryA, problems = problems }
   for index = 1, cutPoint do
-    execute_event(envA, order[index], M.step_time(index))
+    perform(envA, order[index], step_time(index))
   end
 
   -- 切换点：释放旧持有者并重建全新 store / ledger / owner / entryId，随后在新所有者上重放全部 5 事件。
-  local switchNow = cutPoint == 0 and (M.FREEZE_T + 40) or (M.step_time(cutPoint) + 0.1)
+  local switchNow = cutPoint == 0 and (M.FREEZE_T + 40) or (step_time(cutPoint) + 0.1)
   local released = storeA:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryA }, switchNow)
   check(released.ok == true and released.released == true, "release_owner_A", released.reason)
 
@@ -294,17 +293,15 @@ function M.run_group(spec)
   end
 
   local envB = { ledger = ledgerB, entryId = entryB, problems = problems }
-  for index = 1, 5 do
-    local res = execute_event(envB, order[index], M.step_time(index))
-    if res and res.settled == true and res.mutated == true then
-      envB.settleCount = (envB.settleCount or 0) + 1
-    end
+  local replayStart = math.max(M.REVIVE_AT, rejoinNow)
+  for index, key in ipairs(order) do
+    perform(envB, key, step_time(index, replayStart))
   end
 
   -- 在新所有者上再次重放三路结算请求，验证修订号与账面完全不再变化。
   local revAfterReplay = storeB:get_active_lease(M.ACCOUNT_KEY).profile.revision
   for _, key in ipairs({ "countdown", "use_now", "use_safe" }) do
-    execute_event(envB, key, M.step_time(5) + 0.5)
+    perform(envB, key, step_time(#order, replayStart) + 0.5)
   end
   local profileAfterDup = storeB:get_active_lease(M.ACCOUNT_KEY).profile
   check(profileAfterDup.revision == revAfterReplay, "replay_revision_unchanged")
@@ -368,15 +365,15 @@ function M.run_group(spec)
     "confirm_spawn_shield_5", confirmed.shieldUntilSeconds)
 
   -- 建船后再次切换所有者（owner C），核对沿用同一出船编号与原护盾到期时刻、不触发二次结算。
-  local releasedB = storeB:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryB }, 181)
+  local releasedB = storeB:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryB }, M.SPAWN_CONFIRM_T + 0.5)
   check(releasedB.ok == true, "release_owner_B_after_build")
   local storeC = open_store(backend, "writer-C")
   local ledgerC = open_ledger(storeC)
   local entryC = "entry-after-spawn-C"
-  local acquiredC = acquire(storeC, entryC, "owner-C", 181.5)
+  local acquiredC = acquire(storeC, entryC, "owner-C", M.SPAWN_CONFIRM_T + 1)
   check(acquiredC.ok == true, "reacquire_owner_C_after_build", acquiredC.reason)
   local profileC = storeC:get_active_lease(M.ACCOUNT_KEY).profile
-  local spawnAfter = revival.get_spawn_state(profileC, 181.5)
+  local spawnAfter = revival.get_spawn_state(profileC, M.SPAWN_CONFIRM_T + 1)
   check(spawnAfter.state == "spawned" and spawnAfter.needsSpawn == false
     and spawnAfter.voyageId == M.NEW_VOYAGE_ID and spawnAfter.shieldUntil == expectedShieldUntil,
     "after_build_rejoin_keeps_voyage_and_shield", spawnAfter.state)
@@ -386,7 +383,7 @@ function M.run_group(spec)
     and combatC.growth.balance == 110, "spawned_combat_state_valid")
   local lateConfirm = ledgerC:confirm_revival_spawn({
     accountKey = M.ACCOUNT_KEY, entryId = entryC, voyageId = M.NEW_VOYAGE_ID,
-  }, 190.25)
+  }, expectedShieldUntil + 1)
   check(lateConfirm.ok == true and lateConfirm.shieldUntilSeconds == expectedShieldUntil,
     "reconfirm_keeps_shield_deadline")
 
@@ -398,7 +395,8 @@ function M.run_group(spec)
     and deathEntry.previousVoyageId == M.SUNK_VOYAGE_ID, "death_history_voyage_links")
   check(deathEntry ~= nil and (deathEntry.entryId == entryB
     or (cutPoint > 0 and deathEntry.entryId == entryA)), "death_history_entry_recorded")
-  check(envB.settleCount == nil or envB.settleCount <= 1, "at_most_one_new_settlement_on_owner_B")
+  check(deathEntry and deathEntry.settlementMode == expectedRoute, "first_valid_route_wins")
+  check(settlementWrites == 1, "single_settlement_across_owners", settlementWrites)
 
   return {
     permIndex = permIndex,
@@ -408,7 +406,7 @@ function M.run_group(spec)
     settlementMode = deathEntry and deathEntry.settlementMode or nil,
     deathHistoryCount = #profileC.deathHistory,
     deathEntryCount = historyCountForDeath,
-    settleMutations = envB.settleCount or 0,
+    settleMutations = settlementWrites,
     reviveNowLeft = profileC.reviveCounts.revive_now,
     reviveSafeLeft = profileC.reviveCounts.revive_safe,
     beriBalance = summary.beriBalance,
@@ -514,7 +512,7 @@ function M.format_csv_rows(summary)
       index, row.permIndex, row.cutPoint, row.order, row.expectedRoute, row.settlementMode,
       row.deathHistoryCount, row.settleMutations, row.reviveNowLeft, row.reviveSafeLeft,
       row.beriBalance, row.level, row.experience, row.xpToNext, row.cannonCount, row.hullTier,
-      row.removedSkill, row.passed,
+      row.removedSkill or "", row.passed,
     }
     for i = 1, #fields do fields[i] = csv_field(fields[i]) end
     lines[#lines + 1] = table.concat(fields, ",")

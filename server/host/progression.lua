@@ -1,17 +1,23 @@
 local combat = require("common.m1.combat_protocol")
 local growth_ledger = require("server.rules.growth_ledger")
 local growth = require("common.m2.growth")
+local weapons = require("common.m2.weapons")
+local revival_flow = require("server.host.revival_flow")
 
 local progression = {}
 local Methods = {}
 Methods.__index = Methods
 
 function progression.new(bridge)
-  return setmetatable({
+  local service = setmetatable({
     bridge = bridge,
     ledger = growth_ledger.new({ profileStore = bridge.store }),
-    fullLedger = growth_ledger.new({ profileStore = bridge.store, maxLevel = growth.MAX_LEVEL }),
+    fullLedger = growth_ledger.new({
+      profileStore = bridge.store, maxLevel = growth.MAX_LEVEL, is_cannon_ammo = weapons.is_cannon_ammo,
+    }),
   }, Methods)
+  service.revival = revival_flow.new(service)
+  return service
 end
 
 local profileActions = {
@@ -45,7 +51,7 @@ function Methods:credit_reward(runtime, session, reward, callback)
   end, reward, callback)
 end
 
-function Methods:submit(runtime, session, intent, _now, complete)
+function Methods:submit(runtime, session, intent, complete)
   local death = session.combat.death
   if death and (not combat.can_use_while_sunk(intent.action) or intent.deathId ~= death.id) then
     return complete({ accepted = false, reason = "dead" })
@@ -53,6 +59,10 @@ function Methods:submit(runtime, session, intent, _now, complete)
   if not death and combat.needs_first_choice(session.combat) and intent.action ~= "choose_skill" then
     return complete({ accepted = false, reason = "first_choice_required" })
   end
+  if intent.action == "shop" or intent.action == "revive" then
+    return self.revival:submit(runtime, session, intent, complete)
+  end
+  if death and death.settling then return complete({ accepted = false, reason = "death_already_settled" }) end
   local method = profileActions[intent.action]
   if not method then return complete({ accepted = false, reason = "invalid_action" }) end
   self:write(runtime, session, method, {

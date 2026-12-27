@@ -1,11 +1,5 @@
--- 首选、海上升级选卡、待选收起入口与损管按钮的 EUI 装配层。
--- 不新增协议字段，所有操作只经 runtimeInstance:send_ship_action 提交。
---
--- 坐标约定：
---   * EUI 触摸回调、HitTest 与 isWeaponInputBlocked 使用 EUI 世界坐标（左下原点）。
---   * get_interactables() 的 screen 与 center 已通过 ConvertUIToScreenPosition 转为
---     设备像素（左上原点），可直接交给 input touch。
 local skill_view = require("client.rules.skill_view")
+local set_button_enabled = require("client.host.set_button_enabled")
 
 local skill_panel = {}
 local PanelMethods = {}
@@ -867,7 +861,7 @@ function PanelMethods:_render(view)
   end
   if self.collapseButton then
     self.collapseButton.Visible = view.open and view.canCollapse
-    self.collapseButton.Disabled = not view.canCollapse
+    set_button_enabled(self.collapseButton, view.canCollapse)
     self.collapseButton.ButtonNormalColor = view.canCollapse and self.colors.button or self.colors.buttonDisabled
   end
 
@@ -879,7 +873,7 @@ function PanelMethods:_render(view)
       widget.button.Visible = visible
       widget.label.Visible = visible
       if choice then
-        widget.button.Disabled = not choice.enabled
+        set_button_enabled(widget.button, choice.enabled)
         widget.button.ButtonNormalColor = choice.enabled and self.colors.button or self.colors.buttonDisabled
         widget.label.Text = choice.label
         widget.label.TextColor = choice.enabled and self.colors.white or self.colors.muted
@@ -890,13 +884,13 @@ function PanelMethods:_render(view)
   if self.pendingButton then
     local visible = view.needsPrompt and view.collapsed and not view.open
     self.pendingButton.Visible = visible
-    self.pendingButton.Disabled = not view.ready
+    set_button_enabled(self.pendingButton, view.ready)
     self.pendingButton.ButtonText = view.pendingPrompt
   end
   if self.repairButton then
     local visible = view.showRepair and not view.open
     self.repairButton.Visible = visible
-    self.repairButton.Disabled = not view.canRepair
+    set_button_enabled(self.repairButton, view.canRepair)
     self.repairButton.ButtonNormalColor = view.canRepair and self.colors.cyan or self.colors.buttonDisabled
     if self.repairTitleLabel then
       self.repairTitleLabel.Text = "损管"
@@ -1267,6 +1261,7 @@ function PanelMethods:_make_interactable(name, node, visible, enabled, extra)
   return entry
 end
 
+-- HitTest 取左下原点的 EUI 坐标，点按探针取左上原点的设备像素。
 function PanelMethods:get_interactables()
   if self.stopped then
     return { screen = { x = 0, y = 0 }, list = {} }

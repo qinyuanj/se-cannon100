@@ -197,6 +197,20 @@ function continuous_effects.clear_all(effect)
     return removed
 end
 
+-- 物理步先于到期清理。每层只扣除与本步可移动时间重叠的部分。
+function continuous_effects.chain_slow_seconds(effect, session, startTime, endTime)
+    if not effect or effect.voyageId ~= session.voyageId then
+        return (session.combat.chainStacks or 0) * CHAIN_SLOW_PER_STACK * (endTime - startTime)
+    end
+    local duration = 0
+    for _, layer in ipairs(effect.chain) do
+        local start = math.max(startTime, layer.appliedAt)
+        local finish = math.min(endTime, layer.expiresAt)
+        duration = duration + math.max(0, finish - start)
+    end
+    return duration * CHAIN_SLOW_PER_STACK
+end
+
 function continuous_effects.speed_multiplier(effect, combat, now)
     local stacks = effect and #effect.chain or (combat.chainStacks or 0)
     local sprintBonus = combat.sprintUntil and now < combat.sprintUntil and 100 or 0

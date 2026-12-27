@@ -7,11 +7,8 @@ describe("M2 三路复活 720 组离线重放", function()
     assert.are.equal(6, summary.cutPointsPerPermutation)
     assert.are.equal(720, summary.total)
     assert.are.equal(720, summary.passed, replay.format_summary(summary))
+    assert.are.same({ normal = 240, revive_now = 240, revive_safe = 240 }, summary.byRoute)
     assert.are.equal(0, summary.failed)
-    assert.are.equal(720, (summary.byRoute.normal or 0) + (summary.byRoute.revive_now or 0) + (summary.byRoute.revive_safe or 0))
-    assert.is_true((summary.byRoute.normal or 0) > 0)
-    assert.is_true((summary.byRoute.revive_now or 0) > 0)
-    assert.is_true((summary.byRoute.revive_safe or 0) > 0)
     for cut = 0, 5 do
       assert.are.equal(120, summary.byCutPoint[cut], "切换点 k=" .. cut .. " 应 120 组全过")
     end
@@ -19,7 +16,7 @@ describe("M2 三路复活 720 组离线重放", function()
     for index, row in ipairs(summary.rows) do
       assert.is_true(row.passed, "第 " .. index .. " 组失败: " .. table.concat(row.problems or {}, "; "))
       assert.are.equal(1, row.deathHistoryCount)
-      assert.is_true(row.settleMutations <= 1)
+      assert.are.equal(1, row.settleMutations)
       if row.settlementMode == "revive_safe" then
         assert.are.equal(8, row.level)
         assert.are.equal(8, row.cannonCount)

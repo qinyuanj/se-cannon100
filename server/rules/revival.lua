@@ -4,7 +4,9 @@ local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m1.weapons")
+local m1_weapons = require("common.m1.weapons")
+local m2_weapons = require("common.m2.weapons")
+local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
 
 local revival = {
   ROUTE = {
@@ -926,10 +928,10 @@ function revival.ship_summary(profile)
   }
 end
 
--- 供主线在写档确认后（含重进补建）直接写入 session.combat 的出船状态；护盾由 confirm_spawn 首次确认时起算。
 function revival.build_combat_state(profile, options)
   profile = profile or {}
-  local growthData = profile.growth or { level = 1, xpQuarters = 0, skills = {}, choices = {} }
+  local growthData = profile.growth
+  local weapons = growthData and growthData.level > m1_level_cap and m2_weapons or m1_weapons
   local equipment = profile.equipment or equipment_rules.new()
   local ownedAmmo, gear = { 1 }, {}
   for _, id in ipairs(equipment.owned or {}) do
@@ -947,7 +949,7 @@ function revival.build_combat_state(profile, options)
     ammoId = ammoId,
     equipment = #gear > 0 and { owned = gear } or nil,
     skin = equipment.skinKey,
-    growth = {
+    growth = growthData and {
       level = growthData.level,
       experience = growthData.xpQuarters / 4,
       balance = (profile.wallet and profile.wallet.beriBalance) or 0,
@@ -955,7 +957,7 @@ function revival.build_combat_state(profile, options)
       choices = deep_copy(growthData.choices or {}),
       pendingChoices = math.max(0, growthData.level - #(growthData.skills or {})),
     },
-    streak = 0,
+    streak = growthData and 0,
   }
   local stats = ship_stats.resolve(result)
   result.hp, result.maxHp = stats.maxHp, stats.maxHp

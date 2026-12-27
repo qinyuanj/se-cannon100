@@ -2,6 +2,7 @@
 -- 余额、已持有弹种与当前装配只取 snapshot.combat，不在本地预扣余额或伪造持有。
 local equipment = require("common.m2.equipment")
 local m1_weapons = require("common.m1.weapons")
+local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
 
 local ammo_shop = {}
 
@@ -157,6 +158,7 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   end
 
   state.hasSnapshot = true
+  state.fullAmmo = combat.growth and (combat.growth.level or 1) > m1_level_cap
   state.snapshotVersion = finite_number(snapshot.snapshotVersion) and snapshot.snapshotVersion
     or state.snapshotVersion
   if type(combat.growth) == "table" and finite_number(combat.growth.balance) then
@@ -173,16 +175,11 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   state.cooldownUntil = (type(combat.cooldowns) == "table" and finite_number(combat.cooldowns.cannon))
     and combat.cooldowns.cannon or 0
 
+  -- 主档快照可能先于操作回执到达。先更新持有状态，保留操作号用来核对回执。
   if state.pendingPurchase and state.ownedSet[state.pendingPurchase.ammoId] then
-    local pending = state.pendingPurchase
-    local attempt = pending.operationId and state.attempts[pending.operationId]
-    if attempt then attempt.state = "done" end
     state.pendingPurchase = nil
   end
   if state.pendingSelect and state.ammoId == state.pendingSelect.ammoId then
-    local pending = state.pendingSelect
-    local attempt = pending.operationId and state.attempts[pending.operationId]
-    if attempt then attempt.state = "done" end
     state.pendingSelect = nil
   end
   for ammoId, startedAt in pairs(state.awaitingOwned) do
@@ -194,7 +191,8 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
 end
 
 local function pending_for(state, kind)
-  return kind == "purchase" and state.pendingPurchase or state.pendingSelect
+  if kind == "purchase" then return state.pendingPurchase end
+  return state.pendingSelect
 end
 
 local function clear_pending_for(state, kind, ammoId, operationId)
@@ -266,7 +264,7 @@ function ammo_shop.request_purchase(state, ammoId, now)
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "purchase_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
   end
-  if state.pendingPurchase then
+  if state.pendingPurchase or state.awaitingOwned[ammoId] then
     local reason = "purchase_pending"
     return { action = "blocked", reason = reason, ammoId = ammoId }
   end
@@ -283,7 +281,7 @@ function ammo_shop.request_purchase(state, ammoId, now)
 end
 
 function ammo_shop.request_select(state, ammoId, now)
-  if not valid_ammo_id(ammoId) or not m1_weapons.is_cannon_ammo(ammoId) then
+  if not valid_ammo_id(ammoId) or (not state.fullAmmo and not m1_weapons.is_cannon_ammo(ammoId)) then
     local reason = "invalid_ammo"
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "select_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
@@ -491,8 +489,8 @@ end
 
 local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
   local price = ammo_shop.PRICES[ammoId] or 0
-  local available = m1_weapons.is_cannon_ammo(ammoId)
   local owned = state.ownedSet[ammoId] == true
+  local available = m1_weapons.is_cannon_ammo(ammoId) or (state.fullAmmo == true and owned)
   local selected = owned and state.ammoId == ammoId
   local buyPending = state.pendingPurchase ~= nil and state.pendingPurchase.ammoId == ammoId
   local selectPending = state.pendingSelect ~= nil and state.pendingSelect.ammoId == ammoId
@@ -538,7 +536,7 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
     insufficient = insufficient,
     affordable = finite_number(state.balance) and state.balance >= price,
     pending = itemPending,
-    canBuy = state.hasSnapshot and available and not owned and not hasPendingPurchase,
+    canBuy = state.hasSnapshot and available and not owned and not hasPendingPurchase and not syncingOwned,
     canSwitch = state.hasSnapshot and available and owned and not selected and not hasPendingSelect,
     buyLabel = buyLabel,
     switchLabel = switchLabel,
@@ -563,7 +561,7 @@ function ammo_shop.project(state, _now, serverNow)
 
   local reviveRemaining = nil
   if state.dead and finite_number(state.reviveAt) and finite_number(serverNow) then
-    reviveRemaining = math.max(0, state.reviveAt - serverNow)
+    reviveRemaining = math.max(1, state.reviveAt - serverNow)
   end
   local cooldownRemaining = nil
   if finite_number(serverNow) and state.cooldownUntil > 0 then
@@ -572,14 +570,15 @@ function ammo_shop.project(state, _now, serverNow)
   local hintText
   if state.dead then
     if reviveRemaining then
-      hintText = string.format("阵亡购物中：复活倒计时暂停，剩余约 %.1f 秒", reviveRemaining)
+      hintText = reviveRemaining > 1 and string.format("距回港 %.1f 秒，购物时倒计时会停在最后 1 秒", reviveRemaining)
+        or "复活倒计时暂停，关店 1 秒后回港"
     else
-      hintText = "阵亡购物中：商店打开期间复活倒计时暂停"
+      hintText = "购物时倒计时会停在最后 1 秒"
     end
   elseif cooldownRemaining and cooldownRemaining > 0.05 then
     hintText = string.format("战斗中仍可受击 | 共享装填剩余 %.1f 秒", cooldownRemaining)
   else
-    hintText = "战斗中打开商店仍可受击；手动切弹共用火炮装填"
+    hintText = "开店期间仍可受击，切弹沿用当前装填进度"
   end
 
   local notice = nil

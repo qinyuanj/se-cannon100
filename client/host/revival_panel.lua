@@ -1,0 +1,166 @@
+local assets = require("common.assets.official_catalog")
+local skill_view = require("client.rules.skill_view")
+local set_button_enabled = require("client.host.set_button_enabled")
+
+local revival_panel = {}
+local Methods = {}
+Methods.__index = Methods
+
+local routes = {
+  { id = "revive_now", label = "立即复活", count = "reviveNow", price = "100 乐园币" },
+  { id = "revive_safe", label = "免惩罚复活", count = "reviveSafe", price = "5 金豆" },
+}
+
+local function penalty(growth)
+  if growth.level == 1 then return "保留等级和技能，清空本级经验" end
+  local last = skill_view.skill_meta(growth.skills[#growth.skills])
+  local loss = last and "  ·  失去" .. last.name or ""
+  return string.format("降至 %d 级  ·  清空本级经验%s", growth.level - 1, loss)
+end
+
+function Methods:build()
+  local player = game:GetService("Players").LocalPlayer
+  local manager = player and player.PlayerGui and player.PlayerGui.EuiManager
+  local parent = manager and manager:GetRootNode()
+  if not parent then return end
+  local screen = parent.Size
+  local scale = math.min(1, screen.x / 840, screen.y / 540)
+  local function size(x, y) return Vector2.New(x * scale, y * scale) end
+  local center = Vector2.New(0.5, 0.5)
+  local world = game:GetService("World")
+  local shade = world:CreateUnit("EUIImage", {
+    Parent = parent, Name = "revival_shade", Image = "official://image/11017",
+    Anchor = Vector2.New(0, 0), Size = screen, Position = Vector2.New(0, 0),
+    LocalZOrder = 90, Color = Color.New(5, 19, 36, 155), TouchEnabled = true, SwallowTouchEnabled = true,
+  })
+  self.renderedDeath, self.root = nil, shade
+  local panel = world:CreateUnit("EUIImage", {
+    Parent = shade, Name = "revival_panel", Image = "official://image/11017",
+    Anchor = center, Size = size(756, 448), Position = Vector2.New(screen.x / 2, screen.y / 2),
+    Color = Color.New(14, 39, 61, 245), TouchEnabled = true, SwallowTouchEnabled = true,
+  })
+  local function label(name, text, y, font, color)
+    return world:CreateUnit("EUITextLabel", {
+      Parent = panel, Name = name, Anchor = center, Position = size(378, y), Size = size(708, font + 16),
+      Text = text, TextColor = color, FontSize = math.floor(font * scale),
+      TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
+      TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center, TouchEnabled = false,
+    })
+  end
+  local function button(name, text, x, y, width, color, onClick)
+    local node = world:CreateUnit("EUIButton", {
+      Parent = panel, Name = name, Anchor = center, Position = size(x, y), Size = size(width, 68),
+      NormalImage = "official://image/10047", PressImage = "official://image/10048",
+      DisableImage = "official://image/10047", ButtonDisableColor = Color.New(145, 158, 172, 255),
+      ButtonNormalColor = color, ButtonText = text, ButtonTextColor = Color.New(10, 30, 47, 255),
+      ButtonTextFontSize = math.floor(23 * scale), TouchEnabled = true, SwallowTouchEnabled = true,
+    })
+    self.connections[#self.connections + 1] = node.OnClicked:Connect(onClick)
+    return node
+  end
+  local gold, cyan = Color.New(255, 213, 100, 255), Color.New(121, 225, 255, 255)
+  local white = Color.New(244, 249, 255, 255)
+  self.timer = label("revival_timer", "", 382, 40, gold)
+  self.penalty = label("revival_penalty", "", 321, 24, white)
+  self.hint = label("revival_hint", "", 266, 21, cyan)
+  for index, route in ipairs(routes) do
+    local x = index == 1 and 205 or 551
+    self.buttons[route.id] = button(route.id, "", x, 190, 318, index == 1 and cyan or gold, function()
+      self:use(route)
+    end)
+    world:CreateUnit("EUIImage", {
+      Parent = self.buttons[route.id], Name = "icon_" .. route.id, Anchor = center,
+      Position = size(36, 34), Size = size(44, 44), TouchEnabled = false,
+      Image = assets.get_entry("icon_goods_" .. route.id).assetUri,
+    })
+  end
+  self.shopButton = button("revival_shop", "配件商店", 378, 78, 244, white, function()
+    self.shop:open_ammo_shop()
+    self:update()
+  end)
+  self.connections[#self.connections + 1] = shade.Destroying:Connect(function() self.root = nil end)
+end
+
+function Methods:use(route)
+  if not self.death or self.pending or (self.death[route.count] or 0) == 0 then return end
+  local msg = self.runtime:send_ship_action({ action = "revive", route = route.id, deathId = self.death.id })
+  self.pending = msg and msg.operationId
+  self.notice = nil
+  if not msg then self.notice = "暂时无法使用，请稍后再试" end
+  self:update()
+end
+
+function Methods:update()
+  local death = self.death
+  if not death then return end
+  if not self.root then self:build() end
+  if not self.root then return end
+  local open = self.shop:is_ammo_shop_open()
+  if self.root.Visible == open then self.root.Visible = not open end
+  if open then return end
+  local remaining = math.max(death.paused and 1 or 0, math.ceil(death.reviveAt - self.world:GetServerTime()))
+  if self.renderedDeath == death and self.remaining == remaining and self.renderedPending == self.pending then return end
+  self.renderedDeath, self.remaining, self.renderedPending = death, remaining, self.pending
+  self.timer.Text = death.settling and "正在安排泊位" or string.format("战舰沉没    %d 秒后回港", remaining)
+  self.penalty.Text = penalty(self.growth)
+  self.hint.Text = self.pending and "正在确认复活" or self.notice or "普通与立即复活承受惩罚，免惩罚复活保留成长"
+  for _, route in ipairs(routes) do
+    local available = death[route.count] or 0
+    local node = self.buttons[route.id]
+    node.ButtonText = "      " .. route.label .. "  " .. (available > 0 and "使用 1 次" or route.price)
+    set_button_enabled(node, self.pending == nil and available > 0 and not death.settling)
+  end
+  set_button_enabled(self.shopButton, self.pending == nil and not death.settling)
+end
+
+function Methods:close()
+  for _, connection in ipairs(self.connections) do connection:Disconnect() end
+  self.connections, self.buttons = {}, {}
+  if self.root then self.root:RemoveFromParent() end
+  self.root, self.pending, self.notice, self.death = nil, nil, nil, nil
+  self.timer, self.hint, self.penalty, self.shopButton, self.renderedDeath = nil, nil, nil, nil, nil
+end
+
+function revival_panel.attach(shop, hooks)
+  local panel = setmetatable({
+    shop = shop, world = game:GetService("World"), connections = {}, buttons = {},
+  }, Methods)
+  local snapshot, heartbeat = hooks.onSnapshotApplied, hooks.onHeartbeat
+  local receipt, timeout, stop = hooks.onWeaponReceipt, hooks.onWeaponTimeout, hooks.onStop
+  hooks.onSnapshotApplied = function(runtime, message)
+    snapshot(runtime, message)
+    local state = message.combat
+    if not state.death or not state.growth then
+      if panel.death then panel:close() end
+      return
+    end
+    if panel.death and panel.death.id ~= state.death.id then panel:close() end
+    panel.runtime, panel.death, panel.growth = runtime, state.death, state.growth
+    panel:update()
+  end
+  hooks.onHeartbeat = function(runtime, dt, elapsed)
+    heartbeat(runtime, dt, elapsed)
+    if panel.death then panel:update() end
+  end
+  hooks.onWeaponReceipt = function(runtime, msg)
+    receipt(runtime, msg)
+    if msg.action == "revive" and msg.operationId == panel.pending then
+      panel.pending = nil
+      if not msg.accepted then panel.notice = "复活次数不可用，普通复活继续倒计时" end
+    end
+  end
+  hooks.onWeaponTimeout = function(runtime, id)
+    if panel.pending == id then
+      panel.pending, panel.notice = nil, "正在核对复活结果"
+      runtime:retry_sync()
+    end
+    timeout(runtime, id)
+  end
+  hooks.onStop = function(runtime)
+    panel:close()
+    stop(runtime)
+  end
+  return panel
+end
+
+return revival_panel

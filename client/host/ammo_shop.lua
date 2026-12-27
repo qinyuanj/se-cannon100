@@ -1,4 +1,6 @@
 -- 配件商店 EUI 构件层：构建 5 个固定弹位行、按视图投影刷新控件并计算实机点按中心。
+local set_button_enabled = require("client.host.set_button_enabled")
+
 local ammo_shop_eui = {}
 
 local ROOT_NAME = "m1_ammo_shop_panel"
@@ -230,11 +232,11 @@ function ammo_shop_eui.render(widgets, view)
         w.statusLabel.Text = item.statusLabel
       end
       if w.buyButton then
-        w.buyButton.Disabled = not item.canBuy
+        set_button_enabled(w.buyButton, item.canBuy)
         w.buyButton.ButtonText = item.buyLabel
       end
       if w.switchButton then
-        w.switchButton.Disabled = not item.canSwitch
+        set_button_enabled(w.switchButton, item.canSwitch)
         w.switchButton.ButtonText = item.switchLabel
       end
     end

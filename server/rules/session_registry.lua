@@ -4,8 +4,7 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m1.weapons")
-local equipment_rules = require("common.m2.equipment")
+local revival = require("server.rules.revival")
 local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
@@ -112,33 +111,7 @@ local function build_snapshot_message(session, requestId)
 end
 
 local function restore_combat(profile, nowSeconds)
-  local growth = profile.growth
-  local equipment = profile.equipment or {}
-  local ownedAmmo, gear = { 1 }, {}
-  for _, id in ipairs(equipment.owned or {}) do
-    local item = equipment_rules.item_info(id)
-    if item and item.category ~= "ammo" then
-      gear[#gear + 1] = id
-    elseif id ~= 1 and weapons.is_cannon_ammo(id) then
-      ownedAmmo[#ownedAmmo + 1] = id
-    end
-  end
-  local result = {
-    cooldowns = {}, ownedAmmo = ownedAmmo,
-    ammoId = equipment_rules.is_owned(ownedAmmo, equipment.ammoId) and equipment.ammoId or 1,
-    equipment = #gear > 0 and { owned = gear } or nil,
-    skin = equipment.skinKey,
-  }
-  if growth then
-    result.growth = {
-      level = growth.level, experience = growth.xpQuarters / 4, balance = profile.wallet.beriBalance,
-      skills = combat.copy(growth.skills), choices = combat.copy(growth.choices),
-      pendingChoices = math.max(0, growth.level - #growth.skills),
-    }
-  end
-  local stats = ship_stats.resolve(result)
-  result.hp, result.maxHp = stats.maxHp, stats.maxHp
-  result.hullTier, result.skin = stats.hullTier, stats.skinKey
+  local result = revival.build_combat_state(profile)
   local death, spawn = profile.pendingDeath, profile.revivalSpawn
   if death then
     local counts = profile.reviveCounts

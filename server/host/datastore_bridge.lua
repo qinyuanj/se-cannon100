@@ -366,6 +366,8 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   game:BindToClose(function(closeReason)
     local activeSessions = runtimeInstance and session_registry.list_active_sessions(runtimeInstance.registry) or {}
     for _, session in ipairs(activeSessions) do
+      local progression = runtimeInstance.hooks and runtimeInstance.hooks.progression
+      if progression then progression.revival:connection(runtimeInstance, session, false, true) end
       self:schedule_leave_save({
         accountKey = session.accountKey,
         entryId = session.entryId,

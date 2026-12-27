@@ -194,12 +194,26 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
     end
 
     local sealed = sealedUntil > serverNow
+    local levelInfo = ship_stats.level_info(level)
+    local experience = levelInfo.xpToNext == 0 and "满级"
+        or string.format("经验 %g/%d", growth.experience or 0, levelInfo.xpToNext)
+    local effects = {}
+    if (combat.stunnedUntil or 0) > serverNow then effects[#effects + 1] = "撞击停顿" end
+    if (combat.chainStacks or 0) > 0 then effects[#effects + 1] = "减速 " .. combat.chainStacks .. " 层" end
+    if (combat.igniteStacks or 0) > 0 then effects[#effects + 1] = "点燃 " .. combat.igniteStacks .. " 层" end
+    if (combat.repairUntil or 0) > serverNow then effects[#effects + 1] = "损管恢复中" end
+    if learned[1] then
+        local ram = math.max(0, (cooldowns.ram or 0) - serverNow)
+        effects[#effects + 1] = ram > 0 and string.format("撞击 %.1fs", ram) or "撞击就绪"
+    end
     local sprintRemaining = math.max(0, sprintCooldownUntil - serverNow)
     return {
         voyageId = snapshot.voyageId or combat.voyageId or voyage.voyageId,
         hp = math.max(0, math.min(maxHp, hp)),
         maxHp = maxHp,
         hpRatio = clamp01(hp / maxHp),
+        growthText = string.format("%d 级   %s", level, experience),
+        effectsText = table.concat(effects, "   "),
         shieldRemaining = math.max(0, shieldUntil - serverNow),
         shieldActive = shieldUntil > serverNow,
         shieldUntil = shieldUntil,

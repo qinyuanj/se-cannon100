@@ -239,7 +239,8 @@ function ship_body.create(options)
       self.simClockSeconds = self.simClockSeconds + dt
     end
     local sessions = runtimeInstance and runtimeInstance.registry.sessionsByAccount
-    local stepResult = ship_control.step(self.controller, dt, read_server_time(), resolve_world_shore, sessions)
+    local effects = runtimeInstance and runtimeInstance.effectsByAccount
+    local stepResult = ship_control.step(self.controller, dt, read_server_time(), resolve_world_shore, sessions, effects)
     for index = 1, #stepResult.ships do
       local shipSnap = stepResult.ships[index]
       local prevHeading = self.lastAppliedHeading[shipSnap.accountKey]

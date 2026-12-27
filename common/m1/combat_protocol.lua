@@ -228,7 +228,7 @@ local actionFields = {
   sprint = {},
   repair = {},
   choose_skill = { choiceNumber = skill_number, skillId = skill_number },
-  select_ammo = { ammoId = weapons.is_cannon_ammo },
+  select_ammo = { ammoId = ammo.is_cannon_ammo },
   purchase_ammo = { ammoId = function(id) return id == 2 end },
   shop = { open = function(value) return type(value) == "boolean" end },
   revive = { route = function(route) return route == "revive_now" or route == "revive_safe" end },

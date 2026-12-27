@@ -4,6 +4,7 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local sprint = require("common.m1.ship_stats").resolve({}).sprint
+local continuous_effects = require("server.rules.continuous_effects")
 
 local ship_control = {}
 
@@ -442,13 +443,13 @@ local function resolve_shore_and_bounds(state, x, z, radius, startX, startZ)
   return rx, rz, hitShore
 end
 
-local function travel_distance(ship, session, now, dt)
+local function travel_distance(ship, session, now, dt, effect)
   local speed = ship.baseSpeed * ship.throttle
   if not session or session.voyageId ~= ship.voyageId then return speed * dt end
   local combat = session.combat
   local start = math.max(now - dt, combat.stunnedUntil or -math.huge)
   if start >= now then return 0 end
-  local distance = (now - start) * (1 - 0.2 * (combat.chainStacks or 0))
+  local distance = now - start - continuous_effects.chain_slow_seconds(effect, session, start, now)
   if combat.sprintUntil then
     local sprintStart = math.max(start, combat.sprintUntil - sprint.duration)
     local sprintTime = math.max(0, math.min(combat.sprintUntil, now) - sprintStart)
@@ -457,7 +458,7 @@ local function travel_distance(ship, session, now, dt)
   return speed * distance
 end
 
-function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessions)
+function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessions, effectsByAccount)
   local rawDt = is_finite_number(dtSeconds) and dtSeconds or 0
   local dt = rawDt > 0 and math.min(rawDt, state.maxStepSeconds) or 0
   local now = is_finite_number(nowSeconds) and nowSeconds or 0
@@ -485,7 +486,8 @@ function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessi
     local dx = 0
     local dz = 0
     if dt > 0 and ship.isMoving then
-      local dist = travel_distance(ship, sessions and sessions[ship.accountKey], now, dt)
+      local effect = effectsByAccount and effectsByAccount[ship.accountKey]
+      local dist = travel_distance(ship, sessions and sessions[ship.accountKey], now, dt, effect)
       dx = ship.moveDirX * dist
       dz = ship.moveDirZ * dist
       local stepLimit = math.max(ship.radius * 0.5, 0.25)

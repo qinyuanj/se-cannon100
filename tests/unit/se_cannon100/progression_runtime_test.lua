@@ -6,7 +6,7 @@ local scene = require("common.m1.scene_config").get_scene()
 local constants = require("common.m0.constants")
 local progression = require("server.host.progression")
 
-local function start()
+local function start(seed)
   local bus
   local tasks, receipts = {}, {}
   local services = {
@@ -44,6 +44,15 @@ local function start()
     ownerId = "owner", testAccountAlias = "alpha",
   }, bus.now)
   assert.is_true(acquired.ok)
+  if seed then
+    acquired = bridge.store:apply_account_mutation({
+      accountKey = "alpha", entryId = session.entryId, mutator = function(draft)
+        seed(draft)
+        return true
+      end,
+    }, bus.now)
+    assert.is_true(acquired.ok)
+  end
   bus.server:complete_recovery("alpha", acquired.sessionProfileData)
   return bus, receipts, service
 end
@@ -69,6 +78,65 @@ describe("主档与战斗的双端入口", function()
     bus.remote:FireServer(first)
     bus:drain()
     assert.are.same({ 10 }, bus:record().growth.skills)
+  end)
+
+  it("M2 存档在正式通道切换已购弹种并按发射时的链弹结算，M1 拒绝越级装配", function()
+    local bus, receipts = start(function(profile)
+      profile.growth = { level = 3, xpQuarters = 0, skills = { 10, 19, 27 }, choices = {} }
+      profile.equipment.owned = { 1, 3, 5, 6, 14, 20 }
+      profile.equipment.ammoId = 3
+    end)
+    local enemy = bus.server:register_bot({ accountKey = "target" }).session
+    local position = { x = 0, y = 0.5, z = 0 }
+    bus.server:update_ship_pose("alpha", position, 0)
+    bus.server:update_ship_pose("target", { x = 0, y = 0.5, z = 25 }, 180)
+    bus:step(0)
+    assert.are.equal(3, bus.client.syncState.currentSnapshot.combat.ammoId)
+    local aim = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
+    assert(bus.client:send_weapon_intent(aim))
+    assert(bus.client:send_ship_action({ action = "select_ammo", ammoId = 5 }))
+    bus:step(0)
+    bus:drain()
+    assert.are.equal("chain", receipts[1].salvo.ammo)
+    assert.are.equal(5, bus.client.syncState.currentSnapshot.combat.ammoId)
+    bus:step(1.25)
+    local target = registry.get_session(bus.server.registry, enemy.accountKey)
+    assert.is_true(target.combat.chainStacks > 0)
+    assert.is_true(target.combat.chainStacks <= 3)
+    assert.are.equal(0, target.combat.igniteStacks)
+    bus:step(10)
+    assert.are.equal(0, registry.get_session(bus.server.registry, enemy.accountKey).combat.chainStacks)
+    local m1, rejected = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    assert(m1.client:send_ship_action({ action = "select_ammo", ammoId = 5 }))
+    m1:step(0)
+    m1:drain()
+    assert.are.equal("invalid_ammo", rejected[1].reason)
+    assert.are.equal(1, m1:record().equipment.ammoId)
+  end)
+
+  it("正式损管请求在战斗步生效，同号仅一次并同步全部十次恢复", function()
+    local bus, receipts = start(function(profile)
+      profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 11 }, choices = {} }
+    end)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+    bus.server:update_combat_state(bus:session(), { hp = 300, cooldowns = {} })
+    local request = assert(bus.client:send_ship_action({ action = "repair" }))
+    bus.remote:FireServer(request)
+    bus:step(0)
+    assert.are.equal(1, #receipts)
+    assert.is_true(receipts[1].accepted)
+    assert.are.equal(315, bus.client.syncState.currentSnapshot.combat.hp)
+    assert.are.equal(bus.now + 60, bus:session().combat.cooldowns.repair)
+    bus.remote:FireServer(request)
+    bus.client:send_ship_action({ action = "repair" })
+    bus:step(1)
+    assert.are.equal("cooldown", receipts[2].reason)
+    assert.are.equal(330, bus:session().combat.hp)
+    bus:step(9)
+    assert.are.equal(450, bus.client.syncState.currentSnapshot.combat.hp)
+    assert.are.equal(450, bus:session().combat.hp)
   end)
 
   it("升级和买弹确认合入回包前的受击，保留炮装填与待选", function()
@@ -101,5 +169,154 @@ describe("主档与战斗的双端入口", function()
     assert.are.same({ 1, 2 }, view.ownedAmmo)
     assert.are.same(view.growth.choices, bus:record().growth.choices)
     assert.are.equal(2, bus:record().equipment.ammoId)
+  end)
+end)
+
+local function sink(bus)
+  local session = bus:session()
+  local target = bus.server:register_bot({ accountKey = "target" }).session
+  bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+  bus.server:update_ship_pose("target", { x = 0, y = 0.5, z = 25 }, 180)
+  bus.server:update_combat_state(session, { hp = 40, cooldowns = {} })
+  bus:step(0)
+  local msg = assert(combat.build_weapon_intent(target.entryId, target.voyageId, "sink", {
+    weapon = "cannon", aimMode = "tap", direction = { x = 0, z = -1 }, rangeFraction = 1,
+  }))
+  assert.is_true(bus.server:submit_weapon_intent(target, msg).message.accepted)
+  bus:step(1.25)
+  bus:drain()
+  local death = assert(bus:session().combat.death)
+  assert.are.equal(death.id, bus:record().pendingDeath.deathId)
+  return session, death
+end
+
+describe("阵亡后的同一入场", function()
+  it("购物停在最后一秒，买弹并重发后满血出港，建船失败重试只启动一次护盾", function()
+    local bus = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 300, skills = { 10 }, choices = {} }
+      profile.wallet.beriBalance = 150
+    end)
+    local previous, death = sink(bus)
+    assert.is_truthy(bus.client:send_ship_action({ action = "shop", open = true }))
+    bus:step(0)
+    bus:drain()
+    local request = assert(bus.client:send_ship_action({ action = "purchase_ammo", ammoId = 2 }))
+    bus:step(0)
+    bus:drain()
+    bus.remote:FireServer(request)
+    bus:step(20)
+    bus:drain()
+    assert.is_true(bus:session().combat.death.paused)
+    assert.is_nil(bus:record().deathHistory[1])
+    assert.are.equal(50, bus:record().wallet.beriBalance)
+    assert.is_truthy(bus.client:send_ship_action({ action = "shop", open = false }))
+    bus:step(0)
+    bus:drain()
+    assert.is_near(bus.now + 1, bus:session().combat.death.reviveAt, 1e-6)
+    local attempts = 0
+    bus.server.hooks.onSessionSpawned = function()
+      attempts = attempts + 1
+      return attempts > 1
+    end
+    bus:step(1)
+    bus:drain()
+    assert.are.equal(1, attempts)
+    assert.is_false(bus:record().revivalSpawn.spawnedConfirmed)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+    bus:step(1)
+    bus:drain()
+    local new = bus:session()
+    assert.are.equal(previous.entryId, new.entryId)
+    assert.are_not.equal(previous.voyageId, new.voyageId)
+    assert.are.same({ 500, 0, 0, 50 }, { new.combat.hp, new.combat.streak, new.combat.growth.experience,
+      new.combat.growth.balance })
+    assert.are.same({ 1, 2 }, new.combat.ownedAmmo)
+    assert.are.equal(new.voyageId, bus.client.syncState.currentSnapshot.voyageId)
+    assert.are.equal(bus.now + 5, new.combat.shieldUntil)
+    assert.are.equal(bus.now + 5, bus:record().revivalSpawn.shieldUntilSeconds)
+    assert.are.equal(death.id, bus:record().deathHistory[1].deathId)
+    assert.is_nil(bus.server.areaState.objects[previous.voyageId])
+    bus.remote:FireServer(request)
+    bus:step(2)
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(2, attempts)
+  end)
+
+  it("阵亡购物和失联可以重叠，恢复连接后关店才走最后一秒", function()
+    local bus = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    local previous = sink(bus)
+    assert(bus.client:send_ship_action({ action = "shop", open = true }))
+    bus:step(0)
+    bus:drain()
+    bus.player.LoseClient:emit()
+    bus:drain()
+    assert.are.same({ shop = true, offline = true }, bus:record().pendingDeath.pauseReasons)
+    bus:step(16)
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.same({ shop = true }, bus:record().pendingDeath.pauseReasons)
+    bus:step(2)
+    bus:drain()
+    assert.are.equal(previous.voyageId, bus:session().voyageId)
+    assert(bus.client:send_ship_action({ action = "shop", open = false }))
+    bus:step(0)
+    bus:drain()
+    bus:step(1)
+    bus:drain()
+    assert.are_not.equal(previous.voyageId, bus:session().voyageId)
+    assert.are.equal(1, #bus:record().deathHistory)
+  end)
+
+  it("读回已结算待建船的主档只补建一次，后发请求沿用实际出船的护盾截止", function()
+    local bus = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+      profile.revivalSpawn = {
+        deathId = "closed:death", voyageId = "closed:next", previousVoyageId = "closed:previous",
+        settlementMode = "normal", committedAtSeconds = 1, spawnedConfirmed = false, shieldDurationSeconds = 5,
+      }
+    end)
+    assert.is_nil(bus:session().voyageId)
+    assert.is_true(bus.client.syncState.currentSnapshot.combat.death.settling)
+    bus:step(10)
+    local shield = bus.now + 5
+    bus:drain()
+    assert.are.equal("closed:next", bus:session().voyageId)
+    assert.are.equal(shield, bus:record().revivalSpawn.shieldUntilSeconds)
+    bus:step(2)
+    bus.client:retry_sync()
+    assert.are.equal("closed:next", bus.client.syncState.currentSnapshot.voyageId)
+    assert.are.equal(shield, bus.client.syncState.currentSnapshot.combat.shieldUntil)
+    assert.are.equal(1, registry.get_occupied_capacity(bus.server.registry))
+  end)
+
+  it("到期同刻按主动请求顺序消费，旧阵亡编号不能作用到新船", function()
+    for _, route in ipairs({ "revive_now", "revive_safe" }) do
+      local bus = start(function(profile)
+        profile.growth = { level = 2, xpQuarters = 100, skills = { 10, 19 }, choices = {} }
+        profile.reviveCounts = { revive_now = 1, revive_safe = 1 }
+      end)
+      local previous, death = sink(bus)
+      local other = route == "revive_now" and "revive_safe" or "revive_now"
+      local req = assert(bus.client:send_ship_action({ action = "revive", route = route }))
+      assert.is_truthy(bus.client:send_ship_action({ action = "revive", route = other }))
+      bus:step(death.reviveAt - bus.now)
+      bus:drain()
+      bus:drain()
+      local record, current = bus:record(), bus:session()
+      assert.are_not.equal(previous.voyageId, current.voyageId)
+      assert.are.equal(route, record.deathHistory[1].settlementMode)
+      assert.are.equal(0, record.reviveCounts[route])
+      assert.are.equal(1, record.reviveCounts[other])
+      assert.are.equal(route == "revive_now" and 1 or 2, current.combat.growth.level)
+      assert.are.equal(route == "revive_now" and 0 or 25, current.combat.growth.experience)
+      req.voyageId, req.route = current.voyageId, other
+      bus.remote:FireServer(req)
+      bus:step(1)
+      bus:drain()
+      assert.are.equal(1, #bus:record().deathHistory)
+      assert.are.equal(1, bus:record().reviveCounts[other])
+    end
   end)
 end)
