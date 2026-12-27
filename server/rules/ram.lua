@@ -48,9 +48,12 @@ function ram.first_contact_ratio(fromA, toA, fromB, toB, radius)
   local startX = fromB.position.x - fromA.position.x
   local startZ = fromB.position.z - fromA.position.z
   local radiusSquared = radius * radius
-  if startX * startX + startZ * startZ <= radiusSquared + EPSILON then
+  -- SE 分离两船后回读的距离可能是 5.000000657 米。只给步首、步末留位姿误差，穿越时刻仍按实际半径求解。
+  local contactLimit = (radius + constants.SHIP_DIRECTION_EPSILON) ^ 2
+  if startX * startX + startZ * startZ <= contactLimit then
     return 0
   end
+  local endpoint = ram.pose_distance_squared(toA, toB) <= contactLimit and 1 or nil
   local aX = toA.position.x - fromA.position.x
   local aZ = toA.position.z - fromA.position.z
   local bX = toB.position.x - fromB.position.x
@@ -58,18 +61,18 @@ function ram.first_contact_ratio(fromA, toA, fromB, toB, radius)
   local deltaX, deltaZ = bX - aX, bZ - aZ
   local quadratic = deltaX * deltaX + deltaZ * deltaZ
   if quadratic <= EPSILON then
-    return nil
+    return endpoint
   end
   local linear = 2 * (startX * deltaX + startZ * deltaZ)
   local constant = startX * startX + startZ * startZ - radiusSquared
   local discriminant = linear * linear - 4 * quadratic * constant
   if discriminant < -EPSILON then
-    return nil
+    return endpoint
   end
   local root = math.sqrt(math.max(0, discriminant))
   local ratio = (-linear - root) / (2 * quadratic)
   if ratio < -EPSILON or ratio > 1 + EPSILON then
-    return nil
+    return endpoint
   end
   return clamp(ratio)
 end

@@ -101,6 +101,8 @@ function ammo_shop_eui.build(panel, parentRoot, order)
     return nil
   end
   local rootW = (parentRoot.Size and parentRoot.Size.x) or 1920
+  local rootH = (parentRoot.Size and parentRoot.Size.y) or 1080
+  local panelBottom = math.max(0, math.floor((rootH - PANEL_HEIGHT) / 2))
   local panelW = math.min(680, math.max(480, math.floor(rootW * 0.45)))
   local leftX = math.floor((rootW - panelW) * 0.5 + 0.5)
   if rootW >= 1300 then
@@ -112,7 +114,7 @@ function ammo_shop_eui.build(panel, parentRoot, order)
     Parent = parentRoot,
     Name = ROOT_NAME,
     Anchor = Vector2.New(0, 0),
-    Position = Vector2.New(leftX, 208),
+    Position = Vector2.New(leftX, panelBottom),
     Size = Vector2.New(panelW, PANEL_HEIGHT),
     Image = PANEL_IMAGE,
     Color = panel.colors.background,

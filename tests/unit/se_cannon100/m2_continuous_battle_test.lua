@@ -542,6 +542,24 @@ describe("M2 持续效果与撞击实弹结算", function()
     assert.is_nil(outside.first.combat.cooldowns.ram)
   end)
 
+  it("SE 推开两船后船心相距 5.000000657 米算接触，一毫米外不触发", function()
+    local state, field = fresh()
+    local first = make_session("a", 164.488357543945, 68.153792785645, 359.98876470, {
+      level = 2, skills = { 10, 1 }, hp = 490,
+    })
+    local second = make_session("b", 164.485794067383, 73.154792785645, 179.98876470, { hp = 300 })
+    local sessions = { first, second }
+    assert.are.equal(0, #step(state, sessions, field, 0).rams)
+
+    set_pose(first, 164.488357543945, 68.154792785645, 359.98876470)
+    local hit = step(state, sessions, field, 1)
+    assert.are.equal(1, #hit.rams)
+    assert.are.equal(1, hit.rams[1].time)
+    assert.are.equal(310, first.combat.hp)
+    assert.are.equal(60, second.combat.hp)
+    assert.are.equal(0, #step(state, sessions, field, 4).rams)
+  end)
+
   it("双方技能齐备时先同时扣对外伤害再扣自损，约零点六秒停顿和两秒冷却", function()
     local result = ram_case(
       0,

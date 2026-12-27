@@ -440,15 +440,15 @@ function Methods:_ensure_ui()
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root, Name = "panel_战斗提示",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 66),
-            Size = Vector2.New(440, 34), Image = IMAGE_PANEL,
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 90),
+            Size = Vector2.New(264, 34), Image = IMAGE_PANEL,
             Color = Color.New(24, 34, 48, 225), TouchEnabled = false, Visible = false,
         })
     end))
     if toast then
         self.toastNode = toast
         self.toastLabel = self:_label(toast, "label_战斗提示", "", 20, self.colors.gold,
-            Vector2.New(220, 17), Vector2.New(428, 30))
+            Vector2.New(132, 17), Vector2.New(252, 30))
         toast.Visible = false
     end
 
@@ -1074,10 +1074,8 @@ function Methods:on_receipt(runtimeInstance, msg)
             end
             self:_notify_rejection(msg)
         end
-    elseif not msg.accepted then
-        if msg.weapon == "cannon" or msg.weapon == "torpedo" then
-            self.weaponFlashUntil[msg.weapon] = now + 0.45
-        end
+    elseif not msg.accepted and (msg.weapon == "cannon" or msg.weapon == "torpedo") then
+        self.weaponFlashUntil[msg.weapon] = now + 0.45
         self:_notify_rejection(msg)
     end
     if not self.uiBuilt then self:_ensure_ui() end

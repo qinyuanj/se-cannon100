@@ -355,10 +355,11 @@ describe("宿主恢复、重连与离线暂停", function()
     }, bus.now)
     assert.is_true(frozen.ok)
     local paused = service.ledger:set_revival_pause({
-      accountKey = "alpha", entryId = entry.entryId, deathId = "persisted-death", offline = true,
+      accountKey = "alpha", entryId = entry.entryId, deathId = "persisted-death",
+      offline = true, shopOpen = true, purchaseOpen = true,
     }, bus.now)
     assert.is_true(paused.ok)
-    assert.is_true(paused.pauseReasons.offline)
+    assert.are.same({ offline = true, shop = true, purchase = true }, paused.pauseReasons)
     assert.is_true(bridge.store:release_entry({
       accountKey = "alpha", entryId = entry.entryId,
     }, bus.now).ok)
