@@ -196,6 +196,7 @@ describe("M1 长方体船身扫掠与溅射距离", function()
     assert.is_nil(geometry.hull_contact(point(-2.05, 0, -3.25), point(-2.06, 0, -3.26), staticPose, staticPose, SIZE, radius))
     assert.is_nil(geometry.hull_contact(point(-4, 0, -3.3001), point(0, 0, -3.3001), staticPose, staticPose, SIZE, radius))
     near(0, geometry.hull_contact(point(-1.6 - 0.5, 0, -2.8), point(-1.6 - 0.5, 0, -2.8), staticPose, staticPose, SIZE, radius))
+    near(1, geometry.hull_contact(point(-1.8, 0, 2.88), point(-1.66, 0, 2.88), staticPose, staticPose, SIZE, 0.1))
   end)
 
   it("移动船体使用弹与船的相对位移，同向同速不产生接触", function()
