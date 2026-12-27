@@ -42,6 +42,7 @@ local main = require("server.main")
 if main.m2GrowthProbe then return main.m2GrowthProbe.read() end
 local bridge = require("server.host.datastore_bridge")
 local growth_ledger = require("server.rules.growth_ledger")
+local rewards = require("common.m2.rewards")
 local world = game:GetService("World")
 local key = "m2_" .. game:GenerateGUID():gsub("[^%w]", "")
 local report = {
@@ -82,9 +83,11 @@ local function choose(number, skillId, id)
   }, world:GetServerTime()))
 end
 
-local function credit_chest()
+local function credit_chest(id, level, roll)
+  local reward = assert(rewards.resolve("chest", roll, level))
   return ledger:credit_reward({
-    accountKey = key, entryId = entry.entryId, eventType = "probe_chest", businessId = "chest1", beri = 300,
+    accountKey = key, entryId = entry.entryId, eventType = "probe_chest", businessId = id,
+    beri = reward.beri, xpQuarters = reward.xpQuarters, metadata = { roll = roll, row = reward.row },
   }, world:GetServerTime())
 end
 
@@ -96,7 +99,9 @@ local function begin_m1()
   assert(fresh.revision == 1 and fresh.growth.level == 1 and fresh.wallet.beriBalance == 0, "测试键已被占用")
   choose(1, 10, "learn10")
   stage = "m1_chest"
-  local chest = check(credit_chest())
+  local opening = credit_chest("chest1", 1, 1)
+  local chest = check(opening)
+  report[#report + 1] = "chestRow=" .. opening.opResult.metadata.row
   local buy = { accountKey = key, entryId = entry.entryId, businessId = "buy2", itemId = 2 }
   local bought = check(ledger:purchase(buy, world:GetServerTime()))
   local replay = ledger:purchase(buy, world:GetServerTime())
@@ -126,10 +131,14 @@ end
 
 local function learn_sail(id)
   stage = id .. "_reward"
-  local earned = check(ledger:credit_reward({
-    accountKey = key, entryId = entry.entryId, eventType = "sail_xp", businessId = id,
-    xpQuarters = 150 * 4,
-  }, world:GetServerTime()))
+  local first = check(credit_chest(id .. "_1", 2, 91))
+  local second = check(credit_chest(id .. "_2", 2, 97))
+  local total = growth.cumulative_xp_quarters(second.growth)
+  assert(first.growth.xpQuarters == 150 and second.growth.xpQuarters == 300 and total == 700,
+    "两笔 25% 宝箱经验不符")
+  report[#report + 1] = string.format("%sXp=%.1f,%.1f,%.1f", id,
+    first.growth.xpQuarters / 4, second.growth.xpQuarters / 4, total / 4)
+  local earned = check(credit_chest(id .. "_3", 2, 98))
   local choices = table.concat(earned.growth.choices, ",")
   report[#report + 1] = id .. "=" .. choices
   for _ = 1, 2 do
@@ -234,7 +243,7 @@ local function test()
     assert(persisted.ok and persisted.found and persisted.record.revision == restored.revision, "交接档回读失败")
     verify("load" .. index, persisted.record, 2, 320, 10)
   end
-  local old = credit_chest()
+  local old = credit_chest("chest1", 1, 1)
   assert(check(old).revision == restored.revision and old.idempotentReplay and old.opResult.beriAfter == 300,
     "跨阶段重放丢失原回执")
   verify("oldReward", old.profile, 2, 320, 10)

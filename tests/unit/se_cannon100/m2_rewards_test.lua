@@ -28,17 +28,9 @@ local expectedPools = {
   },
 }
 
-local function copy(value)
-  local result = {}
-  for key, item in pairs(value) do
-    result[key] = item
-  end
-  return result
-end
-
 local function expected_result(row)
-  local result = copy(row.reward)
-  result.row = row.row
+  local result = { row = row.row }
+  for key, value in pairs(row.reward) do result[key] = value end
   return result
 end
 
@@ -47,37 +39,26 @@ describe("M2 海面奖励表", function()
     for _, pool in ipairs({ "chest", "bottle" }) do
       local rows = expectedPools[pool]
       assert.are.equal(pool == "chest" and 9 or 8, #rows)
-      local seen = {}
+      local nextRoll = 1
       for _, row in ipairs(rows) do
+        assert.are.equal(nextRoll, row.first)
         for roll = row.first, row.last do
-          assert.is_nil(seen[roll])
-          seen[roll] = true
-          local actual, reason = rewards.resolve(pool, roll, 2)
-          assert.is_nil(reason)
+          local actual = assert(rewards.resolve(pool, roll, 2))
           assert.are.same(expected_result(row), actual, pool .. " roll " .. roll)
         end
+        nextRoll = row.last + 1
       end
-      for roll = 1, 100 do
-        assert.is_true(seen[roll], pool .. " roll " .. roll .. " 未覆盖")
-      end
+      assert.are.equal(101, nextRoll)
     end
   end)
 
   it("每次解析都返回独立结果表，修改旧结果不影响后续调用", function()
     for _, pool in ipairs({ "chest", "bottle" }) do
       for _, row in ipairs(expectedPools[pool]) do
-        local first, firstReason = rewards.resolve(pool, row.first, 2)
-        local second, secondReason = rewards.resolve(pool, row.first, 2)
-        assert.is_nil(firstReason)
-        assert.is_nil(secondReason)
-        assert.is_table(first)
-        assert.are_not.equal(first, second)
-        local snapshot = copy(second)
-        for key in pairs(first) do
-          first[key] = nil
-        end
+        local first = assert(rewards.resolve(pool, row.first, 2))
         first.row = -1
-        assert.are.same(snapshot, second)
+        local second = assert(rewards.resolve(pool, row.first, 2))
+        assert.are.same(expected_result(row), second)
       end
     end
   end)
@@ -127,47 +108,22 @@ describe("M2 海面奖励表", function()
   end)
 
   it("池名、随机整数与等级不合法时返回 nil 和明确原因", function()
+    local function rejected(expected, pool, roll, level)
+      local result, reason = rewards.resolve(pool, roll, level)
+      assert.is_nil(result)
+      assert.are.equal(expected, reason)
+    end
+    rejected("invalid_pool", nil, 1, 1)
+    rejected("invalid_roll", "chest", nil, 1)
+    rejected("invalid_level", "bottle", 1, nil)
     for _, pool in ipairs({ "", "CHEST", "bottle ", "unknown", 1, true, false, {} }) do
-      local result, reason = rewards.resolve(pool, 1, 1)
-      assert.is_nil(result)
-      assert.are.equal("invalid_pool", reason)
+      rejected("invalid_pool", pool, 1, 1)
     end
-    local badPool, poolReason = rewards.resolve(nil, 1, 1)
-    assert.is_nil(badPool)
-    assert.are.equal("invalid_pool", poolReason)
-
-    for _, roll in ipairs({ 0, -1, 101, 1.0, 20.5, "20" }) do
-      local result, reason = rewards.resolve("chest", roll, 1)
-      assert.is_nil(result)
-      assert.are.equal("invalid_roll", reason)
+    for _, value in ipairs({ 0, -1, 1.0, 2.5, "2", true, math.huge, -math.huge, 0 / 0 }) do
+      rejected("invalid_roll", "chest", value, 1)
+      rejected("invalid_level", "bottle", 1, value)
     end
-    for _, roll in ipairs({ math.huge, -math.huge, 0 / 0 }) do
-      local result, reason = rewards.resolve("bottle", roll, 1)
-      assert.is_nil(result)
-      assert.are.equal("invalid_roll", reason)
-    end
-    local badRoll, rollReason = rewards.resolve("chest", nil, 1)
-    assert.is_nil(badRoll)
-    assert.are.equal("invalid_roll", rollReason)
-    local boolRoll, boolRollReason = rewards.resolve("chest", true, 1)
-    assert.is_nil(boolRoll)
-    assert.are.equal("invalid_roll", boolRollReason)
-
-    for _, level in ipairs({ 0, -1, 33, 1.0, 2.5, "2" }) do
-      local result, reason = rewards.resolve("chest", 1, level)
-      assert.is_nil(result)
-      assert.are.equal("invalid_level", reason)
-    end
-    for _, level in ipairs({ math.huge, -math.huge, 0 / 0 }) do
-      local result, reason = rewards.resolve("bottle", 100, level)
-      assert.is_nil(result)
-      assert.are.equal("invalid_level", reason)
-    end
-    local badLevel, levelReason = rewards.resolve("bottle", 1, nil)
-    assert.is_nil(badLevel)
-    assert.are.equal("invalid_level", levelReason)
-    local boolLevel, boolLevelReason = rewards.resolve("bottle", 1, false)
-    assert.is_nil(boolLevel)
-    assert.are.equal("invalid_level", boolLevelReason)
+    rejected("invalid_roll", "chest", 101, 1)
+    rejected("invalid_level", "bottle", 1, 33)
   end)
 end)
