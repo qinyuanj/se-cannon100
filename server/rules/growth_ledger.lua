@@ -211,6 +211,15 @@ function LedgerMethods:choose_skill(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
+local function plan_reward(ledger, params, eventType, xpQuarters)
+  if xpQuarters <= 0 then return nil end
+  return plan_growth(ledger, params, eventType, function(value, profile)
+    local voyage = params.killerVoyageId or params.voyageId
+    if revival_rules.xp_forfeited(profile, voyage, params.hitOrder) then return nil end
+    return growth.grant_xp(value, math.floor(xpQuarters), ledger.rng, math.max(ledger.maxLevel, value.level))
+  end)
+end
+
 function LedgerMethods:credit_reward(params, nowSeconds)
   assert(type(params) == "table", "reward params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -226,12 +235,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     assert(is_non_negative_integer(params.hitOrder), "hitOrder must be a non-negative integer")
   end
   local metadata = profile_schema.deep_copy(params.metadata)
-  local plan
-  if xpQuarters > 0 then
-    plan = plan_growth(self, params, params.eventType, function(value)
-      return growth.grant_xp(value, math.floor(xpQuarters), self.rng, math.max(self.maxLevel, value.level))
-    end)
-  end
+  local plan = plan_reward(self, params, params.eventType, xpQuarters)
 
   local result = self.profileStore:apply_business_event({
     accountKey = params.accountKey,
@@ -239,7 +243,9 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     eventType = params.eventType,
     businessId = params.businessId,
     mutator = function(draft)
-      if should_defer_during_death(draft.pendingDeath, params) then
+      local forfeited = revival_rules.xp_forfeited(draft, params.voyageId, params.hitOrder)
+      local creditedXp = forfeited and 0 or xpQuarters
+      if not forfeited and should_defer_during_death(draft.pendingDeath, params) then
         append_deferred_reward(draft.pendingDeath, {
           eventType = params.eventType,
           businessId = params.businessId,
@@ -265,7 +271,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
       if not beriAfter then
         return false, "balance_overflow"
       end
-      if xpQuarters > 0 then
+      if creditedXp > 0 then
         local ok, reason = apply_growth(draft, plan)
         if not ok then return false, reason end
       end
@@ -278,7 +284,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
         xpQuartersBefore = xpBefore,
         xpQuartersAfter = draft.growth.xpQuarters,
         levelAfter = draft.growth.level,
-        xpQuartersDelta = xpQuarters,
+        xpQuartersDelta = creditedXp,
         beriBefore = beriBefore,
         beriAfter = beriAfter,
         beriDelta = beri,
@@ -336,13 +342,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
   assert(is_non_negative_integer(beri), "beri must be a non-negative integer")
   assert(xpQuarters > 0 or beri > 0, "kill reward must contain xpQuarters or beri")
   local eventType = growth_ledger.EVENT_TYPE.KILL_CREDIT
-  local plan
-  if xpQuarters > 0 then
-    plan = plan_growth(self, params, eventType, function(value, profile)
-      if revival_rules.xp_forfeited(profile, params.killerVoyageId, params.hitOrder) then return nil end
-      return growth.grant_xp(value, xpQuarters, self.rng, math.max(self.maxLevel, value.level))
-    end)
-  end
+  local plan = plan_reward(self, params, eventType, xpQuarters)
 
   local result = self.profileStore:apply_business_event({
     accountKey = params.accountKey,

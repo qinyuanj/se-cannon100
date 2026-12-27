@@ -25,12 +25,13 @@ local function credit(ledger, params, now)
 end
 
 local function submit(self, runtime, session, award)
+  local function retry()
+    award.retryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+    self.retries[award.businessId] = award
+  end
+  if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry() end
   self.progression:write(runtime, session, credit, award, function(result)
-    if not result.ok then
-      award.retryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
-      self.retries[award.businessId] = award
-      return
-    end
+    if not result.ok then return retry() end
     -- 钱包随主档回执更新，迟到的提示只能确认本航次仍在显示的那一批。
     local current = registry.get_session(runtime.registry, award.accountKey)
     local receipt = current and current.combat.pickup
@@ -56,6 +57,7 @@ function Methods:claim(runtime, event)
   if needsWrite then
     submit(self, runtime, session, {
       eventType = "pickup", businessId = object.id, voyageId = owner.voyageId,
+      accountKey = owner.accountKey, entryId = owner.entryId, hitOrder = self.progression:next_hit_order(),
       xpQuarters = reward.xpQuarters, beri = reward.beri, diamonds = reward.diamonds,
       metadata = { row = reward.row, batch = object.batch },
     })

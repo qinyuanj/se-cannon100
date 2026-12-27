@@ -131,9 +131,7 @@ local function pay(self, runtime, flow)
     self.flows[flow.deathId] = nil
     return
   end
-  local entry = self.progression.revival.entries[killer.entryId]
-  if entry and entry.hitOrder and entry.hitOrder < flow.hitOrder
-    and (entry.awaitingKillConfirm or entry.freeze) and not killer.profile.pendingDeath then
+  if not killer.profile.pendingDeath and self.progression.revival:awaiting_freeze(killer.entryId, flow.hitOrder) then
     return retry(self, flow)
   end
   write(self, runtime, flow, killer, "credit_kill_reward", function()

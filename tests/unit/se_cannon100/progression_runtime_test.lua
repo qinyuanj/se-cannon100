@@ -312,6 +312,39 @@ describe("正式齐射、击沉双档与回港", function()
     bus:drain()
   end
 
+  it("开箱在阵亡前，故障重试跨过阵亡或普通复活都按开箱时刻清零经验", function()
+    for _, afterRevive in ipairs({ false, true }) do
+      local bus, store = duel()
+      local flow = require("server.host.pickup_flow").new(bus.server.hooks.progression)
+      local original = store.apply_account_mutation
+      local hold = true
+      function store:apply_account_mutation(params, now)
+        if hold and params.opType == "pickup" then return { ok = false, reason = "retry" } end
+        return original(self, params, now)
+      end
+      flow:claim(bus.server, {
+        object = { id = "early", item = "chest", batch = 1 },
+        session = bus:session(), time = bus.now, reward = { row = 9, xpQuarters = 100 },
+      })
+      bus:drain()
+      assert.are.equal("pending", bus:session().combat.pickup.status)
+      bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
+      fire_back(bus, line_up(bus))
+      bus:step(2)
+      bus:drain()
+      if afterRevive then revive(bus, bus:session()) end
+      hold = false
+      flow:retry(bus.server, bus.now)
+      bus:drain()
+      if not afterRevive then
+        assert.are.equal(100, bus:record().pendingDeath.growthSnapshot.xpQuarters)
+        revive(bus, bus:session())
+      end
+      assert.are.equal(0, bus:record().growth.xpQuarters)
+      assert.are.equal(0, bus.client.syncState.currentSnapshot.combat.growth.experience)
+    end
+  end)
+
   it("两次超额齐射各记一次，选 19 后被反杀，普通复活保留实心弹和 320 万贝里", function()
     local bus = duel()
     for count = 1, 2 do

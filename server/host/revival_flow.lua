@@ -18,6 +18,11 @@ function Methods:next_hit_order()
   return self.order
 end
 
+function Methods:awaiting_freeze(entryId, hitOrder)
+  local entry = self.entries[entryId]
+  return entry and entry.hitOrder and entry.hitOrder < hitOrder and (entry.awaitingKillConfirm or entry.freeze)
+end
+
 function Methods:reconcile_kills(runtime, session)
   self.kills:reconcile_session(runtime, session)
 end
