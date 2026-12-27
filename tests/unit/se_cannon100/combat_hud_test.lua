@@ -47,6 +47,11 @@ local function make_node(kind, props)
     end
     return list
   end
+  function methods.FindFirstChildWhichIsA(target, name)
+    for _, child in ipairs(target:GetChildren()) do
+      if child:IsA(name) then return child end
+    end
+  end
   function methods.FindFirstChild(target, name, recursive)
     for _, child in ipairs(target._children) do
       if not child._destroyed and child.Name == name then return child end
@@ -82,10 +87,17 @@ local function make_node(kind, props)
   end
   function methods.GetPivot(target)
     if target._pivot then return target._pivot end
+    if target.WorldPivot then return target.WorldPivot end
     local p = target.Position or vec(0, 0, 0)
     return ship_fixture.cframe(p.x, p.y, p.z, math.rad(target.HeadingDeg or 0))
   end
   function methods.PivotTo(target, cf)
+    if target.Kind == "ModelUnit" then
+      local old = target:GetPivot()
+      for _, child in ipairs(target:GetChildren()) do
+        child:PivotTo(cf * old:ToObjectSpace(child:GetPivot()))
+      end
+    end
     target._pivot = cf
     target.Position = cf.Position
   end
@@ -108,6 +120,7 @@ local function make_node(kind, props)
   setmetatable(node, {
     __index = methods,
     __newindex = function(target, key, value)
+      if target.Kind == "ModelUnit" and key == "ModelVisible" then error("容器没有 ModelVisible") end
       if key == "Parent" then
         local old = rawget(target, "_parent")
         if old and old._children then
@@ -221,7 +234,7 @@ local function make_scene()
   local assetService = {
     LoadUnitAssetByData = function(_, uri, overrides)
       state.loads[#state.loads + 1] = uri
-      local root = make_node("ModelUnit", { Name = "prefab_root", Position = overrides.Position, ModelVisible = true })
+      local root = make_node("ModelUnit", { Name = "prefab_root", Position = vec(0, 0, 0) })
       local meshId = uri:find("668de777", 1, true) and "official://mesh/400799" or "official://mesh/90001"
       local child = make_node("WorldUnit", {
         Name = "弹体网格", Parent = root, Position = overrides.Position, RenderMeshId = meshId, ModelVisible = true,
@@ -266,6 +279,7 @@ local function make_scene()
     Vector2 = { New = vec }, Vector3 = { New = vec },
     CFrame = {
       New = ship_fixture.cframe,
+      FromEulerAnglesYXZ = function(_, yaw) return ship_fixture.cframe(0, 0, 0, yaw) end,
       LookAlong = function(pos, dir) return ship_fixture.cframe(pos.x, pos.y, pos.z, math.atan(dir.x, dir.z)) end,
     },
     Quaternion = { FromEulerAngles = function(x, y, z) return { x = x, y = y, z = z } end },
@@ -374,6 +388,24 @@ local function make_area_salvo(id, firedAt, inFlight)
 end
 
 describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
+  it("无个人快照刷新时跟随实船出入港，门线仍受保护，己船不显示附近血条", function()
+    local s = make_scene()
+    local berth = { x = 181.5, y = 0, z = 0 }
+    s.apply_combat({}, { shipPosition = berth })
+    s.hooks.onAreaChanged(s.runtime, { v1 = { kind = "ship", id = "v1", position = berth, hp = 500 } }, nil)
+    s.hull:PivotTo(ship_fixture.cframe(164.826, 0, 38.997, 0))
+    s.tick(0.05)
+    assert.is_false(s.combatHud.combatState:now().inHarbor)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
+    assert.are.same(berth, s.snapshot.shipPosition)
+    local scene = require("common.m1.scene_config").get_scene()
+    for _, gate in ipairs(scene.harbor.gates) do
+      s.hull:PivotTo(ship_fixture.cframe((gate.a.x + gate.b.x) / 2, 0, (gate.a.z + gate.b.z) / 2, 0))
+      s.tick(0.05)
+      assert.is_true(s.combatHud.combatState:now().inHarbor)
+    end
+  end)
+
   it("保留武器按钮与商店坐标，五弹位顺序正确且所有交互区互不遮挡", function()
     local s = make_scene()
     local buttons = s.shipPresentation.get_weapon_buttons()
@@ -395,8 +427,13 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_true(b3.Position.x < b4.Position.x and b4.Position.x < b5.Position.x)
     assert.is_true(b2:FindFirstChild("img_弹位锁").Visible)
     assert.is_false(b1:FindFirstChild("img_弹位锁").Visible)
-    assert.is_true(b2:FindFirstChild("label_弹位锁定").Visible)
-    assert.is_false(b1:FindFirstChild("label_弹位锁定").Visible)
+    for index, name in ipairs({ "实心弹", "霰弹", "链弹", "爆破弹", "燃烧弹" }) do
+      local button = ({ b2, b1, b3, b4, b5 })[index]
+      local label = s.screen:FindFirstChild("label_弹种_" .. index, true)
+      assert.are.equal(name, label.Text)
+      assert.are.equal(button.Position.x, label.Position.x)
+      assert.is_false(label.TouchEnabled)
+    end
 
     local sprint = s.screen:FindFirstChild("btn_冲刺", true)
     local shopRect = s.shopPanel.rootNode
@@ -534,7 +571,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {
-      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(65, 0, 55),
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(65, 0, 55), ModelVisible = true,
     })
     remoteHull.Parent = s.worldRoot
     local remote = { kind = "ship", id = "v2", position = { x = 1, y = 0, z = 1 }, hp = 350, maxHp = 500, shieldUntil = 104 }
@@ -547,17 +584,25 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_near(65, barNode.Position.x, 1e-6)
     assert.is_near(55, barNode.Position.z, 1e-6)
     assert.is_near(70, barNode:FindFirstChild("bar_生命").Percent, 1e-6)
+    assert.are.equal("350 / 500", barNode:FindFirstChild("label_生命").Text)
+    assert.is_false(remoteHull.ModelVisible)
+    local model = assert(remoteHull:FindFirstChild("prefab_root"))
+    local startX = model:GetPivot().Position.x
 
     remoteHull:PivotTo(ship_fixture.cframe(72, 0, 58, 0))
     s.tick(0.1)
     assert.is_near(72, barNode.Position.x, 1e-6)
+    assert.is_near(startX + 7, model:GetPivot().Position.x, 1e-6)
     s.state.serverNow = 105
     s.tick(0.1)
     assert.is_false(barNode:FindFirstChild("label_护盾").Visible)
 
     local connCount = d.connectionCount
     s.apply_combat({}, { voyageId = "next", connectionEpoch = 2 })
+    s.tick(0.1)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
+    assert.is_true(remoteHull.ModelVisible)
+    assert.is_true(model._destroyed)
     assert.are.equal(connCount, s.combatHud:get_debug_snapshot().connectionCount)
     s.hooks.onCharacterRemoving(s.runtime)
     assert.is_nil(s.shipPresentation.weaponPreview:now())
@@ -584,6 +629,10 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(2, d.vfx.activeProjectileCount)
     assert.are.equal(0, d.vfx.stats.muzzleFlashes)
     local expected = ballistics.sample(late, 2, 100)
+    local root = s.combatHud.vfx.projectiles["late:2"].root
+    assert.is_true(root.Parent == s.world)
+    local mesh = assert(root:FindFirstChildWhichIsA("WorldUnit"))
+    assert.is_near(0, (mesh:GetPivot().Position - vec(expected.x, expected.y, expected.z)).Magnitude, 1e-5)
     assert.is_near(expected.x, d.vfx.projectiles["late:2"].position.x, 1e-6)
     assert.is_near(expected.y, d.vfx.projectiles["late:2"].position.y, 1e-6)
     assert.is_near(expected.z, d.vfx.projectiles["late:2"].position.z, 1e-6)
@@ -682,4 +731,3 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
   end)
 end)
-

@@ -165,6 +165,31 @@ describe("齐射回放状态机", function()
     assert.are.equal(2, replay:count_active())
   end)
 
+  it("首个区域包只剩首弹时，旧回执不能补回高序号弹", function()
+    local replay = salvo_replay.new()
+    local partial = make_salvo("only-first", { 1 }, 5)
+    replay:reconcile_area({ [partial.id] = partial }, 5.5)
+    local actions = replay:observe_salvo(make_salvo("only-first", { 1, 2, 3 }, 5), 5.6, false)
+    assert.are.same({}, actions)
+    assert.are.equal(1, replay:count_active())
+  end)
+
+  it("同一阵亡只播一次沉船，清场后可以重新播放", function()
+    local replay = salvo_replay.new()
+    local hit = {
+      salvoId = "sunk", shotIndex = 1, position = { x = 0, y = 0, z = 10 },
+      targetVoyageId = "enemy", deathId = "enemy:death", hp = 0,
+    }
+    local first = replay:impact(hit, 5)
+    assert.are.same({ "impact:impact", "damage_feedback:damage_feedback", "sink:sink" }, action_types(first))
+    assert.are.same({}, (replay:impact(hit, 5.1)))
+    hit.shotIndex = 2
+    local second = replay:impact(hit, 5.2)
+    assert.are.same({ "impact:impact", "damage_feedback:damage_feedback" }, action_types(second))
+    replay:reset()
+    assert.are.same(action_types(first), action_types(replay:impact(hit, 6)))
+  end)
+
   it("命中、爆炸与伤害反馈缓存过期后可重新处理", function()
     local replay = salvo_replay.new()
     local hit = {

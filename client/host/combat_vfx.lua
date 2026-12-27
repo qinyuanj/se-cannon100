@@ -1,6 +1,6 @@
 -- 战斗 3D 表现、附近舰船头顶血条、护盾/尾迹与伤害飘字。所有节点均显式回收。
 
-local constants = require("common.m0.constants")
+local ship_presentation = require("client.host.ship_presentation")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local combat_view = require("client.rules.combat_view")
@@ -11,7 +11,7 @@ local combat_vfx = {}
 local HP_BAR_IMAGE = "official://image/30007"
 local HP_BG_IMAGE = "official://image/30008"
 local SCENE_NODE_WIDTH = 128
-local SCENE_NODE_HEIGHT = 30
+local SCENE_NODE_HEIGHT = 54
 local MAX_HP_DISTANCE = 105
 local FLOAT_DURATION = 1.1
 
@@ -69,47 +69,26 @@ local function destroy_scene_node(node)
     destroy_unit(node)
 end
 
-local function find_world_unit(world, name)
-    if not name or name == "" then
-        return nil
+local function detach_ship(visual)
+    if visual.handle then
+        safe_call(visual.adapter.detach, visual.handle, visual.hull)
     end
-    local direct = safe_call(function()
-        return world:FindFirstChild(name)
-    end)
-    if direct then
-        return direct
-    end
-    local descendants = safe_call(function()
-        return world:GetDescendants()
-    end)
-    for _, unit in ipairs(descendants or {}) do
-        local unitName = safe_call(function()
-            return unit.Name
-        end)
-        if unitName == name then
-            return unit
-        end
-    end
-    return nil
+    visual.handle, visual.adapter, visual.hull, visual.appearanceKey = nil, nil, nil, nil
 end
 
-local function unit_position(unit)
-    if not unit then
-        return nil
+local function follow_remote_ship(visual, hull, pivot, object)
+    local baseKey = "ship_lv" .. tostring(object.hullTier or 1)
+    local key = object.skin or baseKey
+    if visual.hull ~= hull or visual.appearanceKey ~= key then
+        detach_ship(visual)
+        local adapter = ship_presentation.create_manifest_appearance_adapter({
+            shipKey = key, fallbackShipKey = baseKey,
+        })
+        visual.hull, visual.adapter, visual.appearanceKey = hull, adapter, key
+        visual.handle = adapter.attach(hull, { voyageId = visual.voyageId })
+    elseif visual.handle and visual.adapter.follow then
+        visual.adapter.follow(visual.handle, pivot)
     end
-    local pivot = safe_call(function()
-        return unit:GetPivot()
-    end)
-    if pivot and pivot.Position then
-        return { x = pivot.Position.x, y = pivot.Position.y, z = pivot.Position.z }
-    end
-    local pos = safe_call(function()
-        return unit.Position
-    end)
-    if pos then
-        return { x = pos.x, y = pos.y, z = pos.z }
-    end
-    return nil
 end
 
 local function orientation_cframe(position, direction)
@@ -174,7 +153,6 @@ function combat_vfx.new(deps)
         shipVisuals = {},
         effects = {},
         floats = {},
-        hitTargetSeen = {},
         pendingDamage = {},
         pendingTargets = {},
         templates = {},
@@ -285,21 +263,32 @@ function combat_vfx.new(deps)
             Color = accent or Color.New(90, 220, 120, 255),
             TouchEnabled = false,
         })
+        local label = create_eui(instance.world, "EUITextLabel", {
+            Name = "label_生命",
+            FontSize = 19,
+            TextColor = Color.New(255, 255, 255, 255),
+            OutlineEnabled = true, OutlineWidth = 2, OutlineColor = Color.New(8, 16, 28, 230),
+            Anchor = Vector2.New(0.5, 0.5),
+            Position = Vector2.New(width / 2 + 6, 27),
+            Size = Vector2.New(width, 24),
+            TouchEnabled = false,
+        })
         local shield = create_eui(instance.world, "EUITextLabel", {
             Name = "label_护盾",
             Text = "护盾",
             FontSize = 12,
             TextColor = Color.New(110, 210, 255, 255),
             Anchor = Vector2.New(0.5, 0),
-            Position = Vector2.New(width / 2 + 6, 18),
+            Position = Vector2.New(width / 2 + 6, 39),
             Size = Vector2.New(width, 14),
             Visible = false,
             TouchEnabled = false,
         })
         if bg then bg.Parent = node end
         if fill then fill.Parent = node end
+        if label then label.Parent = node end
         if shield then shield.Parent = node end
-        return fill, shield
+        return fill, shield, label
     end
 
     local function create_scene_node(position, name, width, height)
@@ -327,7 +316,7 @@ function combat_vfx.new(deps)
         return node
     end
 
-    local function ensure_ship_bar(visual, hp, maxHp)
+    local function ensure_ship_bar(visual)
         if visual.barNode then
             return true
         end
@@ -335,18 +324,17 @@ function combat_vfx.new(deps)
         if not node then
             return false
         end
-        local fill, shieldLabel = make_bar_nodes(
+        local fill, shieldLabel, hpLabel = make_bar_nodes(
             node, 116, Color.New(95, 210, 125, 255)
         )
-        if not fill or not shieldLabel then
+        if not fill or not shieldLabel or not hpLabel then
             destroy_scene_node(node)
             return false
         end
         visual.barNode = node
         visual.hpBar = fill
         visual.shieldLabel = shieldLabel
-        visual.hpMaxSeen = maxHp
-        visual.lastHp = hp
+        visual.hpLabel = hpLabel
         return true
     end
 
@@ -354,6 +342,7 @@ function combat_vfx.new(deps)
         destroy_scene_node(visual.barNode)
         visual.barNode = nil
         visual.hpBar = nil
+        visual.hpLabel = nil
         visual.shieldLabel = nil
     end
 
@@ -378,10 +367,13 @@ function combat_vfx.new(deps)
         if not visual then
             return
         end
+        detach_ship(visual)
         remove_ship_bar(visual)
         destroy_tracked_effect(visual.shieldFx)
         destroy_tracked_effect(visual.wakeFx)
         instance.shipVisuals[key] = nil
+        instance.shieldUntilById[key] = nil
+        if not instance.pendingTargets[key] then instance.lastHp[key] = nil end
     end
 
     local function template_for(weapon)
@@ -423,7 +415,19 @@ function combat_vfx.new(deps)
             root = safe_call(function()
                 return template:Clone()
             end)
-        else
+            if root then
+                -- 预设根的枢轴默认为原点，单个网格仍带有加载坐标与制作朝向。
+                local mesh = root:FindFirstChildWhichIsA("WorldUnit", true)
+                if mesh then
+                    local center = mesh:GetPivot().Position
+                    root.WorldPivot = CFrame.New(center.x, center.y, center.z)
+                else
+                    destroy_unit(root)
+                    root = nil
+                end
+            end
+        end
+        if not root then
             root = create_eui(instance.world, "RenderUnit", {
                 Name = next_name("projectile"),
                 RenderMeshId = FALLBACK_MESH[salvo.weapon] or FALLBACK_MESH.cannon,
@@ -434,15 +438,9 @@ function combat_vfx.new(deps)
             return
         end
         disable_collision_tree(root)
-        safe_call(function()
-            root.Name = "弹体_" .. tostring(salvo.weapon) .. "_" .. tostring(action.index)
-            root.ModelVisible = true
-            root.Parent = instance.world
-            local cf = orientation_cframe(action.position, action.direction)
-            if cf then
-                root:PivotTo(cf)
-            end
-        end)
+        root.Name = "弹体_" .. salvo.weapon .. "_" .. action.index
+        root.Parent = instance.world
+        root:PivotTo(orientation_cframe(action.position, action.direction))
         local trail = nil
         if salvo.weapon == "torpedo" then
             trail = spawn_effect("vfx_torpedo_trail", action.position, 0.9, nil)
@@ -500,41 +498,16 @@ function combat_vfx.new(deps)
                     play_sound("sfx_cannon_hit", 32)
                     instance.stats.waterSplashes = instance.stats.waterSplashes + 1
                 end
-            end
-        end
-    end
-
-    function instance:_apply_impact(hit, serverNow, emitFeedback)
-        self.currentNow = serverNow
-        local targetId = hit.targetVoyageId
-        local hpBefore = targetId and self.lastHp[targetId] or nil
-        local hpAfter = type(hit.hp) == "number" and hit.hp or nil
-        local actions = self.replay:impact(hit, serverNow)
-        apply_actions(actions)
-        if emitFeedback then
-            for _, action in ipairs(actions) do
-                if action.type == "damage_feedback" then
-                    local damageTarget = action.hit.targetVoyageId
-                    self.pendingDamage[#self.pendingDamage + 1] = action.hit
-                    if damageTarget then
-                        self.pendingTargets[damageTarget] = true
-                    end
+            elseif action.type == "damage_feedback" then
+                local damageTarget = action.hit.targetVoyageId
+                instance.pendingDamage[#instance.pendingDamage + 1] = action.hit
+                if damageTarget then
+                    instance.pendingTargets[damageTarget] = true
                 end
-            end
-        elseif targetId and hpBefore and hpAfter then
-            self.lastHp[targetId] = hpAfter
-        end
-        if hit.deathId then
-            local sinkKey = tostring(hit.deathId)
-            if not self.sunkIds then
-                self.sunkIds = {}
-            end
-            if not self.sunkIds[sinkKey] then
-                self.sunkIds[sinkKey] = true
+            elseif action.type == "sink" then
                 play_sound("sfx_ship_sink", 65)
-                local pos = hit.position or { x = 0, y = 0, z = 0 }
-                spawn_effect("vfx_water_splash", { x = pos.x, y = pos.y, z = pos.z }, 2.4, 1.4)
-                self.stats.sinkSounds = self.stats.sinkSounds + 1
+                spawn_effect("vfx_water_splash", action.hit.position, 2.4, 1.4)
+                instance.stats.sinkSounds = instance.stats.sinkSounds + 1
             end
         end
     end
@@ -595,12 +568,10 @@ function combat_vfx.new(deps)
         if self.destroyed or type(hit) ~= "table" then
             return
         end
-        local feedbackKey = tostring(hit.salvoId) .. ":" .. tostring(hit.shotIndex)
-            .. ":" .. tostring(hit.targetVoyageId or "none")
-        local wasSeen = self.hitTargetSeen[feedbackKey]
-        self.hitTargetSeen[feedbackKey] = true
-        self:_apply_impact(hit, serverNow, true)
-        if wasSeen then
+        self.currentNow = serverNow
+        local actions, duplicate = self.replay:impact(hit, serverNow)
+        apply_actions(actions)
+        if duplicate then
             self.stats.duplicateHitsIgnored = self.stats.duplicateHitsIgnored + 1
         end
     end
@@ -614,7 +585,7 @@ function combat_vfx.new(deps)
                 return unit
             end
         end
-        return find_world_unit(instance.world, constants.SHIP_UNIT_NAME_PREFIX .. tostring(voyageId))
+        return ship_presentation.find_authoritative_ship(instance.world, voyageId)
     end
 
     local function update_one_ship(visual, position, hp, maxHp, shieldUntil, yawRad, serverNow, showBar)
@@ -634,7 +605,7 @@ function combat_vfx.new(deps)
         visual.prevAt = serverNow
 
         if showBar then
-            ensure_ship_bar(visual, hp, maxHp)
+            ensure_ship_bar(visual)
         else
             remove_ship_bar(visual)
         end
@@ -646,6 +617,7 @@ function combat_vfx.new(deps)
                 local percent = math.max(0, math.min(100, hp / maxHp * 100))
                 safe_call(function()
                     visual.hpBar.Percent = percent
+                    visual.hpLabel.Text = string.format("%.0f / %.0f", hp, maxHp)
                 end)
             end
             if visual.shieldLabel then
@@ -684,40 +656,38 @@ function combat_vfx.new(deps)
         self.currentNow = serverNow
         snapshot = snapshot or {}
         local combat = snapshot.combat or {}
-        local selfId = combat.voyageId or (snapshot.voyage and snapshot.voyage.voyageId)
+        local selfId = snapshot.voyageId or combat.voyageId or (snapshot.voyage and snapshot.voyage.voyageId)
         local activeKeys = {}
 
-        local shipIds = {}
-        local seenShipIds = {}
+        local shipIds, areaById = {}, {}
         for _, object in pairs(areaObjects or {}) do
             local id = type(object) == "table" and object.kind == "ship" and (object.voyageId or object.id) or nil
-            if id and not seenShipIds[id] then
-                seenShipIds[id] = true
-                shipIds[#shipIds + 1] = id
+            if id then
+                if not areaById[id] then shipIds[#shipIds + 1] = id end
+                areaById[id] = object
             end
         end
-        if selfId and not seenShipIds[selfId] then
+        if selfId and not areaById[selfId] then
             shipIds[#shipIds + 1] = selfId
         end
         table.sort(shipIds)
-
-        local areaById = {}
-        for _, object in pairs(areaObjects or {}) do
-            if type(object) == "table" and object.kind == "ship" then
-                areaById[object.voyageId or object.id] = object
-            end
-        end
 
         for _, voyageId in ipairs(shipIds) do
             local object = areaById[voyageId]
             local isSelf = selfId ~= nil and voyageId == selfId
             local unit = find_ship_unit(shipPresentation, voyageId, isSelf)
-            local livePos = unit_position(unit)
+            local pivot = unit and unit:GetPivot()
+            local livePos = pivot and pivot.Position
             local key = tostring(voyageId)
             local visual = self.shipVisuals[key]
             if not visual then
                 visual = { voyageId = voyageId, lastPos = nil }
                 self.shipVisuals[key] = visual
+            end
+            if not isSelf and pivot then
+                follow_remote_ship(visual, unit, pivot, object)
+            elseif visual.hull then
+                detach_ship(visual)
             end
             if object and object.position then
                 local oldArea = visual.areaPos
@@ -788,6 +758,9 @@ function combat_vfx.new(deps)
                 self.lastHp[targetId] = hpAfter
             end
         end
+        for targetId in pairs(self.pendingTargets) do
+            if not self.shipVisuals[targetId] then self.lastHp[targetId] = nil end
+        end
         self.pendingDamage = {}
         self.pendingTargets = {}
         apply_actions(self.replay:tick(serverNow))
@@ -843,12 +816,7 @@ function combat_vfx.new(deps)
         for key in pairs(self.projectiles) do
             remove_projectile(self.projectiles[key].salvo.id, self.projectiles[key].index)
         end
-        for _, visual in pairs(self.shipVisuals) do
-            remove_ship_bar(visual)
-            destroy_tracked_effect(visual.shieldFx)
-            destroy_tracked_effect(visual.wakeFx)
-        end
-        self.shipVisuals = {}
+        for key in pairs(self.shipVisuals) do remove_ship_visual(key) end
         self.shieldUntilById = {}
         for _, entry in ipairs(self.effects) do
             destroy_unit(entry.unit)
@@ -858,7 +826,6 @@ function combat_vfx.new(deps)
             destroy_scene_node(item.node)
         end
         self.floats = {}
-        self.hitTargetSeen = {}
         self.pendingDamage = {}
         self.pendingTargets = {}
         for _, template in pairs(self.templates) do
@@ -868,7 +835,6 @@ function combat_vfx.new(deps)
         end
         self.templates = {}
         self.lastHp = {}
-        self.sunkIds = {}
         self.replay:reset()
     end
 

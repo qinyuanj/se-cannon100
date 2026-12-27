@@ -132,15 +132,15 @@ function combat_hud.new(options)
             darkText = Color.New(15, 30, 46, 255),
             outline = Color.New(8, 16, 28, 230),
             panel = Color.New(15, 34, 52, 205),
-            hp = Color.New(95, 220, 120, 255),
-            hpLow = Color.New(235, 95, 80, 255),
+            hp = Color.New(255, 255, 255, 255),
+            hpLow = Color.New(255, 95, 80, 255),
             cyan = Color.New(110, 215, 255, 255),
             gold = Color.New(255, 210, 90, 255),
             warning = Color.New(255, 155, 85, 255),
             danger = Color.New(255, 105, 95, 255),
             owned = Color.New(52, 128, 156, 245),
-            locked = Color.New(62, 70, 84, 230),
-            disabledIcon = Color.New(135, 142, 155, 255),
+            locked = Color.New(115, 134, 149, 245),
+            disabledIcon = Color.New(175, 190, 205, 255),
             white = Color.New(255, 255, 255, 255),
             ringMask = Color.New(16, 24, 36, 185),
         },
@@ -302,7 +302,7 @@ function Methods:_ensure_ui()
 
     local radius = math.min(screen.x * 0.078, screen.y * 0.13)
     local panelW = math.min(640, math.max(360, screen.x * 0.36))
-    local panelH = 128
+    local panelH = 156
     local panel = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root,
@@ -324,28 +324,28 @@ function Methods:_ensure_ui()
     local hpBg = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = panel, Name = "img_生命底",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 103),
-            Size = Vector2.New(panelW - 48, 18), Image = IMAGE_HP_BG,
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 126),
+            Size = Vector2.New(panelW - 48, 28), Image = IMAGE_HP_BG,
             Color = Color.New(30, 42, 54, 240), TouchEnabled = false,
         })
     end))
     local hpBar = self:_track(safe_call(function()
         return self.world:CreateUnit("EUILoadingBar", {
             Parent = panel, Name = "bar_自身生命",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 103),
-            Size = Vector2.New(panelW - 56, 12), Image = IMAGE_HP_FILL,
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 126),
+            Size = Vector2.New(panelW - 56, 22), Image = IMAGE_HP_FILL,
             Percent = 100, Color = self.colors.hp, TouchEnabled = false,
         })
     end))
-    local hpLabel = self:_label(panel, "label_自身生命", "500 / 500", 15, self.colors.text,
-        Vector2.New(panelW * 0.5, 103), Vector2.New(panelW - 56, 20))
-    local shieldLabel = self:_label(panel, "label_自身护盾", "", 13, self.colors.cyan,
-        Vector2.New(panelW * 0.5, 123), Vector2.New(panelW - 80, 16))
+    local hpLabel = self:_label(panel, "label_自身生命", "500 / 500", 22, self.colors.text,
+        Vector2.New(panelW * 0.5, 126), Vector2.New(panelW - 56, 30))
+    local shieldLabel = self:_label(panel, "label_自身护盾", "", 17, self.colors.cyan,
+        Vector2.New(panelW * 0.5, 148), Vector2.New(panelW - 80, 22))
     if shieldLabel then shieldLabel.Visible = false end
-    local statusLabel = self:_label(panel, "label_战斗状态", "就绪", 15, self.colors.text,
-        Vector2.New(132, 77), Vector2.New(224, 24))
-    local ammoNameLabel = self:_label(panel, "label_当前弹种", "当前：霰弹", 15, self.colors.gold,
-        Vector2.New(panelW - 126, 77), Vector2.New(228, 24))
+    local statusLabel = self:_label(panel, "label_战斗状态", "就绪", 19, self.colors.text,
+        Vector2.New(panelW * 0.25, 97), Vector2.New(panelW * 0.5, 26))
+    local ammoNameLabel = self:_label(panel, "label_当前弹种", "当前：霰弹", 19, self.colors.gold,
+        Vector2.New(panelW * 0.75, 97), Vector2.New(panelW * 0.5, 26))
 
     if not hpBg or not hpBar or not hpLabel or not statusLabel or not ammoNameLabel then
         self:destroy_ui()
@@ -354,14 +354,15 @@ function Methods:_ensure_ui()
     self.hpBar, self.hpLabel = hpBar, hpLabel
     self.shieldLabel, self.statusLabel, self.ammoNameLabel = shieldLabel, statusLabel, ammoNameLabel
 
+    local slotWidth = (panelW - 24) / #combat_view.AMMO_ORDER
     for slotIndex, ammoId in ipairs(combat_view.AMMO_ORDER) do
-        local x = panelW * 0.5 - 136 + (slotIndex - 1) * 68
+        local x = 12 + slotWidth * (slotIndex - 0.5)
         local button = self:_track(safe_call(function()
             return self.world:CreateUnit("EUIButton", {
                 Parent = panel,
                 Name = "btn_弹位_" .. tostring(ammoId),
                 Anchor = Vector2.New(0.5, 0.5),
-                Position = Vector2.New(x, 35),
+                Position = Vector2.New(x, 55),
                 Size = Vector2.New(58, 58),
                 NormalImage = IMAGE_BUTTON,
                 PressImage = IMAGE_BUTTON,
@@ -377,28 +378,24 @@ function Methods:_ensure_ui()
             local icon = self:_track(safe_call(function()
                 return self.world:CreateUnit("EUIImage", {
                     Parent = button, Name = "img_弹位图标",
-                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(29, 34),
+                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(29, 29),
                     Size = Vector2.New(36, 36), Image = self.assetSelection.ammoIcons[ammoId],
                     TouchEnabled = false,
                 })
             end))
-            local idLabel = self:_label(button, "label_弹位编号", tostring(ammoId), 12, self.colors.text,
-                Vector2.New(11, 50), Vector2.New(18, 16))
+            local nameLabel = self:_label(panel, "label_弹种_" .. slotIndex, combat_view.AMMO_NAMES[ammoId],
+                17, self.colors.text, Vector2.New(x, 14), Vector2.New(slotWidth, 24))
             local lockIcon = self:_track(safe_call(function()
                 return self.world:CreateUnit("EUIImage", {
                     Parent = button, Name = "img_弹位锁",
-                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(29, 30),
+                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(49, 11),
                     Size = Vector2.New(24, 24), Image = IMAGE_LOCK,
                     TouchEnabled = false, Visible = false,
                 })
             end))
-            local lockLabel = self:_label(button, "label_弹位锁定", "未解锁", 11, self.colors.warning,
-                Vector2.New(29, 11), Vector2.New(56, 16))
             if lockIcon then lockIcon.Visible = false end
-            if lockLabel then lockLabel.Visible = false end
             self.ammoWidgets[ammoId] = {
-                button = button, icon = icon, lockIcon = lockIcon, lockLabel = lockLabel,
-                idLabel = idLabel, slotIndex = slotIndex,
+                button = button, icon = icon, lockIcon = lockIcon, nameLabel = nameLabel, slotIndex = slotIndex,
             }
             self:_listen(button.OnTouchBegan, function()
                 self:_interrupt_input()
@@ -432,8 +429,8 @@ function Methods:_ensure_ui()
                 TouchEnabled = false,
             })
         end))
-        local sprintLabel = self:_label(sprintButton, "label_冲刺", "冲刺", 14, self.colors.darkText,
-            Vector2.New(sprintSize * 0.5, sprintSize * 0.22), Vector2.New(sprintSize * 0.9, 20))
+        local sprintLabel = self:_label(sprintButton, "label_冲刺", "冲刺", 18, self.colors.darkText,
+            Vector2.New(sprintSize * 0.5, sprintSize * 0.22), Vector2.New(sprintSize * 0.9, 24))
         if sprintLabel then
             sprintLabel.OutlineEnabled = false
         end
@@ -450,14 +447,14 @@ function Methods:_ensure_ui()
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root, Name = "panel_战斗提示",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, 194),
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 66),
             Size = Vector2.New(440, 34), Image = IMAGE_PANEL,
             Color = Color.New(24, 34, 48, 225), TouchEnabled = false, Visible = false,
         })
     end))
     if toast then
         self.toastNode = toast
-        self.toastLabel = self:_label(toast, "label_战斗提示", "", 17, self.colors.gold,
+        self.toastLabel = self:_label(toast, "label_战斗提示", "", 20, self.colors.gold,
             Vector2.New(220, 17), Vector2.New(428, 30))
         toast.Visible = false
     end
@@ -501,7 +498,8 @@ function Methods:_create_preview_nodes()
             return self.world:CreateUnit("EUITextLabel", {
                 Parent = reticle, Name = "label_落点信息",
                 Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(34, 10),
-                Size = Vector2.New(140, 22), Text = "", FontSize = 14,
+                Size = Vector2.New(140, 28), Text = "", FontSize = 19,
+                TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
                 TextColor = self.colors.gold, OutlineEnabled = true,
                 OutlineColor = self.colors.outline, OutlineWidth = 2, TouchEnabled = false,
             })
@@ -531,8 +529,8 @@ function Methods:_create_preview_nodes()
                 return self.world:CreateUnit("EUIImage", {
                     Parent = dot, Name = "img_弹道点",
                     Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(6, 6),
-                    Size = Vector2.New(10, 10), Image = IMAGE_BUTTON,
-                    Color = self.colors.cyan, TouchEnabled = false,
+                    Size = Vector2.New(12, 12), Image = IMAGE_BUTTON,
+                    Color = self.colors.gold, TouchEnabled = false,
                 })
             end)
             if img then
@@ -662,10 +660,12 @@ end
 
 function Methods:_current_view(runtimeInstance)
     local snapshot = self:_current_snapshot(runtimeInstance)
+    local pose = self:_ship_pose(snapshot)
     local now = self:_now(runtimeInstance)
     local r = self.receipt
     local cooldowns = snapshot and snapshot.combat and snapshot.combat.cooldowns or {}
     local overrides = {
+        shipPosition = pose and pose.position,
         ammoId = r.ammoId,
         sprintUntil = r.sprintUntil,
         sprintCooldownUntil = r.sprintCooldownUntil or (r.cooldowns and r.cooldowns.sprint),
@@ -745,7 +745,10 @@ function Methods:_apply_view(view)
                 widget.icon.Color = slot.locked and self.colors.disabledIcon or self.colors.white
             end
             if widget.lockIcon then widget.lockIcon.Visible = slot.locked end
-            if widget.lockLabel then widget.lockLabel.Visible = slot.locked end
+            if widget.nameLabel then
+                widget.nameLabel.TextColor = slot.selected and self.colors.gold
+                    or (slot.locked and self.colors.disabledIcon or self.colors.text)
+            end
         end
     end
 
@@ -929,9 +932,13 @@ function Methods:_render_preview(runtimeInstance)
         return
     end
     local aim = self.latestAim
+    if not aim or aim.cancelled or aim.weapon ~= "cannon" then
+        hide()
+        return
+    end
     local snapshot = self:_current_snapshot(runtimeInstance)
     local pose = self:_ship_pose(snapshot)
-    if not aim or aim.cancelled or aim.weapon ~= "cannon" or not pose then
+    if not pose then
         hide()
         return
     end
@@ -1018,6 +1025,7 @@ function Methods:_check_scope(runtimeInstance, snapshot)
     local key = self:_scope_key(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
         self.vfx:clear()
+        self.lastAreaObjects = {}
         self.receipt = { cooldowns = {} }
         self.currentPreview = nil
         self.latestAim = nil
@@ -1118,6 +1126,7 @@ function Methods:on_character_removing(runtimeInstance)
     self.runtimeInstance = runtimeInstance
     self.boundCharacterId = nil
     self.vfx:clear()
+    self.lastAreaObjects = {}
     self.latestAim = nil
     self.currentPreview = nil
     if self.reticleNode then self.reticleNode.Visible = false end
@@ -1189,6 +1198,7 @@ function Methods:get_debug_snapshot()
     return {
         uiBuilt = self.uiBuilt,
         serverNow = view.serverNow,
+        inHarbor = view.inHarbor,
         hp = view.hp,
         maxHp = view.maxHp,
         shieldActive = view.shieldActive,

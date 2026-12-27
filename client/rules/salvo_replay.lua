@@ -1,6 +1,7 @@
 -- 按服务端时间回放的齐射状态机：处理迟到补现、部分终止、去重命中与出视距清理。
 
 local ballistics = require("common.m1.ballistics")
+local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m1.weapons")
 
 local salvo_replay = {}
@@ -17,21 +18,7 @@ local function copy_position(point)
     return { x = point.x, y = point.y, z = point.z }
 end
 
-local function normalize_flight(values)
-    local indices = {}
-    local present = {}
-    for _, index in ipairs(values or {}) do
-        if type(index) == "number" and index >= 1 and index % 1 == 0 and not present[index] then
-            present[index] = true
-            indices[#indices + 1] = index
-        end
-    end
-    table.sort(indices)
-    return indices, present, indices[#indices] or 0
-end
-
 local function copy_salvo(salvo)
-    local flight = normalize_flight(salvo.inFlight)
     return {
         kind = "salvo",
         id = salvo.id,
@@ -47,7 +34,7 @@ local function copy_salvo(salvo)
         shipHeadingDeg = salvo.shipHeadingDeg or 0,
         origin = copy_position(salvo.origin),
         target = copy_position(salvo.target),
-        inFlight = flight,
+        inFlight = {},
         radius = salvo.radius,
     }
 end
@@ -59,7 +46,7 @@ local function valid_salvo(salvo)
     if not finite_number(salvo.firedAt) or not finite_number(salvo.duration) or salvo.duration <= 0 then
         return false
     end
-    if salvo.weapon ~= "cannon" and salvo.weapon ~= "torpedo" then
+    if not weapons.is_known(salvo.weapon) or not ship_stats.gun_columns(salvo.hullTier) then
         return false
     end
     if type(salvo.origin) ~= "table" or type(salvo.target) ~= "table"
@@ -69,18 +56,6 @@ local function valid_salvo(salvo)
     return type(salvo.origin.x) == "number" and type(salvo.origin.y) == "number"
         and type(salvo.origin.z) == "number" and type(salvo.target.x) == "number"
         and type(salvo.target.y) == "number" and type(salvo.target.z) == "number"
-end
-
-local function declared_shot_count(salvo)
-    local tier = salvo.hullTier
-    if not finite_number(tier) or tier < 1 or tier % 1 ~= 0 then
-        return 0
-    end
-    local ok, count = pcall(weapons.shot_count, salvo.weapon, tier)
-    if ok and finite_number(count) and count >= 1 then
-        return math.floor(count)
-    end
-    return 0
 end
 
 local function shot_key(salvoId, index)
@@ -165,6 +140,7 @@ function salvo_replay.new()
     local impactedCache = new_retention()
     local feedbackCache = new_retention()
     local muzzleCache = new_retention()
+    local sinkCache = new_retention()
     local instance = {
         entries = {},
         finished = finishedCache.values,
@@ -178,6 +154,7 @@ function salvo_replay.new()
         impactedCache:prune(now)
         feedbackCache:prune(now)
         muzzleCache:prune(now)
+        sinkCache:prune(now)
     end
 
     local function spawn_action(entry, index, now)
@@ -260,7 +237,7 @@ function salvo_replay.new()
                 salvo = copy_salvo(salvo),
                 shots = {},
                 seenInArea = fromArea == true,
-                maxShotIndex = declared_shot_count(salvo),
+                shotCount = weapons.shot_count(salvo.weapon, salvo.hullTier),
             }
             instance.entries[salvo.id] = entry
             if now - salvo.firedAt <= FRESH_MUZZLE_SECONDS and now - salvo.firedAt >= -0.2
@@ -276,37 +253,20 @@ function salvo_replay.new()
             entry.seenInArea = true
         end
 
-        local flight, flightSet, maxFlightIndex = normalize_flight(salvo.inFlight)
-        if maxFlightIndex > entry.maxShotIndex then
-            entry.maxShotIndex = maxFlightIndex
+        local flightSet = {}
+        for _, index in ipairs(salvo.inFlight) do
+            flightSet[index] = true
         end
-        for index = 1, entry.maxShotIndex do
-            if not flightSet[index] then
-                finishedCache:remember(shot_key(salvo.id, index), true, now)
-            end
-        end
-
-        local existing = {}
-        for index in pairs(entry.shots) do
-            existing[#existing + 1] = index
-        end
-        table.sort(existing)
-        for _, index in ipairs(existing) do
-            if not flightSet[index] then
+        local deadline = entry.salvo.firedAt + entry.salvo.duration
+        local nextFlight = {}
+        -- 首次入视距就可能缺弹。按发射时的全轮发数标记结束，迟到的个人回执不能把它补回。
+        for index = 1, entry.shotCount do
+            if not flightSet[index] or now >= deadline then
                 local action = remove_shot(entry, index, now, true)
                 if action then
                     actions[#actions + 1] = action
                 end
-            end
-        end
-
-        local deadline = salvo.firedAt + salvo.duration
-        local nextFlight = {}
-        for _, index in ipairs(flight) do
-            local key = shot_key(salvo.id, index)
-            if now >= deadline then
-                finishedCache:remember(key, true, now)
-            elseif finishedCache.values[key] == nil then
+            elseif not finishedCache.values[shot_key(salvo.id, index)] then
                 nextFlight[#nextFlight + 1] = index
             end
         end
@@ -394,11 +354,15 @@ function salvo_replay.new()
             }
         end
 
-        if feedbackCache.values[feedbackKey] == nil then
+        if not duplicate then
             feedbackCache:remember(feedbackKey, true, now)
             if hit.targetVoyageId ~= nil or type(hit.hp) == "number" then
                 actions[#actions + 1] = { type = "damage_feedback", hit = hit }
             end
+        end
+        if hit.deathId and not sinkCache.values[hit.deathId] then
+            sinkCache:remember(hit.deathId, true, now)
+            actions[#actions + 1] = { type = "sink", hit = hit }
         end
         return actions, duplicate
     end
@@ -440,6 +404,7 @@ function salvo_replay.new()
         impactedCache:clear()
         feedbackCache:clear()
         muzzleCache:clear()
+        sinkCache:clear()
         self.finished = finishedCache.values
         self.impacted = impactedCache.values
         self.hitFeedback = feedbackCache.values

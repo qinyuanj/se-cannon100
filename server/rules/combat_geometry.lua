@@ -1,4 +1,9 @@
-local geometry = {}
+local harbor_geometry = require("common.m1.harbor_geometry")
+
+local geometry = {
+  harbor_interval = harbor_geometry.harbor_interval,
+  in_harbor = harbor_geometry.in_harbor,
+}
 
 local EPSILON = 1e-9
 local MAX_TURN_DEGREES = 1
@@ -106,58 +111,6 @@ local function segment_rounded_box_contact(ox, oy, oz, dx, dy, dz, hx, hy, hz, r
     end
   end
   return hi
-end
-
-local function unit_inward_normal(a, b, sign)
-  local ex, ez = b.x - a.x, b.z - a.z
-  local length = math.sqrt(ex * ex + ez * ez)
-  if length <= EPSILON then
-    return 0, 0
-  end
-  return -ez * sign / length, ex * sign / length
-end
-
-local function harbor_winding_sign(vertices)
-  local twiceArea = 0
-  for i = 1, #vertices do
-    local a, b = vertices[i], vertices[i % #vertices + 1]
-    twiceArea = twiceArea + cross_2d(a.x, a.z, b.x, b.z)
-  end
-  return twiceArea >= 0 and 1 or -1
-end
-
-function geometry.harbor_interval(harbor, from, to)
-  local vertices = harbor.boundary
-  local sign = harbor_winding_sign(vertices)
-  local dx, dz = to.x - from.x, to.z - from.z
-  local lo, hi = 0, 1
-  for i = 1, #vertices do
-    local a, b = vertices[i], vertices[i % #vertices + 1]
-    local nx, nz = unit_inward_normal(a, b, sign)
-    local d0 = nx * (from.x - a.x) + nz * (from.z - a.z)
-    local dd = nx * dx + nz * dz
-    if math.abs(dd) <= EPSILON then
-      if d0 < -EPSILON then
-        return nil
-      end
-    elseif dd > 0 then
-      lo = math.max(lo, -d0 / dd)
-    else
-      hi = math.min(hi, -d0 / dd)
-    end
-  end
-  if lo > hi + EPSILON then
-    return nil
-  end
-  if lo > hi then
-    local mid = clamp_ratio((lo + hi) / 2)
-    return mid, mid
-  end
-  return clamp_ratio(lo), clamp_ratio(hi)
-end
-
-function geometry.in_harbor(harbor, point)
-  return geometry.harbor_interval(harbor, point, point) ~= nil
 end
 
 local function segment_2d_contact(ox, oz, dx, dz, ax, az, bx, bz)

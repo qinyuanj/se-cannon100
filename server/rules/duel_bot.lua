@@ -12,7 +12,7 @@ local duel_bot = {
   PLAYER_MARK_RADIUS_METERS = 4,
   PLAYER_NORTH_COS_MIN = 0.999,
   BOT_BERTH_RADIUS_METERS = 0.5,
-  TRANSIT_EPSILON_METERS = 0.0005,
+  -- SE 实船在首个折点曾停在目标外 0.7 毫米。到点容差取对射容差的十分之一。
   STOP_EPSILON_METERS = 0.005,
   PATH_PLAYER_MARGIN_METERS = 1,
 }
@@ -235,10 +235,10 @@ function duel_bot.step(state, botPose, nowSeconds)
     local waypoint = waypoints[state.legIndex]
     local dx = waypoint.x - botPose.position.x
     local dz = waypoint.z - botPose.position.z
-    local remaining = math.sqrt(dx * dx + dz * dz)
     local final = waypoint.final == true
-    local epsilon = final and duel_bot.STOP_EPSILON_METERS or duel_bot.TRANSIT_EPSILON_METERS
-    if remaining > epsilon then
+    -- 最后一段只向南行驶，上一段对齐后的横向余量无法再靠向南移动消除。
+    local remaining = final and math.max(0, -dz) or math.sqrt(dx * dx + dz * dz)
+    if remaining > duel_bot.STOP_EPSILON_METERS then
       local dirX, dirZ = dx / remaining, dz / remaining
       if final then
         dirX, dirZ = 0, -1
@@ -247,12 +247,11 @@ function duel_bot.step(state, botPose, nowSeconds)
         and botPose.baseSpeed or constants.SHIP_BASE_SPEED
       -- 以规则允许的最大单步位移限速，任意合法仿真步长都不会跨过目标点。
       local maxStepDistance = baseSpeed * constants.SHIP_MAX_STEP_SECONDS
-      local throttle = remaining >= maxStepDistance and 1 or math.max(0.000001, remaining / maxStepDistance)
       return {
         action = "turn",
         dirX = dirX,
         dirZ = dirZ,
-        throttle = math.min(1, throttle),
+        throttle = math.min(1, remaining / maxStepDistance),
         phase = state.phase,
         waypointIndex = state.legIndex,
         waypointCount = #waypoints,

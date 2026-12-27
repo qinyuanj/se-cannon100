@@ -101,7 +101,7 @@ local function destroy_unit_safely(unit)
   end
 end
 
-local function find_authoritative_ship(world, voyageId)
+function ship_presentation.find_authoritative_ship(world, voyageId)
   if not world or type(voyageId) ~= "string" or #voyageId == 0 then
     return nil
   end
@@ -360,7 +360,7 @@ function ship_presentation.create(options)
     if not state.targetVoyageId then
       return false
     end
-    local shipUnit = find_authoritative_ship(world, state.targetVoyageId)
+    local shipUnit = ship_presentation.find_authoritative_ship(world, state.targetVoyageId)
     if not shipUnit then
       state.pendingShipLookup = true
       return false

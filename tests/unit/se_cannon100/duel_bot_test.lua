@@ -16,6 +16,20 @@ local secondBerth = scene.harbor.berths[2]
 local botPose = pose(secondBerth.x, secondBerth.z, 0, false)
 
 describe("server.rules.duel_bot", function()
+  it("实船在折点附近停止收敛仍能转向，最后一段只按南向余量停车", function()
+    local state = duel_bot.new({ botId = "duel_1" })
+    assert.is_true(duel_bot.begin_sail(state, {
+      playerPose = playerPose, botPose = botPose, harbor = scene.harbor,
+    }).ok)
+    local turn = duel_bot.step(state, pose(174.5007, 0, 270, true), 10)
+    assert.are.equal(2, turn.waypointIndex)
+    assert.is_true(turn.dirZ > 0.99)
+    state.legIndex = #state.waypoints
+    local finish = state.waypoints[state.legIndex]
+    local stop = duel_bot.step(state, pose(finish.x + 0.004, finish.z + 0.004, 180, true), 25)
+    assert.are.equal("stop", stop.action)
+  end)
+
   it("玩家须停船在 approach[6] 四米内并朝北", function()
     local missing = duel_bot.validate_player(nil)
     assert.is_false(missing.ok)

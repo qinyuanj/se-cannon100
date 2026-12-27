@@ -1,6 +1,7 @@
 -- 战斗 HUD 纯视图规则：不依赖引擎，统一使用服务时钟秒数。
 
 local ballistics = require("common.m1.ballistics")
+local harbor_geometry = require("common.m1.harbor_geometry")
 local ship_stats = require("common.m1.ship_stats")
 
 local combat_view = {}
@@ -65,24 +66,6 @@ local function learned_set(learned)
     return set
 end
 
-local function point_in_polygon(point, vertices)
-    if type(vertices) ~= "table" or #vertices < 3 then
-        return false
-    end
-    local inside = false
-    local previous = #vertices
-    for current = 1, #vertices do
-        local a = vertices[current]
-        local b = vertices[previous]
-        if ((a.z > point.z) ~= (b.z > point.z))
-            and point.x < (b.x - a.x) * (point.z - a.z) / ((b.z - a.z) ~= 0 and (b.z - a.z) or 1e-9) + a.x then
-            inside = not inside
-        end
-        previous = current
-    end
-    return inside
-end
-
 ---@param value any
 ---@return number
 function combat_view.as_number(value, fallback)
@@ -142,17 +125,14 @@ function combat_view.reason_text(reason, cooldownUntil, serverNow, action)
 end
 
 ---@param point table|nil
----@param center table|nil
----@param halfWidth number|nil
----@param halfLength number|nil
----@param rotationDeg number|nil
+---@param harbor table|nil
 ---@return boolean
 function combat_view.point_in_harbor(point, harbor)
     if type(point) ~= "table" or type(harbor) ~= "table" then
         return false
     end
     if type(harbor.boundary) == "table" then
-        return point_in_polygon(point, harbor.boundary)
+        return #harbor.boundary >= 3 and harbor_geometry.in_harbor(harbor, point)
     end
     local bounds = harbor.berthArea
     if type(bounds) == "table" then
@@ -203,7 +183,7 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
         }
     end
 
-    local pos = snapshot.shipPosition or combat.position
+    local pos = overrides.shipPosition or snapshot.shipPosition or combat.position
     local harbor = sceneConfig and sceneConfig.harbor or nil
     local inHarbor = false
     if harbor and pos then
@@ -215,7 +195,7 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
     local cannonTotal = (level >= 2 and learned[19]) and 5 or 6
     local torpedoTotal = (level >= 2 and learned[6]) and 9 or 10
     return {
-        voyageId = combat.voyageId or voyage.voyageId,
+        voyageId = snapshot.voyageId or combat.voyageId or voyage.voyageId,
         hp = math.max(0, math.min(maxHp, hp)),
         maxHp = maxHp,
         hpRatio = clamp01(hp / maxHp),
