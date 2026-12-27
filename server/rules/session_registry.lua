@@ -145,6 +145,9 @@ function session_registry.apply_profile(state, accountKey, entryId, profile)
   current.maxHp, current.hullTier = after.maxHp, after.hullTier
   current.growth, current.equipment, current.skin = restored.growth, restored.equipment, restored.skin
   current.ownedAmmo, current.ammoId = restored.ownedAmmo, restored.ammoId
+  if profile.wallet and profile.wallet.diamondBalance then
+    session.entitlements.diamondBalance = profile.wallet.diamondBalance
+  end
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session)
 end

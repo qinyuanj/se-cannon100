@@ -191,6 +191,67 @@ describe("主档与战斗的双端入口", function()
   end)
 end)
 
+describe("拾取回执与个人主档", function()
+  local function collect(flow, bus, item, batch, roll)
+    local session = bus:session()
+    local reward = require("common.m2.rewards").resolve(item, roll, session.combat.growth.level)
+    flow:claim(bus.server, {
+      object = { id = item .. ":" .. batch, item = item, batch = batch },
+      session = session, time = bus.now, reward = assert(reward),
+    })
+  end
+
+  local function level_two(profile)
+    profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
+  end
+
+  it("同批重放、写后丢回包和暂时写失败都只入一次账，旧回执不会覆盖新拾取", function()
+    local bus, _, service, bridge, _, storage = start(level_two)
+    local flow = require("server.host.pickup_flow").new(service)
+    local key = bridge.store:get_active_lease("alpha").storageKey
+    local shopUpdates = 0
+    bus.server.hooks.onDiamondBalanceChanged = function() shopUpdates = shopUpdates + 1 end
+    storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+    collect(flow, bus, "chest", 1, 1)
+    collect(flow, bus, "chest", 1, 1)
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    assert.are.equal(0, bus:record().wallet.beriBalance)
+    bus:drain()
+    assert.are.equal(300, bus:record().wallet.beriBalance)
+    assert.are.equal("confirmed", bus.client.syncState.currentSnapshot.combat.pickup.status)
+
+    storage:queue_update_fault(key, { kind = "unknown_not_committed" })
+    storage:queue_get_fault(key, { message = "retry" })
+    collect(flow, bus, "chest", 2, 90)
+    bus:drain()
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    assert.are.equal(0, bus:record().wallet.diamondBalance)
+    collect(flow, bus, "bottle", 1, 1)
+    bus:step(constants.SYNC_RETRY_INTERVAL_SECONDS)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    local snapshot = bus.client.syncState.currentSnapshot
+    assert.are.equal("bottle:1", snapshot.combat.pickup.id)
+    assert.are.equal(350, snapshot.combat.growth.balance)
+    assert.are.equal(200, snapshot.entitlements.diamondBalance)
+    assert.are.equal(200, bus:record().wallet.diamondBalance)
+    assert.are.equal(1, shopUpdates)
+  end)
+
+  it("两批百分比奖励各给 37.5 经验，双端与主档合计 175 经验", function()
+    local bus, _, service = start(level_two)
+    local flow = require("server.host.pickup_flow").new(service)
+    for batch = 1, 2 do
+      collect(flow, bus, "chest", batch, 91)
+      bus:drain()
+      assert.are.equal(batch * 37.5, bus:session().combat.growth.experience)
+      assert.are.equal(batch * 37.5, bus.client.syncState.currentSnapshot.combat.growth.experience)
+    end
+    assert.are.equal(300, bus:record().growth.xpQuarters)
+    assert.are.equal(175 * 4, require("common.m2.growth").cumulative_xp_quarters(bus:record().growth))
+  end)
+end)
+
 local function sink(bus)
   local session = bus:session()
   local target = bus.server:register_bot({ accountKey = "target" }).session

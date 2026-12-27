@@ -23,7 +23,10 @@ local baseHooks = datastore_bridge.create_runtime_hooks(
 )
 local botRunner = nil
 local composedHooks = commodity_bridge.compose_runtime_hooks(commodityBridge, baseHooks)
-composedHooks.combat = { scene = scene, sweep = projectile_cast.new(scene) }
+composedHooks.combat = {
+  scene = scene, sweep = projectile_cast.new(scene),
+  pickups = { idPrefix = game:GenerateGUID() },
+}
 composedHooks.progression = progression.new(profileBridge)
 local origOnSimulationStep = composedHooks.onSimulationStep
 composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
