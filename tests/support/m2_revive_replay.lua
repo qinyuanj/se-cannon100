@@ -76,13 +76,198 @@ local function step_time(index, after)
   return (after or M.REVIVE_AT) + 1.25 * index
 end
 
-function M.expected_route(order)
-  for _, key in ipairs(order) do
-    if key == "countdown" then return revival.ROUTE.NORMAL end
-    if key == "use_now" then return revival.ROUTE.REVIVE_NOW end
-    if key == "use_safe" then return revival.ROUTE.REVIVE_SAFE end
+local function deep_equal(left, right)
+  if type(left) ~= type(right) then return false end
+  if type(left) ~= "table" then return left == right end
+  for key, value in pairs(left) do
+    if not deep_equal(value, right[key]) then return false end
+  end
+  for key in pairs(right) do
+    if left[key] == nil then return false end
+  end
+  return true
+end
+
+local function position_of(order, target)
+  for position, key in ipairs(order) do
+    if key == target then return position end
   end
   return nil
+end
+
+function M.expected_outcome(order)
+  for position, key in ipairs(order) do
+    if key == "countdown" then return revival.ROUTE.NORMAL, position end
+    if key == "use_now" then return revival.ROUTE.REVIVE_NOW, position end
+    if key == "use_safe" then return revival.ROUTE.REVIVE_SAFE, position end
+  end
+  return nil, nil
+end
+
+function M.expected_route(order)
+  return (M.expected_outcome(order))
+end
+
+local function expected_profile(route)
+  local isSafe = route == revival.ROUTE.REVIVE_SAFE
+  local removedSkill
+  if not isSafe then removedSkill = 28 end
+  return {
+    route = route,
+    growth = isSafe and {
+      level = 8,
+      xpQuarters = 500,
+      skills = { 10, 19, 27, 20, 21, 22, 28 },
+      choices = { 1, 2, 6 },
+    } or {
+      level = 7,
+      xpQuarters = 200,
+      skills = { 10, 19, 27, 20, 21, 22 },
+      choices = { 1, 2, 28 },
+    },
+    equipment = { owned = { 1, 2, 6, 14, 20 }, ammoId = 1 },
+    reviveCounts = {
+      revive_now = route == revival.ROUTE.REVIVE_NOW and 0 or 1,
+      revive_safe = route == revival.ROUTE.REVIVE_SAFE and 0 or 1,
+    },
+    creditedCounts = { revive_now = 1, revive_safe = 1 },
+    wallet = { diamondBalance = 0, beriBalance = 110 },
+    removedSkill = removedSkill,
+    spentReviveCount = route == revival.ROUTE.NORMAL and 0 or 1,
+    requestId = route == revival.ROUTE.REVIVE_NOW and "req-revive-now-1"
+      or (route == revival.ROUTE.REVIVE_SAFE and "req-revive-safe-1" or nil),
+    receiveSeq = route == revival.ROUTE.REVIVE_NOW and 2
+      or (route == revival.ROUTE.REVIVE_SAFE and 3 or 0),
+    shieldUntil = M.SPAWN_CONFIRM_T + revival.SHIELD_SECONDS,
+  }
+end
+
+local function expected_history(expected, entryId, settledAt, deferredReward)
+  return {
+    deathId = M.DEATH_ID,
+    settlementMode = expected.route,
+    route = expected.route,
+    requestId = expected.requestId,
+    opId = profile_schema.make_event_op_id(revival.EVENT_TYPE.SETTLE, M.DEATH_ID),
+    entryId = entryId,
+    receiveSeq = expected.receiveSeq,
+    previousVoyageId = M.SUNK_VOYAGE_ID,
+    newVoyageId = M.NEW_VOYAGE_ID,
+    settledAtSeconds = settledAt,
+    removedSkill = expected.removedSkill,
+    spentReviveCount = expected.spentReviveCount,
+    beriDelta = deferredReward and 60 or 0,
+    xpQuartersDelta = deferredReward and 200 or 0,
+  }
+end
+
+local function check_settled_profile(profile, expected, check, prefix)
+  check(type(profile) == "table", prefix .. "_profile_present")
+  if type(profile) ~= "table" then return nil end
+  check(profile.pendingDeath == nil, prefix .. "_pending_cleared")
+  check(deep_equal(profile.growth, expected.growth), prefix .. "_growth_full",
+    profile.growth and (tostring(profile.growth.level) .. ":" .. tostring(profile.growth.xpQuarters)) or nil)
+  check(deep_equal(profile.equipment, expected.equipment), prefix .. "_equipment_full")
+  check(deep_equal(profile.reviveCounts, expected.reviveCounts), prefix .. "_revive_counts_full",
+    profile.reviveCounts and (tostring(profile.reviveCounts.revive_now) .. "/"
+      .. tostring(profile.reviveCounts.revive_safe)) or nil)
+  check(deep_equal(profile.wallet, expected.wallet), prefix .. "_wallet_full",
+    profile.wallet and profile.wallet.beriBalance or nil)
+  check(type(profile.entitlements) == "table"
+    and deep_equal(profile.entitlements.creditedCounts, expected.creditedCounts),
+    prefix .. "_credited_counts_full")
+
+  local summary = revival.ship_summary(profile)
+  local isSafe = expected.route == revival.ROUTE.REVIVE_SAFE
+  check(summary.level == expected.growth.level and summary.xpQuarters == expected.growth.xpQuarters
+    and summary.experience == expected.growth.xpQuarters / 4
+    and summary.xpToNext == (isSafe and 450 or 400), prefix .. "_summary_growth",
+    tostring(summary.level) .. ":" .. tostring(summary.experience))
+  check(summary.hullTier == (isSafe and 3 or 2) and summary.cannonCount == (isSafe and 8 or 4),
+    prefix .. "_summary_ship", tostring(summary.hullTier) .. ":" .. tostring(summary.cannonCount))
+  check(summary.beriBalance == 110 and summary.hasSolidAmmo == true,
+    prefix .. "_summary_wallet_ammo", summary.beriBalance)
+  return summary
+end
+
+local function check_revival_spawn(profile, expected, settledAt, confirmed, check, prefix)
+  local expectedSpawn = {
+    deathId = M.DEATH_ID,
+    voyageId = M.NEW_VOYAGE_ID,
+    previousVoyageId = M.SUNK_VOYAGE_ID,
+    settlementMode = expected.route,
+    committedAtSeconds = settledAt,
+    spawnedConfirmed = confirmed,
+    shieldDurationSeconds = revival.SHIELD_SECONDS,
+  }
+  if confirmed then
+    expectedSpawn.firstSpawnAtSeconds = M.SPAWN_CONFIRM_T
+    expectedSpawn.shieldUntilSeconds = expected.shieldUntil
+  end
+  check(deep_equal(profile.revivalSpawn, expectedSpawn), prefix .. "_spawn_full")
+  if not confirmed then return end
+
+  local state = revival.get_spawn_state(profile, M.SPAWN_CONFIRM_T + 1)
+  check(state.state == "spawned" and state.needsSpawn == false
+    and state.settlementMode == expected.route
+    and state.voyageId == M.NEW_VOYAGE_ID and state.previousVoyageId == M.SUNK_VOYAGE_ID
+    and state.shieldStarted == true and state.firstSpawnAtSeconds == M.SPAWN_CONFIRM_T
+    and state.shieldUntilSeconds == expected.shieldUntil
+    and state.shieldDurationSeconds == revival.SHIELD_SECONDS
+    and state.streak == 0 and deep_equal(state.reviveCounts, expected.reviveCounts),
+    prefix .. "_spawn_state", state.state)
+end
+
+local function is_rejected_lease_write(result)
+  if type(result) ~= "table" or result.ok ~= false or result.mutated ~= false then return false end
+  local reason = result.reason
+  return reason == profile_schema.CANCEL_REASON.LEASE_LOST
+    or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
+    or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
+    or reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
+end
+
+local function verify_stale_ledger(backend, ledger, entryId, storageKey, label, nowSeconds, check)
+  local beforeRaw = backend:peek_raw(DATASTORE_NAME, SCOPE, storageKey)
+  local beforeRevision = beforeRaw and beforeRaw.revision
+  local beforeCalls = #backend.calls
+  local settle = ledger:settle_revival({
+    accountKey = M.ACCOUNT_KEY,
+    entryId = entryId,
+    deathId = M.DEATH_ID,
+    route = revival.ROUTE.REVIVE_NOW,
+    requestId = label .. "-settle",
+    newVoyageId = "voyage_" .. label,
+  }, nowSeconds + 0.001)
+  local settleRejected = is_rejected_lease_write(settle)
+  check(settleRejected, label .. "_settle_rejected", settle and settle.reason)
+
+  local reward = ledger:credit_reward({
+    accountKey = M.ACCOUNT_KEY,
+    entryId = entryId,
+    eventType = "kill_reward",
+    businessId = label .. "-reward",
+    hitOrder = 102,
+    xpQuarters = 4,
+    beri = 1,
+  }, nowSeconds + 0.002)
+  local rewardRejected = is_rejected_lease_write(reward)
+  check(rewardRejected, label .. "_reward_rejected", reward and reward.reason)
+
+  local afterRaw = backend:peek_raw(DATASTORE_NAME, SCOPE, storageKey)
+  local rawUnchanged = deep_equal(beforeRaw, afterRaw)
+  check(rawUnchanged, label .. "_raw_unchanged")
+  check(afterRaw ~= nil and afterRaw.revision == beforeRevision, label .. "_revision_unchanged",
+    afterRaw and afterRaw.revision)
+  local committed = 0
+  for index = beforeCalls + 1, #backend.calls do
+    local call = backend.calls[index]
+    if call.op == "update" and call.outcome == "committed" then
+      committed = committed + 1
+    end
+  end
+  check(committed == 0, label .. "_no_committed_write", committed)
+  return settleRejected and rewardRejected and rawUnchanged and committed == 0
 end
 
 function M.permutations()
@@ -110,11 +295,9 @@ function M.permutations()
   return result
 end
 
-local function contains(list, value)
-  for _, item in ipairs(list or {}) do
-    if item == value then return true end
-  end
-  return false
+local function record_problem(env, label, detail)
+  env.problems[#env.problems + 1] = label
+    .. (detail ~= nil and ("(" .. tostring(detail) .. ")") or "")
 end
 
 local function execute_event(env, key, atSeconds)
@@ -138,28 +321,79 @@ local function execute_event(env, key, atSeconds)
     return env.ledger:settle_revival(base, atSeconds)
   end
   if key == "wait_buy_ammo" then
+    local beforeLease = env.ledger.profileStore:get_active_lease(M.ACCOUNT_KEY)
+    local pendingBefore = beforeLease ~= nil and beforeLease.profile.pendingDeath ~= nil
     local shopOpen = env.ledger:set_revival_pause({
       accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID, shopOpen = true,
     }, atSeconds)
-    local shopOk = shopOpen.ok == true or shopOpen.reason == "no_pending_death"
-    if not shopOk then env.problems[#env.problems + 1] = "shop_open_failed:" .. tostring(shopOpen.reason) end
-    if shopOpen.ok and shopOpen.paused then
+    local minHold = revival.MIN_HOLD_SECONDS
+    if pendingBefore then
+      env.pendingPauseChecks = env.pendingPauseChecks + 1
+      local shopOpenOk = shopOpen.ok == true and shopOpen.paused == true and shopOpen.mutated == true
+      if not shopOpenOk then
+        record_problem(env, "shop_pause_open_failed",
+          tostring(shopOpen.reason) .. ":" .. tostring(shopOpen.paused))
+      end
+      if type(shopOpen.remainingSeconds) ~= "number" or shopOpen.remainingSeconds < minHold then
+        record_problem(env, "shop_pause_minimum_hold", shopOpen.remainingSeconds)
+      end
+      local openLease = env.ledger.profileStore:get_active_lease(M.ACCOUNT_KEY)
+      local openPending = openLease and openLease.profile.pendingDeath
+      if not openPending or type(openPending.pauseReasons) ~= "table"
+        or openPending.pauseReasons.shop ~= true or openPending.pausedAtSeconds == nil then
+        record_problem(env, "shop_pause_not_persisted")
+      end
       local held = env.ledger:tick_revival({
         accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID,
       }, atSeconds + 0.01)
-      if held.settled ~= false or (held.remainingSeconds ~= nil and held.remainingSeconds < 1) then
-        env.problems[#env.problems + 1] = "shop_failed_to_hold_normal_expiry"
+      if held.ok ~= true or held.settled ~= false or held.mutated ~= false
+        or held.paused ~= true or held.reason ~= "countdown_paused"
+        or type(held.remainingSeconds) ~= "number" or held.remainingSeconds < minHold then
+        record_problem(env, "shop_failed_to_hold_normal_expiry",
+          tostring(held.reason) .. ":" .. tostring(held.remainingSeconds))
       end
+    elseif shopOpen.ok ~= false or shopOpen.mutated ~= false
+      or shopOpen.reason ~= "no_pending_death" then
+      record_problem(env, "shop_open_after_settlement_failed",
+        tostring(shopOpen.ok) .. ":" .. tostring(shopOpen.reason))
     end
     local buy = env.ledger:purchase({
       accountKey = M.ACCOUNT_KEY, entryId = env.entryId, businessId = "buy-solid-wait-1", itemId = 2,
     }, atSeconds + 0.02)
-    if buy.ok ~= true then env.problems[#env.problems + 1] = "buy_solid_failed:" .. tostring(buy.reason) end
+    if buy.ok ~= true then record_problem(env, "buy_solid_failed", buy.reason) end
+    if pendingBefore then env.pendingPauseChecks = env.pendingPauseChecks + 1 end
     local shopClose = env.ledger:set_revival_pause({
       accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID, shopOpen = false,
     }, atSeconds + 0.05)
-    local closeOk = shopClose.ok == true or shopClose.reason == "no_pending_death"
-    if not closeOk then env.problems[#env.problems + 1] = "shop_close_failed:" .. tostring(shopClose.reason) end
+    if pendingBefore then
+      if shopClose.ok ~= true or shopClose.paused ~= false or shopClose.mutated ~= true then
+        record_problem(env, "shop_pause_close_failed",
+          tostring(shopClose.reason) .. ":" .. tostring(shopClose.paused))
+      end
+      if type(shopClose.remainingSeconds) ~= "number" or shopClose.remainingSeconds < minHold then
+        record_problem(env, "shop_resume_minimum_hold", shopClose.remainingSeconds)
+      end
+      local closeLease = env.ledger.profileStore:get_active_lease(M.ACCOUNT_KEY)
+      local closePending = closeLease and closeLease.profile.pendingDeath
+      if not closePending or closePending.pausedAtSeconds ~= nil
+        or type(closePending.pauseReasons) ~= "table" or closePending.pauseReasons.shop ~= nil then
+        record_problem(env, "shop_pause_not_cleared_on_close")
+      end
+      local resumed = env.ledger:tick_revival({
+        accountKey = M.ACCOUNT_KEY, entryId = env.entryId, deathId = M.DEATH_ID,
+      }, atSeconds + 0.06)
+      if resumed.ok ~= true or resumed.settled ~= false or resumed.mutated ~= false
+        or resumed.paused ~= false or resumed.reason ~= "countdown_not_due"
+        or type(resumed.remainingSeconds) ~= "number"
+        or resumed.remainingSeconds <= 0 or resumed.remainingSeconds >= minHold then
+        record_problem(env, "shop_countdown_not_resumed",
+          tostring(resumed.reason) .. ":" .. tostring(resumed.remainingSeconds))
+      end
+    elseif shopClose.ok ~= false or shopClose.mutated ~= false
+      or shopClose.reason ~= "no_pending_death" then
+      record_problem(env, "shop_close_after_settlement_failed",
+        tostring(shopClose.ok) .. ":" .. tostring(shopClose.reason))
+    end
     return buy
   end
   if key == "inflight_kill" then
@@ -204,7 +438,15 @@ function M.run_group(spec)
   local order = spec.order
   local cutPoint = spec.cutPoint
   local permIndex = spec.permIndex or 1
-  local expectedRoute = M.expected_route(order)
+  local expectedRoute, routePosition = M.expected_outcome(order)
+  local entryA = "entry-owner-A"
+  local entryB = "entry-rejoin-B"
+  local entryC = "entry-after-spawn-C"
+  local expectedWriter = routePosition <= cutPoint and "A" or "B"
+  local expectedEntry = expectedWriter == "A" and entryA or entryB
+  local inflightPosition = position_of(order, "inflight_kill")
+  local deferredReward = inflightPosition ~= nil and inflightPosition < routePosition
+  local expected = expected_profile(expectedRoute)
   local problems = {}
   local function check(cond, label, detail)
     if not cond then
@@ -215,7 +457,6 @@ function M.run_group(spec)
   local backend = datastore_fixture.new()
   local storeA = open_store(backend, "writer-A")
   local ledgerA = open_ledger(storeA)
-  local entryA = "entry-owner-A"
   local acquiredA = acquire(storeA, entryA, "owner-A", M.FREEZE_T)
   check(acquiredA.ok == true and acquiredA.createdNew == true, "initial_acquire", acquiredA.reason)
 
@@ -241,13 +482,27 @@ function M.run_group(spec)
   check(pending and pending.voyageId == M.SUNK_VOYAGE_ID and pending.entryId == entryA, "freeze_voyage_entry")
 
   local settlementWrites = 0
-  local function perform(env, key, at)
+  local settlementWriters = { A = 0, B = 0 }
+  local committedSettlementWriter = nil
+  local committedSettlementAt = nil
+  local function perform(env, key, at, writer)
     local result = execute_event(env, key, at)
-    if result.settled and result.mutated then settlementWrites = settlementWrites + 1 end
+    if result.settled and result.mutated then
+      settlementWrites = settlementWrites + 1
+      settlementWriters[writer] = (settlementWriters[writer] or 0) + 1
+      committedSettlementWriter = writer
+      committedSettlementAt = at
+    end
+    return result
   end
-  local envA = { ledger = ledgerA, entryId = entryA, problems = problems }
+  local envA = {
+    ledger = ledgerA,
+    entryId = entryA,
+    problems = problems,
+    pendingPauseChecks = 0,
+  }
   for index = 1, cutPoint do
-    perform(envA, order[index], step_time(index))
+    perform(envA, order[index], step_time(index), "A")
   end
 
   -- 切换点：释放旧持有者并重建全新 store / ledger / owner / entryId，随后在新所有者上重放全部 5 事件。
@@ -257,7 +512,6 @@ function M.run_group(spec)
 
   local storeB = open_store(backend, "writer-B")
   local ledgerB = open_ledger(storeB)
-  local entryB = "entry-rejoin-B"
   local rejoinNow = switchNow + 0.02
   local acquiredB = acquire(storeB, entryB, "owner-B", rejoinNow)
   check(acquiredB.ok == true and acquiredB.createdNew == false, "reacquire_owner_B", acquiredB.reason)
@@ -292,67 +546,56 @@ function M.run_group(spec)
       "pending_spawn_distinguished_on_rejoin", state.state)
   end
 
-  local envB = { ledger = ledgerB, entryId = entryB, problems = problems }
+  local envB = {
+    ledger = ledgerB,
+    entryId = entryB,
+    problems = problems,
+    pendingPauseChecks = 0,
+  }
   local replayStart = math.max(M.REVIVE_AT, rejoinNow)
+  local expectedSettledAt = expectedWriter == "A"
+    and step_time(routePosition) or step_time(routePosition, replayStart)
+  local expectedHistory = expected_history(expected, expectedEntry, expectedSettledAt, deferredReward)
   for index, key in ipairs(order) do
-    perform(envB, key, step_time(index, replayStart))
+    perform(envB, key, step_time(index, replayStart), "B")
   end
 
   -- 在新所有者上再次重放三路结算请求，验证修订号与账面完全不再变化。
   local revAfterReplay = storeB:get_active_lease(M.ACCOUNT_KEY).profile.revision
   for _, key in ipairs({ "countdown", "use_now", "use_safe" }) do
-    perform(envB, key, step_time(#order, replayStart) + 0.5)
+    perform(envB, key, step_time(#order, replayStart) + 0.5, "B")
   end
-  local profileAfterDup = storeB:get_active_lease(M.ACCOUNT_KEY).profile
-  check(profileAfterDup.revision == revAfterReplay, "replay_revision_unchanged")
-
-  local historyCountForDeath = 0
-  for _, entry in ipairs(profileAfterDup.deathHistory or {}) do
-    if entry.deathId == M.DEATH_ID then historyCountForDeath = historyCountForDeath + 1 end
+  local leaseB = storeB:get_active_lease(M.ACCOUNT_KEY)
+  local rawB = backend:peek_raw(DATASTORE_NAME, SCOPE, leaseB.storageKey)
+  check(leaseB.profile.revision == revAfterReplay, "replay_revision_unchanged")
+  check(deep_equal(leaseB.profile, rawB), "b_lease_matches_persisted")
+  check_settled_profile(rawB, expected, check, "b_persisted")
+  local historyCountB = 0
+  for _, entry in ipairs(rawB.deathHistory or {}) do
+    if entry.deathId == M.DEATH_ID then historyCountB = historyCountB + 1 end
   end
-  check(historyCountForDeath == 1 and #profileAfterDup.deathHistory == 1, "death_settled_once",
-    tostring(historyCountForDeath))
-  check(profileAfterDup.pendingDeath == nil, "pending_death_cleared")
+  check(historyCountB == 1 and #rawB.deathHistory == 1, "death_settled_once",
+    tostring(historyCountB))
+  check(deep_equal(rawB.deathHistory[1], expectedHistory), "b_history_full")
+  check_revival_spawn(rawB, expected, expectedSettledAt, false, check, "b_pre_confirm")
 
-  local summary = revival.ship_summary(profileAfterDup)
-  local isSafe = expectedRoute == revival.ROUTE.REVIVE_SAFE
-  local expectedReviveNowLeft = expectedRoute == revival.ROUTE.REVIVE_NOW and 0 or 1
-  local expectedReviveSafeLeft = expectedRoute == revival.ROUTE.REVIVE_SAFE and 0 or 1
+  local otherWriter = expectedWriter == "A" and "B" or "A"
+  check(settlementWrites == 1, "single_settlement_across_owners", settlementWrites)
+  check(settlementWriters[expectedWriter] == 1 and settlementWriters[otherWriter] == 0,
+    "expected_writer_" .. expectedWriter,
+    "actual=" .. tostring(committedSettlementWriter) .. ",writes=" .. tostring(settlementWrites))
+  check(committedSettlementWriter == expectedWriter, "settlement_winner_" .. expectedWriter,
+    committedSettlementWriter)
+  check(committedSettlementAt ~= nil
+    and math.abs(committedSettlementAt - expectedSettledAt) < 1e-6,
+    "settlement_time_matches_expected_writer",
+    tostring(committedSettlementAt) .. ":" .. tostring(expectedSettledAt))
 
-  check(profileAfterDup.reviveCounts.revive_now == expectedReviveNowLeft
-    and profileAfterDup.reviveCounts.revive_safe == expectedReviveSafeLeft,
-    "revive_counts_deduction", tostring(profileAfterDup.reviveCounts.revive_now)
-      .. "/" .. tostring(profileAfterDup.reviveCounts.revive_safe))
-  check(profileAfterDup.entitlements.creditedCounts.revive_now == 1
-    and profileAfterDup.entitlements.creditedCounts.revive_safe == 1, "credited_history_unchanged")
-  check(summary.beriBalance == 110, "beri_110", summary.beriBalance)
-  check(summary.hasSolidAmmo == true, "solid_ammo_owned")
-
-  if isSafe then
-    check(summary.level == 8 and summary.experience == 125 and summary.xpToNext == 450,
-      "safe_growth_kept_and_post_xp", tostring(summary.level) .. ":" .. tostring(summary.experience))
-    check(summary.xpQuarters == 500, "safe_xp_quarters", summary.xpQuarters)
-    check(summary.cannonCount == 8 and summary.hullTier == 3, "safe_cannon_8")
-    check(#summary.skills == 7 and contains(summary.skills, 28), "safe_skills_7")
-    check(#summary.choices == 3 and summary.choices[1] == 1 and summary.choices[2] == 2 and summary.choices[3] == 6,
-      "safe_original_choices")
-  else
-    check(summary.level == 7 and summary.experience == 50 and summary.xpToNext == 400,
-      "penalty_growth_and_post_xp", tostring(summary.level) .. ":" .. tostring(summary.experience))
-    check(summary.xpQuarters == 200, "penalty_xp_quarters", summary.xpQuarters)
-    check(summary.cannonCount == 4 and summary.hullTier == 2, "penalty_cannon_4")
-    check(#summary.skills == 6 and not contains(summary.skills, 28), "penalty_skills_6_removed_28")
-    check(contains(summary.choices, 28) and #summary.choices == 3, "penalty_redelivered_with_28")
-    if summary.choices[1] ~= 1 or summary.choices[2] ~= 2 or summary.choices[3] ~= 28 then
-      problems[#problems + 1] = "penalty_deterministic_choices_1_2_28"
-    end
-  end
-
-  local spawnBeforeConfirm = revival.get_spawn_state(profileAfterDup, M.SPAWN_CONFIRM_T - 0.1)
+  local spawnBeforeConfirm = revival.get_spawn_state(rawB, M.SPAWN_CONFIRM_T - 0.1)
   check(spawnBeforeConfirm.state == "committed_pending_spawn" and spawnBeforeConfirm.needsSpawn == true
     and spawnBeforeConfirm.voyageId == M.NEW_VOYAGE_ID and spawnBeforeConfirm.shieldUntil == nil,
     "committed_before_build_state", spawnBeforeConfirm.state)
-  local preBuildCombat = revival.build_combat_state(profileAfterDup, { shieldUntilSeconds = spawnBeforeConfirm.shieldUntil })
+  local preBuildCombat = revival.build_combat_state(rawB, { shieldUntilSeconds = spawnBeforeConfirm.shieldUntil })
   check(combat_protocol.valid_state(preBuildCombat) == true and preBuildCombat.shieldUntil == nil
     and preBuildCombat.hp == preBuildCombat.maxHp and preBuildCombat.streak == 0,
     "pre_build_combat_full_hp_no_shield_yet")
@@ -360,66 +603,131 @@ function M.run_group(spec)
   local confirmed = ledgerB:confirm_revival_spawn({
     accountKey = M.ACCOUNT_KEY, entryId = entryB, voyageId = spawnBeforeConfirm.voyageId,
   }, M.SPAWN_CONFIRM_T)
-  local expectedShieldUntil = M.SPAWN_CONFIRM_T + 5
-  check(confirmed.ok == true and confirmed.shieldUntilSeconds == expectedShieldUntil,
+  local expectedShieldUntil = expected.shieldUntil
+  check(confirmed.ok == true and confirmed.mutated == true
+    and confirmed.firstSpawnAtSeconds == M.SPAWN_CONFIRM_T
+    and confirmed.shieldUntilSeconds == expectedShieldUntil,
     "confirm_spawn_shield_5", confirmed.shieldUntilSeconds)
+  local rawConfirmed = backend:peek_raw(DATASTORE_NAME, SCOPE, leaseB.storageKey)
+  check_settled_profile(rawConfirmed, expected, check, "confirmed_b_persisted")
+  check(deep_equal(rawConfirmed.deathHistory[1], expectedHistory), "confirmed_b_history_full")
+  check_revival_spawn(rawConfirmed, expected, expectedSettledAt, true, check, "confirmed_b_persisted")
 
   -- 建船后再次切换所有者（owner C），核对沿用同一出船编号与原护盾到期时刻、不触发二次结算。
   local releasedB = storeB:release_entry({ accountKey = M.ACCOUNT_KEY, entryId = entryB }, M.SPAWN_CONFIRM_T + 0.5)
   check(releasedB.ok == true, "release_owner_B_after_build")
   local storeC = open_store(backend, "writer-C")
   local ledgerC = open_ledger(storeC)
-  local entryC = "entry-after-spawn-C"
   local acquiredC = acquire(storeC, entryC, "owner-C", M.SPAWN_CONFIRM_T + 1)
   check(acquiredC.ok == true, "reacquire_owner_C_after_build", acquiredC.reason)
-  local profileC = storeC:get_active_lease(M.ACCOUNT_KEY).profile
-  local spawnAfter = revival.get_spawn_state(profileC, M.SPAWN_CONFIRM_T + 1)
+  local leaseC = storeC:get_active_lease(M.ACCOUNT_KEY)
+  local profileC = leaseC.profile
+  local rawC = backend:peek_raw(DATASTORE_NAME, SCOPE, leaseC.storageKey)
+  check(deep_equal(profileC, rawC), "c_return_matches_persisted")
+  check_settled_profile(profileC, expected, check, "c_returned")
+  check_settled_profile(rawC, expected, check, "c_persisted")
+  check(deep_equal(rawC.deathHistory[1], expectedHistory), "c_persisted_history_full")
+  check_revival_spawn(profileC, expected, expectedSettledAt, true, check, "c_returned")
+  check_revival_spawn(rawC, expected, expectedSettledAt, true, check, "c_persisted")
+  local settleOps = 0
+  for opId in pairs(rawC.processedOps or {}) do
+    if opId:match("^revive_settle:") then settleOps = settleOps + 1 end
+  end
+  check(rawC.processedOps[expectedHistory.opId] ~= nil and settleOps == 1,
+    "settlement_op_persisted_once", settleOps)
+
+  local spawnAfter = revival.get_spawn_state(rawC, M.SPAWN_CONFIRM_T + 1)
   check(spawnAfter.state == "spawned" and spawnAfter.needsSpawn == false
     and spawnAfter.voyageId == M.NEW_VOYAGE_ID and spawnAfter.shieldUntil == expectedShieldUntil,
     "after_build_rejoin_keeps_voyage_and_shield", spawnAfter.state)
-  local combatC = revival.build_combat_state(profileC, { shieldUntilSeconds = spawnAfter.shieldUntil })
+  local combatC = revival.build_combat_state(rawC, { shieldUntilSeconds = spawnAfter.shieldUntil })
+  local expectedCombatGrowth = {
+    level = expected.growth.level,
+    experience = expected.growth.xpQuarters / 4,
+    balance = 110,
+    skills = profile_schema.deep_copy(expected.growth.skills),
+    choices = profile_schema.deep_copy(expected.growth.choices),
+    pendingChoices = expected.growth.level - #expected.growth.skills,
+  }
+  local isSafe = expectedRoute == revival.ROUTE.REVIVE_SAFE
   check(combat_protocol.valid_state(combatC) == true and combatC.shieldUntil == expectedShieldUntil
     and combatC.hp == combatC.maxHp and combatC.streak == 0 and combatC.death == nil
-    and combatC.growth.balance == 110, "spawned_combat_state_valid")
+    and combatC.ammoId == 1 and deep_equal(combatC.ownedAmmo, { 1, 2 })
+    and deep_equal(combatC.equipment, { owned = { 6, 14, 20 } })
+    and combatC.hullTier == (isSafe and 3 or 2)
+    and deep_equal(combatC.growth, expectedCombatGrowth), "spawned_combat_state_valid")
+
+  local staleWriterRejections = 0
+  local staleWriters = {
+    { name = "A", ledger = ledgerA, entryId = entryA },
+    { name = "B", ledger = ledgerB, entryId = entryB },
+  }
+  for _, stale in ipairs(staleWriters) do
+    local label = "stale_old_" .. stale.name .. "_after_C"
+    local rejected = verify_stale_ledger(
+      backend, stale.ledger, stale.entryId, leaseC.storageKey, label, M.SPAWN_CONFIRM_T + 1, check)
+    if rejected then staleWriterRejections = staleWriterRejections + 1 end
+  end
+  check(deep_equal(backend:peek_raw(DATASTORE_NAME, SCOPE, leaseC.storageKey), rawC),
+    "c_raw_unchanged_after_stale_old_writers")
+
+  local beforeLateCalls = #backend.calls
+  local beforeLateRaw = backend:peek_raw(DATASTORE_NAME, SCOPE, leaseC.storageKey)
   local lateConfirm = ledgerC:confirm_revival_spawn({
     accountKey = M.ACCOUNT_KEY, entryId = entryC, voyageId = M.NEW_VOYAGE_ID,
   }, expectedShieldUntil + 1)
-  check(lateConfirm.ok == true and lateConfirm.shieldUntilSeconds == expectedShieldUntil,
-    "reconfirm_keeps_shield_deadline")
-
-  local deathEntry = nil
-  for _, entry in ipairs(profileC.deathHistory or {}) do
-    if entry.deathId == M.DEATH_ID then deathEntry = entry end
+  check(lateConfirm.ok == true and lateConfirm.idempotentReplay == true
+    and lateConfirm.mutated == false and lateConfirm.shieldUntilSeconds == expectedShieldUntil
+    and lateConfirm.firstSpawnAtSeconds == M.SPAWN_CONFIRM_T,
+    "reconfirm_keeps_shield_deadline", lateConfirm.shieldUntilSeconds)
+  local rawAfterC = backend:peek_raw(DATASTORE_NAME, SCOPE, leaseC.storageKey)
+  check(deep_equal(rawAfterC, beforeLateRaw), "late_confirm_raw_unchanged")
+  local lateCommitted = 0
+  for index = beforeLateCalls + 1, #backend.calls do
+    local call = backend.calls[index]
+    if call.op == "update" and call.outcome == "committed" then
+      lateCommitted = lateCommitted + 1
+    end
   end
-  check(deathEntry ~= nil and deathEntry.newVoyageId == M.NEW_VOYAGE_ID
-    and deathEntry.previousVoyageId == M.SUNK_VOYAGE_ID, "death_history_voyage_links")
-  check(deathEntry ~= nil and (deathEntry.entryId == entryB
-    or (cutPoint > 0 and deathEntry.entryId == entryA)), "death_history_entry_recorded")
-  check(deathEntry and deathEntry.settlementMode == expectedRoute, "first_valid_route_wins")
-  check(settlementWrites == 1, "single_settlement_across_owners", settlementWrites)
+  check(lateCommitted == 0, "late_confirm_zero_committed_writes", lateCommitted)
+  check_settled_profile(rawAfterC, expected, check, "final_c_persisted")
+  check_revival_spawn(rawAfterC, expected, expectedSettledAt, true, check, "final_c_persisted")
+
+  local deathEntry = rawAfterC.deathHistory and rawAfterC.deathHistory[1]
+  local historyCountForDeath = 0
+  for _, entry in ipairs(rawAfterC.deathHistory or {}) do
+    if entry.deathId == M.DEATH_ID then historyCountForDeath = historyCountForDeath + 1 end
+  end
+  local settlementWriter = deathEntry and (deathEntry.entryId == entryA and "A"
+    or (deathEntry.entryId == entryB and "B" or nil)) or nil
+  local summaryC = revival.ship_summary(rawAfterC)
 
   return {
     permIndex = permIndex,
     cutPoint = cutPoint,
     order = table.concat(order, "|"),
     expectedRoute = expectedRoute,
+    expectedWriter = expectedWriter,
+    settlementWriter = settlementWriter,
     settlementMode = deathEntry and deathEntry.settlementMode or nil,
-    deathHistoryCount = #profileC.deathHistory,
+    deathHistoryCount = #rawAfterC.deathHistory,
     deathEntryCount = historyCountForDeath,
     settleMutations = settlementWrites,
-    reviveNowLeft = profileC.reviveCounts.revive_now,
-    reviveSafeLeft = profileC.reviveCounts.revive_safe,
-    beriBalance = summary.beriBalance,
-    level = summary.level,
-    experience = summary.experience,
-    xpQuarters = summary.xpQuarters,
-    xpToNext = summary.xpToNext,
-    cannonCount = summary.cannonCount,
-    hullTier = summary.hullTier,
-    choices = summary.choices,
+    reviveNowLeft = rawAfterC.reviveCounts.revive_now,
+    reviveSafeLeft = rawAfterC.reviveCounts.revive_safe,
+    beriBalance = summaryC.beriBalance,
+    level = summaryC.level,
+    experience = summaryC.experience,
+    xpQuarters = summaryC.xpQuarters,
+    xpToNext = summaryC.xpToNext,
+    cannonCount = summaryC.cannonCount,
+    hullTier = summaryC.hullTier,
+    choices = summaryC.choices,
     removedSkill = deathEntry and deathEntry.removedSkill or nil,
-    newVoyageId = spawnAfter.voyageId,
-    shieldUntil = spawnAfter.shieldUntil,
+    newVoyageId = rawAfterC.revivalSpawn and rawAfterC.revivalSpawn.voyageId or nil,
+    shieldUntil = rawAfterC.revivalSpawn and rawAfterC.revivalSpawn.shieldUntilSeconds or nil,
+    pendingPauseChecks = envA.pendingPauseChecks + envB.pendingPauseChecks,
+    staleWriterRejections = staleWriterRejections,
     observedCommittedBeforeBuildOnSwitch = spawnObservedBeforeRebuild,
     passed = #problems == 0,
     problems = problems,
@@ -432,10 +740,14 @@ function M.run_all(options)
   local perms = M.permutations()
   local rows = {}
   local byRoute = { normal = 0, revive_now = 0, revive_safe = 0 }
+  local byExpectedWriter = { A = 0, B = 0 }
+  local bySettlementWriter = { A = 0, B = 0 }
   local byCutPoint = { [0] = 0 }
   for cut = 1, M.CUT_POINTS - 1 do byCutPoint[cut] = 0 end
   local failed = 0
   local observedRebuildBeforeSpawnCount = 0
+  local pendingPauseChecks = 0
+  local staleWriterRejections = 0
 
   for _, perm in ipairs(perms) do
     if not cfg.permFilter or cfg.permFilter(perm.permIndex) then
@@ -446,6 +758,14 @@ function M.run_all(options)
           order = perm.order,
         })
         rows[#rows + 1] = row
+        if byExpectedWriter[row.expectedWriter] ~= nil then
+          byExpectedWriter[row.expectedWriter] = byExpectedWriter[row.expectedWriter] + 1
+        end
+        if bySettlementWriter[row.settlementWriter] ~= nil then
+          bySettlementWriter[row.settlementWriter] = bySettlementWriter[row.settlementWriter] + 1
+        end
+        pendingPauseChecks = pendingPauseChecks + (row.pendingPauseChecks or 0)
+        staleWriterRejections = staleWriterRejections + (row.staleWriterRejections or 0)
         if row.passed then
           byRoute[row.settlementMode] = (byRoute[row.settlementMode] or 0) + 1
           byCutPoint[row.cutPoint] = (byCutPoint[row.cutPoint] or 0) + 1
@@ -467,7 +787,11 @@ function M.run_all(options)
     permutationsCount = #perms,
     cutPointsPerPermutation = M.CUT_POINTS,
     byRoute = byRoute,
+    byExpectedWriter = byExpectedWriter,
+    bySettlementWriter = bySettlementWriter,
     byCutPoint = byCutPoint,
+    pendingPauseChecks = pendingPauseChecks,
+    staleWriterRejections = staleWriterRejections,
     observedRebuildBeforeSpawnCount = observedRebuildBeforeSpawnCount,
     durationSeconds = os.clock() - startedAt,
     rows = rows,
@@ -480,6 +804,11 @@ function M.format_summary(summary)
       summary.total, summary.passed, summary.failed, summary.permutationsCount, summary.cutPointsPerPermutation),
     string.format("按胜出路线分组：normal=%d revive_now=%d revive_safe=%d",
       summary.byRoute.normal or 0, summary.byRoute.revive_now or 0, summary.byRoute.revive_safe or 0),
+    string.format("按结算写入者分组：expectedA=%d expectedB=%d actualA=%d actualB=%d",
+      summary.byExpectedWriter.A or 0, summary.byExpectedWriter.B or 0,
+      summary.bySettlementWriter.A or 0, summary.bySettlementWriter.B or 0),
+    string.format("关键断言计数：pendingPauseChecks=%d staleWriterRejections=%d",
+      summary.pendingPauseChecks or 0, summary.staleWriterRejections or 0),
   }
   local cutParts = {}
   for cut = 0, M.CUT_POINTS - 1 do
@@ -492,7 +821,8 @@ function M.format_summary(summary)
 end
 
 local CSV_HEADER = table.concat({
-  "groupIndex", "permIndex", "cutPoint", "order", "expectedRoute", "settlementMode",
+  "groupIndex", "permIndex", "cutPoint", "order", "expectedRoute", "expectedWriter",
+  "settlementWriter", "settlementMode", "pendingPauseChecks", "staleWriterRejections",
   "deathHistoryCount", "settleMutations", "reviveNowLeft", "reviveSafeLeft",
   "beriBalance", "level", "experience", "xpToNext", "cannonCount", "hullTier",
   "removedSkill", "passed",
@@ -509,7 +839,8 @@ function M.format_csv_rows(summary)
   local lines = { CSV_HEADER }
   for index, row in ipairs(summary.rows or {}) do
     local fields = {
-      index, row.permIndex, row.cutPoint, row.order, row.expectedRoute, row.settlementMode,
+      index, row.permIndex, row.cutPoint, row.order, row.expectedRoute, row.expectedWriter,
+      row.settlementWriter, row.settlementMode, row.pendingPauseChecks, row.staleWriterRejections,
       row.deathHistoryCount, row.settleMutations, row.reviveNowLeft, row.reviveSafeLeft,
       row.beriBalance, row.level, row.experience, row.xpToNext, row.cannonCount, row.hullTier,
       row.removedSkill or "", row.passed,
