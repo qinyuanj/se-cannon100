@@ -120,7 +120,7 @@ local function spawn_ship_for_session(state, session, nowSeconds)
   session.weaponReceipts = {}
   session.combat = {
     cooldowns = {}, hp = initialShip.maxHp, maxHp = initialShip.maxHp,
-    hullTier = initialShip.hullTier, ammoId = initialShip.ammoId,
+    hullTier = initialShip.hullTier, ammoId = initialShip.ammoId, ownedAmmo = { initialShip.ammoId },
   }
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
@@ -532,6 +532,7 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   nextState.maxHp = nextState.maxHp or session.combat.maxHp
   nextState.hullTier = nextState.hullTier or session.combat.hullTier
   nextState.ammoId = nextState.ammoId or session.combat.ammoId
+  nextState.ownedAmmo = nextState.ownedAmmo or session.combat.ownedAmmo
   session.combat = nextState
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)
@@ -539,7 +540,7 @@ end
 
 -- 入队和物理步受理时都核对权限。同号已裁定、正在裁定或被拒绝时直接返回结果。
 function session_registry.check_weapon_intent(state, sender, payload)
-  local valid, reason = combat.validate_weapon_intent(payload)
+  local valid, reason = combat.validate_intent(payload)
   if not valid then return { action = "reject", reason = reason } end
   local authorized, denied = session_registry.validate_action_authority(
     state, sender, payload.entryId, payload.voyageId
@@ -589,9 +590,7 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
   session.snapshotVersion = session.snapshotVersion + 1
   local receipt = combat.build_receipt(payload, session.snapshotVersion, result)
   receipts[id] = combat.copy(receipt)
-  if receipt.cooldownUntil ~= nil then
-    session.combat.cooldowns[receipt.weapon] = receipt.cooldownUntil
-  end
+  combat.apply_receipt(session.combat, receipt)
   return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
 end
 

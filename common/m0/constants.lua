@@ -1,7 +1,7 @@
 -- M0 双端共享常量与枚举（零引擎依赖）。
 local constants = {
-  PROTOCOL_VERSION = 3,
-  BUILD_TAG = "m1-a6-r3",
+  PROTOCOL_VERSION = 4,
+  BUILD_TAG = "m1-a7-b1-r1",
   REMOTE_EVENT_NAME = "se_cannon100_m0_sync",
 
   SYNC_RETRY_INTERVAL_SECONDS = 1,
@@ -38,6 +38,8 @@ local constants = {
     CONTROL_INPUT = "control_input",
     WEAPON_INTENT = "weapon_intent",
     WEAPON_RECEIPT = "weapon_receipt",
+    SHIP_ACTION = "ship_action",
+    SHIP_ACTION_RECEIPT = "ship_action_receipt",
     AREA_REQUEST = "area_request",
     AREA_SNAPSHOT = "area_snapshot",
     AREA_DELTA = "area_delta",

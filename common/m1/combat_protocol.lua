@@ -93,6 +93,8 @@ end
 
 local function public_ship_fields(value)
   return (value.hp == nil or (finite(value.hp) and value.hp >= 0))
+    and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
+    and (value.shieldUntil == nil or finite(value.shieldUntil))
     and (value.hullTier == nil or valid_tier(value.hullTier))
     and (value.skin == nil or identifier(value.skin))
 end
@@ -101,6 +103,7 @@ function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
+    ownedAmmo = true, sprintUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
@@ -109,8 +112,8 @@ function combat.valid_state(value)
   return public_ship_fields(value)
     and (value.ammoId == nil or value.ammoId == 1 or value.ammoId == 2)
     and (value.sealedUntil == nil or finite(value.sealedUntil))
-    and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
-    and (value.shieldUntil == nil or finite(value.shieldUntil))
+    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, 2))
+    and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
     and (value.growth == nil or valid_growth(value.growth))
     and (death == nil or (only_fields(death, { id = true, reviveAt = true })
@@ -174,11 +177,46 @@ function combat.build_weapon_intent(entryId, voyageId, operationId, intent, conn
   return copy(msg)
 end
 
+local actionFields = {
+  connectionEpoch = true, type = true, protocolVersion = true, buildTag = true,
+  entryId = true, voyageId = true, operationId = true, action = true, ammoId = true,
+}
+
+function combat.validate_intent(msg)
+  if type(msg) ~= "table" or msg.type ~= types.SHIP_ACTION then return combat.validate_weapon_intent(msg) end
+  if not same_protocol(msg) then return false, reject.PROTOCOL_MISMATCH end
+  if not only_fields(msg, actionFields) or not valid_header(msg) or not identifier(msg.operationId) then
+    return false, reject.INVALID_PAYLOAD
+  end
+  if msg.action == "sprint" and msg.ammoId == nil then return true end
+  if msg.action == "select_ammo" and (msg.ammoId == 1 or msg.ammoId == 2) then return true end
+  return false, reject.INVALID_PAYLOAD
+end
+
+function combat.build_ship_action(entryId, voyageId, operationId, intent, connectionEpoch)
+  if type(intent) ~= "table" then return nil, reject.INVALID_PAYLOAD end
+  local msg = header(types.SHIP_ACTION, { entryId = entryId, voyageId = voyageId, connectionEpoch = connectionEpoch })
+  msg.operationId, msg.action, msg.ammoId = operationId, intent.action, intent.ammoId
+  local valid, reason = combat.validate_intent(msg)
+  if not valid then return nil, reason end
+  return msg
+end
+
 function combat.valid_receipt(msg)
-  if not valid_header(msg) or msg.type ~= types.WEAPON_RECEIPT or not identifier(msg.operationId)
-    or not weapons.is_known(msg.weapon)
+  if not valid_header(msg) or not identifier(msg.operationId)
     or (msg.snapshotVersion ~= nil and (not integer(msg.snapshotVersion) or msg.snapshotVersion == 0))
     or (msg.cooldownUntil ~= nil and not finite(msg.cooldownUntil)) then return false end
+  if msg.type == types.SHIP_ACTION_RECEIPT then
+    if msg.weapon or msg.salvo or (msg.action ~= "sprint" and msg.action ~= "select_ammo") then return false end
+    if msg.accepted == false then return identifier(msg.reason) and msg.ammoId == nil and msg.sprintUntil == nil end
+    if msg.accepted ~= true or msg.reason ~= nil or msg.snapshotVersion == nil then return false end
+    if msg.action == "sprint" then
+      return msg.ammoId == nil and finite(msg.sprintUntil) and finite(msg.cooldownUntil)
+        and msg.sprintUntil <= msg.cooldownUntil
+    end
+    return msg.sprintUntil == nil and msg.cooldownUntil == nil and (msg.ammoId == 1 or msg.ammoId == 2)
+  end
+  if msg.type ~= types.WEAPON_RECEIPT or msg.action ~= nil or not weapons.is_known(msg.weapon) then return false end
   if msg.accepted == false then return identifier(msg.reason) and msg.salvo == nil end
   return msg.accepted == true and msg.reason == nil and msg.snapshotVersion ~= nil and msg.cooldownUntil ~= nil
     and valid_salvo(msg.salvo) and msg.salvo.voyageId == msg.voyageId and msg.salvo.weapon == msg.weapon
@@ -186,22 +224,34 @@ end
 
 function combat.build_receipt(intent, version, result)
   if type(result) ~= "table" then result = {} end
-  local receipt = header(types.WEAPON_RECEIPT, intent)
+  local kind = intent.action and types.SHIP_ACTION_RECEIPT or types.WEAPON_RECEIPT
+  local receipt = header(kind, intent)
   receipt.operationId, receipt.weapon = intent.operationId, intent.weapon
+  if intent.action then
+    receipt.action, receipt.ammoId, receipt.sprintUntil = intent.action, result.ammoId, result.sprintUntil
+  end
   receipt.snapshotVersion, receipt.accepted = version, result.accepted
   receipt.reason, receipt.cooldownUntil, receipt.salvo = result.reason, result.cooldownUntil, result.salvo
   if not combat.valid_receipt(receipt) then
     receipt.accepted, receipt.reason = false, "invalid_weapon_result"
-    receipt.cooldownUntil, receipt.salvo = nil, nil
+    receipt.cooldownUntil, receipt.salvo, receipt.ammoId, receipt.sprintUntil = nil, nil, nil, nil
   end
   return copy(receipt)
+end
+
+function combat.apply_receipt(state, receipt)
+  if receipt.cooldownUntil then state.cooldowns[receipt.weapon or receipt.action] = receipt.cooldownUntil end
+  if receipt.action == "sprint" and receipt.accepted then state.sprintUntil = receipt.sprintUntil end
+  if receipt.action == "select_ammo" and receipt.accepted then state.ammoId = receipt.ammoId end
 end
 
 function combat.valid_object(obj)
   if type(obj) ~= "table" or not identifier(obj.id) then return false end
   if obj.kind == "salvo" then return valid_salvo(obj) end
   if obj.kind == "ship" then
-    return only_fields(obj, { kind = true, id = true, position = true, hp = true, hullTier = true, skin = true })
+    return only_fields(obj, {
+      kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
+    })
       and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })

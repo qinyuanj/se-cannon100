@@ -5,6 +5,7 @@ local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
 
 local battle = {}
+local sprint = ship_stats.resolve({}).sprint
 
 function battle.new(options)
   return {
@@ -15,6 +16,21 @@ end
 
 local function deny(reason, deadline)
   return { accepted = false, reason = reason, cooldownUntil = deadline }
+end
+
+function battle.ship_action(session, intent, now)
+  local combat = session.combat
+  if combat.death or combat.hp == 0 then return deny("dead") end
+  if intent.action == "select_ammo" then
+    for _, id in ipairs(combat.ownedAmmo) do
+      if id == intent.ammoId then return { accepted = true, ammoId = id } end
+    end
+    return deny("ammo_locked")
+  end
+  if combat.sealedUntil and now < combat.sealedUntil then return deny("sealed") end
+  local deadline = combat.cooldowns.sprint
+  if deadline and now < deadline then return deny("cooldown", deadline) end
+  return { accepted = true, sprintUntil = now + sprint.duration, cooldownUntil = now + sprint.cooldown }
 end
 
 function battle.fire(state, session, intent, now)
