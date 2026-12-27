@@ -23,7 +23,6 @@ local function original_pose(ship, ratio)
   return geometry.interpolate_pose(ship.from, ship.to, ratio)
 end
 
--- 迷航在同一物理步内瞬移时拆分为瞬移前后两段，途中不产生碰撞。
 local function ship_contact(ship, a, b, startRatio, endRatio)
   local driftRatio = ship.driftRatio
   if ship.driftPose and driftRatio then

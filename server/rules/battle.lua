@@ -152,7 +152,6 @@ local function sync_effect_fields(session, bucket)
   end
 end
 
--- 入港清点燃、链弹与大风暴减速；护盾、加速符与封印不因入港解除。
 local function clear_harbor_effects(ship)
   local bucket = ship.effects
   continuous_effects.clear_damage(bucket)
@@ -433,7 +432,6 @@ local function original_pose(ship, ratio)
   return geometry.interpolate_pose(ship.from, ship.to, ratio)
 end
 
--- 已结算事件读取当前状态：迷航落点从瞬移时刻起生效。
 local function runtime_pose(ship, ratio)
   if ship.driftPose and ship.driftRatio and ratio >= ship.driftRatio - TIME_EPSILON then
     return ship.driftPose
@@ -543,7 +541,6 @@ local function bottle_candidate_less(first, second)
   return first.ship.index < second.ship.index
 end
 
--- 静态瓶位对移动船体：相对航迹从「瓶 - 起点船心」线性移动到「瓶 - 终点船心」。
 local function swept_bottle_ratio(ship, position, radius)
   local driftRatio = ship.driftRatio
   if not ship.driftPose or not driftRatio then
@@ -1121,7 +1118,6 @@ function battle.advance(state, sessions, field, now, repairs)
       return
     end
     for _, record in pairs(state.pickups.bottles) do
-      -- 迷航重排也以瓶的实际生成时刻为下界，避免按生成前的轨迹提前结算。
       schedule_bottle_candidate(frame, bottleHeap, ship, record, notBefore or record.spawnTime)
     end
   end
@@ -1203,7 +1199,6 @@ function battle.advance(state, sessions, field, now, repairs)
     while shotHeap[1] and shotHeap[1].event.time <= firstEvent.time + TIME_EPSILON do
       simultaneous[#simultaneous + 1] = heap_pop(shotHeap, shot_state_less)
     end
-    -- 只合并同刻命中同一宝箱批次的炮弹；其余炮弹留给 refresh_shots 重新入堆。
     local states = {}
     for _, shotState in ipairs(simultaneous) do
       local stateEvent = shotState.event

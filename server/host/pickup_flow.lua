@@ -35,7 +35,6 @@ local function submit(self, runtime, session, award)
     if self.pending[award.businessId] ~= award then return end
     if not result.ok then return retry() end
     self.pending[award.businessId] = nil
-    -- 钱包随主档回执更新，迟到的提示只能确认本航次仍在显示的那一批。
     local current = registry.get_session(runtime.registry, award.accountKey)
     local receipt = current and current.combat.pickup
     if receipt and current.voyageId == award.voyageId and receipt.id == award.businessId then

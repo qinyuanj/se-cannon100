@@ -1341,7 +1341,6 @@ function StoreMethods:run_leave_save_task(taskKey, nowSeconds, writeFailure)
   end
   local result
   if writeFailure then
-    -- 保留未决记录并停止续约，避免把补写超时当作一次成功释放。
     local lease = self.activeLeases[task.accountKey]
     if lease and lease.entryId == task.entryId then self.activeLeases[task.accountKey] = nil end
     task.opId = writeFailure.opId or task.opId

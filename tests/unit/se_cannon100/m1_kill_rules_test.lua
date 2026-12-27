@@ -164,7 +164,6 @@ describe("#36 击沉规则与四步账本", function()
     assert.is_false(replay.mutated)
     assert.are.equal(1, #env.store:get_active_lease("bravo").profile.reconciliation.outgoingDeaths)
 
-    -- 乙已有另一笔未结算 pendingDeath 时拒绝覆盖。
     local other = clue_params("entry_alpha", "death_2", {
       accountKey = "bravo", entryId = "entry_bravo", voyageId = "voyage_bravo_2",
       victimVoyageId = "voyage_bravo_2",
@@ -173,7 +172,6 @@ describe("#36 击沉规则与四步账本", function()
     assert.is_false(rejected.ok)
     assert.are.equal("pending_death_exists", rejected.reason)
 
-    -- 纯规则层核对：击杀者不一致与无乙档死因凭据均拒绝。
     local draft = profile_schema.deep_copy(env.store:get_active_lease("bravo").profile)
     local wrongKiller = clue_params("entry_alpha", "death_1", { killerAccountKey = "someone_else" })
     local okMatch, matchReason = kill_settlement.apply_confirm(draft, wrongKiller, 1008)
@@ -206,7 +204,6 @@ describe("#36 击沉规则与四步账本", function()
     })
     assert.is_true(env.ledger:confirm_kill_death(confirmParams, 1002).ok)
 
-    -- 乙在甲领赏前已普通复活：待发记录独立于 pendingDeath 生命周期保留。
     local settled = env.ledger:settle_revival({
       accountKey = "bravo", entryId = "entry_bravo", deathId = "death_1",
       route = "normal", newVoyageId = "voyage_bravo_2", requestId = "req_bravo_1",
@@ -327,7 +324,6 @@ describe("#36 击沉规则与四步账本", function()
     assert.are.equal(200, afterRevive.growth.xpQuarters)
     assert.is_nil(afterRevive.pendingDeath)
 
-    -- 早于甲阵亡：直接计入当前成长并同步 pendingDeath 快照，保证复活结算不因快照不一致卡死。
     local preEnv = new_env()
     preEnv.acquire("alpha", "entry_alpha", function(draft)
       draft.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }

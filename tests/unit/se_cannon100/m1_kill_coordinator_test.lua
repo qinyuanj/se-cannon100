@@ -73,7 +73,6 @@ local function start_two()
     end
   end
 
-  -- 逐个跑队列任务，直到 predicate 为真；用于把流程精确停在某个步骤断点。
   function bus:drain_until(predicate, maxSteps)
     for _ = 1, maxSteps or 400 do
       if predicate() then return true end
@@ -139,7 +138,6 @@ local function storage_key(accountKey, actorKind)
   return profile_schema.build_storage_key(accountKey, actorKind)
 end
 
--- 复用真实弹道把 victim 打到 40 血后由 shooter 击沉。
 local function shoot_sink(bus, shooterKey, victimKey, tag)
   local shooter = bus:session(shooterKey)
   local victim = bus:session(victimKey)
@@ -157,7 +155,6 @@ local function shoot_sink(bus, shooterKey, victimKey, tag)
   return assert(current.combat.death and current.combat.death.id)
 end
 
--- 模拟同一物理步内按先后发生的沉船事件（battle.sink_ship 已写 death）。
 local function emit_sunk(bus, victim, attacker, hitOrder, cause)
   victim = bus:session(victim.accountKey)
   victim.combat.hp = 0
@@ -170,7 +167,6 @@ local function emit_sunk(bus, victim, attacker, hitOrder, cause)
     event.attackerEntryId = attacker.entryId
     event.attackerVoyageId = attacker.voyageId
   end
-  -- 与 runtime.resolve_battle 一致：先把战斗克隆体的 combat 同步回注册表再派发 sunk。
   bus.server:update_combat_state(victim, victim.combat)
   bus.service.revival:sunk(bus.server, event)
 end
@@ -196,7 +192,6 @@ describe("#36 击沉四步协调器", function()
     local bravoProfile = bus:profile("bravo")
     assert.is_not_nil(bravoProfile.pendingDeath)
     assert.are.equal(deathId1, bravoProfile.pendingDeath.deathId)
-    -- 对手击沉不额外产生独立 death_freeze 操作记录，只有合并的 kill_death_confirm。
     assert.is_nil(bravoProfile.processedOps[profile_schema.make_event_op_id("death_freeze", deathId1)])
     assert.is_truthy(bravoProfile.processedOps[profile_schema.make_event_op_id("kill_death_confirm", deathId1)])
     assert.are.equal(1, #bravoProfile.reconciliation.outgoingDeaths)
@@ -212,7 +207,6 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(60, bus:session("alpha").combat.bounty)
     assert.are.equal(60, bus:session("alpha").combat.bountyEarned)
 
-    -- 乙普通复活后再次击沉：甲累计 120 赏金、升 2 级、两连杀赏格 70×1.5=105。
     assert.is_true(settle_both(bus))
     bus:step(6)
     local deathId2 = shoot_sink(bus, "alpha", "bravo", "second")
@@ -228,7 +222,6 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(deathId2, bus:session("alpha").combat.killReward.deathId)
     assert.are.equal("confirmed", bus:session("alpha").combat.killReward.status)
 
-    -- 宝箱不计入赏金：复用既有 credit_reward 通道也不改变 bountyEarned。
     bus.service:credit_reward(bus.server, bus:session("alpha"), {
       eventType = "chest", businessId = "chest_after_kill", xpQuarters = 0, beri = 100,
     })
@@ -236,7 +229,6 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(420, bus:profile("alpha").wallet.beriBalance)
     assert.are.equal(120, bus:session("alpha").combat.bountyEarned)
 
-    -- 再次核对与重推均不重复加账。
     bus.service:reconcile_kills(bus.server, bus:session("alpha"))
     bus.service:reconcile_kills(bus.server, bus:session("bravo"))
     bus:drain()
@@ -274,24 +266,20 @@ describe("#36 击沉四步协调器", function()
     local alpha, bravo = bus:session("alpha"), bus:session("bravo")
     registry.update_kill_state(bus.server.registry, "alpha", alpha.entryId, { streak = 1 }, bus.now)
 
-    -- 第 1 击：甲沉乙；紧接着第 2 击：乙的在途弹沉甲（同一物理步先后）。
     emit_sunk(bus, bravo, alpha, 1)
     emit_sunk(bus, alpha, bravo, 2)
     assert.are.equal(2, bus:session("alpha").combat.streak)
     bus:drain()
 
     local alphaProfile, bravoProfile = bus:profile("alpha"), bus:profile("bravo")
-    -- 甲死时连杀已含前一击（2 连杀 → 赏格 90）。
     assert.is_not_nil(alphaProfile.pendingDeath)
     assert.are.equal(90, alphaProfile.pendingDeath.frozenBounty)
     assert.is_not_nil(bravoProfile.pendingDeath)
     assert.are.equal(60, bravoProfile.pendingDeath.frozenBounty)
 
-    -- 甲击沉乙（hitOrder 1）早于甲自身阵亡（hitOrder 2）：赏金与经验立即入账并进惩罚快照。
     assert.are.equal(260, alphaProfile.wallet.beriBalance)
     assert.are.equal(200, alphaProfile.growth.xpQuarters)
     assert.are.equal(200, alphaProfile.pendingDeath.growthSnapshot.xpQuarters)
-    -- 乙击沉甲（hitOrder 2）晚于乙自身阵亡（hitOrder 1）：奖励延期到复活惩罚后。
     assert.are.equal(0, bravoProfile.wallet.beriBalance)
     assert.are.equal(0, bravoProfile.growth.xpQuarters)
     assert.are.equal(1, #bravoProfile.pendingDeath.postDeathRewards)
@@ -303,10 +291,8 @@ describe("#36 击沉四步协调器", function()
     alphaProfile, bravoProfile = bus:profile("alpha"), bus:profile("bravo")
     assert.are.equal(260, alphaProfile.wallet.beriBalance)
     assert.are.equal(0, alphaProfile.growth.xpQuarters)
-    -- 乙击沉的是 2 连杀甲（冻结赏格 90），延迟入账后钱包与赏金均为 90。
     assert.are.equal(90, bravoProfile.wallet.beriBalance)
     assert.are.equal(200, bravoProfile.growth.xpQuarters)
-    -- 本局复活延续已得赏金计数。
     assert.are.equal(60, bus:session("alpha").combat.bountyEarned)
     assert.are.equal(90, bus:session("bravo").combat.bountyEarned)
   end)
@@ -324,21 +310,18 @@ describe("#36 击沉四步协调器", function()
     assert.is_nil(bus:profile("bravo").pendingDeath)
     local attemptsAfterFirst = update_attempts(bus.backendFixture, alphaKey)
 
-    -- 未过退避窗口的连续 step 不得重试同一故障写。
     for _ = 1, 5 do
       bus:step(0)
       bus:drain()
     end
     assert.are.equal(attemptsAfterFirst, update_attempts(bus.backendFixture, alphaKey))
 
-    -- 即便时间越过乙的复活倒计时，第 2 步 pendingDeath 未落盘前乙也不得复活。
     bus:step(20)
     bus:drain()
     assert.is_nil(bus:profile("bravo").pendingDeath)
     assert.are.equal(0, #bus:profile("bravo").deathHistory)
     assert.is_truthy(bus:session("bravo").combat.death)
 
-    -- 故障队列耗尽后重试成功，四步自动补齐并只入账一次。
     bus.backendFixture.updateFaults[alphaKey] = {}
     for _ = 1, 8 do
       bus:step(3)
@@ -425,7 +408,6 @@ describe("#36 击沉四步协调器", function()
     assert.is_nil(bus:profile("bravo").pendingDeath)
     local originalReviveAt = bus:session("bravo").combat.death.reviveAt
 
-    -- 重启后的全新协调器实例（无任何内存 flow），由甲侧 reconcile 接口驱动。
     bus.service.revival.kills = kill_coordinator.new(bus.service)
     bus.service:reconcile_kills(bus.server, bus:session("alpha"))
     bus:drain()
@@ -448,7 +430,6 @@ describe("#36 击沉四步协调器", function()
       return bus:profile("alpha").reconciliation.incomingKills[1] ~= nil
     end)
     assert.is_true(reached)
-    -- 线索已落盘、第 3 步尚未写入：此时给甲键注入一次写后丢回包故障。
     bus.backendFixture:queue_update_fault(alphaKey, { kind = "unknown_after_commit" })
     bus:drain()
     for _ = 1, 5 do
@@ -516,7 +497,6 @@ describe("#36 击沉四步协调器", function()
     assert.is_nil(bus:session("alpha").combat.killReward)
     assert.is_nil(bus.service.revival.kills:find_flow(selfDeathId))
 
-    -- 未持有主档租约的本地机器人击沉乙：乙独立冻结死亡并正常复活，无四步流程。
     local bus2 = start_two()
     bus2.server:register_bot({ accountKey = "unleased_bot" })
     local deathId = shoot_sink(bus2, "unleased_bot", "bravo", "no_lease_killer")

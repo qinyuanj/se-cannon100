@@ -113,7 +113,6 @@ function Methods:sunk(runtime, event)
   entry.hitOrder = event.hitOrder or self:next_hit_order()
   self.order = math.max(self.order, entry.hitOrder)
 
-  -- 同一物理步内先击沉对手、再阵亡时，帧初的连杀数已经过时。
   local current = registry.get_session(runtime.registry, victim.accountKey)
   if current and current.voyageId == victim.voyageId then state.streak = current.combat.streak end
   entry.freezeData = {

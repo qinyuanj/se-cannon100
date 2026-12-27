@@ -59,7 +59,6 @@ local function cancel(self, runtime, flow)
   publish(runtime, flow, fields)
 end
 
--- 每个阵亡编号的读、写共用一次退避。等候对方存档时，本账号队列可继续处理购物或另一笔击沉。
 local function retry(self, flow)
   flow.retryAt = self.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
 end
@@ -105,7 +104,6 @@ end
 local function finish_receipt(self, runtime, flow)
   local victim = self.bridge.store:get_active_lease(flow.victimAccountKey)
   if not victim then
-    -- 乙离场时待发记录已在主档。恢复乙档时再核对甲的到账记录。
     self.flows[flow.deathId] = nil
     return
   end

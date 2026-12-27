@@ -296,7 +296,6 @@ function runtime.start(hooks)
       local decision = frame.repairs[request.accountKey][request.operationId]
       request.result = complete_intent(request.sender, request.payload, decision)
     end
-    -- 同一步的入账和阵亡依照战斗裁定次序进入单账号队列。
     local index = 1
     local claims = frame.pickups or {}
     for _, death in ipairs(frame.sunk) do

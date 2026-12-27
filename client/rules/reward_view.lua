@@ -62,7 +62,6 @@ local function scaled_text(integer_part, remainder, width, unit)
     return with_commas(integer_part) .. fraction .. " " .. unit
 end
 
--- 协议金额以万贝里原值计；严格超过 10,000 万才进到亿，超过 100,000,000 万才进到兆。
 local function format_beri(value)
     local amount = math.floor(value)
     if amount <= 10000 then
@@ -271,7 +270,6 @@ function reward_view.apply_snapshot(state, snapshot, now)
             local label = STREAK_LABEL[summary.streak]
                 or (summary.streak > 10 and ("超神 " .. summary.streak .. " 连杀") or (summary.streak .. " 连杀"))
             local parts = { label }
-            -- 击沉回执可能先于升级到账，排队期间的金额由实时状态栏展示。
             if not kill then
                 if summary.bounty ~= nil then parts[#parts + 1] = "赏格 " .. format_beri(summary.bounty) end
                 if summary.bountyEarned ~= nil then

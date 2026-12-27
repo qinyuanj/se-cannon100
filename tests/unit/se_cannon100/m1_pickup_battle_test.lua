@@ -68,7 +68,6 @@ local function fresh(options)
   return battle.new(settings), area.new(1000)
 end
 
--- 与主线 runtime 一致：先结束在途弹，再由宝箱命中移除区域对象。
 local function step(state, sessions, field, now, repairs)
   local frame = battle.advance(state, sessions, field, now, repairs)
   for _, impact in ipairs(frame.impacts) do

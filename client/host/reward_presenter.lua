@@ -1,4 +1,3 @@
--- M1 奖励宿主表现：动态宝箱/漂流瓶模型、本人领取与击沉收益反馈、赏格摘要、效果与暴雨。
 -- 只消费正式快照字段与 onPickupClaim 钩子；探针接口为 get_models() 与 get_notice()。
 local official_catalog = require("common.assets.official_catalog")
 local reward_view = require("client.rules.reward_view")
