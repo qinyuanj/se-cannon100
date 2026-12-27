@@ -257,6 +257,22 @@ function ship_presentation.create_manifest_appearance_adapter(options)
   return ship_presentation.create_adapter_from_plan(plan), plan
 end
 
+local function resolve_snapshot_ship_keys(snapshot)
+  local combat = type(snapshot) == "table" and type(snapshot.combat) == "table" and snapshot.combat or nil
+  if not combat then
+    return nil
+  end
+  local tier = combat.hullTier
+  local hasTier = type(tier) == "number" and tier % 1 == 0 and tier >= 1
+  local skin = combat.skin
+  local hasSkin = type(skin) == "string" and #skin > 0
+  if not hasTier and not hasSkin then
+    return nil
+  end
+  local baseKey = "ship_lv" .. tostring(hasTier and tier or 1)
+  return hasSkin and skin or baseKey, baseKey
+end
+
 function ship_presentation.create(options)
   local opts = type(options) == "table" and options or {}
   local world = game:GetService("World")
@@ -285,6 +301,9 @@ function ship_presentation.create(options)
   local state = {
     mapper = mapper,
     appearanceAdapter = initialAdapter,
+    manifest = opts.manifest,
+    tenKillScaled = opts.tenKillScaled,
+    manualAppearance = opts.appearanceAdapter ~= nil or opts.appearancePlan ~= nil,
     appearanceHandle = nil,
     boundEntryId = nil,
     boundVoyageId = nil,
@@ -353,6 +372,47 @@ function ship_presentation.create(options)
       character:PivotTo(deckPivot)
     else
       character.Position = deckPivot.Position
+    end
+  end
+
+  local function create_snapshot_adapter(shipKey, baseKey)
+    local adapter, plan = ship_presentation.create_manifest_appearance_adapter({
+      shipKey = shipKey,
+      fallbackShipKey = baseKey,
+      manifest = state.manifest,
+      tenKillScaled = state.tenKillScaled,
+    })
+    if plan.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET and shipKey ~= baseKey then
+      return ship_presentation.create_manifest_appearance_adapter({
+        shipKey = baseKey,
+        manifest = state.manifest,
+        tenKillScaled = state.tenKillScaled,
+      })
+    end
+    return adapter
+  end
+
+  local function sync_snapshot_appearance(snapshot)
+    if state.manualAppearance then
+      return
+    end
+    local shipKey, baseKey = resolve_snapshot_ship_keys(snapshot)
+    if not shipKey then
+      return
+    end
+    local adapter = create_snapshot_adapter(shipKey, baseKey)
+    if state.appearanceAdapter and state.appearanceAdapter.id == adapter.id then
+      return
+    end
+
+    local boundToTarget = state.shipUnit ~= nil
+      and state.boundVoyageId == state.targetVoyageId
+      and state.boundEntryId == state.targetEntryId
+    detach_current_appearance()
+    state.appearanceAdapter = adapter
+    if boundToTarget then
+      attach_current_appearance()
+      sync_ship_pose(state.shipUnit)
     end
   end
 
@@ -444,6 +504,7 @@ function ship_presentation.create(options)
 
   function instance:set_appearance_adapter(adapter)
     assert(type(adapter) == "table" and type(adapter.attach) == "function", "appearance adapter must define attach")
+    self.state.manualAppearance = true
     detach_current_appearance()
     self.state.appearanceAdapter = adapter
     if self.state.shipUnit then
@@ -502,6 +563,7 @@ function ship_presentation.create(options)
           runtimeInstance:send_control_input(stopRes.message)
         end
       end
+      sync_snapshot_appearance(snapshot)
     end,
 
     onInputInterrupted = function()
