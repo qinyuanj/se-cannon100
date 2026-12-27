@@ -805,7 +805,7 @@ function combat_vfx.new(deps)
         update_damage_texts(serverNow)
     end
 
-    function instance:clear()
+    function instance:clear_presentation()
         for key in pairs(self.projectiles) do
             remove_projectile(self.projectiles[key].salvo.id, self.projectiles[key].index)
         end
@@ -828,6 +828,11 @@ function combat_vfx.new(deps)
         end
         self.templates = {}
         self.lastHp = {}
+        self.replay:clear_active()
+    end
+
+    function instance:clear()
+        self:clear_presentation()
         self.replay:reset()
     end
 

@@ -412,6 +412,10 @@ function salvo_replay.new()
         self.muzzlePlayed = muzzleCache.values
     end
 
+    function instance:clear_active()
+        self.entries = {}
+    end
+
     function instance:count_active()
         local count = 0
         for _, entry in pairs(self.entries) do

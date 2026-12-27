@@ -117,6 +117,7 @@ function combat_hud.new(options)
         latestAim = nil,
         lastScopeKey = nil,
         lastAreaObjects = {},
+        areaNeedsResync = false,
         lastSnapshot = nil,
         shipActionRequests = 0,
         colors = {
@@ -984,30 +985,44 @@ function Methods:_render_preview(runtimeInstance)
     end
 end
 
-function Methods:_scope_key(runtimeInstance, snapshot)
+function Methods._scope_key(runtimeInstance, snapshot)
     local syncState = runtimeInstance and runtimeInstance.syncState
     local voyageId = (snapshot and snapshot.voyageId) or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.voyageId)
     local entryId = (snapshot and snapshot.entryId) or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.entryId)
     local epoch = (snapshot and snapshot.connectionEpoch) or (syncState and syncState.currentSnapshot and syncState.currentSnapshot.connectionEpoch)
-    local characterId = syncState and syncState.characterId or self.boundCharacterId
-    if not voyageId and not entryId and not characterId then
+    if not voyageId and not entryId then
         return nil
     end
-    return table.concat({ tostring(entryId), tostring(voyageId), tostring(epoch), tostring(characterId) }, "|")
+    return table.concat({ tostring(entryId), tostring(voyageId), tostring(epoch) }, "|")
 end
 
 function Methods:_check_scope(runtimeInstance, snapshot)
-    local key = self:_scope_key(runtimeInstance, snapshot)
+    local key = self._scope_key(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
         self.vfx:clear()
         self.lastFeedback = nil
         self.lastAreaObjects = {}
+        self.areaNeedsResync = false
         self.currentPreview = nil
         self.latestAim = nil
         if self.reticleNode then self.reticleNode.Visible = false end
         for _, dot in ipairs(self.previewDots or {}) do dot.node.Visible = false end
     end
     if key then self.lastScopeKey = key end
+end
+
+function Methods:_resume_area(runtimeInstance)
+    if not self.areaNeedsResync then return end
+    local syncState = runtimeInstance and runtimeInstance.syncState
+    if not (syncState and syncState.characterId ~= nil) then return end
+    self.areaNeedsResync = false
+    local area = syncState.area
+    self.lastAreaObjects = area and type(area.objects) == "table" and area.objects or {}
+    local now = self:_now(runtimeInstance)
+    self.vfx:sync_salvos(self.lastAreaObjects, now)
+    self.vfx:update_ships(
+        self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now
+    )
 end
 
 function Methods:_render_now()
@@ -1018,6 +1033,7 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
     self.runtimeInstance = runtimeInstance
     if snapshot then self.lastSnapshot = snapshot end
     self:_check_scope(runtimeInstance, snapshot)
+    self:_resume_area(runtimeInstance)
     if not self.uiBuilt then self:_ensure_ui() end
     self:_render_now()
 end
@@ -1025,6 +1041,7 @@ end
 function Methods:on_area_changed(runtimeInstance, objects, hit)
     self.runtimeInstance = runtimeInstance
     self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
+    self.areaNeedsResync = false
     local now = self:_now(runtimeInstance)
     self.lastAreaObjects = objects or {}
     self.vfx:sync_salvos(self.lastAreaObjects, now)
@@ -1084,13 +1101,18 @@ end
 
 function Methods:on_character_removing(runtimeInstance)
     self.runtimeInstance = runtimeInstance
-    self.boundCharacterId = nil
-    self.vfx:clear()
+    self.vfx:clear_presentation()
     self.lastAreaObjects = {}
+    self.areaNeedsResync = true
     self.latestAim = nil
     self.currentPreview = nil
     if self.reticleNode then self.reticleNode.Visible = false end
     for _, dot in ipairs(self.previewDots or {}) do dot.node.Visible = false end
+end
+
+function Methods:on_bind_presentation(runtimeInstance)
+    self.runtimeInstance = runtimeInstance
+    self:_resume_area(runtimeInstance)
 end
 
 function Methods:play_salvo(salvo, nowSeconds)
@@ -1133,6 +1155,7 @@ function Methods:tick(runtimeInstance)
     self.runtimeInstance = runtimeInstance
     if self.stopped then return end
     self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
+    self:_resume_area(runtimeInstance)
     local now = self:_now(runtimeInstance)
     if not self.uiBuilt then self:_ensure_ui() end
     self.vfx:update_ships(self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now)
@@ -1215,6 +1238,10 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
     composed.onSnapshotApplied = function(runtimeInstance, snapshot)
         safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
         hud:on_snapshot(runtimeInstance, snapshot)
+    end
+    composed.onBindPresentation = function(runtimeInstance, bindInfo, character)
+        safe_call(base.onBindPresentation, runtimeInstance, bindInfo, character)
+        hud:on_bind_presentation(runtimeInstance)
     end
     composed.onAreaChanged = function(runtimeInstance, objects, hit)
         safe_call(base.onAreaChanged, runtimeInstance, objects, hit)
