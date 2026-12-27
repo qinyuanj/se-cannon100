@@ -18,3 +18,19 @@ function Confirm-PlaytestWorkspace($Status, [scriptblock]$ReadCli, $Preflight) {
   if ($Preflight.codeDiff.Values -gt 0) { throw "请先核对绑定宿主与编辑器的代码差异" }
   $Preflight.passed = $true
 }
+
+function Confirm-PlaytestExit($Idle, [string]$LogPath) {
+  $trace = (Invoke-CliJson @("log", "trace", "--play-session", $report.play_session, "--log-path", $LogPath)).Data
+  $trace | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir "closed-trace.json") -Encoding utf8NoBOM
+  $report.exitCheck = [ordered]@{
+    trace = $trace.freshness.status
+    errors = $trace.summary.errorCount
+    warnings = $trace.summary.warningCount
+    dirty = (Invoke-CliJson @("map", "dirty")).Data.dirty
+  }
+  Confirm-PlaytestWorkspace $Idle { param($cliArgs) (Invoke-CliJson -CliArgs $cliArgs).Data } $report.exitCheck
+  if ($trace.freshness.status -ne "FRESH_COMPLETE" -or $trace.summary.errorCount -ne 0 -or
+      $trace.summary.warningCount -ne 0 -or $report.exitCheck.dirty -ne $false) {
+    throw "退出后日志未收全、存在异常或地图未保存"
+  }
+}

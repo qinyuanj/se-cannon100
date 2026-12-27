@@ -1,5 +1,5 @@
 # M0 实机冒烟：经 editor-cli 在 SE 试玩中核对服务端权威状态、客户端同步与样品商店 UI、有效截图与零错误日志。
-# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-Assets] [-Voyage] [-KeepPlaying]
+# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-Assets] [-Voyage|-Duel] [-Growth] [-Hulls] [-KeepPlaying]
 # -Assets 检查清单装配，可用 -ReopenDir 指定保存重开回执目录。-Voyage 会按正常航行规则增加测试进度。
 # 退出码：0 全部通过 / 1 有断言失败 / 3 外部工具或探针缺失。
 param(
@@ -12,6 +12,9 @@ param(
   [string]$ReopenDir,
   [string]$PreviewDir = "tmp/asset-previews",
   [switch]$Voyage,
+  [switch]$Duel,
+  [switch]$Growth,
+  [switch]$Hulls,
   [switch]$KeepPlaying
 )
 
@@ -30,9 +33,24 @@ if ($Assets) {
   $required += Join-Path $scriptDir "ship_assembly_probe.lua"
   $required += Join-Path $scriptDir "world_asset_probe.lua"
 }
-if ($Voyage) {
+if ($Voyage -or $Duel) {
   $required += Join-Path $scriptDir "m0_voyage.ps1"
   $required += Join-Path $scriptDir "voyage_probe.lua"
+}
+if ($Duel) {
+  if ($Voyage) { throw "绕岛与双船交火分别需要一轮新航次" }
+  foreach ($file in "m1_duel.ps1", "m1_duel_probe.lua", "m1_weapon_probe.lua", "m1_combat_probe.lua", "m1_scene_probe.lua") {
+    $required += Join-Path $scriptDir $file
+  }
+}
+if ($Growth) {
+  foreach ($file in "m1_growth.ps1", "m1_profile_probe.lua", "m2_growth_probe.lua") {
+    $required += Join-Path $scriptDir $file
+  }
+}
+if ($Hulls) {
+  $required += Join-Path $scriptDir "m2_hulls.ps1"
+  $required += Join-Path $scriptDir "m2_hull_probe.lua"
 }
 foreach ($probe in $required) {
   if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
@@ -41,7 +59,10 @@ foreach ($probe in $required) {
   }
 }
 if ($Assets) { . (Join-Path $scriptDir "m0_assets.ps1") }
-if ($Voyage) { . (Join-Path $scriptDir "m0_voyage.ps1") }
+if ($Voyage -or $Duel) { . (Join-Path $scriptDir "m0_voyage.ps1") }
+if ($Duel) { . (Join-Path $scriptDir "m1_duel.ps1") }
+if ($Growth) { . (Join-Path $scriptDir "m1_growth.ps1") }
+if ($Hulls) { . (Join-Path $scriptDir "m2_hulls.ps1") }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   $OutDir = Join-Path (Get-Location) "tmp\m0-smoke"
 }
@@ -108,7 +129,7 @@ function Read-ProbeFields([string]$Text, [string]$Prefix) {
   if (-not $Text.StartsWith("$Prefix ")) { throw "未收到 $Prefix 回执，实际为 $Text" }
   $fields = @{}
   foreach ($token in ($Text -split "\s+")) {
-    if ($token -match "^([a-zA-Z_]+)=(.+)$") { $fields[$Matches[1]] = $Matches[2] }
+    if ($token -match "^([a-zA-Z_][a-zA-Z0-9_]*)=(.+)$") { $fields[$Matches[1]] = $Matches[2] }
   }
   return $fields
 }
@@ -156,9 +177,11 @@ function Capture-ValidShot {
 
 $stInit = Get-EditorStatus
 if (-not $stInit.running) { Write-Error "编辑器实例未运行" -ErrorAction Continue; exit 3 }
-if ($Assets -or $Voyage) {
+$preflight = [ordered]@{}
+$checkExit = $Duel -or $Growth -or $Hulls
+if ($Assets -or $Voyage -or $checkExit) {
   . (Join-Path $scriptDir "playtest_workspace.ps1")
-  Confirm-PlaytestWorkspace $stInit { param($cliArgs) (Invoke-CliJson -CliArgs $cliArgs).Data } @{}
+  Confirm-PlaytestWorkspace $stInit { param($cliArgs) (Invoke-CliJson -CliArgs $cliArgs).Data } $preflight
 }
 
 $head = $null
@@ -174,7 +197,10 @@ $startedPlay = $false
 $report = [ordered]@{
   git_head          = $head
   worktree_dirty    = $worktreeDirty
-  requested         = [ordered]@{ assets = [bool]$Assets; voyage = [bool]$Voyage }
+  requested         = [ordered]@{
+    assets = [bool]$Assets; voyage = [bool]$Voyage; duel = [bool]$Duel; growth = [bool]$Growth; hulls = [bool]$Hulls
+  }
+  preflight         = $preflight
   editor_instance   = $EditorInstance
   map_name          = [string]$stInit.map_name
   map_id            = $stInit.map_id
@@ -258,6 +284,13 @@ try {
     Save-Report
     Invoke-Voyage
   }
+  if ($smokeOk -and $Duel) { Invoke-Duel }
+  if ($smokeOk -and $Growth) { Invoke-Growth }
+  if ($smokeOk -and $Hulls) {
+    $report.phase = "hulls"
+    Save-Report
+    Invoke-Hulls
+  }
 
   $session = $report.play_session
   $after = Get-EditorStatus
@@ -287,6 +320,9 @@ try {
   }
   Write-Host ("[M0] logs session={0} clientErrors={1} serverErrors={2}" -f $session, $clientErrors.Count, $serverErrors.Count)
   $report.all_passed = $smokeOk -and $clientErrors.Count -eq 0 -and $serverErrors.Count -eq 0
+  if (($Duel -and -not $report.duel.passed) -or ($Growth -and -not $report.growth.passed) -or
+      ($Hulls -and -not $report.hulls.passed) -or
+      ($checkExit -and $traceSummary.errorCount -ne 0)) { $report.all_passed = $false }
 } catch {
   $report.all_passed = $false
   $report.error = [string]$_
@@ -301,9 +337,10 @@ try {
       }
       if ($stEnd.in_game_runtime -eq $true) {
         Write-Host "[M0] stopping play session and waiting for idle..."
-        Invoke-CliJson -CliArgs @("play", "stop") | Out-Null
+        Invoke-CliJson -CliArgs @("play", "stop", "--wait-idle") | Out-Null
         $idle = Wait-EditorState -Target "idle" -TimeoutSec $PlayTimeoutSec
         $report.editor_state = $idle.editor_state
+        if ($checkExit) { Confirm-PlaytestExit $idle $stNow.log_file }
       }
     } catch {
       $report.all_passed = $false

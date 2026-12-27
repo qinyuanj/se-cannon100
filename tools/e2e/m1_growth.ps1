@@ -1,0 +1,36 @@
+# 探针在 Studio 的隔离键中异步提交。重复注入同一局只读回当前阶段。
+function Read-GrowthResult([string]$File, [string]$Prefix, [string]$Success) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
+  do {
+    $res = Invoke-Probe server (Join-Path $scriptDir $File)
+    $line = $res.text.Trim()
+    if (-not $res.ok -or -not $line.StartsWith("$Prefix ")) { throw "$File 回执无效 $line" }
+    $report.growth[$Prefix] = $line
+    Save-Report
+    if ($line.Contains($Success)) { return $line }
+    if ($line -match "ok=false|stage=failed") { throw "$File 失败 $line" }
+    Start-Sleep -Milliseconds 400
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "$File 回读超时 $line"
+}
+
+function Invoke-Growth {
+  $report.growth = [ordered]@{ passed = $false }
+  $report.phase = "growth_migration"
+  Save-Report
+  $legacy = Read-GrowthResult m1_profile_probe.lua M1_PROFILE_PROBE "ok=true"
+  if (-not $legacy.Contains("M1_PROFILE_AFTER ")) { throw "旧档未读回" }
+  $report.phase = "growth_sail"
+  $result = Read-GrowthResult m2_growth_probe.lua M2_GROWTH "stage=complete passed=true"
+  $server = Read-ProbeFields $result M2_GROWTH
+  $preview = Invoke-Probe client (Join-Path $scriptDir "m2_growth_probe.lua")
+  if (-not $preview.ok) { throw "客户端属性预览失败 $($preview.text)" }
+  $report.growth.preview = $preview.text.Trim()
+  $client = Read-ProbeFields $report.growth.preview M2_PREVIEW
+  if ($client.build -cne $server.build -or $server.upgrade -cne "20,2,700,13,4,80,5" -or
+      $client.upgrade -cne $server.upgrade) {
+    throw "双端余额、舰体、生命、航速、炮数、伤害或装填有误 $result $($preview.text)"
+  }
+  $report.growth.passed = $true
+  Save-Report
+}

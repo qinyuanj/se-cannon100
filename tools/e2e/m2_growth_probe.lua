@@ -1,0 +1,177 @@
+local run = game:GetService("RunService")
+assert(run:IsStudio() and (run:IsServer() or run:IsClient()), "仅限 SE Studio")
+local stats = require("common.m2.ship_stats")
+local growth = require("common.m2.growth")
+local equipment = require("common.m2.equipment")
+local weapons = require("common.m2.weapons")
+
+local function fixture(draft)
+  draft.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
+  draft.equipment = { ammoId = 2, owned = { 1, 2, 6, 14, 20 } }
+  draft.wallet.beriBalance = 320
+end
+
+local function promote(draft)
+  local gained = growth.grant_xp(draft.growth, 150 * 4, function(first) return first end)
+  assert(gained.ok, gained.reason)
+  local choice = growth.choose(gained.growth, 27)
+  assert(choice.ok, choice.reason)
+  draft.growth = choice.growth
+end
+
+local function buy_sail(draft)
+  local purchase = equipment.purchase(draft.equipment, 7, draft.growth, draft.wallet.beriBalance)
+  assert(purchase.ok and purchase.cost == 300, purchase.reason)
+  draft.wallet.beriBalance = purchase.balance
+  draft.equipment = purchase.equipment
+end
+
+local function describe_upgrade(data)
+  local ship = stats.resolve(data)
+  local cannon = assert(weapons.snapshot(ship, "cannon", 0))
+  return string.format("upgrade=%d,%d,%d,%d,%d,%d,%d", data.wallet.beriBalance, ship.hullTier, ship.maxHp,
+    ship.speed, cannon.count, cannon.damage, cannon.cooldown)
+end
+
+if run:IsClient() then
+  local preview = { wallet = {} }
+  fixture(preview)
+  promote(preview)
+  buy_sail(preview)
+  return "M2_PREVIEW build=" .. require("client.main").runtime.banner.buildTag .. " " .. describe_upgrade(preview)
+end
+
+local main = require("server.main")
+if main.m2GrowthProbe then return main.m2GrowthProbe.read() end
+local bridge = require("server.host.datastore_bridge")
+local growth_ledger = require("server.rules.growth_ledger")
+local world = game:GetService("World")
+local key = "m2_" .. game:GenerateGUID():gsub("[^%w]", "")
+local report = {
+  "M2_GROWTH", "source=fixture", "run=" .. main.runtime.banner.runId,
+  "build=" .. main.runtime.banner.buildTag, "account=" .. key,
+}
+local stage = "starting"
+local success = false
+local function read()
+  return table.concat(report, " ") .. " stage=" .. stage .. " passed=" .. tostring(success)
+end
+main.m2GrowthProbe = { read = read }
+
+local store, entry, ledger
+local function check(result)
+  assert(result.ok and not result.isLocalSnapshotFallback, result.reason or result.status or stage)
+  return result.profile
+end
+
+local function acquire()
+  store = bridge.new({ testScope = "m2_sail_probe", testAccountAlias = key }).store
+  assert(store.persistent, "需要隔离 DataStore")
+  ledger = growth_ledger.new({ profileStore = store, maxLevel = growth.MAX_LEVEL })
+  entry = { accountKey = key, entryId = game:GenerateGUID(), ownerId = game:GenerateGUID() }
+  return check(store:acquire_entry(entry, world:GetServerTime()))
+end
+
+local function release()
+  check(store:release_entry(entry, world:GetServerTime()))
+  entry, store, ledger = nil, nil, nil
+end
+
+local function learn_sail(id)
+  stage = id .. "_reward"
+  local earned = check(ledger:credit_reward({
+    accountKey = key, entryId = entry.entryId, eventType = "sail_xp", businessId = id,
+    xpQuarters = 150 * 4,
+  }, world:GetServerTime()))
+  local choices = table.concat(earned.growth.choices, ",")
+  report[#report + 1] = id .. "=" .. choices
+  for _ = 1, 2 do
+    local persisted = store:read_account_profile({ accountKey = key })
+    assert(persisted.ok and persisted.found, "无法回读待选")
+    assert(persisted.record.wallet.beriBalance == earned.wallet.beriBalance and
+      table.concat(persisted.record.growth.choices, ",") == choices, "回读时余额或候选改变")
+  end
+  stage = id .. "_choice"
+  return check(ledger:choose_skill({
+    accountKey = key, entryId = entry.entryId, businessId = id, choiceNumber = 3, skillId = 27,
+  }, world:GetServerTime()))
+end
+
+local function purchase_sail(replay)
+  stage = replay and "replay_buy7" or "buy7"
+  local result = ledger:purchase({
+    accountKey = key, entryId = entry.entryId, businessId = "buy7", itemId = 7,
+  }, world:GetServerTime())
+  local data = check(result)
+  assert(result.idempotentReplay == replay and result.opResult.costBeri == 300, "买帆回执与预期不符")
+  return data
+end
+
+local function commit(id, transform)
+  stage = id
+  return check(store:apply_business_event({
+    accountKey = key, entryId = entry.entryId, eventType = "sail_probe", businessId = id,
+    mutator = function(draft)
+      transform(draft)
+      return true, { balance = draft.wallet.beriBalance, level = draft.growth.level }
+    end,
+  }, world:GetServerTime()))
+end
+
+local function verify(label, data, level, balance, speed)
+  local ship = stats.resolve(data)
+  local g = data.growth
+  report[#report + 1] = string.format("%s=%d,%d,%d,%d,%d,%d", label,
+    g.level, g.xpQuarters, data.wallet.beriBalance, ship.hullTier, ship.speed, data.revision)
+  assert(g.level == level and g.xpQuarters == 0 and data.wallet.beriBalance == balance, label)
+  assert(g.skills[1] == 10 and g.skills[2] == 19 and #g.skills == level and #g.choices == 0, label)
+  assert(ship.hullTier == level - 1 and ship.speed == speed, label)
+  assert(equipment.is_owned(data.equipment.owned, 2) and ship.ammoId == 2, label)
+  assert(equipment.is_owned(data.equipment.owned, 7) == (balance == 20), label)
+end
+
+local function test()
+  stage = "new"
+  local fresh = acquire()
+  assert(fresh.revision == 1 and fresh.growth.level == 1 and fresh.wallet.beriBalance == 0, "测试键已被占用")
+  commit("fixture", fixture)
+  release()
+  stage = "restore"
+  verify("restored", acquire(), 2, 320, 10)
+  verify("promoted", learn_sail("learn27"), 3, 320, 10)
+  local bought = purchase_sail(false)
+  verify("bought", bought, 3, 20, 13)
+  report[#report + 1] = describe_upgrade(bought)
+  local replay = purchase_sail(true)
+  verify("replay", replay, 3, 20, 13)
+  assert(replay.revision == bought.revision, "重放发生二次提交")
+  local demoted = commit("penalty", function(draft)
+    local penalty = growth.apply_death_penalty(draft.growth)
+    assert(penalty.removedSkill == 27, "应移除最后学习的技能")
+    draft.growth = penalty.growth
+  end)
+  verify("disabled", demoted, 2, 20, 10)
+  release()
+  stage = "reentry"
+  verify("reentry", acquire(), 2, 20, 10)
+  verify("enabled", learn_sail("relearn27"), 3, 20, 13)
+  release()
+  stage = "readback"
+  local readback = acquire()
+  verify("readback", readback, 3, 20, 13)
+  assert(describe_upgrade(bought) == describe_upgrade(readback), "重进属性与首次购买不符")
+  release()
+end
+
+game:GetService("Task"):Spawn(function()
+  local ok, err = pcall(test)
+  if ok then
+    stage, success = "complete", true
+  else
+    if entry and store then pcall(release) end
+    report[#report + 1] = "error=" .. tostring(err):gsub("%s+", "_")
+    stage = "failed_" .. stage
+  end
+  print(read())
+end)
+return read()

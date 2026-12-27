@@ -62,10 +62,15 @@ else
       events[#events + 1] = string.format("op=%s weapon=%s accepted=%s reason=%s salvo=%s count=%d reload=%s",
         msg.operationId, msg.weapon, tostring(msg.accepted), tostring(msg.reason), salvo and salvo.id or "none",
         salvo and #salvo.inFlight or 0, tostring(salvo and msg.cooldownUntil - salvo.firedAt))
+    elseif msg.type == types.SHIP_ACTION_RECEIPT then
+      events[#events + 1] = string.format("op=%s action=%s accepted=%s reason=%s until=%s cooldown=%s",
+        msg.operationId, msg.action, tostring(msg.accepted), tostring(msg.reason),
+        tostring(msg.sprintUntil), tostring(msg.cooldownUntil))
     elseif msg.type == types.AREA_DELTA then
       for _, hit in ipairs(msg.hits or {}) do
-        events[#events + 1] = string.format("salvo=%s index=%d target=%s hp=%s radius=%s",
-          hit.salvoId, hit.shotIndex, tostring(hit.targetVoyageId), tostring(hit.hp), tostring(hit.radius))
+        events[#events + 1] = string.format("salvo=%s index=%d target=%s hp=%s radius=%s x=%.4f z=%.4f",
+          hit.salvoId, hit.shotIndex, tostring(hit.targetVoyageId), tostring(hit.hp), tostring(hit.radius),
+          hit.position.x, hit.position.z)
       end
     end
   end)

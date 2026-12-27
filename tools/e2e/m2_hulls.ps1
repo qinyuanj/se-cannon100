@@ -1,6 +1,4 @@
-# M2 七阶 × (基础 + 前进梅丽号 skin_01 + 努力号 skin_10) × (普通 + 十杀) = 42 例外观交叉验证。
-# 由 m0_smoke.ps1 dot-source 后调用 Invoke-Hulls；共享 $scriptDir、$report、Save-Report、Invoke-Probe、Read-ProbeFields。
-# 每例单独 sync_eval 注入并回收临时对象，不依赖或重复执行 -Assets 的全量子件巡检。
+# 每个外观组合在普通与十杀尺寸下各运行一次，单独注入、回收并记录回执。
 
 function Set-M2HullProbeLine([string]$Source, [string]$AnchorLine, [string]$ReplacementLine) {
   $pattern = "(?m)^" + [regex]::Escape($AnchorLine) + "(?=\r?$)"
@@ -22,14 +20,16 @@ function Invoke-Hulls {
 
   $expectedCannons = @(3, 4, 8, 10, 10, 12, 18)
   $expectedTorpedoes = @(1, 1, 1, 1, 2, 2, 2)
-  $variants = @("base", "skin_01", "skin_10")
+  $skins = [ordered]@{ skin_01 = "前进梅丽号"; skin_07 = "飞翔的荷兰人号"; skin_10 = "努力号" }
+  $variants = @("base") + @($skins.Keys)
+  $combinationCount = $expectedCannons.Count * $variants.Count
+  $stateCount = $combinationCount * 2
   $caseSpecs = @()
   foreach ($scaled in @($false, $true)) {
     $tiers = if ($scaled) { @(7..1) } else { @(1..7) }
     foreach ($tier in $tiers) {
       foreach ($variant in $variants) {
         $skinKey = if ($variant -eq "base") { "" } else { $variant }
-        $skinLabel = if ($variant -eq "base") { "base" } else { $variant }
         $modelKey = if ($variant -eq "base") { "ship_lv$tier" } else { $variant }
         $fromKey = if ($variant -eq "base") {
           if ($tier -lt 7) { "ship_lv$($tier + 1)" } else { "ship_lv6" }
@@ -44,7 +44,7 @@ function Invoke-Hulls {
           tier = $tier
           scaled = [bool]$scaled
           skinKey = $skinKey
-          skinLabel = $skinLabel
+          skinLabel = $variant
           modelKey = $modelKey
           fromKey = $fromKey
           direction = if ($scaled) { "down" } else { "up" }
@@ -56,39 +56,34 @@ function Invoke-Hulls {
       }
     }
   }
-  if ($caseSpecs.Count -ne 42) { throw "用例矩阵应为 42，实际 $($caseSpecs.Count)" }
+  if ($combinationCount -ne 28 -or $caseSpecs.Count -ne $stateCount) { throw "需覆盖 28 组外观的两种尺寸" }
 
   $report.hulls = [ordered]@{
     passed = $false
-    expected = 42
+    combinations = $combinationCount
+    expected = $stateCount
     completed = 0
     passedCount = 0
     results = @()
     pending = @($caseSpecs | ForEach-Object { $_.id })
-    keys = [ordered]@{
-      merry = "skin_01"
-      merrySourceName = "前进梅丽号"
-      endeavor = "skin_10"
-      endeavorSourceName = "努力号"
-    }
+    skins = $skins
     caliber = [ordered]@{
-      matrix = "7 阶 × 3 外观（基础舰、skin_01、skin_10）× 2 尺寸（普通、十杀）= 42 例；其中皮肤组合 28 组、基础对照 14 组"
-      progression = "普通 21 例经正式 grant_xp + choose 必出舰体技能卡升阶；十杀 21 例由正式 7 阶选卡状态经 apply_death_penalty 降阶；均以 ship_stats.resolve 与 growth.hull_tier 推导并核对 hullTier，不直接给 ship 赋 hullTier"
-      model = "基础外观核对按推导阶切换 ship_lv1..7 预设；皮肤外观核对跨 7 阶固定挂接同一款整船预设（skin_01 或 skin_10），同例内先从另一预设切换且预设 URI 不同，不将回退简化模型计为通过"
-      mount = "挂点跟随核对预设根挂于临时船体、四组平移+四向偏航下 root 局部枢轴对齐 localPivot，以及十杀缩放后的 adapter.deckOffset/muzzleOffset；皮肤弹道发射点按战斗规则使用对应阶基础舰 muzzleOffset，不使用皮肤美术 muzzleOffset"
-      shots = "炮数指单舷单轮齐射弹数（3/4/8/10/10/12/18，非左右双舷合计、非模型炮管件数），雷数指单轮鱼雷齐射枚数（1/1/1/1/2/2/2）；核对 weapons.snapshot、ballistics.project 的 count、salvo.inFlight 与逐序采样落点不重叠，未向服务端实发弹体、未验伤害或命中"
-      tenKill = "十杀口径为外观标定与弹道 pose.scale 同乘 TEN_KILL_LINEAR_SCALE（∛1.5≈1.144714），由参数化状态构造，未通过连杀榜累计触发；碰撞体放大由服务端规则负责，本脚本不测碰撞体"
-      childScan = "按任务边界不做全量子件网格、染色、镜像与缩放逐件扫描（由 m0_smoke.ps1 -Assets 覆盖），仅做根挂接、切换、四向枢轴跟随与父子/场景零残留断言"
+      matrix = "七阶各测基础舰和三款整船皮肤，每组测普通与十杀尺寸"
+      progression = "普通组经 grant_xp 与 choose 推导舰体阶数。十杀组由七阶经 apply_death_penalty 逐次降阶"
+      model = "基础舰按阶切换预设，三款皮肤各自跨阶共用一套预设。每例从另一款预设切换"
+      mount = "核对四向枢轴跟随、甲板和炮口标定、临时对象回收。弹道采用对应阶基础舰炮口"
+      shots = "客户端核对单舷炮数、单轮雷数、在途序号与弹道采样。服务端实弹另见 -Duel"
+      tenKill = "十杀尺寸按 ∛1.5 构造，连杀触发与服务端碰撞另验"
     }
   }
   Save-Report
 
   $probeFile = $null
   try {
-    $manifestJson = & lua -e 'local m = require("common.assets.migrated_manifest"); local t = {}; for i = 1, 7 do t[#t + 1] = m.get_entry("ship_lv" .. i) end; for _, k in ipairs({"skin_01", "skin_10"}) do t[#t + 1] = m.get_entry(k) end; print(require("dkjson").encode(t))'
+    $manifestJson = & lua -e 'local m = require("common.assets.migrated_manifest"); local t = {}; for i = 1, 7 do t[#t + 1] = m.get_entry("ship_lv" .. i) end; for _, k in ipairs({"skin_01", "skin_07", "skin_10"}) do t[#t + 1] = m.get_entry(k) end; print(require("dkjson").encode(t))'
     if ($LASTEXITCODE -ne 0) { throw "读取本地舰船资产清单失败" }
     $entries = @($manifestJson | ConvertFrom-Json)
-    if ($entries.Count -ne 9) { throw "清单应返回 7 艘基础舰和 2 款皮肤，实际 $($entries.Count)" }
+    if ($entries.Count -ne 10) { throw "清单应返回 7 艘基础舰和 3 款皮肤，实际 $($entries.Count)" }
     $byKey = @{}
     foreach ($entry in $entries) { $byKey[$entry.key] = $entry }
     $readyStatuses = @("migrated", "migrated_with_gaps", "fallback_rebuilt")
@@ -100,14 +95,13 @@ function Invoke-Hulls {
       }
       $spec.presetUri = [string]$manifestEntry.prefabUri
     }
-    if ($byKey["skin_01"].sourceName -cne "前进梅丽号" -or $byKey["skin_01"].skinNumber -ne "01") {
-      throw "skin_01 业务键核对失败: $($byKey['skin_01'].sourceName)"
+    foreach ($skin in $skins.Keys) {
+      if ($byKey[$skin].sourceName -cne $skins[$skin] -or $byKey[$skin].skinNumber -cne $skin.Substring(5)) {
+        throw "$skin 业务键核对失败，实测 $($byKey[$skin].sourceName)"
+      }
     }
-    if ($byKey["skin_10"].sourceName -cne "努力号" -or $byKey["skin_10"].skinNumber -ne "10") {
-      throw "skin_10 业务键核对失败: $($byKey['skin_10'].sourceName)"
-    }
-    if (@($entries | ForEach-Object { $_.prefabUri } | Sort-Object -Unique).Count -ne 9) {
-      throw "7 艘基础舰与 2 款皮肤的预设 URI 应互不相同"
+    if (@($entries | ForEach-Object { $_.prefabUri } | Sort-Object -Unique).Count -ne $entries.Count) {
+      throw "7 艘基础舰与 3 款皮肤的预设 URI 应互不相同"
     }
 
     $template = Get-Content -LiteralPath $probePath -Raw -Encoding UTF8
@@ -139,7 +133,8 @@ function Invoke-Hulls {
         $row = Read-ProbeFields $probe.text "M2_HULL"
         $problems = @()
         if ($row.ok -ne "true") { $problems += "ok=$($row.ok) err=$($row.err) detail=$($row.detail)" }
-        if ([int]$row.tier -ne $spec.tier -or $row.skin -cne $spec.skinLabel -or $row.scaled -ne $scaledText) {
+        if ($row.case -cne $spec.id -or [int]$row.tier -ne $spec.tier -or
+            $row.skin -cne $spec.skinLabel -or $row.scaled -ne $scaledText) {
           $problems += "矩阵标识不符"
         }
         if ($row.direction -cne $spec.direction -or $row.tierSource -cne $spec.tierSource) {
@@ -159,16 +154,6 @@ function Invoke-Hulls {
         if ($problems.Count -gt 0) { throw ($problems -join "；") + " | " + $probe.text }
 
         $k = if ($spec.scaled) { [Math]::Pow(1.5, 1.0 / 3.0) } else { 1.0 }
-        $modelScope = if ($spec.skinKey -eq "") {
-          "基础舰模型随推导阶切换为 $($spec.modelKey)，并核对与其他阶预设 URI 不同"
-        } else {
-          "本阶外观键为 $($spec.skinKey)，实际挂接整船皮肤预设 $($spec.modelKey)（跨阶共用同一模型，不随阶换皮模型）"
-        }
-        $progressionScope = if ($spec.direction -eq "up") {
-          "正式 grant_xp 达最低等级 + choose 选必出舰体技能卡升阶，trace=$($row.trace)，level=$($row.level)"
-        } else {
-          "正式 7 阶选卡样本经 apply_death_penalty 降阶至目标阶（penalties=$($row.penalties)），trace=$($row.trace)，level=$($row.level)"
-        }
         $report.hulls.results += [ordered]@{
           id = $spec.id
           ok = $true
@@ -180,6 +165,7 @@ function Invoke-Hulls {
           growthLevel = [int]$row.level
           growthSkills = [int]$row.skills
           tierTrace = $row.trace
+          penalties = [int]$row.penalties
           modelKey = $row.key
           resolvedKey = $row.resolvedKey
           fromKey = $row.fromKey
@@ -193,21 +179,13 @@ function Invoke-Hulls {
           residual = [int]$row.residual
           cleanup = $row.cleanup
           receipt = $probe.text
-          scope = [ordered]@{
-            progression = $progressionScope
-            model = $modelScope
-            mount = "视觉挂点核对 localPivot 四向跟随及 ×$($k.ToString('F6')) 的 deckOffset/muzzleOffset；弹道炮口核对基础舰 ship_lv$($spec.tier) 的 muzzleOffset ×$($k.ToString('F6'))（与皮肤美术炮口分开）"
-            shots = "单舷单轮火炮 $([int]$row.cannon) 发、单轮鱼雷 $([int]$row.torpedo) 枚；核对 snapshot、project.count、inFlight 与弹序采样位置，不数模型炮管、不算双舷总和、不实发弹体"
-            tenKill = if ($spec.scaled) { "十杀参数态：外观标定和弹道 scale 同乘 ∛1.5，未走连杀榜" } else { "普通尺寸态：缩放系数 1，未走连杀榜" }
-            omitted = "未逐件扫描子件（-Assets 覆盖），未测碰撞边界、伤害结算与真实连杀触发"
-          }
         }
         $report.hulls.passedCount += 1
         $report.hulls.completed = @($report.hulls.results).Count
         $report.hulls.pending = @($report.hulls.pending | Where-Object { $_ -ne $spec.id })
         Save-Report
         $lastRow = $report.hulls.results[-1]
-        Write-Host ("[M2] hull {0}/42 {1} ok={2} cannon={3} torpedo={4} elapsedMs={5}" -f `
+        Write-Host ("[M2] hull {0}/$stateCount {1} ok={2} cannon={3} torpedo={4} elapsedMs={5}" -f `
           $report.hulls.completed, $spec.id, $row.ok, $row.cannon, $row.torpedo, $lastRow.elapsedMs)
       } catch {
         $watch.Stop()
@@ -232,7 +210,7 @@ function Invoke-Hulls {
       if ($baseRows.Count -ne 7 -or @($baseRows.presetUri | Sort-Object -Unique).Count -ne 7) {
         throw "基础舰同尺寸 7 阶预设交叉核对失败 scaled=$scaled"
       }
-      foreach ($skin in @("skin_01", "skin_10")) {
+      foreach ($skin in $skins.Keys) {
         $skinRows = @($report.hulls.results | Where-Object { $_.skinKey -ceq $skin -and $_.scaled -eq $scaled })
         if ($skinRows.Count -ne 7 -or @($skinRows.presetUri | Sort-Object -Unique).Count -ne 1) {
           throw "皮肤跨 7 阶应复用同一预设 URI: $skin scaled=$scaled"
@@ -247,8 +225,8 @@ function Invoke-Hulls {
       }
     }
 
-    if (@($report.hulls.pending).Count -ne 0 -or $report.hulls.passedCount -ne 42) {
-      throw "42 例未全部完成"
+    if (@($report.hulls.pending).Count -ne 0 -or $report.hulls.passedCount -ne $stateCount) {
+      throw "$stateCount 例未全部完成"
     }
     $report.hulls.crossChecks = [ordered]@{
       baseModelChangesWithTier = $true
