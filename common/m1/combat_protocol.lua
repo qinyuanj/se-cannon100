@@ -109,6 +109,10 @@ local function public_ship_fields(value)
     and (value.skin == nil or identifier(value.skin))
 end
 
+function combat.is_sunk(state)
+  return state ~= nil and (state.death ~= nil or state.hp == 0)
+end
+
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,

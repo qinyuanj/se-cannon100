@@ -1,4 +1,5 @@
 local ship_presentation = require("client.host.ship_presentation")
+local combat_protocol = require("common.m1.combat_protocol")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local combat_view = require("client.rules.combat_view")
@@ -650,17 +651,18 @@ function combat_vfx.new(deps)
         snapshot = snapshot or {}
         local combat = snapshot.combat or {}
         local selfId = snapshot.voyageId or combat.voyageId or (snapshot.voyage and snapshot.voyage.voyageId)
+        local sunk = combat_protocol.is_sunk(combat)
         local activeKeys = {}
 
         local shipIds, areaById = {}, {}
         for _, object in pairs(areaObjects or {}) do
             local id = type(object) == "table" and object.kind == "ship" and (object.voyageId or object.id) or nil
-            if id then
+            if id and object.hp ~= 0 and not (id == selfId and sunk) then
                 if not areaById[id] then shipIds[#shipIds + 1] = id end
                 areaById[id] = object
             end
         end
-        if selfId and not areaById[selfId] then
+        if selfId and not sunk and not areaById[selfId] then
             shipIds[#shipIds + 1] = selfId
         end
         table.sort(shipIds)

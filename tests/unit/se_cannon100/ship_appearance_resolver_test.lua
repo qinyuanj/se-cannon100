@@ -350,6 +350,32 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.are.equal(1, #rootsLv4)
     end)
 
+    it("同外观跨航次先解绑旧船，新船晚到时只挂一次", function()
+      local presentation = require("client.host.ship_presentation")
+      local ship1, ship2 = make_hull_unit("v1"), make_hull_unit("v2")
+      local ships, roots = { [ship1.Name] = ship1 }, {}
+      local uri = migrated_manifest.get_entry("ship_lv1").prefabUri
+      install_host_stub({ ships = ships, loadedUnits = { [uri] = make_root_factory(roots) } })
+      local pres = presentation.create()
+      local runtime = { elapsedSeconds = 0 }
+      local first = { entryId = "e1", voyageId = "v1", combat = { hullTier = 1 } }
+      local second = { entryId = "e1", voyageId = "v2", combat = { hullTier = 1 } }
+      pres.hooks.onSnapshotApplied(runtime, first)
+      pres.hooks.onBindPresentation(runtime, first, {})
+      pres.hooks.onSnapshotApplied(runtime, second)
+      assert.is_true(roots[1].destroyed)
+      assert.is_true(ship1.ModelVisible)
+      assert.is_nil(pres:get_bound_ship_unit())
+      pres.hooks.onHeartbeat(runtime, 0.016, 1)
+      assert.are.equal(1, #roots)
+      ships[ship2.Name] = ship2
+      pres.hooks.onHeartbeat(runtime, 0.016, 2)
+      pres.hooks.onSnapshotApplied(runtime, second)
+      assert.are.equal(ship2, pres:get_bound_ship_unit())
+      assert.is_false(ship2.ModelVisible)
+      assert.are.equal(2, #roots)
+    end)
+
     it("同船重复快照不反复挂载，无皮肤或未迁入皮肤回退同阶且缺字段保持原外观", function()
       local presentation = require("client.host.ship_presentation")
       local manifest = make_pending(migrated_manifest.get_manifest(), "skin_04")

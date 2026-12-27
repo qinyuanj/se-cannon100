@@ -17,6 +17,7 @@ local function can_bind_presentation(state)
     and state.readiness.character
     and state.hasAuthorizedShip
     and state.currentSnapshot ~= nil
+    and not combat.is_sunk(state.currentSnapshot.combat)
 end
 
 local function make_bind_result(state)

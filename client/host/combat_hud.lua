@@ -1237,6 +1237,10 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
         safe_call(base.onCharacterRemoving, runtimeInstance)
         hud:on_character_removing(runtimeInstance)
     end
+    composed.onStop = function(runtimeInstance)
+        hud:stop()
+        safe_call(base.onStop, runtimeInstance)
+    end
     composed.onWeaponTimeout = function(runtimeInstance, operationId)
         hud:notify(combat_view.reason_text("weapon_timeout", nil, hud:_now(runtimeInstance)), "weapon_timeout")
         safe_call(base.onWeaponTimeout, runtimeInstance, operationId)

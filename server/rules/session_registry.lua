@@ -106,7 +106,7 @@ local function build_snapshot_message(session, requestId)
     entitlements = session.entitlements,
     controllable = session.state == constants.SESSION_STATE.ACTIVE
       and session.recoveryStatus == constants.RECOVERY_STATUS.READY
-      and session.voyageId ~= nil and session.combat.hp ~= 0 and not session.combat.death,
+      and session.voyageId ~= nil and not combat.is_sunk(session.combat),
   })
 end
 

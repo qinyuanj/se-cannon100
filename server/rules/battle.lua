@@ -1,5 +1,6 @@
 local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
+local combat_protocol = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
 local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
@@ -20,7 +21,7 @@ end
 
 function battle.ship_action(session, intent, now)
   local combat = session.combat
-  if combat.death or combat.hp == 0 then return deny("dead") end
+  if combat_protocol.is_sunk(combat) then return deny("dead") end
   if intent.action == "select_ammo" then
     for _, id in ipairs(combat.ownedAmmo) do
       if id == intent.ammoId then return { accepted = true, ammoId = id } end
@@ -35,7 +36,7 @@ end
 
 function battle.fire(state, session, intent, now)
   local combat = session.combat
-  if combat.death or combat.hp == 0 then return deny("dead") end
+  if combat_protocol.is_sunk(combat) then return deny("dead") end
   if geometry.in_harbor(state.scene.harbor, session.shipPosition) then return deny("in_harbor") end
   if combat.sealedUntil and now < combat.sealedUntil then return deny("sealed") end
   local deadline = combat.cooldowns[intent.weapon]

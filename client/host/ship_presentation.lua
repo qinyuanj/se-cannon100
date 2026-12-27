@@ -2,6 +2,7 @@
 -- 不变式：客户端仅观察服务端权威船体位姿，不修改权威船体；外观与权威碰撞完全解耦；
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
+local combat_protocol = require("common.m1.combat_protocol")
 local input_mapper = require("client.rules.input_mapper")
 -- 上游镜像由仓库清单校验，EmmyLua 工作区忽略了整个 common/packages。
 ---@diagnostic disable-next-line: unresolved-require
@@ -330,6 +331,41 @@ function ship_presentation.create(options)
     state.appearanceHandle = nil
   end
 
+  local function detach_ship()
+    if state.destroying then
+      state.destroying:Disconnect()
+      state.destroying = nil
+    end
+    destroy_weapons()
+    detach_current_appearance()
+    local camera = read_active_camera(cameraService, world)
+    if state.shipUnit and camera and camera.TrackingUnit == state.shipUnit then
+      camera.TrackingUnit = state.character
+    end
+    state.shipUnit = nil
+    state.boundEntryId = nil
+    state.boundVoyageId = nil
+  end
+
+  local function release_ship()
+    detach_ship()
+    input_mapper.unbind_ship(state.mapper)
+    state.targetEntryId = nil
+    state.targetVoyageId = nil
+    state.pendingShipLookup = false
+    state.controllable = false
+  end
+
+  local function target_ship(entryId, voyageId)
+    if state.targetVoyageId == voyageId and state.targetEntryId == entryId then return end
+    detach_ship()
+    state.targetEntryId = entryId
+    state.targetVoyageId = voyageId
+    state.pendingShipLookup = true
+    state.controllable = false
+    input_mapper.bind_ship(state.mapper, entryId, voyageId)
+  end
+
   local function attach_current_appearance()
     if not state.shipUnit or not state.appearanceAdapter or not state.appearanceAdapter.attach then
       return
@@ -429,9 +465,9 @@ function ship_presentation.create(options)
     local isNewShip = state.boundEntryId ~= state.targetEntryId
       or state.boundVoyageId ~= state.targetVoyageId or state.shipUnit ~= shipUnit
     if isNewShip then
-      destroy_weapons()
-      detach_current_appearance()
+      detach_ship()
       state.shipUnit = shipUnit
+      state.destroying = shipUnit.Destroying and shipUnit.Destroying:Connect(release_ship)
       state.boundEntryId = state.targetEntryId
       state.boundVoyageId = state.targetVoyageId
       attach_current_appearance()
@@ -525,38 +561,31 @@ function ship_presentation.create(options)
   end
 
   function instance:stop()
-    destroy_weapons()
-    detach_current_appearance()
-    input_mapper.unbind_ship(self.state.mapper)
-    self.state.shipUnit = nil
+    release_ship()
     self.state.character = nil
-    self.state.boundEntryId = nil
-    self.state.boundVoyageId = nil
     self.state.connectionEpoch = nil
-    self.state.targetEntryId = nil
-    self.state.targetVoyageId = nil
-    self.state.controllable = false
-    self.state.pendingShipLookup = false
   end
 
   instance.hooks = {
+    onStop = function()
+      instance:stop()
+    end,
+
     onSnapshotApplied = function(runtimeInstance, snapshot)
       if not snapshot then
         return
       end
+      if not snapshot.entryId or not snapshot.voyageId or combat_protocol.is_sunk(snapshot.combat) then
+        release_ship()
+        return
+      end
+      target_ship(snapshot.entryId, snapshot.voyageId)
       local wasControllable = state.controllable
       state.controllable = snapshot.controllable == true
-      local changed = state.boundVoyageId ~= snapshot.voyageId or state.boundEntryId ~= snapshot.entryId
-      if changed or state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
+      if state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then
         destroy_weapons()
       end
       state.connectionEpoch = snapshot.connectionEpoch
-      if snapshot.entryId and snapshot.voyageId then
-        if changed then state.pendingShipLookup = true end
-        state.targetEntryId = snapshot.entryId
-        state.targetVoyageId = snapshot.voyageId
-        input_mapper.bind_ship(state.mapper, snapshot.entryId, snapshot.voyageId)
-      end
       if wasControllable and not state.controllable then
         local stopRes = input_mapper.submit_stop(state.mapper, runtimeInstance.elapsedSeconds)
         if stopRes.action == "send_control_input" and runtimeInstance.send_control_input then
@@ -576,14 +605,12 @@ function ship_presentation.create(options)
     end,
 
     onBindPresentation = function(_runtimeInstance, bindInfo, character)
-      if not bindInfo then
+      if not bindInfo or combat_protocol.is_sunk(bindInfo.combat) then
         return
       end
+      target_ship(bindInfo.entryId, bindInfo.voyageId)
       if state.character ~= character then destroy_weapons() end
       state.character = character
-      state.targetEntryId = bindInfo.entryId
-      state.targetVoyageId = bindInfo.voyageId
-      input_mapper.bind_ship(state.mapper, bindInfo.entryId, bindInfo.voyageId)
       try_resolve_and_attach_ship()
     end,
 

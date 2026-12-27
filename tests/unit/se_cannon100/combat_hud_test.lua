@@ -653,6 +653,54 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.input.InputBegan:listener_count())
   end)
 
+  it("船体销毁和阵亡快照无论谁先到都立即解绑，旧区域包不会复原尾迹或护盾", function()
+    for _, destroyFirst in ipairs({ true, false }) do
+      local s = make_scene()
+      local camera = s.env.game:GetService("CameraService").LiveCamera
+      local alive = { kind = "ship", id = "v1", hp = 500, shieldUntil = 130, position = s.snapshot.shipPosition }
+      s.hooks.onAreaChanged(s.runtime, { v1 = alive })
+      assert.are.equal(s.hull, camera.TrackingUnit)
+      assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.shieldEffectCount)
+      if destroyFirst then
+        s.hull:Destroy()
+        assert.is_nil(s.shipPresentation:get_bound_ship_unit())
+      end
+      local reads = 0
+      s.hull.GetPivot = function() reads = reads + 1 end
+      s.apply_combat({ hp = 0, death = { id = "d1", reviveAt = 120 } }, { controllable = false })
+      assert.is_nil(s.shipPresentation:get_bound_ship_unit())
+      assert.are_not.equal(s.hull, camera.TrackingUnit)
+      s.hooks.onAreaChanged(s.runtime, { v1 = alive })
+      s.tick(0.1)
+      if not destroyFirst then s.hull:Destroy() end
+      s.tick(0.1)
+      assert.are.equal(0, reads)
+      assert.are.equal(0, s.input.InputBegan:listener_count())
+      assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.shieldEffectCount)
+    end
+  end)
+
+  it("停止客户端同时回收船体挂接、武器、商店与战斗界面", function()
+    local s = make_scene()
+    local player = s.env.game:GetService("Players").LocalPlayer
+    player.CharacterAdded, player.CharacterRemoving = signal(), signal()
+    s.env.game.GenerateGUID = function() return "stop" end
+    s.env.print = function() end
+    local client = s.env.require("client.host.runtime").start(s.hooks)
+    assert.is_true(s.shopPanel.uiBuilt)
+    assert.is_true(s.combatHud.uiBuilt)
+    assert.are.equal(s.hull, s.shipPresentation:get_bound_ship_unit())
+    client:stop()
+    client:stop()
+    assert.are.equal(0, player.CharacterAdded:listener_count())
+    assert.are.equal(0, s.input.InputBegan:listener_count())
+    assert.are.equal(0, s.hull.Destroying:listener_count())
+    assert.is_nil(s.shipPresentation:get_bound_ship_unit())
+    assert.is_false(s.shopPanel.uiBuilt)
+    assert.is_false(s.combatHud.uiBuilt)
+    assert.is_false(s.combatHud:get_debug_snapshot().previewSubscriptionActive)
+  end)
+
   it("迟到补现、三发平行轨迹与鱼雷尾迹、命中/护盾/门线与飘字去重和清理", function()
     local s = make_scene()
     local late = make_area_salvo("late", 99.5, { 2, 3 })

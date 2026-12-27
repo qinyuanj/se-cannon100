@@ -1,5 +1,6 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local combat = require("common.m1.combat_protocol")
 local sync_client = require("client.rules.sync_client")
 
 local function make_ready_snapshot(requestId, entryId, voyageId, version, progress)
@@ -120,6 +121,33 @@ describe("client.rules.sync_client 同步补发、超时、版本筛选与独立
     assert.is_true(client.hasAuthorizedShip)
     assert.is_true(readyRes.shouldBindPresentation)
     assert.are.equal(1, client.currentSnapshot.confirmedProgress)
+  end)
+
+  it("阵亡快照保留航次收取在途命中，角色重建也不再挂接旧船", function()
+    local client = sync_client.new({ runId = "sunk" })
+    sync_client.set_network_ready(client, true)
+    sync_client.set_scene_ready(client, true)
+    sync_client.set_character_ready(client, true, "char-1")
+    local req = sync_client.start_sync(client, 0).requestId
+    local first = make_ready_snapshot(req, "entry", "old", 1)
+    assert.is_true(sync_client.handle_server_message(client, first, 1).shouldBindPresentation)
+    local area = sync_client.request_area(client, 1).message
+    local full = combat.build_area_message(first, 1, area, {})
+    assert.are.equal("area_applied", sync_client.handle_server_message(client, full, 1).action)
+    local sunk = make_ready_snapshot(req, "entry", "old", 2)
+    sunk.controllable = false
+    sunk.combat = { hp = 0, cooldowns = {}, death = { id = "death1", reviveAt = 18 } }
+    local result = sync_client.handle_server_message(client, sunk, 2)
+    assert.are.equal("applied", result.action)
+    assert.is_false(result.shouldBindPresentation)
+    assert.are.equal("old", client.currentSnapshot.voyageId)
+    local hit = { salvoId = "shot", voyageId = "old", shotIndex = 1, position = first.shipPosition }
+    local delta = combat.build_area_message(sunk, 2, nil, {}, { "old" }, { hit })
+    assert.are.same({ hit }, sync_client.handle_server_message(client, delta, 3).hits)
+    sync_client.set_character_ready(client, false)
+    assert.are_not.equal("bind_presentation", sync_client.set_character_ready(client, true, "char-2").action)
+    local fresh = make_ready_snapshot(req, "entry", "new", 3)
+    assert.is_true(sync_client.handle_server_message(client, fresh, 18).shouldBindPresentation)
   end)
 
   it("丢弃旧入场与旧版本快照，检测到版本缺失时触发重发并正常收敛", function()
