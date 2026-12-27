@@ -53,7 +53,6 @@ describe("M1 港界与门线几何", function()
   it("线段完全在港外或与港界平行在外时返回 nil", function()
     assert.is_nil(geometry.harbor_interval(harbor, point(100, 0, 0), point(140, 0, 0)))
     assert.is_nil(geometry.harbor_interval(harbor, point(150, 0, 100), point(230, 0, 100)))
-    -- 东北门外侧平行于门线（x + z = 223.5）的切线，穿过八边形包围盒但不进入八边形。
     assert.is_nil(geometry.harbor_interval(harbor, point(140, 0, 90), point(230, 0, 0)))
     assert.is_nil(geometry.harbor_interval(harbor, point(140, 0, 90.001), point(230, 0, 0.001)))
   end)
@@ -73,7 +72,6 @@ describe("M1 港界与门线几何", function()
     near(1, t)
     assert.are.equal(gate.name, name)
 
-    -- 从西北门外斜穿港心直奔东南门，先碰到的西北门胜出。
     local westGate = harbor.gates[1]
     local from = point(midX - 10, 1, midZ + 10)
     local to = point(midX + 46, 2, midZ - 46)
@@ -81,7 +79,6 @@ describe("M1 港界与门线几何", function()
     near(10 / 56, t, 1e-6)
     assert.are.equal(westGate.name, name)
 
-    -- 与西北门平行在外侧（x - z = 155.5 > 151.5），以及沿延长线停在端点外，均不接触。
     assert.is_nil(geometry.gate_contact(harbor, point(142, 0, -13.5), point(172, 0, 16.5)))
     assert.is_nil(geometry.gate_contact(harbor, point(gate.a.x - 3, 0, gate.a.z - 3), point(gate.a.x - 0.01, 0, gate.a.z - 0.01)))
   end)
@@ -105,7 +102,6 @@ describe("M1 港界与门线几何", function()
   it("零长门线检测按点到线段距离判断，港心和延长线投影内点不误判", function()
     local gate = harbor.gates[1]
     local midX, midZ = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
-    -- 港心投影落在西北门上（参数 u = 0.5），但不在门线上，零长段必须返回 nil。
     local centerX, centerZ = harbor.center.x, harbor.center.z
     assert.is_true(geometry.gate_contact(harbor, point(centerX, 0, centerZ), point(centerX, 10, centerZ)) == nil)
     assert.is_nil(geometry.gate_contact(harbor, point(centerX, 0, centerZ), point(centerX, 0, centerZ)))
@@ -114,7 +110,6 @@ describe("M1 港界与门线几何", function()
     near(0, t)
     assert.are.equal(gate.name, name)
 
-    -- 距门线仅 1mm、投影 u 在 [0,1] 内的零长点，不能被门线粗细容差吞掉。
     local dx, dz = gate.b.x - gate.a.x, gate.b.z - gate.a.z
     local offX, offZ = -dz / math.sqrt(dx * dx + dz * dz) * 0.001, dx / math.sqrt(dx * dx + dz * dz) * 0.001
     assert.is_nil(geometry.gate_contact(harbor, point(midX + offX, 0, midZ + offZ), point(midX + offX, 0, midZ + offZ)))
@@ -159,7 +154,6 @@ describe("M1 长方体船身扫掠与溅射距离", function()
     near(4, geometry.hull_distance_squared(point(3.6, 0, 0), pose(0, 0, 0, 0), SIZE), 1e-9)
     near(0.25, geometry.hull_distance_squared(point(1.6 + 0.3, 0.7 + 0.4, 0), pose(0, 0, 0, 0), SIZE), 1e-9)
 
-    -- heading 90 时船头 +Z 转到世界 +X，长半轴 2.8 沿世界 X 方向。
     local turned = pose(10, 0, 20, 90)
     near(0, geometry.hull_distance_squared(point(12.8, 0, 20), turned, SIZE))
     near(1, geometry.hull_distance_squared(point(13.8, 0, 20), turned, SIZE), 1e-9)
@@ -207,14 +201,12 @@ describe("M1 长方体船身扫掠与溅射距离", function()
     local fleeingStart, fleeingEnd = pose(-4, 0, 0, 0), pose(0, 0, 0, 0)
     assert.is_nil(geometry.hull_contact(point(-10, 0, 0), point(-2, 0, 0), fleeingStart, fleeingEnd, SIZE, 0))
 
-    -- 弹与船以相同速度平移：相对位置不变，始终平行掠过。
     local moveStart, moveEnd = pose(0, 0, 0, 0), pose(30, 0, 0, 0)
     assert.is_nil(geometry.hull_contact(point(0, 0, 10), point(30, 0, 10), moveStart, moveEnd, SIZE, 0.5))
   end)
 
   it("转向船体沿最短路径旋转，急转扫过端点不相交的目标", function()
     local startPose, endPose = pose(0, 0, 0, 0), pose(0, 0, 0, 170)
-    -- 该点距盒心约 2.35，在 0° 与 170° 朝向均在盒外，但转向过程中被船舷扫过。
     local target = point(2.3, 0, 0.5)
     assert.is_true(geometry.hull_distance_squared(target, startPose, SIZE) > 0)
     assert.is_true(geometry.hull_distance_squared(target, endPose, SIZE) > 0)
@@ -223,7 +215,6 @@ describe("M1 长方体船身扫掠与溅射距离", function()
     assert.is_true(t > 0 and t < 1)
     near(0, geometry.hull_distance_squared(target, geometry.interpolate_pose(startPose, endPose, t), SIZE), 1e-5)
 
-    -- 静止点位于外扩盒角外、转向扫掠圆内，不能被固定外扩盒或端点检测误判。
     local cornerTarget = point(-2.9, 0, 0.6)
     local turn90Start, turn90End = pose(0, 0, 0, 0), pose(0, 0, 0, 180)
     local cornerT = geometry.hull_contact(cornerTarget, cornerTarget, turn90Start, turn90End, SIZE, 0)

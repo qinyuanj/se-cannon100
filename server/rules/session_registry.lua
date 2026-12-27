@@ -3,6 +3,7 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
+local initialShip = require("common.m1.ship_stats").resolve({})
 local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
@@ -52,61 +53,26 @@ local function clone_session_view(session)
   }
 end
 
-local function collect_occupied_positions(state)
-  local positions = {}
-  if state.berthAllocator then
-    local reservations = berth_allocator.list_reservations(state.berthAllocator)
-    for index = 1, #reservations do
-      positions[#positions + 1] = reservations[index]
-    end
-  end
-  for _, session in pairs(state.sessionsByAccount) do
-    if session.voyageId ~= nil and session.shipPosition ~= nil then
-      positions[#positions + 1] = copy_position(session.shipPosition)
-    end
-  end
-  return positions
-end
-
 local function allocate_berth(state)
   for _, spawn in ipairs(state.spawnPoints) do
     for slotIndex = 1, spawn.capacity do
-      if spawn.occupants[slotIndex] == nil then
-        if not state.berthAllocator then
-          return spawn, slotIndex, copy_position(spawn.position)
-        end
-        local position = berth_allocator.choose(
-          state.berthAllocator,
-          spawn.position,
-          collect_occupied_positions(state)
-        )
-        if position then
-          return spawn, slotIndex, position
-        end
-        return nil, nil
-      end
-    end
-  end
-  return nil, nil
-end
-
-local function release_berth(state, spawnPointId, slotIndex, accountKey)
-  if spawnPointId and slotIndex then
-    for _, spawn in ipairs(state.spawnPoints) do
-      if spawn.id == spawnPointId then
-        local occupant = spawn.occupants[slotIndex]
-        if occupant ~= nil and (accountKey == nil or occupant == accountKey) then
-          spawn.occupants[slotIndex] = nil
-          if state.occupiedCapacity > 0 then
-            state.occupiedCapacity = state.occupiedCapacity - 1
-          end
-        end
+      if not spawn.occupants[slotIndex] then
+        local position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
+        if position then return spawn, slotIndex, position end
         break
       end
     end
   end
-  if state.berthAllocator and accountKey then
-    berth_allocator.release(state.berthAllocator, accountKey, spawnPointId, slotIndex)
+end
+
+local function release_berth(state, session)
+  if not session.slotIndex then return end
+  for _, spawn in ipairs(state.spawnPoints) do
+    if spawn.id == session.spawnPointId and spawn.occupants[session.slotIndex] == session.accountKey then
+      spawn.occupants[session.slotIndex] = nil
+      state.occupiedCapacity = state.occupiedCapacity - 1
+      return
+    end
   end
 end
 
@@ -138,7 +104,7 @@ local function build_snapshot_message(session, requestId)
     entitlements = session.entitlements,
     controllable = session.state == constants.SESSION_STATE.ACTIVE
       and session.recoveryStatus == constants.RECOVERY_STATUS.READY
-      and session.voyageId ~= nil,
+      and session.voyageId ~= nil and session.combat.hp ~= 0 and not session.combat.death,
   })
 end
 
@@ -152,24 +118,19 @@ local function spawn_ship_for_session(state, session, nowSeconds)
 
   session.voyageId = next_voyage_id(state)
   session.weaponReceipts = {}
-  session.combat = { cooldowns = {} }
+  session.combat = {
+    cooldowns = {}, hp = initialShip.maxHp, maxHp = initialShip.maxHp,
+    hullTier = initialShip.hullTier, ammoId = initialShip.ammoId,
+  }
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
-  session.shipPosition = copy_position(position)
+  session.berthPosition = copy_position(position)
+  session.shipPosition = session.berthPosition
   session.shipHeadingDeg = spawn.headingDeg
   session.state = constants.SESSION_STATE.ACTIVE
   session.recoveryStatus = constants.RECOVERY_STATUS.READY
   session.snapshotVersion = session.snapshotVersion + 1
   session.updatedAtSeconds = nowSeconds
-  if state.berthAllocator then
-    berth_allocator.reserve(
-      state.berthAllocator,
-      session.accountKey,
-      spawn.id,
-      slotIndex,
-      session.shipPosition
-    )
-  end
   return true, nil
 end
 
@@ -197,7 +158,7 @@ function session_registry.new(config)
     spawnPoints = spawns,
     totalCapacity = totalCapacity,
     occupiedCapacity = 0,
-    berthAllocator = berth_allocator.new(config.harbor),
+    harbor = config.harbor,
     entrySeq = 0,
     voyageSeq = 0,
     sessionsByAccount = {},
@@ -393,8 +354,8 @@ function session_registry.fail_spawn(state, accountKey, voyageId, nowSeconds)
   local entryId = session.entryId
   local spawnPointId = session.spawnPointId
   local slotIndex = session.slotIndex
-  release_berth(state, spawnPointId, slotIndex, accountKey)
-
+  release_berth(state, session)
+  session.berthPosition = nil
   session.voyageId = nil
   session.weaponReceipts = {}
   session.combat = { cooldowns = {} }
@@ -521,7 +482,7 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
   local spawnPointId = session.spawnPointId
   local slotIndex = session.slotIndex
 
-  release_berth(state, spawnPointId, slotIndex, accountKey)
+  release_berth(state, session)
   state.closedEntryIds[entryId] = true
   state.sessionsByAccount[accountKey] = nil
   session.state = constants.SESSION_STATE.LEFT
@@ -566,7 +527,12 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   local session = state.sessionsByAccount[sender.accountKey]
   if not session or session.entryId ~= entryId or not voyageId or session.voyageId ~= voyageId
     or not combat.valid_state(value) then return nil end
-  session.combat = combat.copy(value)
+  local nextState = combat.copy(value)
+  nextState.hp = nextState.hp or session.combat.hp
+  nextState.maxHp = nextState.maxHp or session.combat.maxHp
+  nextState.hullTier = nextState.hullTier or session.combat.hullTier
+  nextState.ammoId = nextState.ammoId or session.combat.ammoId
+  session.combat = nextState
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)
 end
@@ -626,7 +592,7 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
   if receipt.cooldownUntil ~= nil then
     session.combat.cooldowns[receipt.weapon] = receipt.cooldownUntil
   end
-  return { action = "receipt", message = receipt }
+  return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
 end
 
 function session_registry.update_ship_pose(state, accountKey, position, headingDeg)

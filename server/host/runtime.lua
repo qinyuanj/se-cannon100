@@ -5,6 +5,7 @@ local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
 local combat = require("common.m1.combat_protocol")
+local battle = require("server.rules.battle")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -69,10 +70,17 @@ function runtime.start(hooks)
   local spawnPoints = read_spawn_points(world)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
   local budgets = {}
-  local weaponQueue, pendingReceipts = {}, {}
+  local weaponQueue, personalMessages = {}, {}
+  local fighting = activeHooks.combat and battle.new(activeHooks.combat)
+  if fighting then
+    activeHooks.onWeaponIntent = function(_, session, intent, now)
+      return battle.fire(fighting, session, intent, now)
+    end
+  end
   local registry = session_registry.new({
     runId = runId,
     spawnPoints = spawnPoints,
+    harbor = fighting and fighting.scene.harbor,
   })
   print(string.format(
     "[%s] server spawn_points=%d total_capacity=%d",
@@ -145,9 +153,13 @@ function runtime.start(hooks)
     end
   end
 
-  local function spawned(session, player)
+  local function spawned(result, player)
+    local session = result.session
+    if safe_call(instance.hooks.onSessionSpawned, instance, session, player) == false then
+      return session_registry.fail_spawn(registry, session.accountKey, session.voyageId, server_now())
+    end
     area.publish_ship(field, session.voyageId, session.shipPosition, session.combat)
-    safe_call(instance.hooks.onSessionSpawned, instance, session, player)
+    return result
   end
 
   function instance:publish_area_object(object)
@@ -160,38 +172,54 @@ function runtime.start(hooks)
 
   function instance:finish_shot(id, index, impact)
     local finished, hit = area.finish_shot(self.areaState, id, index, impact)
-    if hit then pendingHits[#pendingHits + 1] = hit end
+    if hit then
+      pendingHits[#pendingHits + 1] = hit
+      for i = 2, #(impact.victims or {}) do
+        local extra = combat.copy(hit)
+        local victim = impact.victims[i]
+        extra.targetVoyageId, extra.hp, extra.deathId = victim.targetVoyageId, victim.hp, victim.deathId
+        pendingHits[#pendingHits + 1] = extra
+      end
+    end
     return finished
   end
 
-  function instance:update_combat_state(session, value)
+  local function queue_personal(accountKey, message)
+    personalMessages[#personalMessages + 1] = { accountKey = accountKey, message = message }
+  end
+
+  function instance:update_combat_state(session, value, defer)
     local message = session_registry.update_combat_state(self.registry, session, session.entryId, session.voyageId, value)
     if message then
       area.publish_ship(field, message.voyageId, message.shipPosition, message.combat)
-      fire_to_account(session.accountKey, message)
+      if defer then
+        queue_personal(session.accountKey, message)
+      else
+        fire_to_account(session.accountKey, message)
+      end
     end
     return message
   end
 
-  function instance:submit_weapon_intent(sender, payload)
+  function instance:submit_weapon_intent(sender, payload, now)
     local rule = self.hooks.onWeaponIntent
     local result = session_registry.handle_weapon_intent(
-      registry, sender, payload, server_now(), rule and function(session, intent, nowSeconds)
+      registry, sender, payload, now or server_now(), rule and function(session, intent, nowSeconds)
         return rule(self, session, intent, nowSeconds)
       end
     )
     if result.action == "receipt" and result.message.accepted then
-      area.publish(field, result.message.salvo)
+      area.publish(field, result.message.salvo, result.shot)
     end
     if result.action == "receipt" and self.playersByAccount[sender.accountKey] then
-      pendingReceipts[#pendingReceipts + 1] = { accountKey = sender.accountKey, message = result.message }
+      queue_personal(sender.accountKey, result.message)
     end
     return result
   end
 
-  local function flush_receipts()
-    local batch = pendingReceipts
-    pendingReceipts = {}
+  local function flush_personal()
+    local batch = personalMessages
+    personalMessages = {}
     for _, item in ipairs(batch) do
       local session = session_registry.get_session(registry, item.accountKey)
       local msg = item.message
@@ -200,6 +228,25 @@ function runtime.start(hooks)
         fire_to_account(item.accountKey, msg)
       end
     end
+  end
+
+  local function resolve_battle(now)
+    local frame = battle.advance(fighting, session_registry.list_active_sessions(registry), field, now)
+    for _, event in ipairs(frame.impacts) do
+      local first = event.victims[1]
+      if first then
+        event.targetVoyageId, event.hp, event.deathId = first.targetVoyageId, first.hp, first.deathId
+      end
+      instance:finish_shot(event.shot.salvo.id, event.index, event)
+      if event.kind == "chest" and field.objects[event.target.id] == event.target then
+        area.remove(field, event.target.id)
+        safe_call(activeHooks.onChestHit, instance, event.target, event)
+      end
+    end
+    for _, session in ipairs(frame.changes) do
+      instance:update_combat_state(session, session.combat, true)
+    end
+    for _, death in ipairs(frame.sunk) do safe_call(activeHooks.onShipSunk, instance, death) end
   end
 
   local function bind_player_signals(accountKey, player)
@@ -270,7 +317,7 @@ function runtime.start(hooks)
     }, server_now())
 
     if result.action == "spawned" then
-      spawned(result.session, player)
+      result = spawned(result, player)
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
     elseif result.action == "rebound" then
       fire_to_account(accountKey, result.message)
@@ -367,7 +414,10 @@ function runtime.start(hooks)
           if not okAuth then
             return
           end
-          safe_call(instance.hooks.onControlInput, instance, sender, payload, session_registry.get_session(registry, accountKey))
+          local session = session_registry.get_session(registry, accountKey)
+          if session.combat.hp ~= 0 and not session.combat.death then
+            safe_call(instance.hooks.onControlInput, instance, sender, payload, session)
+          end
           return
         end
 
@@ -387,7 +437,7 @@ function runtime.start(hooks)
           end
           if not hadSession then
             if result.session.voyageId then
-              spawned(result.session, player)
+              result = spawned(result, player)
             elseif result.session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
               safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
             end
@@ -433,8 +483,10 @@ function runtime.start(hooks)
       simulatedThrough = server_now()
       local batch = weaponQueue
       weaponQueue = {}
+      safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
+      if fighting then resolve_battle(simulatedThrough) end
       for _, item in ipairs(batch) do
-        instance:submit_weapon_intent(item.sender, item.payload)
+        instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
       end
     end)
   end
@@ -445,7 +497,7 @@ function runtime.start(hooks)
       local now = server_now()
       local due = now >= nextCheck
       if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
-      flush_receipts()
+      flush_personal()
       flush_area(now, due)
     end)
   end
@@ -462,7 +514,7 @@ function runtime.start(hooks)
     local result = session_registry.complete_recovery(self.registry, accountKey, profileData, server_now())
     local player = self.playersByAccount[accountKey]
     if result.action == "spawned" then
-      spawned(result.session, player)
+      result = spawned(result, player)
     end
     if result.message then
       fire_to_account(accountKey, result.message)
@@ -516,7 +568,7 @@ function runtime.start(hooks)
       entitlements = botParams.entitlements,
     }, server_now())
     if result.action == "spawned" then
-      spawned(result.session, nil)
+      result = spawned(result, nil)
     end
     return result
   end

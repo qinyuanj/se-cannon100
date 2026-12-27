@@ -100,13 +100,15 @@ end
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
-    hullTier = true, skin = true,
+    hullTier = true, skin = true, ammoId = true, sealedUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
   end
   local death = value.death
   return public_ship_fields(value)
+    and (value.ammoId == nil or value.ammoId == 1 or value.ammoId == 2)
+    and (value.sealedUntil == nil or finite(value.sealedUntil))
     and (value.maxHp == nil or (finite(value.maxHp) and value.maxHp > 0))
     and (value.shieldUntil == nil or finite(value.shieldUntil))
     and (value.streak == nil or integer(value.streak))

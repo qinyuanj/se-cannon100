@@ -1,7 +1,7 @@
 -- M0 双端共享常量与枚举（零引擎依赖）。
 local constants = {
   PROTOCOL_VERSION = 3,
-  BUILD_TAG = "m1-a4-r2",
+  BUILD_TAG = "m1-a6-r2",
   REMOTE_EVENT_NAME = "se_cannon100_m0_sync",
 
   SYNC_RETRY_INTERVAL_SECONDS = 1,
@@ -12,6 +12,7 @@ local constants = {
 
   SHIP_BASE_SPEED = 10,
   SHIP_COLLISION_RADIUS = 2.5,
+  SHIP_HULL_SIZE = { x = 3.2, y = 1.4, z = 5.6 },
   SHIP_MIN_THROTTLE = 0,
   SHIP_MAX_THROTTLE = 1,
   SHIP_DIRECTION_EPSILON = 1e-4,

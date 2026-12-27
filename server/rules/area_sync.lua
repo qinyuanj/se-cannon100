@@ -4,12 +4,13 @@ local ballistics = require("common.m1.ballistics")
 local area = {}
 
 function area.new(viewDistance)
-  return { distance = viewDistance, objects = {}, views = {} }
+  return { distance = viewDistance, objects = {}, views = {}, shotsBySalvo = {} }
 end
 
-function area.publish(field, object)
+function area.publish(field, object, shot)
   if not combat.valid_object(object) then return false end
   field.objects[object.id] = combat.copy(object)
+  field.shotsBySalvo[object.id] = shot
   field.dirty = true
   if object.kind == "salvo" then
     field.nextExpiry = math.min(field.nextExpiry or math.huge, object.firedAt + object.duration)
@@ -28,6 +29,7 @@ end
 
 function area.remove(field, id)
   field.objects[id] = nil
+  field.shotsBySalvo[id] = nil
   field.dirty = true
 end
 
@@ -54,7 +56,7 @@ local function expire(field, now)
   for id, obj in pairs(field.objects) do
     if obj.kind == "salvo" then
       local deadline = obj.firedAt + obj.duration
-      if now >= deadline then
+      if now >= deadline and not field.shotsBySalvo[id] then
         area.remove(field, id)
       else
         field.nextExpiry = math.min(field.nextExpiry or math.huge, deadline)
@@ -87,7 +89,11 @@ function area.finish_shot(field, id, index, impact)
       end
       local remaining = combat.copy(salvo)
       table.remove(remaining.inFlight, i)
-      field.objects[id] = #remaining.inFlight > 0 and remaining or nil
+      if #remaining.inFlight > 0 then
+        field.objects[id] = remaining
+      else
+        area.remove(field, id)
+      end
       field.dirty = true
       return true, hit
     end
