@@ -167,6 +167,7 @@ function session_registry.update_kill_state(state, accountKey, entryId, fields, 
   if not session or session.entryId ~= entryId or not session.combat then return nil end
   if fields.streak ~= nil then session.combat.streak = fields.streak end
   if fields.bountyEarned ~= nil then session.combat.bountyEarned = fields.bountyEarned end
+  if fields.clearReward then session.combat.killReward = nil end
   if fields.killReward ~= nil then session.combat.killReward = combat.copy(fields.killReward) end
   if session.combat.growth then
     session.combat.bounty = kill_settlement.current_bounty(session.combat.growth.level, session.combat.streak or 0)

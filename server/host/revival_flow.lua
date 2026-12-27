@@ -1,6 +1,5 @@
 local constants = require("common.m0.constants")
 local registry = require("server.rules.session_registry")
-local growth = require("common.m2.growth")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")
 
@@ -92,7 +91,6 @@ local function freeze(self, runtime, session, entry, now)
     entry.writing = false
     if result.ok then
       entry.freeze = nil
-      entry.frozen = true
     else
       entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
     end
@@ -103,44 +101,29 @@ function Methods:sunk(runtime, event)
   local victim = event.victim
   local state = victim.combat
   if not state or not state.growth or not state.death then return end
-  local hitOrder = event.hitOrder or self:next_hit_order()
-  if event.hitOrder and event.hitOrder > self.order then self.order = event.hitOrder end
-  local existing = self.entries[victim.entryId]
-  local entry = (existing and existing.deathId == state.death.id) and existing or waiting(victim)
+  local previous = self.entries[victim.entryId]
+  if previous and previous.deathId == state.death.id then return end
+  local entry = waiting(victim)
   self.entries[victim.entryId] = entry
-  entry.hitOrder = hitOrder
-  local info = growth.level_info(state.growth.level)
-  -- 同物理步内本船可能先击沉对手再被击沉，冻结赏格须取注册表当前最新连杀。
-  local currentVictim = registry.get_session(runtime.registry, victim.accountKey)
-  local streakNow = (currentVictim and currentVictim.combat and currentVictim.combat.streak)
-    or state.streak or 0
-  local value = kill_settlement.bounty_amount(info.baseBounty, streakNow)
-  entry.freezeData = {
-    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = hitOrder,
-    reviveAtSeconds = state.death.reviveAt, frozenBounty = value,
-  }
-  local attacker = registry.get_session(runtime.registry, event.attacker)
-  local selfKill = event.selfInflicted == true or event.cause == "ram_self"
-    or type(event.attacker) ~= "string" or event.attacker == victim.accountKey
-  local attackerLease = (not selfKill and attacker)
-    and self.progression.bridge.store:get_active_lease(attacker.accountKey) or nil
-  local hasKillerLease = attackerLease ~= nil and attacker ~= nil
-    and attackerLease.entryId == attacker.entryId
-    and (event.attackerEntryId == nil or attacker.entryId == event.attackerEntryId)
-    and attacker.combat ~= nil and attacker.combat.growth ~= nil
+  entry.hitOrder = event.hitOrder or self:next_hit_order()
+  self.order = math.max(self.order, entry.hitOrder)
 
-  if hasKillerLease then
-    -- 对手击沉且甲有合法持档：乙档 pendingDeath 与待发确认合并进第 2 步原子写入，落盘前不结算。
-    entry.awaitingKillConfirm = true
-  elseif not (entry.frozen or entry.freeze) then
-    -- 自损或无合法持档击沉方：沿用独立 death_freeze。
+  -- 同一物理步内先击沉对手、再阵亡时，帧初的连杀数已经过时。
+  local current = registry.get_session(runtime.registry, victim.accountKey)
+  if current and current.voyageId == victim.voyageId then state.streak = current.combat.streak end
+  entry.freezeData = {
+    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = entry.hitOrder,
+    reviveAtSeconds = state.death.reviveAt,
+    frozenBounty = kill_settlement.current_bounty(state.growth.level, state.streak or 0),
+  }
+  entry.awaitingKillConfirm = self.kills:on_sunk(runtime, event, entry.hitOrder)
+  if not entry.awaitingKillConfirm then
     entry.freeze = entry.freezeData
     freeze(self, runtime, victim, entry, event.time)
   end
   if victim.state == constants.SESSION_STATE.DISCONNECTED then
     self:connection(runtime, victim, false)
   end
-  self.kills:on_sunk(runtime, event, entry.hitOrder)
 end
 
 function Methods:submit(runtime, session, intent, complete)
@@ -236,15 +219,10 @@ function Methods:step(runtime, now)
         local lease = self.progression.bridge.store:get_active_lease(session.accountKey)
         local profile = lease and lease.profile
         if kill_settlement.find_victim_death(profile, entry.deathId) then
-          entry.awaitingKillConfirm = false
-          entry.frozen = true
-        else
-          local flow = self.kills:find_flow(entry.deathId)
-          if flow and flow.cancelled and not (entry.frozen or entry.freeze) then
-            entry.awaitingKillConfirm = false
-            entry.freeze = entry.freezeData
-            freeze(self, runtime, session, entry, now)
-          end
+          entry.awaitingKillConfirm = nil
+        elseif entry.awaitingKillConfirm.cancelled then
+          entry.awaitingKillConfirm = nil
+          entry.freeze = entry.freezeData
         end
       end
       if (active or disconnected) and not entry.awaitingKillConfirm

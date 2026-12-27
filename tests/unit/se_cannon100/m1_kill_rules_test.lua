@@ -276,6 +276,22 @@ describe("#36 击沉规则与四步账本", function()
     end
   end)
 
+  it("没有本次线索、目标航次变化或收款金额变化时拒绝到账", function()
+    local env = new_env()
+    env.acquire("alpha", "entry_alpha")
+    local original = clue_params()
+    assert.is_false(env.ledger:credit_kill_reward(original, 1000).ok)
+    assert.is_true(env.ledger:register_kill_clue(original, 1001).ok)
+    for _, patch in ipairs({ { victimVoyageId = "other" }, { beri = 105 }, { hitOrder = 99 } }) do
+      local invalid = clue_params(nil, nil, patch)
+      assert.is_false(env.ledger:credit_kill_reward(invalid, 1002).ok)
+    end
+    local record = env.store:get_active_lease("alpha").profile
+    assert.are.equal(0, record.wallet.beriBalance)
+    assert.are.equal(0, record.growth.xpQuarters)
+    assert.are.equal("clue_pending", record.reconciliation.incomingKills[1].status)
+  end)
+
   it("甲死亡期间按 hitOrder 区分：前于阵亡的收益进惩罚快照，晚于阵亡的收益复活后入账", function()
     local deferredEnv = new_env()
     deferredEnv.acquire("alpha", "entry_alpha", function(draft)
@@ -289,6 +305,7 @@ describe("#36 击沉规则与四步账本", function()
     local postParams = clue_params("entry_alpha", "post_death_kill", {
       hitOrder = 60, xpQuarters = 200, beri = 60,
     })
+    assert.is_true(deferredEnv.ledger:register_kill_clue(postParams, 1001).ok)
     local deferred = deferredEnv.ledger:credit_kill_reward(postParams, 1001)
     assert.is_true(deferred.ok)
     assert.is_true(deferred.result.deferredUntilRevival)
@@ -320,9 +337,11 @@ describe("#36 击沉规则与四步账本", function()
       accountKey = "alpha", entryId = "entry_alpha", deathId = "alpha_self_death",
       hitOrder = 50, voyageId = "voyage_alpha_1", reviveAtSeconds = 1015, frozenBounty = 60,
     }, 1000).ok)
-    local preCredit = preEnv.ledger:credit_kill_reward(clue_params("entry_alpha", "pre_death_kill", {
+    local preParams = clue_params("entry_alpha", "pre_death_kill", {
       hitOrder = 40, xpQuarters = 200, beri = 60,
-    }), 1001)
+    })
+    assert.is_true(preEnv.ledger:register_kill_clue(preParams, 1001).ok)
+    local preCredit = preEnv.ledger:credit_kill_reward(preParams, 1001)
     assert.is_true(preCredit.ok)
     assert.is_false(preCredit.result.deferredUntilRevival == true)
     local preDraft = preEnv.store:get_active_lease("alpha").profile

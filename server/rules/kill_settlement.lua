@@ -1,5 +1,3 @@
--- 击沉双档四步核对纯规则（#36 / ADR 0005）。零引擎依赖，写操作只作用于传入的 draft。
-local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 
 local kill_settlement = {
@@ -60,37 +58,27 @@ function kill_settlement.find_record(records, deathId)
   return nil, nil
 end
 
-local function credit_op_id(deathId)
-  return profile_schema.make_event_op_id(kill_settlement.EVENT_TYPE.CREDIT, deathId)
+local frozenFields = {
+  "deathId", "killerAccountKey", "killerEntryId", "killerVoyageId", "killerEpoch", "killerActorKind",
+  "victimAccountKey", "victimEntryId", "victimVoyageId", "victimEpoch", "victimActorKind",
+  "victimLevel", "victimStreak", "frozenBounty", "reviveAtSeconds", "hitOrder", "xpQuarters", "beri",
+}
+
+function kill_settlement.incident(source)
+  local result = {}
+  for _, key in ipairs(frozenFields) do result[key] = source[key] end
+  return result
 end
 
-kill_settlement.credit_op_id = credit_op_id
-
-local function copy_clue_fields(params)
-  return {
-    deathId = params.deathId,
-    killerAccountKey = params.killerAccountKey,
-    killerEntryId = params.killerEntryId,
-    killerVoyageId = params.killerVoyageId,
-    killerEpoch = params.killerEpoch,
-    killerActorKind = params.killerActorKind,
-    victimAccountKey = params.victimAccountKey,
-    victimEntryId = params.victimEntryId,
-    victimVoyageId = params.victimVoyageId,
-    victimEpoch = params.victimEpoch,
-    victimActorKind = params.victimActorKind,
-    victimLevel = params.victimLevel,
-    victimStreak = params.victimStreak,
-    frozenBounty = params.frozenBounty,
-    reviveAtSeconds = params.reviveAtSeconds,
-    hitOrder = params.hitOrder,
-    xpQuarters = params.xpQuarters,
-    beri = params.beri,
-  }
+function kill_settlement.same_incident(first, second)
+  for _, key in ipairs(frozenFields) do
+    if first[key] ~= second[key] then return false end
+  end
+  return true
 end
 
 function kill_settlement.build_clue(params, nowSeconds)
-  local record = copy_clue_fields(params)
+  local record = kill_settlement.incident(params)
   record.status = kill_settlement.INCOMING.CLUE_PENDING
   record.registeredAtSeconds = nowSeconds
   return record
@@ -118,7 +106,7 @@ function kill_settlement.apply_clue(draft, params, nowSeconds)
 end
 
 function kill_settlement.build_outgoing(params, nowSeconds)
-  local record = copy_clue_fields(params)
+  local record = kill_settlement.incident(params)
   record.status = kill_settlement.OUTGOING.PENDING
   record.confirmedAtSeconds = nowSeconds
   return record
@@ -222,6 +210,7 @@ function kill_settlement.verify_victim_confirmation(victimRecord, clue)
   if entry.xpQuarters ~= clue.xpQuarters or entry.beri ~= clue.beri then
     return false, "reward_amount_mismatch"
   end
+  if not kill_settlement.same_incident(entry, clue) then return false, "frozen_record_mismatch" end
   if entry.status ~= kill_settlement.OUTGOING.PENDING
     and entry.status ~= kill_settlement.OUTGOING.CONFIRMED then
     return false, "outgoing_status_invalid"
@@ -257,7 +246,7 @@ function kill_settlement.can_cancel_clue(victimRead, clue)
   if reconciliation and kill_settlement.find_record(reconciliation.outgoingDeaths, clue.deathId) then
     return false, "confirmation_exists"
   end
-  if type(record.pendingDeath) == "table" and record.pendingDeath.deathId == clue.deathId then
+  if kill_settlement.find_victim_death(record, clue.deathId) then
     return false, "victim_death_pending"
   end
   local lease = record.lease or {}

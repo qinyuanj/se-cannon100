@@ -352,6 +352,65 @@ describe("#36 击沉四步协调器", function()
     assert.is_not_nil(deathId)
   end)
 
+  it("第三步暂时失败时退避，物理帧不重复回读乙档", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local read, apply = store.read_account_profile, store.apply_account_mutation
+    local reads, writes = 0, 0
+    function store:read_account_profile(params)
+      reads = reads + 1
+      return read(self, params)
+    end
+    function store:apply_account_mutation(params, now)
+      if params.opType == "kill_credit" then
+        writes = writes + 1
+        if writes == 1 then return { ok = false, reason = "busy" } end
+      end
+      return apply(self, params, now)
+    end
+    shoot_sink(bus, "alpha", "bravo", "cooloff")
+    assert.is_true(bus:drain_until(function() return writes == 1 end))
+    local before = reads
+    for _ = 1, 10 do
+      bus:step(0.01)
+      bus:drain()
+    end
+    assert.are.equal(before, reads)
+    assert.are.equal(1, writes)
+    bus:step(2)
+    bus:drain()
+    assert.are.equal(2, writes)
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
+  end)
+
+  it("只留击沉线索时乙已换代，旧请求不能把阵亡写到新船", function()
+    local bus = start_two()
+    local previous = bus:session("bravo")
+    shoot_sink(bus, "alpha", "bravo", "retired")
+    assert.is_true(bus:drain_until(function()
+      return #bus:profile("alpha").reconciliation.incomingKills == 1
+    end))
+    bus.server:remove_bot("bravo")
+    local store = bus.bridge.store
+    assert.is_true(store:release_entry(previous, bus.now).ok)
+    local replacement = bus.server:register_bot({ accountKey = "bravo", requiresRecovery = true }).session
+    local acquired = store:acquire_entry({
+      accountKey = "bravo", entryId = replacement.entryId, actorKind = replacement.actorKind,
+      ownerId = "next", testAccountAlias = "bravo",
+    }, bus.now)
+    assert.is_true(acquired.ok)
+    bus.server:complete_recovery("bravo", acquired.sessionProfileData)
+    bus:drain()
+    bus:step(2)
+    bus:drain()
+    assert.is_nil(bus:profile("bravo").pendingDeath)
+    assert.are.equal(0, #bus:profile("bravo").reconciliation.outgoingDeaths)
+    assert.are.equal("cancelled", bus:profile("alpha").reconciliation.incomingKills[1].status)
+    assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(0, bus:session("alpha").combat.streak)
+    assert.is_nil(bus:session("alpha").combat.killReward)
+  end)
+
   it("第 1 步后中断并丢失协调器内存，凭持久线索经 reconcile_kills 恢复且 reviveAt 不漂移", function()
     local bus = start_two()
     local deathId = shoot_sink(bus, "alpha", "bravo", "breakpoint")

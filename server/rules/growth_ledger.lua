@@ -351,15 +351,17 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
     mutator = function(draft)
       local incoming = draft.reconciliation.incomingKills
       local entry = kill_settlement.find_record(incoming, params.deathId)
-      if entry and entry.status == kill_settlement.INCOMING.CREDITED then
+      if not entry then return false, "clue_not_found" end
+      if params.accountKey ~= entry.killerAccountKey or not kill_settlement.same_incident(entry, params) then
+        return false, "frozen_record_mismatch"
+      end
+      if entry.status == kill_settlement.INCOMING.CREDITED then
         return duplicate("kill_already_credited", {
           deathId = params.deathId, xpQuarters = entry.xpQuarters, beri = entry.beri,
           credited = true,
         })
       end
-      if entry and entry.status == kill_settlement.INCOMING.CANCELLED then
-        return false, "clue_cancelled"
-      end
+      if entry.status ~= kill_settlement.INCOMING.CLUE_PENDING then return false, "clue_cancelled" end
 
       local deferred = should_defer_during_death(draft.pendingDeath, params)
       local beriBefore, beriAfter = draft.wallet.beriBalance, draft.wallet.beriBalance
@@ -381,10 +383,6 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
         sync_pending_growth(draft.pendingDeath, draft.growth)
       end
 
-      if not entry then
-        entry = kill_settlement.build_clue(params, nowSeconds)
-        incoming[#incoming + 1] = entry
-      end
       entry.status = kill_settlement.INCOMING.CREDITED
       entry.creditedAtSeconds = nowSeconds
       entry.deferredUntilRevival = deferred
@@ -521,6 +519,30 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
+local function freeze_death(draft, params, nowSeconds)
+  local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
+  local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
+  draft.pendingDeath = {
+    deathId = params.deathId,
+    status = growth_ledger.DEATH_STATUS.PENDING,
+    hitOrder = params.hitOrder,
+    voyageId = params.victimVoyageId or params.voyageId,
+    entryId = params.entryId,
+    level = draft.growth.level,
+    xpQuarters = draft.growth.xpQuarters,
+    skills = profile_schema.deep_copy(draft.growth.skills),
+    choices = profile_schema.deep_copy(draft.growth.choices),
+    growthSnapshot = profile_schema.deep_copy(draft.growth),
+    frozenAtSeconds = nowSeconds,
+    reviveAtSeconds = reviveAtSeconds,
+    remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
+    timerAnchorSeconds = nowSeconds,
+    pauseReasons = {},
+    frozenBounty = params.frozenBounty,
+    postDeathRewards = {},
+  }
+end
+
 function LedgerMethods:record_pending_death(params, nowSeconds)
   assert(type(params) == "table", "death params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -560,27 +582,7 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
       if find_death_history(draft, params.deathId) then
         return duplicate("death_already_settled", { deathId = params.deathId })
       end
-      local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
-      local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
-      draft.pendingDeath = {
-        deathId = params.deathId,
-        status = growth_ledger.DEATH_STATUS.PENDING,
-        hitOrder = params.hitOrder,
-        voyageId = params.voyageId,
-        entryId = params.entryId,
-        level = draft.growth.level,
-        xpQuarters = draft.growth.xpQuarters,
-        skills = profile_schema.deep_copy(draft.growth.skills),
-        choices = profile_schema.deep_copy(draft.growth.choices),
-        growthSnapshot = profile_schema.deep_copy(draft.growth),
-        frozenAtSeconds = nowSeconds,
-        reviveAtSeconds = reviveAtSeconds,
-        remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
-        timerAnchorSeconds = nowSeconds,
-        pauseReasons = {},
-        frozenBounty = params.frozenBounty,
-        postDeathRewards = {},
-      }
+      freeze_death(draft, params, nowSeconds)
       return true, {
         eventType = eventType,
         businessId = businessId,
@@ -611,28 +613,10 @@ function LedgerMethods:confirm_kill_death(params, nowSeconds)
           return false, "pending_death_exists"
         end
         if not kill_settlement.find_victim_death(draft, params.deathId, params.victimVoyageId) then
-          local voyageId = params.voyageId or params.victimVoyageId
-          local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
-          local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
-          draft.pendingDeath = {
-            deathId = params.deathId,
-            status = growth_ledger.DEATH_STATUS.PENDING,
-            hitOrder = params.hitOrder,
-            voyageId = voyageId,
-            entryId = params.entryId,
-            level = draft.growth.level,
-            xpQuarters = draft.growth.xpQuarters,
-            skills = profile_schema.deep_copy(draft.growth.skills),
-            choices = profile_schema.deep_copy(draft.growth.choices),
-            growthSnapshot = profile_schema.deep_copy(draft.growth),
-            frozenAtSeconds = nowSeconds,
-            reviveAtSeconds = reviveAtSeconds,
-            remainingSeconds = math.max(0, reviveAtSeconds - nowSeconds),
-            timerAnchorSeconds = nowSeconds,
-            pauseReasons = {},
-            frozenBounty = params.frozenBounty,
-            postDeathRewards = {},
-          }
+          if draft.accountKey ~= params.victimAccountKey or params.entryId ~= params.victimEntryId
+            or draft.lease.epoch ~= params.victimEpoch then return false, "victim_entry_mismatch" end
+          if pending or find_death_history(draft, params.deathId) then return false, "victim_voyage_mismatch" end
+          freeze_death(draft, params, nowSeconds)
         end
       end
       return kill_settlement.apply_confirm(draft, params, nowSeconds)
