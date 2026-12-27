@@ -75,7 +75,7 @@ assert(run:IsServer(), "需要游戏端")
 local main = require("server.main")
 local poses = main.shipBody:list_ship_poses()
 local pose
-if main.duelProbe and #poses == 2 then
+if (main.duelProbe or main.contestProbe) and #poses == 2 then
   for _, candidate in ipairs(poses) do
     if main.runtime.playersByAccount[candidate.accountKey] then
       assert(not pose, "双船剧本仅允许一名玩家")

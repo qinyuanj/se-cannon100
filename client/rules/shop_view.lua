@@ -3,6 +3,7 @@
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
+local sync_client = require("client.rules.sync_client")
 
 local shop_view = {}
 
@@ -314,7 +315,7 @@ function shop_view.handle_panel_cancelled(state, businessId)
   }
 end
 
-function shop_view.request_toggle_auto_aim(state, enabled)
+function shop_view.request_toggle_auto_aim(state, enabled, syncState)
   local view = project_item_view(state, catalog.BUSINESS_IDS.AUTO_AIM)
   if not view.canToggleAutoAim or type(state.entryId) ~= "string" or #state.entryId == 0 then
     return {
@@ -328,6 +329,7 @@ function shop_view.request_toggle_auto_aim(state, enabled)
     message = protocol.build_auto_aim_toggle_request({
       entryId = state.entryId,
       enabled = enabled == true,
+      operationId = syncState and sync_client.next_operation_id(syncState),
     }),
   }
 end

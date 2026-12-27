@@ -4,6 +4,7 @@ local constants = require("common.m0.constants")
 local combat = require("common.m1.combat_protocol")
 local scene_config = require("common.m1.scene_config")
 local host_utils = require("server.host.host_utils")
+local autonomous_bot = require("server.rules.autonomous_bot")
 local duel_bot = require("server.rules.duel_bot")
 local local_bot = require("server.rules.local_bot")
 local session_registry = require("server.rules.session_registry")
@@ -13,7 +14,12 @@ local RunnerMethods = {}
 RunnerMethods.__index = RunnerMethods
 
 local DEFAULT_DRILL_BOT_ID = "drill_1"
+local DEFAULT_AUTONOMOUS_BOT_ID = "auto_1"
+local AUTONOMOUS_DISPLAY_NAME = "M1自主机器人"
 local CONTROL_SEND_INTERVAL_SECONDS = 0.2
+local AUTONOMOUS_CONTROL_REFRESH_SECONDS = 0.3
+local AUTONOMOUS_FIRE_RETRY_SECONDS = 0.25
+local AUTO_AUTONOMOUS_RETRY_SECONDS = 1
 
 local safe_call = host_utils.safe_call
 
@@ -77,6 +83,21 @@ local function parse_weapon_options(options)
   return type(options) == "table" and options or {}
 end
 
+local function log_token(value)
+  if value == nil then
+    return "none"
+  end
+  return (tostring(value):gsub("%s+", "_"))
+end
+
+local function log_number(value, pattern)
+  if type(value) ~= "number" or value ~= value
+    or value == math.huge or value == -math.huge then
+    return "none"
+  end
+  return string.format(pattern or "%.3f", value)
+end
+
 function bot_runner.new(deps, config)
   assert(type(deps) == "table", "deps table required")
   local cfg = type(config) == "table" and config or {}
@@ -117,12 +138,17 @@ function bot_runner.new(deps, config)
     enabled = local_bot.can_spawn(state),
     gateReason = state.gateReason,
     autoDrill = cfg.autoDrill == true,
+    autoAutonomous = cfg.autoAutonomous == true and cfg.autoDrill ~= true,
+    autoAutonomousRetryAt = 0,
     drillBotId = cfg.drillBotId or DEFAULT_DRILL_BOT_ID,
+    autonomousBotId = cfg.autonomousBotId or DEFAULT_AUTONOMOUS_BOT_ID,
+    autonomousDisplayName = cfg.autonomousDisplayName or AUTONOMOUS_DISPLAY_NAME,
     simClockSeconds = 0,
     lastControlSentByAccount = {},
     weaponSeq = 0,
     weaponResultsByOperation = {},
     duel = nil,
+    autonomous = nil,
     platformProviderOverridden = false,
     previousPlatformProvider = previousPlatformProvider,
   }
@@ -270,6 +296,8 @@ function RunnerMethods:cancel_script()
   if self.duel then
     duel_bot.cancel(self.duel.state, "cancelled", self:_now())
   end
+  self.autoAutonomous = false
+  self:stop_autonomous("cancelled")
 end
 
 function RunnerMethods:sail_duel(botId, playerPose, options)
@@ -350,11 +378,576 @@ function RunnerMethods:_step_duel(nowSeconds)
   end
 end
 
-function RunnerMethods:_next_weapon_operation_id(accountKey, intent)
+function RunnerMethods:_log_autonomous(event, record, extra)
+  local plan = record.lastPlan or {}
+  local target = log_token(plan.targetKind) .. ":" .. log_token(plan.targetId)
+  print(string.format(
+    "[se-cannon100] bot_autonomous event=%s session=%s run=%s acct=%s phase=%s target=%s x=%s z=%s hp=%s voyage=%s reason=%s%s",
+    tostring(event),
+    log_token(self.state.playSessionId),
+    log_token(self.state.runId),
+    log_token(record.accountKey),
+    log_token(record.state.phase),
+    target,
+    log_number(record.lastX),
+    log_number(record.lastZ),
+    log_number(record.lastHp, "%.0f"),
+    log_token(record.lastVoyage),
+    log_token(plan.reason),
+    type(extra) == "string" and (" " .. extra) or ""
+  ))
+end
+
+function RunnerMethods:_observe_autonomous(record, plan, session, pose, nowSeconds)
+  local combatState = session and session.combat or nil
+  local hp = combatState and combatState.hp or nil
+  record.lastPlan = plan
+  record.lastX = pose and pose.position and pose.position.x or record.lastX
+  record.lastZ = pose and pose.position and pose.position.z or record.lastZ
+
+  if type(hp) == "number" and type(record.lastHp) == "number" and hp < record.lastHp - 1e-6 then
+    record.hitsTaken = record.hitsTaken + 1
+    self:_log_autonomous("damaged", record, string.format(
+      "hpFrom=%s hpTo=%s",
+      log_number(record.lastHp, "%.0f"),
+      log_number(hp, "%.0f")
+    ))
+  end
+  record.lastHp = type(hp) == "number" and hp or record.lastHp
+
+  local voyageId = session and session.voyageId or nil
+  local death = combatState and combatState.death or nil
+  if death and record.lastDeathId ~= death.id then
+    record.lastDeathId = death.id
+    record.sinks = record.sinks + 1
+    record.deathVoyage = voyageId
+    self:_log_autonomous("sunk", record, string.format(
+      "death=%s reviveAt=%s",
+      log_token(death.id),
+      log_number(death.reviveAt)
+    ))
+  end
+  if voyageId and record.lastVoyage and voyageId ~= record.lastVoyage
+    and record.deathVoyage == record.lastVoyage then
+    record.respawns = record.respawns + 1
+    record.deathVoyage = nil
+    self:_log_autonomous("respawned", record, string.format(
+      "from=%s to=%s at=%s",
+      log_token(record.lastVoyage),
+      log_token(voyageId),
+      log_number(nowSeconds)
+    ))
+  elseif voyageId and record.lastVoyage == nil then
+    self:_log_autonomous("entered", record)
+  end
+  if voyageId then
+    record.lastVoyage = voyageId
+  end
+
+  local targetKey = log_token(plan.targetKind) .. ":" .. log_token(plan.targetId)
+  if plan.phase ~= record.lastPhaseKey or targetKey ~= record.lastTargetKey then
+    record.lastPhaseKey = plan.phase
+    record.lastTargetKey = targetKey
+    record.decisions = record.decisions + 1
+    self:_log_autonomous("decision", record, string.format(
+      "action=%s remaining=%s shot=%s",
+      log_token(plan.action),
+      log_number(plan.remaining),
+      log_token(plan.shotIndex and (tostring(plan.shotIndex) .. "_" .. tostring(plan.shotSide)) or nil)
+    ))
+  end
+end
+
+function RunnerMethods:start_autonomous(botId, options)
+  if not self.enabled then
+    return { ok = false, reason = self.gateReason }
+  end
+  local targetId = botId or self.drillBotId
+  local accountKey = resolve_bot_account_key(self.state, targetId)
+  local botView = accountKey and local_bot.get_bot(self.state, accountKey) or nil
+  if not botView then
+    return { ok = false, reason = "bot_not_found" }
+  end
+  if self.autonomous and not self.autonomous.stopped then
+    if self.autonomous.accountKey == accountKey then
+      return { ok = true, deduplicated = true, phase = self.autonomous.state.phase }
+    end
+    return { ok = false, reason = "autonomous_already_running" }
+  end
+  local state = autonomous_bot.new(options)
+  local record = {
+    accountKey = accountKey,
+    botId = targetId,
+    state = state,
+    scene = scene_config.get_scene(),
+    stopped = false,
+    error = nil,
+    lastPlan = nil,
+    firstChoice = nil,
+    firstSkill = nil,
+    lastFire = nil,
+    lastRejectReason = nil,
+    retryAfter = 0,
+    lastControl = nil,
+    lastPhaseKey = nil,
+    lastTargetKey = nil,
+    lastHp = nil,
+    lastVoyage = nil,
+    lastX = nil,
+    lastZ = nil,
+    lastDeathId = nil,
+    deathVoyage = nil,
+    decisions = 0,
+    turns = 0,
+    stops = 0,
+    fires = 0,
+    acceptedFires = 0,
+    hitsTaken = 0,
+    sinks = 0,
+    respawns = 0,
+  }
+  self.autonomous = record
+  self:_log_autonomous("start", record, "bot=" .. log_token(targetId))
+  return {
+    ok = true,
+    accountKey = accountKey,
+    botId = targetId,
+    phase = state.phase,
+    options = state.options,
+  }
+end
+
+function RunnerMethods:stop_autonomous(reason)
+  local record = self.autonomous
+  if not record then
+    return { ok = true, stopped = false, phase = "none" }
+  end
+  if record.stopped then
+    return { ok = true, stopped = true, phase = record.state.phase }
+  end
+  self.autoAutonomous = false
+  local session = self.runtime and session_registry.get_session(self.runtime.registry, record.accountKey)
+  local pose = self.shipBody and self.shipBody:get_ship_pose(record.accountKey)
+  if session and pose then
+    self:_stop_autonomous_control(record, session, pose, self:_now())
+  end
+  record.stopped = true
+  autonomous_bot.cancel(record.state, reason or "stopped")
+  self:_log_autonomous("stopped", record)
+  return { ok = true, stopped = true, phase = record.state.phase }
+end
+
+function RunnerMethods:set_autonomous_options(botId, options)
+  if not self.enabled then
+    return { ok = false, reason = self.gateReason }
+  end
+  local record = self.autonomous
+  local accountKey = resolve_bot_account_key(self.state, botId or self.drillBotId)
+  if not record or record.stopped or accountKey ~= record.accountKey then
+    return { ok = false, reason = "autonomous_not_running" }
+  end
+  local resolved = autonomous_bot.set_options(record.state, options)
+  record.lastRejectReason = nil
+  return {
+    ok = true,
+    accountKey = accountKey,
+    options = {
+      engageRadius = resolved.engageRadius,
+      disengageRadius = resolved.disengageRadius,
+      fireRange = resolved.fireRange,
+    },
+  }
+end
+
+function RunnerMethods:get_autonomous_status(botId)
+  local record = self.autonomous
+  if not record then
+    return { ok = false, reason = "autonomous_not_running" }
+  end
+  if botId ~= nil then
+    local accountKey = resolve_bot_account_key(self.state, botId)
+    if accountKey ~= record.accountKey then
+      return { ok = false, reason = "autonomous_not_running" }
+    end
+  end
+  return {
+    ok = true,
+    accountKey = record.accountKey,
+    botId = record.botId,
+    stopped = record.stopped,
+    phase = record.state.phase,
+    state = record.state,
+    lastPlan = record.lastPlan,
+    error = record.error,
+    firstChoice = record.firstChoice,
+    firstSkill = record.firstSkill,
+    lastFire = record.lastFire,
+    lastRejectReason = record.lastRejectReason,
+    hitsTaken = record.hitsTaken,
+    sinks = record.sinks,
+    respawns = record.respawns,
+    fires = record.fires,
+    acceptedFires = record.acceptedFires,
+    turns = record.turns,
+    stops = record.stops,
+    decisions = record.decisions,
+  }
+end
+
+-- 独立脚本的正式首选入口：只构造 choose_skill 动作并交给 runtime:submit_weapon_intent。
+-- runtime 在机器人首次出船时已自动提交同一操作；本方法可等待其落账，也可在缺失时补交。
+function RunnerMethods:choose_first_skill(botId, nowSeconds)
+  if not self.enabled then
+    return { ok = false, reason = self.gateReason }
+  end
+  local accountKey = resolve_bot_account_key(self.state, botId or self.drillBotId)
+  if not accountKey then
+    return { ok = false, reason = "bot_not_found" }
+  end
+  local now = type(nowSeconds) == "number" and nowSeconds or self:_now()
+  self:_sync_bot_phase_from_runtime(accountKey, now)
+  local botView = local_bot.get_bot(self.state, accountKey)
+  if not botView or botView.phase ~= local_bot.PHASES.SAILING then
+    return { ok = false, reason = "bot_not_active", skillId = 10 }
+  end
+  local session = session_registry.get_session(self.runtime.registry, accountKey)
+  if not session or not session.combat then
+    return { ok = false, reason = "bot_not_active", skillId = 10 }
+  end
+  local growth = session.combat.growth
+  local skills = growth and growth.skills or {}
+  if not combat.needs_first_choice(session.combat) then
+    return {
+      ok = true,
+      alreadyChosen = true,
+      accepted = true,
+      skillId = skills[1],
+      choiceNumber = 1,
+    }
+  end
+  local operationId = session.voyageId .. ":first"
+  local receipts = session.weaponReceipts or {}
+  if receipts[operationId] == false then
+    return {
+      ok = true,
+      pending = true,
+      operationId = operationId,
+      skillId = 10,
+      choiceNumber = 1,
+    }
+  end
+  local payload, buildReason = combat.build_ship_action(
+    session.entryId,
+    session.voyageId,
+    operationId,
+    { action = "choose_skill", choiceNumber = 1, skillId = 10 },
+    session.connectionEpoch
+  )
+  if not payload then
+    return { ok = false, reason = buildReason or "invalid_payload", skillId = 10 }
+  end
+  local result = self:_submit_weapon_payload(accountKey, payload, now)
+  local receipt = type(result) == "table" and result.message or nil
+  return {
+    ok = result.action == "receipt" or result.action == "replay" or result.action == "pending",
+    pending = result.action == "pending",
+    action = result.action,
+    accepted = receipt ~= nil and receipt.accepted == true,
+    reason = receipt and receipt.reason or result.reason,
+    operationId = operationId,
+    skillId = 10,
+    choiceNumber = 1,
+    payload = payload,
+    result = result,
+  }
+end
+
+function RunnerMethods:_send_autonomous_turn(record, session, plan, nowSeconds)
+  local last = record.lastControl
+  local changed = not last
+    or last.kind ~= "turn"
+    or last.voyageId ~= session.voyageId
+    or math.abs(last.dirX - plan.dirX) > 0.001
+    or math.abs(last.dirZ - plan.dirZ) > 0.001
+    or math.abs(last.throttle - plan.throttle) > 0.02
+  local stale = not last or (nowSeconds - last.at) >= AUTONOMOUS_CONTROL_REFRESH_SECONDS
+  if not changed and not stale then
+    plan.controlSent = false
+    return true
+  end
+  local res = self:submit_turn(record.botId, plan.dirX, plan.dirZ, plan.throttle)
+  if res.accepted then
+    record.turns = record.turns + 1
+    record.lastControl = {
+      kind = "turn",
+      voyageId = session.voyageId,
+      at = nowSeconds,
+      dirX = plan.dirX,
+      dirZ = plan.dirZ,
+      throttle = plan.throttle,
+    }
+    record.error = nil
+    plan.controlSent = true
+    return true
+  end
+  record.error = res.reason or "control_rejected"
+  plan.controlSent = false
+  plan.controlReason = res.reason
+  return false
+end
+
+function RunnerMethods:_stop_autonomous_control(record, session, pose, nowSeconds)
+  local last = record.lastControl
+  if not pose or pose.isMoving ~= true then
+    record.lastControl = {
+      kind = "stop",
+      voyageId = session.voyageId,
+      at = nowSeconds,
+    }
+    return true, false
+  end
+  if last and last.kind == "stop" and last.voyageId == session.voyageId then
+    return true, false
+  end
+  local res = self:submit_stop(record.botId)
+  if res.accepted then
+    record.stops = record.stops + 1
+    record.lastControl = {
+      kind = "stop",
+      voyageId = session.voyageId,
+      at = nowSeconds,
+    }
+    record.error = nil
+    return true, true
+  end
+  record.error = res.reason or "stop_rejected"
+  return false, false
+end
+
+function RunnerMethods:_execute_autonomous(record, session, pose, plan, nowSeconds)
+  if plan.action == "turn" then
+    self:_send_autonomous_turn(record, session, plan, nowSeconds)
+    return
+  end
+  if plan.action == "stop" or plan.action == "wait" then
+    self:_stop_autonomous_control(record, session, pose, nowSeconds)
+    return
+  end
+  if plan.action ~= "fire" then
+    return
+  end
+  local stopped, stopSent = self:_stop_autonomous_control(record, session, pose, nowSeconds)
+  if not stopped then
+    plan.fireAccepted = false
+    plan.fireReason = "stop_rejected"
+    return
+  end
+  -- 停船指令在本帧仿真步之后到达；等下一帧位姿回写与战斗会话同步后再取弹道。
+  if stopSent then
+    plan.fireAccepted = false
+    plan.fireReason = "stopping"
+    return
+  end
+  if nowSeconds < record.retryAfter then
+    plan.fireAccepted = false
+    plan.fireReason = "retry_wait"
+    return
+  end
+  local operationId = self:_next_weapon_operation_id(record.accountKey, plan.intent, "auto")
+  local summary = self:submit_weapon(record.botId, plan.intent, {
+    operationId = operationId,
+    now = nowSeconds,
+  })
+  record.fires = record.fires + 1
+  record.lastFire = summary
+  plan.fireAccepted = summary.accepted == true
+  plan.fireReason = summary.reason
+  plan.operationId = operationId
+  if summary.accepted then
+    record.acceptedFires = record.acceptedFires + 1
+    record.retryAfter = 0
+    record.lastRejectReason = nil
+    record.error = nil
+    self:_log_autonomous("fire", record, string.format(
+      "op=%s weapon=%s",
+      log_token(operationId),
+      log_token(summary.weapon)
+    ))
+    return
+  end
+  record.lastRejectReason = summary.reason or "fire_failed"
+  local retryAt = nowSeconds + AUTONOMOUS_FIRE_RETRY_SECONDS
+  local receipt = summary.message
+  if receipt and type(receipt.cooldownUntil) == "number" then
+    retryAt = math.max(retryAt, receipt.cooldownUntil)
+  end
+  record.retryAfter = retryAt
+  self:_log_autonomous("fire_rejected", record, string.format(
+    "op=%s reason=%s",
+    log_token(operationId),
+    log_token(record.lastRejectReason)
+  ))
+end
+
+function RunnerMethods:_step_autonomous(nowSeconds)
+  local record = self.autonomous
+  if not record or record.stopped then
+    return
+  end
+  local now = type(nowSeconds) == "number" and nowSeconds or self:_now()
+  local accountKey = record.accountKey
+  if self.runtime then
+    self:_sync_bot_phase_from_runtime(accountKey, now)
+  end
+  local botView = local_bot.get_bot(self.state, accountKey)
+  local session = self.runtime
+    and session_registry.get_session(self.runtime.registry, accountKey) or nil
+  local rawPose = self.shipBody and self.shipBody:get_ship_pose(accountKey) or nil
+  local pose = rawPose
+  local sunk = session and session.combat and combat.is_sunk(session.combat)
+  if not pose and session and session.shipPosition then
+    pose = {
+      position = session.shipPosition,
+      headingDeg = session.shipHeadingDeg or 0,
+      isMoving = false,
+    }
+  end
+  if not session or not botView or botView.phase ~= local_bot.PHASES.SAILING then
+    local plan = {
+      phase = "waiting",
+      action = "wait",
+      reason = botView and ("bot_" .. tostring(botView.phase)) or "bot_not_active",
+      voyageId = session and session.voyageId or nil,
+      now = now,
+    }
+    self:_observe_autonomous(record, plan, session, pose, now)
+    return
+  end
+  if not rawPose and not sunk then
+    record.error = "bot_pose_missing"
+    local plan = {
+      phase = "waiting",
+      action = "wait",
+      reason = "bot_pose_missing",
+      voyageId = session.voyageId,
+      now = now,
+    }
+    self:_observe_autonomous(record, plan, session, pose, now)
+    return
+  end
+
+  local enemies = {}
+  for otherAccount, otherSession in pairs(self.runtime.registry.sessionsByAccount) do
+    if otherAccount ~= accountKey and otherSession.voyageId
+      and otherSession.state == constants.SESSION_STATE.ACTIVE
+      and otherSession.combat and not combat.is_sunk(otherSession.combat) then
+      local otherPose = self.shipBody and self.shipBody:get_ship_pose(otherAccount) or nil
+      local position = otherPose and otherPose.position or otherSession.shipPosition
+      if position then
+        enemies[#enemies + 1] = {
+          accountKey = otherAccount,
+          voyageId = otherSession.voyageId,
+          position = { x = position.x, y = position.y, z = position.z },
+          headingDeg = otherPose and otherPose.headingDeg or otherSession.shipHeadingDeg or 0,
+          hp = otherSession.combat.hp,
+          shieldUntil = otherSession.combat.shieldUntil,
+          isMoving = otherPose and otherPose.isMoving == true or false,
+          moveDirX = otherPose and otherPose.moveDirX or nil,
+          moveDirZ = otherPose and otherPose.moveDirZ or nil,
+          throttle = otherPose and otherPose.throttle or nil,
+          baseSpeed = otherPose and otherPose.baseSpeed or nil,
+        }
+      end
+    end
+  end
+  local snapshot = {
+    scene = record.scene,
+    pose = pose,
+    combat = session.combat,
+    voyageId = session.voyageId,
+    objects = self.runtime.areaState and self.runtime.areaState.objects or {},
+    enemies = enemies,
+    now = now,
+  }
+  local plan = autonomous_bot.step(record.state, snapshot, now)
+  local growth = session.combat.growth
+  local skills = growth and growth.skills or {}
+  if skills[1] ~= nil then
+    record.firstSkill = skills[1]
+    if not record.firstChoice or record.firstChoice.pending then
+      record.firstChoice = {
+        ok = true,
+        alreadyChosen = true,
+        accepted = true,
+        skillId = skills[1],
+        choiceNumber = 1,
+      }
+    end
+  end
+  if plan.phase == autonomous_bot.PHASES.AWAITING_SKILL then
+    local first = self:choose_first_skill(record.botId, now)
+    record.firstChoice = first
+    if first.skillId then
+      record.firstSkill = first.skillId
+    end
+  end
+  self:_observe_autonomous(record, plan, session, pose, now)
+  self:_execute_autonomous(record, session, pose, plan, now)
+end
+
+-- 主入口的自动模式只负责走正常入场与读档，再把已存在的机器人交给自主状态机。
+-- 外部主动 destroy/stop 后不会重新拉起；读档失败留下 IDLE 时按固定间隔重试。
+function RunnerMethods:_ensure_auto_autonomous(nowSeconds)
+  if not self.autoAutonomous then
+    return
+  end
+  if self.duel then
+    return
+  end
+  local targetId = self.autonomousBotId
+  local accountKey = resolve_bot_account_key(self.state, targetId)
+  local botView = accountKey and local_bot.get_bot(self.state, accountKey) or nil
+  if self.autonomous and not self.autonomous.stopped then
+    local activePhase = botView
+      and (botView.phase == local_bot.PHASES.ENTERING or botView.phase == local_bot.PHASES.SAILING)
+    if self.autonomous.accountKey == accountKey and activePhase then
+      return
+    end
+    -- 入场失败会把机器人退回 IDLE；丢弃旧脚本记录，保留主入口自动模式继续重试。
+    self.autonomous = nil
+  end
+  if botView and (botView.phase == local_bot.PHASES.DESTROYING
+    or botView.phase == local_bot.PHASES.DESTROYED) then
+    return
+  end
+  if not botView or botView.phase == local_bot.PHASES.IDLE then
+    if nowSeconds < self.autoAutonomousRetryAt then
+      return
+    end
+    self.autoAutonomousRetryAt = nowSeconds + AUTO_AUTONOMOUS_RETRY_SECONDS
+    local spawned = self:spawn_bot(targetId, { displayName = self.autonomousDisplayName })
+    if not spawned.ok then
+      return
+    end
+    botView = accountKey and local_bot.get_bot(self.state, accountKey) or nil
+  end
+  if botView and (botView.phase == local_bot.PHASES.ENTERING
+    or botView.phase == local_bot.PHASES.SAILING) then
+    local started = self:start_autonomous(targetId)
+    if not started.ok and started.reason ~= "autonomous_already_running" then
+      print(string.format(
+        "[se-cannon100] bot_autonomous event=start_rejected reason=%s",
+        log_token(started.reason)
+      ))
+    end
+  end
+end
+
+function RunnerMethods:_next_weapon_operation_id(accountKey, intent, prefix)
   self.weaponSeq = self.weaponSeq + 1
   local weapon = type(intent) == "table" and tostring(intent.weapon or "weapon") or "weapon"
   weapon = weapon:gsub("[^%w_%-]", "_")
-  return string.format("duel:%s:%s:%d", accountKey, weapon, self.weaponSeq)
+  return string.format("%s:%s:%s:%d", prefix or "duel", accountKey, weapon, self.weaponSeq)
 end
 
 function RunnerMethods:_submit_weapon_payload(accountKey, payload, nowSeconds)
@@ -481,6 +1074,9 @@ function RunnerMethods:destroy_bot(botId, onComplete)
     safe_call(onComplete, missing)
     return missing
   end
+  if self.autonomous and self.autonomous.accountKey == accountKey then
+    self:stop_autonomous("bot_destroyed")
+  end
   if botView.phase == local_bot.PHASES.DESTROYING then
     local pending = { ok = true, pendingRelease = true, accountKey = accountKey }
     if self.profileBridge and type(self.profileBridge.on_leave_save_settled) == "function" then
@@ -515,6 +1111,12 @@ function RunnerMethods:destroy_bot(botId, onComplete)
     done.clearedMessages = clearedMessages + (done.clearedMessages or 0)
     if done.logEntry then
       print(local_bot.format_event_log(done.logEntry))
+    end
+    if self.autonomous and self.autonomous.accountKey == accountKey then
+      self:_log_autonomous("cleaned", self.autonomous, string.format(
+        "residualClean=%s",
+        tostring(done.residual ~= nil and done.residual.isClean == true)
+      ))
     end
     self:log_roster()
     safe_call(onComplete, done)
@@ -582,6 +1184,9 @@ function RunnerMethods:step(deltaTimeSim)
     self.simClockSeconds = self.simClockSeconds + dt
   end
   local now = self:_now()
+  if self.autoAutonomous then
+    self:_ensure_auto_autonomous(now)
+  end
   if self.autoDrill then
     local accountKey = resolve_bot_account_key(self.state, self.drillBotId)
     local bot = accountKey and self:_sync_bot_phase_from_runtime(accountKey, now) or nil
@@ -623,6 +1228,19 @@ function RunnerMethods:step(deltaTimeSim)
       duel_bot.cancel(self.duel.state, "script_error", self:_now())
     end
   end
+  if self.autonomous and not self.autonomous.stopped then
+    local ok, err = pcall(function()
+      self:_step_autonomous(self:_now())
+    end)
+    if not ok then
+      local record = self.autonomous
+      record.error = tostring(err)
+      autonomous_bot.cancel(record.state, "script_error")
+      record.stopped = true
+      self.autoAutonomous = false
+      self:_log_autonomous("script_error", record, "error=" .. log_token(err))
+    end
+  end
 end
 
 function RunnerMethods:stop()
@@ -634,6 +1252,7 @@ function RunnerMethods:stop()
   for index = 1, #bots do
     self:destroy_bot(bots[index].accountKey)
   end
+  self.autonomous = nil
   if self.platformProviderOverridden
     and self.commodityBridge
     and type(self.commodityBridge.set_bot_platform_provider) == "function" then
