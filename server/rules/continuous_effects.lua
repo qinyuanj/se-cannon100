@@ -7,6 +7,10 @@ local CHAIN_SLOW_PER_STACK = 0.2
 local IGNITE_LIMIT = 10
 local IGNITE_DURATION = 10
 local REPAIR_TICKS = 9
+local SPRINT_DURATION = 5
+local BOOST_DURATION = 10
+local STORM_DURATION = 10
+local STORM_FACTOR = 0.5
 
 local function copy_scalar_fields(source)
     local result = {}
@@ -211,14 +215,124 @@ function continuous_effects.chain_slow_seconds(effect, session, startTime, endTi
 end
 
 function continuous_effects.speed_multiplier(effect, combat, now)
-    local stacks = effect and #effect.chain or (combat.chainStacks or 0)
-    local sprintBonus = combat.sprintUntil and now < combat.sprintUntil and 100 or 0
-    local percent = 100 + sprintBonus - stacks * CHAIN_SLOW_PER_STACK * 100
-    return math.max(0, percent / 100)
+    return continuous_effects.speed_factor_at(
+        effect,
+        combat,
+        nil,
+        now,
+        SPRINT_DURATION
+    )
 end
 
 function continuous_effects.is_shielded(combat, at)
     return combat.shieldUntil ~= nil and at < combat.shieldUntil
+end
+
+local function within_window(deadline, startTime, at)
+    if deadline == nil or at >= deadline - TIME_EPSILON then
+        return false
+    end
+    return startTime == nil or at >= startTime - TIME_EPSILON
+end
+
+local function window_start(effect, session, field, deadline, duration)
+    if not deadline then
+        return nil
+    end
+    if effect and (session == nil or effect.voyageId == session.voyageId)
+        and type(effect[field]) == "number" then
+        return effect[field]
+    end
+    return deadline - duration
+end
+
+local function chain_stacks_at(effect, combat, session, at)
+    if effect and (session == nil or effect.voyageId == session.voyageId) then
+        if session == nil then
+            return #(effect.chain or {})
+        end
+        if type(effect.chain) == "table" then
+            local count = 0
+            for _, layer in ipairs(effect.chain) do
+                if layer.appliedAt <= at + TIME_EPSILON and at < layer.expiresAt - TIME_EPSILON then
+                    count = count + 1
+                end
+            end
+            return count
+        end
+    end
+    return combat.chainStacks or 0
+end
+
+-- 速度倍率：实际速度 = 基础速度 × max(0, 1 + 加速倍率 − 0.2 × 链弹层数) × 风暴系数。
+-- 冲刺（5 秒）与加速符（10 秒）独立计时，只取 +100% 一次；大风暴期间整体减半。
+function continuous_effects.speed_factor_at(effect, combat, session, at, sprintDuration)
+    local stacks = chain_stacks_at(effect, combat, session, at)
+    local sprintDurationSeconds = sprintDuration or SPRINT_DURATION
+    local sprintActive = within_window(
+        combat.sprintUntil,
+        window_start(effect, session, "sprintStartedAt", combat.sprintUntil, sprintDurationSeconds),
+        at
+    )
+    local boostActive = within_window(
+        combat.boostUntil,
+        window_start(effect, session, "boostStartedAt", combat.boostUntil, BOOST_DURATION),
+        at
+    )
+    local stormActive = within_window(
+        combat.stormUntil,
+        window_start(effect, session, "stormStartedAt", combat.stormUntil, STORM_DURATION),
+        at
+    )
+    local acceleration = (sprintActive or boostActive) and 1 or 0
+    local factor = math.max(0, 1 + acceleration - stacks * CHAIN_SLOW_PER_STACK)
+    if stormActive then
+        factor = factor * STORM_FACTOR
+    end
+    return factor
+end
+
+-- 按时间断点精确积分一段时间内的速度倍率，覆盖跨步的冲刺、加速符、链弹与风暴。
+function continuous_effects.speed_integral(effect, combat, session, startTime, endTime, sprintDuration)
+    if endTime <= startTime + TIME_EPSILON then
+        return 0
+    end
+    local bucket = session and effect and effect.voyageId == session.voyageId and effect or nil
+    local points = { startTime, endTime }
+    local function add_point(value)
+        if value and value > startTime + TIME_EPSILON and value < endTime - TIME_EPSILON then
+            points[#points + 1] = value
+        end
+    end
+    if bucket and type(bucket.chain) == "table" then
+        for _, layer in ipairs(bucket.chain) do
+            add_point(layer.appliedAt)
+            add_point(layer.expiresAt)
+        end
+    end
+    if combat.sprintUntil then
+        add_point(combat.sprintUntil - (sprintDuration or SPRINT_DURATION))
+        add_point(combat.sprintUntil)
+    end
+    if combat.boostUntil then
+        add_point(window_start(effect, session, "boostStartedAt", combat.boostUntil, BOOST_DURATION))
+        add_point(combat.boostUntil)
+    end
+    if combat.stormUntil then
+        add_point(window_start(effect, session, "stormStartedAt", combat.stormUntil, STORM_DURATION))
+        add_point(combat.stormUntil)
+    end
+    table.sort(points)
+    local integral = 0
+    for index = 1, #points - 1 do
+        local first, second = points[index], points[index + 1]
+        if second > first + TIME_EPSILON then
+            local middle = (first + second) / 2
+            integral = integral + (second - first)
+                * continuous_effects.speed_factor_at(effect, combat, session, middle, sprintDuration)
+        end
+    end
+    return integral
 end
 
 return continuous_effects
