@@ -297,7 +297,7 @@ function local_bot.record_host_register_result(state, accountKey, regResult, now
   end
 
   local isReentry = bot.phase == local_bot.PHASES.DESTROYED
-  if regResult.action == "deduplicated" and regResult.session.voyageId ~= nil and bot.phase == local_bot.PHASES.SAILING then
+  if regResult.action == "deduplicated" and regResult.session.voyageId ~= nil then
     return {
       ok = true,
       deduplicated = true,
@@ -868,6 +868,39 @@ function local_bot.submit_stop(state, deps, accountKey, nowSeconds)
     throttle = 0,
     isStop = true,
   }, nowSeconds)
+end
+
+function local_bot.record_host_weapon_result(state, accountKey, payload, result, nowSeconds)
+  assert(type(state) == "table", "state required")
+  local bot = state.botsByAccount[accountKey]
+  if not bot then
+    return nil
+  end
+  local receipt = type(result) == "table" and result.message or nil
+  local accepted = type(receipt) == "table" and receipt.accepted == true
+  local reason = type(receipt) == "table" and receipt.reason
+    or (type(result) == "table" and result.reason)
+    or (accepted and "accepted" or "no_receipt")
+  local logEntry = append_log(state, {
+    timestampSeconds = tonumber(nowSeconds) or 0,
+    event = "bot_weapon_intent",
+    accountKey = accountKey,
+    storageKey = bot.storageKey,
+    entryId = payload and payload.entryId or bot.entryId,
+    voyageId = payload and payload.voyageId or bot.voyageId,
+    cycleCount = bot.cycleCount,
+    reason = reason,
+    detail = {
+      action = type(result) == "table" and result.action or nil,
+      operationId = payload and payload.operationId or nil,
+      weapon = payload and payload.weapon or nil,
+      accepted = accepted,
+      salvoId = receipt and receipt.salvo and receipt.salvo.id or nil,
+      cooldownUntil = receipt and receipt.cooldownUntil or nil,
+      snapshotVersion = receipt and receipt.snapshotVersion or nil,
+    },
+  })
+  return logEntry
 end
 
 function local_bot.step_and_settle(state, deps, dtSeconds, nowSeconds, externalResolver)
