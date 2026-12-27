@@ -69,10 +69,14 @@ if run:IsServer() then
           for _ in pairs(profile.processedOps or {}) do
             opCount = opCount + 1
           end
+          local ent = profile.entitlements or {}
+          local credited = (ent.creditedCounts and ent.creditedCounts.diamond_100) or 0
           row = row .. string.format(
-            " dbBalance=%s equipAmmo=%s equipOwned=%s ops=%d",
+            " dbBalance=%s equipAmmo=%s equipOwned=%s ops=%d autoAim=%s/%s diamond=%s credited=%s",
             num(profile.wallet.beriBalance), num(profile.equipment.ammoId),
-            join_list(profile.equipment.owned), opCount
+            join_list(profile.equipment.owned), opCount,
+            tostring(ent.autoAimOwned == true), tostring(ent.autoAimEnabled == true),
+            num(profile.wallet.diamondBalance), num(credited)
           )
         end
       end

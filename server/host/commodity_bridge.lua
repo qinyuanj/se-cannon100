@@ -448,11 +448,12 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     local store = self.profileBridge.store
     local entryId = session.entryId
     local guard = store:create_async_guard(accountKey, entryId)
-    store:enqueue_account_task(accountKey, entryId, nil, function()
+    store:enqueue_account_task(accountKey, entryId, payload.operationId, function()
       local res = self.ledger:set_auto_aim_enabled({
         accountKey = accountKey,
         entryId = entryId,
         enabled = payload.enabled == true,
+        opId = payload.operationId,
         nowSeconds = self:_now(),
       })
       local validGuard = store:verify_async_guard(guard, accountKey, entryId)

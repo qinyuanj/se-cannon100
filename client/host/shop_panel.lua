@@ -300,7 +300,7 @@ function PanelMethods:_ensure_ui()
     AUTO_AIM_ROW_Y,
     AUTO_AIM_TOGGLE_BTN_WIDTH,
     ROW_BTN_HEIGHT,
-    "自瞄: 关",
+    "自瞄: 关闭",
     function()
       local current = shop_view.get_item_view(self.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
       self:request_toggle_auto_aim(not current.autoAimEnabled)
@@ -383,7 +383,7 @@ function PanelMethods:render()
     end
     if autoAimWidgets.toggleButton then
       set_button_enabled(autoAimWidgets.toggleButton, autoAimView.canToggleAutoAim)
-      autoAimWidgets.toggleButton.ButtonText = autoAimView.autoAimEnabled and "自瞄: 开" or "自瞄: 关"
+      autoAimWidgets.toggleButton.ButtonText = autoAimView.autoAimEnabled and "自瞄: 开启" or "自瞄: 关闭"
     end
   end
 

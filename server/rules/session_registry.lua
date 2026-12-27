@@ -150,9 +150,13 @@ function session_registry.apply_profile(state, accountKey, entryId, profile)
   current.maxHp, current.hullTier = after.maxHp, after.hullTier
   current.growth, current.equipment, current.skin = restored.growth, restored.equipment, restored.skin
   current.ownedAmmo, current.ammoId = restored.ownedAmmo, restored.ammoId
-  local diamonds = profile.wallet and profile.wallet.diamondBalance
-  local changed = diamonds ~= nil and diamonds ~= session.entitlements.diamondBalance
-  if changed then session.entitlements.diamondBalance = diamonds end
+  local beforeDiamonds = session.entitlements.diamondBalance
+  if profile.wallet and profile.wallet.diamondBalance ~= nil then
+    session.entitlements.diamondBalance = profile.wallet.diamondBalance
+  elseif profile.entitlements and profile.entitlements.diamondBalance ~= nil then
+    session.entitlements.diamondBalance = profile.entitlements.diamondBalance
+  end
+  local changed = session.entitlements.diamondBalance ~= beforeDiamonds
   if current.growth then
     current.bounty = kill_settlement.current_bounty(current.growth.level, current.streak or 0)
   end
@@ -354,6 +358,7 @@ function session_registry.register_player(state, params, nowSeconds)
     characterId = nil,
     confirmedProgress = 0,
     entitlements = copy_entitlements(params.entitlements),
+    entitlementSeq = 0,
     lastRequestId = nil,
     weaponReceipts = {},
     runId = state.runId,
@@ -401,7 +406,7 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     if profileData.confirmedProgress ~= nil then
       session.confirmedProgress = profileData.confirmedProgress
     end
-    if profileData.entitlements ~= nil then
+    if profileData.entitlements ~= nil and (session.entitlementSeq or 0) == 0 then
       session.entitlements = copy_entitlements(profileData.entitlements)
     end
   end
@@ -697,7 +702,7 @@ function session_registry.begin_intent(state, sender, payload)
   return nil, clone_session_view(session)
 end
 
-function session_registry.finish_intent(state, sender, payload, result)
+function session_registry.finish_intent(state, sender, payload, result, options)
   local session = state.sessionsByAccount[sender.accountKey]
   if not session or session.entryId ~= payload.entryId or session.voyageId ~= payload.voyageId then
     return { action = "reject", reason = constants.REJECT_REASON.STALE_VOYAGE }
@@ -706,14 +711,20 @@ function session_registry.finish_intent(state, sender, payload, result)
     or session.weaponReceipts[payload.operationId] ~= false then
     return { action = "reject", reason = "stale_connection" }
   end
-  session.snapshotVersion = session.snapshotVersion + 1
-  local receipt = combat.build_receipt(payload, session.snapshotVersion, result)
-  session.weaponReceipts[payload.operationId] = combat.copy(receipt)
+  local receipt
+  if options and options.deferSnapshot == true then
+    receipt = combat.build_receipt(payload, session.snapshotVersion, result)
+    session.weaponReceipts[payload.operationId] = nil
+  else
+    session.snapshotVersion = session.snapshotVersion + 1
+    receipt = combat.build_receipt(payload, session.snapshotVersion, result)
+    session.weaponReceipts[payload.operationId] = combat.copy(receipt)
+  end
   combat.apply_receipt(session.combat, receipt)
   return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
 end
 
-function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule, options)
   local known, session = session_registry.begin_intent(state, sender, payload)
   if known then return known end
   local result
@@ -725,7 +736,14 @@ function session_registry.handle_weapon_intent(state, sender, payload, nowSecond
   else
     result = { accepted = false, reason = "weapon_unhandled" }
   end
-  return session_registry.finish_intent(state, sender, payload, result)
+  return session_registry.finish_intent(state, sender, payload, result, options)
+end
+
+function session_registry.bump_snapshot(state, accountKey, entryId, voyageId)
+  local session = state.sessionsByAccount[accountKey]
+  if not session or session.entryId ~= entryId or session.voyageId ~= voyageId then return nil end
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session, session.lastRequestId)
 end
 
 function session_registry.update_ship_pose(state, accountKey, position, headingDeg)
@@ -749,6 +767,7 @@ function session_registry.update_progress_and_entitlements(state, accountKey, co
   end
   if entitlements ~= nil then
     session.entitlements = copy_entitlements(entitlements)
+    session.entitlementSeq = (session.entitlementSeq or 0) + 1
   end
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)
