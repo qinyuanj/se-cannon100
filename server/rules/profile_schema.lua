@@ -443,6 +443,27 @@ local function validate_reconciliation_records(records)
       and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
       and (entry.xpQuarters == nil or is_non_negative_integer(entry.xpQuarters))
       and (entry.beri == nil or is_non_negative_integer(entry.beri))
+      and (entry.victimAccountKey == nil or is_non_empty_string(entry.victimAccountKey))
+      and (entry.victimEntryId == nil or is_non_empty_string(entry.victimEntryId))
+      and (entry.killerAccountKey == nil or is_non_empty_string(entry.killerAccountKey))
+      and (entry.killerEntryId == nil or is_non_empty_string(entry.killerEntryId))
+      and (entry.victimVoyageId == nil or is_non_empty_string(entry.victimVoyageId))
+      and (entry.killerVoyageId == nil or is_non_empty_string(entry.killerVoyageId))
+      and (entry.victimActorKind == nil or is_non_empty_string(entry.victimActorKind))
+      and (entry.killerActorKind == nil or is_non_empty_string(entry.killerActorKind))
+      and (entry.victimEpoch == nil or is_non_negative_integer(entry.victimEpoch))
+      and (entry.killerEpoch == nil or is_non_negative_integer(entry.killerEpoch))
+      and (entry.victimLevel == nil or is_positive_integer(entry.victimLevel))
+      and (entry.victimStreak == nil or is_non_negative_integer(entry.victimStreak))
+      and (entry.frozenBounty == nil or is_non_negative_integer(entry.frozenBounty))
+      and (entry.reviveAtSeconds == nil or is_finite_number(entry.reviveAtSeconds))
+      and (entry.deferredUntilRevival == nil or type(entry.deferredUntilRevival) == "boolean")
+      and (entry.cancelReason == nil or is_non_empty_string(entry.cancelReason))
+      and (entry.confirmedAtSeconds == nil or is_finite_number(entry.confirmedAtSeconds))
+      and (entry.registeredAtSeconds == nil or is_finite_number(entry.registeredAtSeconds))
+      and (entry.creditedAtSeconds == nil or is_finite_number(entry.creditedAtSeconds))
+      and (entry.receiptConfirmedAtSeconds == nil or is_finite_number(entry.receiptConfirmedAtSeconds))
+      and (entry.cancelledAtSeconds == nil or is_finite_number(entry.cancelledAtSeconds))
   end)
 end
 
@@ -659,6 +680,16 @@ function profile_schema.upgrade_profile(record)
       reward.xpQuarters = math.floor(reward.xpQuarters)
       if reward.beri then reward.beri = math.floor(reward.beri) end
       if reward.hitOrder then reward.hitOrder = math.floor(reward.hitOrder) end
+    end
+  end
+  for _, field in ipairs({ "incomingKills", "outgoingDeaths" }) do
+    for _, entry in ipairs(draft.reconciliation[field] or {}) do
+      for _, key in ipairs({
+        "hitOrder", "xpQuarters", "beri", "victimEpoch", "killerEpoch",
+        "victimLevel", "victimStreak", "frozenBounty",
+      }) do
+        if type(entry[key]) == "number" then entry[key] = math.floor(entry[key]) end
+      end
     end
   end
   local finalValid, finalReason = profile_schema.validate_profile(draft)

@@ -1,13 +1,26 @@
 local constants = require("common.m0.constants")
 local registry = require("server.rules.session_registry")
 local growth = require("common.m2.growth")
+local kill_settlement = require("server.rules.kill_settlement")
+local kill_coordinator = require("server.host.kill_coordinator")
 
 local revival_flow = {}
 local Methods = {}
 Methods.__index = Methods
 
 function revival_flow.new(progression)
-  return setmetatable({ progression = progression, entries = {}, order = 0 }, Methods)
+  return setmetatable({
+    progression = progression, entries = {}, order = 0, kills = kill_coordinator.new(progression),
+  }, Methods)
+end
+
+function Methods:next_hit_order()
+  self.order = self.order + 1
+  return self.order
+end
+
+function Methods:reconcile_kills(runtime, session)
+  self.kills:reconcile_session(runtime, session)
 end
 
 local function waiting(session)
@@ -43,6 +56,7 @@ local function pause(self, runtime, session, entry, changes, complete)
   changes.deathId = session.combat.death.id
   entry.pauses[#entry.pauses + 1] = { params = changes, complete = complete }
   if #entry.pauses == 1 and not entry.writing and not entry.pauseWriting
+    and not entry.awaitingKillConfirm
     and self.progression.bridge:_now() >= entry.pauseRetryAt then
     write_pause(self, runtime, session, entry)
   end
@@ -56,13 +70,16 @@ function Methods:recover(runtime, session, profile)
   elseif session.combat.death.paused then
     pause(self, runtime, session, entry, { offline = false, shopOpen = false, purchaseOpen = false })
   end
+  self.kills:reconcile_session(runtime, session)
 end
 
 function Methods:connection(runtime, session, connected, leaving)
   local entry = self.entries[session.entryId]
-  if not entry then return end
-  if session.combat.death and not entry.spawn then
+  if entry and session.combat and session.combat.death and not entry.spawn then
     pause(self, runtime, session, entry, { offline = not connected })
+  end
+  if connected and not leaving then
+    self.kills:reconcile_session(runtime, session)
   end
   if leaving then self.entries[session.entryId] = nil end
 end
@@ -75,42 +92,55 @@ local function freeze(self, runtime, session, entry, now)
     entry.writing = false
     if result.ok then
       entry.freeze = nil
+      entry.frozen = true
     else
       entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
     end
   end)
 end
 
-local function bounty(base, streak)
-  if streak >= 10 then return base * streak end
-  return base * math.max(2, streak + 1) // 2
-end
-
 function Methods:sunk(runtime, event)
   local victim = event.victim
   local state = victim.combat
-  if not state.growth then return end
-  local entry = waiting(victim)
+  if not state or not state.growth or not state.death then return end
+  local hitOrder = event.hitOrder or self:next_hit_order()
+  if event.hitOrder and event.hitOrder > self.order then self.order = event.hitOrder end
+  local existing = self.entries[victim.entryId]
+  local entry = (existing and existing.deathId == state.death.id) and existing or waiting(victim)
   self.entries[victim.entryId] = entry
-  self.order = self.order + 1
+  entry.hitOrder = hitOrder
   local info = growth.level_info(state.growth.level)
-  local value = bounty(info.baseBounty, state.streak or 0)
-  entry.freeze = {
-    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = self.order,
+  -- 同物理步内本船可能先击沉对手再被击沉，冻结赏格须取注册表当前最新连杀。
+  local currentVictim = registry.get_session(runtime.registry, victim.accountKey)
+  local streakNow = (currentVictim and currentVictim.combat and currentVictim.combat.streak)
+    or state.streak or 0
+  local value = kill_settlement.bounty_amount(info.baseBounty, streakNow)
+  entry.freezeData = {
+    deathId = state.death.id, voyageId = victim.voyageId, hitOrder = hitOrder,
     reviveAtSeconds = state.death.reviveAt, frozenBounty = value,
   }
-  freeze(self, runtime, victim, entry, event.time)
+  local attacker = registry.get_session(runtime.registry, event.attacker)
+  local selfKill = event.selfInflicted == true or event.cause == "ram_self"
+    or type(event.attacker) ~= "string" or event.attacker == victim.accountKey
+  local attackerLease = (not selfKill and attacker)
+    and self.progression.bridge.store:get_active_lease(attacker.accountKey) or nil
+  local hasKillerLease = attackerLease ~= nil and attacker ~= nil
+    and attackerLease.entryId == attacker.entryId
+    and (event.attackerEntryId == nil or attacker.entryId == event.attackerEntryId)
+    and attacker.combat ~= nil and attacker.combat.growth ~= nil
+
+  if hasKillerLease then
+    -- 对手击沉且甲有合法持档：乙档 pendingDeath 与待发确认合并进第 2 步原子写入，落盘前不结算。
+    entry.awaitingKillConfirm = true
+  elseif not (entry.frozen or entry.freeze) then
+    -- 自损或无合法持档击沉方：沿用独立 death_freeze。
+    entry.freeze = entry.freezeData
+    freeze(self, runtime, victim, entry, event.time)
+  end
   if victim.state == constants.SESSION_STATE.DISCONNECTED then
     self:connection(runtime, victim, false)
   end
-  local attacker = registry.get_session(runtime.registry, event.attacker)
-  if attacker and attacker.accountKey ~= victim.accountKey and attacker.entryId == event.attackerEntryId
-    and attacker.combat.growth then
-    self.progression:credit_reward(runtime, attacker, {
-      eventType = "kill", businessId = state.death.id, hitOrder = self.order,
-      xpQuarters = info.killXp * 4, beri = value,
-    })
-  end
+  self.kills:on_sunk(runtime, event, entry.hitOrder)
 end
 
 function Methods:submit(runtime, session, intent, complete)
@@ -202,14 +232,31 @@ function Methods:step(runtime, now)
       local active = session.state == constants.SESSION_STATE.ACTIVE
       local disconnected = session.state == constants.SESSION_STATE.DISCONNECTED
       local death = session.combat and session.combat.death
-      if (active or disconnected) and not entry.writing and entry.freeze and now >= entry.retryAt then
+      if entry.awaitingKillConfirm then
+        local lease = self.progression.bridge.store:get_active_lease(session.accountKey)
+        local profile = lease and lease.profile
+        if kill_settlement.find_victim_death(profile, entry.deathId) then
+          entry.awaitingKillConfirm = false
+          entry.frozen = true
+        else
+          local flow = self.kills:find_flow(entry.deathId)
+          if flow and flow.cancelled and not (entry.frozen or entry.freeze) then
+            entry.awaitingKillConfirm = false
+            entry.freeze = entry.freezeData
+            freeze(self, runtime, session, entry, now)
+          end
+        end
+      end
+      if (active or disconnected) and not entry.awaitingKillConfirm
+        and not entry.writing and entry.freeze and now >= entry.retryAt then
         freeze(self, runtime, session, entry, now)
       end
       if #entry.pauses > 0 and not entry.writing and not entry.pauseWriting and not entry.freeze
-        and now >= entry.pauseRetryAt then
+        and not entry.awaitingKillConfirm and now >= entry.pauseRetryAt then
         write_pause(self, runtime, session, entry)
       end
-      if active and not entry.writing and not entry.pauseWriting and #entry.pauses == 0
+      if active and not entry.awaitingKillConfirm and not entry.writing and not entry.pauseWriting
+        and #entry.pauses == 0
         and now >= entry.retryAt then
         if entry.confirmAt then
           confirm_spawn(self, runtime, session, entry, now)
@@ -221,6 +268,7 @@ function Methods:step(runtime, now)
       end
     end
   end
+  self.kills:step(runtime, now)
 end
 
 return revival_flow
