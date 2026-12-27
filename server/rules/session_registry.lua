@@ -575,6 +575,9 @@ function session_registry.mark_disconnected(state, accountKey, nowSeconds)
   if not session then
     return { action = "ignored", reason = constants.REJECT_REASON.STALE_ENTRY }
   end
+  if session.state == constants.SESSION_STATE.DISCONNECTED then
+    return { action = "ignored", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
+  end
   session.state = constants.SESSION_STATE.DISCONNECTED
   session.snapshotVersion = session.snapshotVersion + 1
   session.updatedAtSeconds = nowSeconds
@@ -616,7 +619,7 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
   }
 end
 
-function session_registry.validate_action_authority(state, sender, entryId, voyageId)
+function session_registry.validate_action_authority(state, sender, entryId, voyageId, connectionEpoch)
   local accountKey = type(sender) == "table" and sender.accountKey or nil
   if type(accountKey) ~= "string" or #accountKey == 0 then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
@@ -636,6 +639,9 @@ function session_registry.validate_action_authority(state, sender, entryId, voya
   end
   if session.state ~= constants.SESSION_STATE.ACTIVE then
     return false, constants.REJECT_REASON.SESSION_NOT_ACTIVE
+  end
+  if connectionEpoch ~= nil and session.connectionEpoch ~= connectionEpoch then
+    return false, constants.REJECT_REASON.STALE_CONNECTION
   end
   return true, nil
 end

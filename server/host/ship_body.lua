@@ -274,7 +274,8 @@ function ship_body.create(options)
           snap.headingDeg = heading
           ship.position = { x = pos.x, y = pos.y, z = pos.z }
           -- 预测后才收到的转向属于下一物理步，本步仍按实船朝向裁定。
-          if ship.lastInputSeq == snap.lastInputSeq or not ship.isMoving then
+          local sameInput = ship.lastInputEpoch == snap.lastInputEpoch and ship.lastInputSeq == snap.lastInputSeq
+          if sameInput or not ship.isMoving then
             ship.headingDeg = heading
           end
           self.lastAppliedHeading[snap.accountKey] = heading
@@ -351,7 +352,8 @@ function ship_body.create(options)
     onSessionCleanup = function(_runtimeInstance, cleanup, _player)
       manager:cleanup_for_session(cleanup)
     end,
-    onControlInput = function(_runtimeInstance, sender, payload, _session)
+    onControlInput = function(_runtimeInstance, sender, payload, session)
+      if session and payload.connectionEpoch ~= session.connectionEpoch then return end
       manager:submit_input(sender, payload)
     end,
     onSimulationStep = function(runtimeInstance, deltaTimeSim)

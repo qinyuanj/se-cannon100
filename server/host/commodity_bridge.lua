@@ -199,24 +199,45 @@ function BridgeMethods:push_shop_state(runtimeInstance, accountKey, entryId, rec
     runtimeGoods = runtimeGoods,
     options = self.validatorOptions,
   })
+  local currentSession = runtimeInstance and runtimeInstance.registry
+    and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
+  if currentSession then
+    if currentSession.entryId ~= entryId then return nil end
+    payload.connectionEpoch = currentSession.connectionEpoch
+  end
   runtimeInstance:send_message(accountKey, payload)
   return payload
 end
 
-function BridgeMethods:_enqueue_reconcile(runtimeInstance, player, accountKey, entryId, businessId, trigger, isBringInto)
+local function active_connection(runtimeInstance, accountKey, entryId, epoch)
+  local current = session_registry.get_session(runtimeInstance.registry, accountKey)
+  if current and current.entryId == entryId and current.connectionEpoch == epoch
+    and current.state == constants.SESSION_STATE.ACTIVE then return current end
+end
+
+function BridgeMethods:_enqueue_reconcile(
+  runtimeInstance, player, accountKey, entryId, businessId, trigger, isBringInto, expectedConnectionEpoch
+)
   local store = self.profileBridge.store
   local guard = store:create_async_guard(accountKey, entryId)
   local session = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
   local actorKind = session and session.actorKind or constants.ACTOR_KINDS.PLAYER
 
   store:enqueue_account_task(accountKey, entryId, nil, function()
+    local function stale_report()
+      return expectedConnectionEpoch and not active_connection(runtimeInstance, accountKey, entryId, expectedConnectionEpoch)
+    end
+    if stale_report() then return end
     local targetIds = businessId and { businessId } or catalog.ORDERED_BUSINESS_IDS
     local latestSessionProfile = nil
+    local queryPlayer = runtimeInstance and runtimeInstance.playersByAccount
+      and runtimeInstance.playersByAccount[accountKey] or player
 
     for _, bizId in ipairs(targetIds) do
       local item = catalog.find_by_business_id(self.envCatalog, bizId)
       if item and catalog.is_binding_ready_for_runtime(item) then
-        local queryRes = self:_query_platform_commodity(player, accountKey, actorKind, item)
+        local queryRes = self:_query_platform_commodity(queryPlayer, accountKey, actorKind, item)
+        if stale_report() then return end
         local recRes = self.ledger:reconcile_business_item({
           accountKey = accountKey,
           entryId = entryId,
@@ -234,7 +255,8 @@ function BridgeMethods:_enqueue_reconcile(runtimeInstance, player, accountKey, e
 
     local validGuard = store:verify_async_guard(guard, accountKey, entryId)
     local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
-    if validGuard and currentSession and currentSession.entryId == entryId then
+    if validGuard and currentSession and currentSession.entryId == entryId
+      and (expectedConnectionEpoch == nil or currentSession.connectionEpoch == expectedConnectionEpoch) then
       if latestSessionProfile then
         session_registry.update_progress_and_entitlements(
           runtimeInstance.registry,
@@ -263,10 +285,12 @@ function BridgeMethods:reconcile_on_entry(runtimeInstance, player, session)
 
   store:enqueue_account_task(accountKey, entryId, nil, function()
     local queryByBusinessId = {}
+    local queryPlayer = runtimeInstance and runtimeInstance.playersByAccount
+      and runtimeInstance.playersByAccount[accountKey] or player
     for _, businessId in ipairs(catalog.ORDERED_BUSINESS_IDS) do
       local item = catalog.find_by_business_id(self.envCatalog, businessId)
       if item and catalog.is_binding_ready_for_runtime(item) then
-        queryByBusinessId[businessId] = self:_query_platform_commodity(player, accountKey, actorKind, item)
+        queryByBusinessId[businessId] = self:_query_platform_commodity(queryPlayer, accountKey, actorKind, item)
       end
     end
 
@@ -371,23 +395,23 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
   end)
 end
 
+local shopRequests = {
+  [constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST] = protocol.validate_shop_open_panel_request,
+  [constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST] = protocol.validate_shop_reconcile_request,
+  [constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST] = protocol.validate_auto_aim_toggle_request,
+}
+
 function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, player)
-  if type(payload) ~= "table" then
-    return false
-  end
-  local msgType = payload.type
+  local msgType = type(payload) == "table" and payload.type
+  local validate = shopRequests[msgType]
+  if not validate then return false end
   local accountKey = sender.accountKey
-  local actorKind = sender.actorKind
+  if not validate(payload, accountKey, sender.actorKind) then return true end
+  local session = active_connection(runtimeInstance, accountKey, payload.entryId, payload.connectionEpoch)
+  if not session then return true end
+  local entryId = session.entryId
 
   if msgType == constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST then
-    local okMsg = protocol.validate_shop_open_panel_request(payload, accountKey, actorKind)
-    if not okMsg then
-      return true
-    end
-    local session = session_registry.get_session(runtimeInstance.registry, accountKey)
-    if not session or session.entryId ~= payload.entryId then
-      return true
-    end
     local runtimeGoods = self:read_runtime_goods()
     local check = self.ledger:validate_open_panel({
       accountKey = accountKey,
@@ -399,6 +423,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     })
     runtimeInstance:send_message(accountKey, protocol.build_shop_open_panel_result({
       entryId = session.entryId,
+      connectionEpoch = session.connectionEpoch,
       businessId = payload.businessId,
       allowed = check.allowed == true,
       rawId = check.rawId,
@@ -409,12 +434,6 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
   end
 
   if msgType == constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST then
-    local okMsg = protocol.validate_shop_reconcile_request(payload, accountKey, actorKind)
-    if not okMsg then
-      return true
-    end
-    local session = session_registry.get_session(runtimeInstance.registry, accountKey)
-    local entryId = session and session.entryId or nil
     local rec = self.ledger:record_client_report({
       accountKey = accountKey,
       entryId = entryId,
@@ -422,7 +441,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
       trigger = payload.trigger,
       nowSeconds = self:_now(),
     })
-    if rec.action == "trigger_reconcile" and entryId then
+    if rec.action == "trigger_reconcile" then
       self:_enqueue_reconcile(
         runtimeInstance,
         player,
@@ -430,25 +449,19 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
         entryId,
         payload.businessId,
         "ClientReconcileReport",
-        nil
+        nil,
+        session.connectionEpoch
       )
     end
     return true
   end
 
   if msgType == constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST then
-    local okMsg = protocol.validate_auto_aim_toggle_request(payload, accountKey, actorKind)
-    if not okMsg then
-      return true
-    end
-    local session = session_registry.get_session(runtimeInstance.registry, accountKey)
-    if not session or session.entryId ~= payload.entryId then
-      return true
-    end
     local store = self.profileBridge.store
-    local entryId = session.entryId
+    local expectedEpoch = session.connectionEpoch
     local guard = store:create_async_guard(accountKey, entryId)
     store:enqueue_account_task(accountKey, entryId, payload.operationId, function()
+      if not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
       local res = self.ledger:set_auto_aim_enabled({
         accountKey = accountKey,
         entryId = entryId,
@@ -457,8 +470,8 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
         nowSeconds = self:_now(),
       })
       local validGuard = store:verify_async_guard(guard, accountKey, entryId)
-      local latestSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-      if validGuard and latestSession and latestSession.entryId == entryId then
+      local latestSession = active_connection(runtimeInstance, accountKey, entryId, expectedEpoch)
+      if validGuard and latestSession then
         if res.ok and res.sessionProfileData then
           session_registry.update_progress_and_entitlements(
             runtimeInstance.registry,

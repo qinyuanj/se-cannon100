@@ -661,6 +661,9 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
   self.runtimeInstance = runtimeInstance
 
   if payload.type == constants.MESSAGE_TYPES.SHOP_STATE_SYNC then
+    -- 新客户端没有上局入场的历史，只有本人快照能确认当前入场。
+    local snapshot = self:_current_snapshot()
+    if snapshot and snapshot.entryId ~= payload.entryId then return true end
     shop_view.apply_shop_state_sync(self.viewState, payload)
     self:_ensure_ui()
     self:render()

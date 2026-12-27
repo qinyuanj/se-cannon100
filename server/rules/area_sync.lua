@@ -22,12 +22,25 @@ function area.publish(field, object, shot)
   return true
 end
 
+local function same_position(first, second)
+  return type(first) == "table" and type(second) == "table"
+    and first.x == second.x and first.y == second.y and first.z == second.z
+end
+
+local function same_public_ship(previous, current)
+  return previous ~= nil and previous.kind == "ship"
+    and previous.hp == current.hp and previous.hullTier == current.hullTier
+    and previous.skin == current.skin and previous.maxHp == current.maxHp
+    and previous.shieldUntil == current.shieldUntil
+end
+
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
 function area.publish_ship(field, voyageId, position, state)
-  local last = field.objects[voyageId]
-  if last and last.hp == state.hp and last.hullTier == state.hullTier and last.skin == state.skin
-    and last.maxHp == state.maxHp and last.shieldUntil == state.shieldUntil then return end
-  area.publish(field, {
+  if same_public_ship(field.objects[voyageId], state) then
+    area.move_ship(field, voyageId, position)
+    return false
+  end
+  return area.publish(field, {
     kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
     maxHp = state.maxHp, shieldUntil = state.shieldUntil,
   })
@@ -41,10 +54,14 @@ end
 
 function area.move_ship(field, id, position)
   local ship = field.objects[id]
-  if ship and ship.kind == "ship" then
-    ship.position = combat.copy(position)
-    field.dirty = true
-  end
+  if not ship or ship.kind ~= "ship" then return false end
+  if same_position(ship.position, position) then return false end
+  local moved = combat.copy(ship)
+  moved.position = combat.copy(position)
+  if not combat.valid_object(moved) then return false end
+  field.objects[id] = moved
+  field.dirty = true
+  return true
 end
 
 function area.leave(field, entryId, voyageId)
@@ -200,7 +217,10 @@ function area.refresh(field, session, now, request, hits, claims)
   for id, object in pairs(field.objects) do
     if nearby(session.shipPosition, object, field.distance, now) then
       visible[id] = object
-      if object ~= view.visible[id] then changes[id] = object end
+      local previous = view.visible[id]
+      if previous ~= object and (object.kind ~= "ship" or not same_public_ship(previous, object)) then
+        changes[id] = object
+      end
     end
   end
   for id in pairs(view.visible) do

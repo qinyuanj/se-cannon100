@@ -1,0 +1,234 @@
+{
+  "build": "m1-c2-r5",
+  "gitHead": "f73cb0cd63df429d54bd637609a9904526d75982",
+  "map": "百人海战大乱斗",
+  "mode": "SE Studio PC",
+  "playSession": "4c1e2b7",
+  "serverRun": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980",
+  "clientRun": "cli-9f076457-72cd-484d-8db9-be410a613209",
+  "initial": {
+    "A": {
+      "entry": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:entry:1",
+      "voyage": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1",
+      "level": 1,
+      "hp": 80,
+      "ammo": 2,
+      "wallet": 0,
+      "xp": 0,
+      "goal": 100
+    },
+    "B": {
+      "entry": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:entry:2",
+      "voyage": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2",
+      "level": 1,
+      "hp": 80,
+      "ammo": 2,
+      "wallet": 0,
+      "xp": 0,
+      "goal": 100
+    }
+  },
+  "salvos": {
+    "AOp": "cli-9f076457-72cd-484d-8db9-be410a613209:op:2",
+    "ASalvo": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:salvo:1",
+    "ACount": 1,
+    "AAmmo": "solid",
+    "AAt": 1798385665.2568,
+    "BOp": "duel:bot_contest:cannon:1",
+    "BSalvo": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:salvo:2",
+    "BCount": 1,
+    "BAmmo": "solid",
+    "BAt": 1798385665.5213,
+    "BDeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death",
+    "BSunkAt": 1798385666.4422,
+    "ADeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death",
+    "ASunkAt": 1798385666.7067
+  },
+  "checkpoints": {
+    "beforeDeathConfirmation": {
+      "A": {
+        "revision": 7,
+        "balance": 0,
+        "xp": 0,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/clue_pending/60/200",
+        "outgoing": "none",
+        "history": 0,
+        "order": null,
+        "frozen": null,
+        "deferred": null
+      },
+      "B": {
+        "revision": 6,
+        "balance": 0,
+        "xp": 0,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/clue_pending/60/200",
+        "outgoing": "none",
+        "history": 0,
+        "order": null,
+        "frozen": null,
+        "deferred": null
+      }
+    },
+    "beforeCredit": {
+      "A": {
+        "revision": 8,
+        "balance": 0,
+        "xp": 0,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/clue_pending/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/reward_pending/60/200",
+        "history": 0,
+        "order": 2,
+        "frozen": 60,
+        "deferred": 0
+      },
+      "B": {
+        "revision": 7,
+        "balance": 0,
+        "xp": 0,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/clue_pending/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/reward_pending/60/200",
+        "history": 0,
+        "order": 1,
+        "frozen": 60,
+        "deferred": 0
+      }
+    },
+    "afterLostReply": {
+      "A": {
+        "revision": 10,
+        "balance": 60,
+        "xp": 50,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/credited/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/confirmed/60/200",
+        "history": 0,
+        "order": 2,
+        "frozen": 60,
+        "deferred": 0
+      },
+      "B": {
+        "revision": 9,
+        "balance": 0,
+        "xp": 0,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/credited/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/confirmed/60/200",
+        "history": 0,
+        "order": 1,
+        "frozen": 60,
+        "deferred": 1
+      }
+    }
+  },
+  "writes": [
+    "A kill_clue kill_clue:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death committed 7 0 0",
+    "B kill_clue kill_clue:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death committed 6 0 0",
+    "A kill_death_confirm kill_death_confirm:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death committed 8 0 0",
+    "B kill_death_confirm kill_death_confirm:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death committed 7 0 0",
+    "A kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death reply_lost 9 60 200",
+    "B kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death committed 8 0 0",
+    "B kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death committed 9 0 0",
+    "A kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death committed 10 60 200",
+    "B revive_settle revive_settle:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death committed 10 60 200",
+    "B revive_spawn_confirm revive_spawn_confirm:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:3 committed 11 60 200",
+    "A revive_settle revive_settle:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death committed 11 60 0",
+    "A revive_spawn_confirm revive_spawn_confirm:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:4 committed 12 60 0",
+    "B kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death replay 11 60 200",
+    "A kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death replay 12 60 0",
+    "B kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death replay 11 60 200",
+    "A kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death replay 12 60 0"
+  ],
+  "afterRevival": {
+    "A": {
+      "revision": 12,
+      "level": 1,
+      "xp": 0,
+      "balance": 60,
+      "history": 1,
+      "inCount": 1,
+      "outCount": 1,
+      "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/credited/60/200",
+      "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/confirmed/60/200",
+      "lastDeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death",
+      "order": 2,
+      "route": "normal",
+      "spawned": 1798385681.8576,
+      "shieldDuration": 5,
+      "skills": 10,
+      "owned": "1,2,6,14,20",
+      "diamonds": 0
+    },
+    "B": {
+      "revision": 11,
+      "level": 1,
+      "xp": 50,
+      "balance": 60,
+      "history": 1,
+      "inCount": 1,
+      "outCount": 1,
+      "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/credited/60/200",
+      "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/confirmed/60/200",
+      "lastDeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death",
+      "order": 1,
+      "route": "normal",
+      "spawned": 1798385681.6899,
+      "shieldDuration": 5,
+      "skills": 10,
+      "owned": "1,2,6,14,20",
+      "diamonds": 0
+    }
+  },
+  "reentry": {
+    "playSession": "28a70f3",
+    "serverRun": "srv-0f670f31-8739-41ae-bdcf-1985dd938ea5",
+    "clientRun": "cli-0544cc53-77b3-41e1-a467-fa8f93bc2d7f",
+    "beforeReplayRevisions": {
+      "A": 20,
+      "B": 17
+    },
+    "writes": [
+      "A kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death replay 20 60 0",
+      "B kill_credit kill_credit:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death replay 17 60 200",
+      "A kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death replay 20 60 0",
+      "B kill_receipt kill_receipt:srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death replay 17 60 200"
+    ],
+    "afterReplay": {
+      "A": {
+        "revision": 20,
+        "level": 1,
+        "xp": 0,
+        "balance": 60,
+        "history": 1,
+        "inCount": 1,
+        "outCount": 1,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/credited/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/confirmed/60/200",
+        "lastDeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death",
+        "order": 2,
+        "route": "normal",
+        "spawned": 1798385681.8576,
+        "shieldDuration": 5,
+        "skills": 10,
+        "owned": "1,2,6,14,20",
+        "diamonds": 0
+      },
+      "B": {
+        "revision": 17,
+        "level": 1,
+        "xp": 50,
+        "balance": 60,
+        "history": 1,
+        "inCount": 1,
+        "outCount": 1,
+        "incoming": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:1:death/credited/60/200",
+        "outgoing": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death/confirmed/60/200",
+        "lastDeath": "srv-ef9cfe5a-88dd-42f5-ab71-25cf5c9cb980:voyage:2:death",
+        "order": 1,
+        "route": "normal",
+        "spawned": 1798385681.6899,
+        "shieldDuration": 5,
+        "skills": 10,
+        "owned": "1,2,6,14,20",
+        "diamonds": 0
+      }
+    }
+  }
+}

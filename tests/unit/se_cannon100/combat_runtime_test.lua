@@ -458,6 +458,65 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(1, bus.remote.OnServerEvent.registrations)
   end)
 
+  it("区域位置只随入视、重拉与公开状态变化送达，进出视仍由移动及时触发", function()
+    local bus = fixture.start({ viewDistance = 10 })
+    local bot = bus.server:register_bot({ accountKey = "bot" }).session
+    bus:step(0.05)
+    local state = bus.client.syncState
+    assert.is_not_nil(state.area.objects[bot.voyageId])
+    local version = state.area.version
+    assert.are.equal(0, state.area.objects[bot.voyageId].position.x)
+    local function position_deltas_sent()
+      local count = 0
+      for _, msg in ipairs(bus.received) do
+        if msg.type == "area_delta" and msg.objects[bot.voyageId] then count = count + 1 end
+      end
+      return count
+    end
+    local positionPackets = position_deltas_sent()
+
+    bus.server:update_ship_pose("bot", { x = 5, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.are.equal(version, state.area.version)
+    assert.is_not_nil(state.area.objects[bot.voyageId])
+    assert.are.equal(5, bus.server.areaState.objects[bot.voyageId].position.x)
+    assert.are.equal(positionPackets, position_deltas_sent())
+
+    bus.server:update_ship_pose("bot", { x = 15, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.is_nil(state.area.objects[bot.voyageId])
+    local outsideVersion = state.area.version
+    assert.is_true(outsideVersion > version)
+
+    bus:step(0.05)
+    assert.are.equal(outsideVersion, state.area.version)
+
+    bus.server:update_ship_pose("bot", { x = 3, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.is_not_nil(state.area.objects[bot.voyageId])
+    assert.are.equal(3, state.area.objects[bot.voyageId].position.x)
+    positionPackets = position_deltas_sent()
+
+    bus.server:update_ship_pose("bot", { x = 7, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.are.equal(positionPackets, position_deltas_sent())
+    assert.are.equal(3, state.area.objects[bot.voyageId].position.x)
+
+    bus.client:send_message(require("client.rules.sync_client").request_area(state, bus.now).message)
+    bus:step(0.05)
+    assert.are.equal(7, state.area.objects[bot.voyageId].position.x)
+
+    bus.server:update_ship_pose("bot", { x = 8, y = 0, z = 0 }, 0)
+    local nextCombat = require("common.m1.combat_protocol").copy(
+      registry.get_session(bus.server.registry, "bot").combat
+    )
+    nextCombat.hp = 350
+    assert.is_not_nil(bus.server:update_combat_state(bot, nextCombat))
+    bus:step(0.05)
+    assert.are.equal(350, state.area.objects[bot.voyageId].hp)
+    assert.are.equal(8, state.area.objects[bot.voyageId].position.x)
+  end)
+
   it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
     local scene = require("common.m1.scene_config").get_scene()
     local bus = fixture.start({ combat = { scene = scene, sweep = function() end } })

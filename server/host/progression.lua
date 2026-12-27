@@ -30,10 +30,13 @@ function Methods.handles(action)
   return profileActions[action] ~= nil or action == "shop" or action == "revive"
 end
 
+function Methods:ledger_for(current)
+  return current and current.level > self.ledger.maxLevel and self.fullLedger or self.ledger
+end
+
 function Methods:write(runtime, session, method, params, callback)
   params.accountKey, params.entryId = session.accountKey, session.entryId
-  local current = session.combat.growth
-  local ledger = current and current.level > self.ledger.maxLevel and self.fullLedger or self.ledger
+  local ledger = self:ledger_for(session.combat.growth)
   self.bridge:enqueue_write(runtime, params, function(_, fields, now)
     return method(ledger, fields, now)
   end, function(result, valid)

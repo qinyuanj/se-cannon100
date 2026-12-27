@@ -107,7 +107,7 @@ describe("服务端实船扫掠", function()
     return body:get_ship_pose("1")
   end
 
-  it("物理步回读保留本步真实船头，下一步应用间隔内收到的转向", function()
+  local function check_turn_after_prediction(epoch, seq)
     local body, sender = create_body({})
     local headings = {}
     local runtime = {
@@ -117,7 +117,8 @@ describe("服务端实船扫掠", function()
     }
     submit_and_step(body, sender, 1, 0)
     local turn = protocol.build_control_input({
-      entryId = "e1", voyageId = "v1", inputSeq = 2, dirX = 0, dirZ = -1, throttle = 1,
+      entryId = "e1", voyageId = "v1", connectionEpoch = epoch, inputSeq = seq,
+      dirX = 0, dirZ = -1, throttle = 1,
     })
     assert.is_true(body:submit_input(sender, turn, 1).accepted)
     body:finish_simulation(runtime)
@@ -126,6 +127,14 @@ describe("服务端实船扫掠", function()
     assert.is_near(90, headings[1], 1e-6)
     assert.is_near(180, headings[2], 1e-6)
     assert.is_near(-1 / 6, body:get_ship_pose("1").position.z, 1e-6)
+  end
+
+  it("同一连接物理步间收到的转向保留到下一步", function()
+    check_turn_after_prediction(1, 2)
+  end)
+
+  it("接回时两端序号相同，下一步仍应用新连接的转向", function()
+    check_turn_after_prediction(2, 1)
   end)
 
   it("排除 SE 玩家和船体，按接触时的球心行程停在岸前", function()

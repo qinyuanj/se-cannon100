@@ -249,4 +249,31 @@ describe("齐射回放状态机", function()
     assert.are.same({ "remove_projectile:3" }, action_types(after))
     assert.are.equal(0, replay:count_active())
   end)
+
+  it("暂存并重建活动弹体时保留已处理命中缓存，只补回仍在飞弹且不重播火光", function()
+    local replay = salvo_replay.new()
+    local salvo = make_salvo("suspend", { 1, 2, 3 }, 5)
+    local fresh = replay:reconcile_area({ [salvo.id] = salvo }, 5.05)
+    assert.are.same(
+      { "muzzle:muzzle", "spawn_projectile:1", "spawn_projectile:2", "spawn_projectile:3" },
+      action_types(fresh)
+    )
+    local hit = { salvoId = "suspend", shotIndex = 1, targetVoyageId = "enemy", hp = 420,
+      position = { x = 10, y = 1, z = 30 } }
+    local removed, duplicate = replay:impact(hit, 5.1)
+    assert.are.same({ "remove_projectile:1", "impact:impact", "damage_feedback:damage_feedback" }, action_types(removed))
+    assert.is_false(duplicate)
+
+    replay:clear_active()
+    assert.are.equal(0, replay:count_active())
+    local remaining = make_salvo("suspend", { 2, 3 }, 5)
+    local rebuilt = replay:reconcile_area({ [salvo.id] = remaining }, 5.3)
+    assert.are.same({ "spawn_projectile:2", "spawn_projectile:3" }, action_types(rebuilt))
+    local delayedReceipt = replay:observe_salvo(make_salvo("suspend", { 1, 2, 3 }, 5), 5.31, false)
+    assert.are.same({}, action_types(delayedReceipt))
+    assert.are.equal(2, replay:count_active())
+    local duplicateActions, duplicated = replay:impact(hit, 5.32)
+    assert.are.same({}, action_types(duplicateActions))
+    assert.is_true(duplicated)
+  end)
 end)
