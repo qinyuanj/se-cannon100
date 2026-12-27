@@ -75,6 +75,10 @@ local function is_non_negative_integer(value)
   return is_integer_number(value) and value >= 0
 end
 
+local function is_non_negative_number(value)
+  return is_finite_number(value) and value >= 0
+end
+
 local function is_positive_integer(value)
   return is_integer_number(value) and value >= 1
 end
@@ -195,6 +199,7 @@ local function normalize_stored_sequences(draft)
     normalize_sequence_field(draft.pendingDeath, "skills")
     normalize_sequence_field(draft.pendingDeath, "choices")
     normalize_sequence_field(draft.pendingDeath, "postDeathRewards")
+    normalize_sequence_field(draft.pendingDeath, "pauseReasons")
     normalize_sequence_field(draft.pendingDeath.growthSnapshot, "skills")
     normalize_sequence_field(draft.pendingDeath.growthSnapshot, "choices")
   end
@@ -204,6 +209,13 @@ function profile_schema.default_wallet()
   return {
     diamondBalance = 0,
     beriBalance = 0,
+  }
+end
+
+function profile_schema.default_revive_counts()
+  return {
+    revive_now = 0,
+    revive_safe = 0,
   }
 end
 
@@ -319,6 +331,7 @@ function profile_schema.create_new_profile(params)
     processedOps = {},
     growth = growth_rules.new(),
     wallet = profile_schema.default_wallet(),
+    reviveCounts = profile_schema.default_revive_counts(),
     equipment = equipment_rules.new(),
     deathHistory = {},
     reconciliation = profile_schema.default_reconciliation(),
@@ -346,6 +359,19 @@ local function validate_post_death_rewards(rewards)
   end)
 end
 
+local function is_valid_pause_reasons(reasons)
+  if type(reasons) ~= "table" then
+    return false
+  end
+  for key, value in pairs(reasons) do
+    local isCountMarker = key == "__count" and is_non_negative_integer(value)
+    if not isCountMarker and (type(key) ~= "string" or #key == 0 or value ~= true) then
+      return false
+    end
+  end
+  return true
+end
+
 local function validate_pending_death(pending)
   return type(pending) == "table"
     and combat_protocol.valid_identifier(pending.deathId)
@@ -360,6 +386,13 @@ local function validate_pending_death(pending)
     and (pending.reviveAtSeconds == nil or is_finite_number(pending.reviveAtSeconds))
     and (pending.frozenAtSeconds == nil or is_finite_number(pending.frozenAtSeconds))
     and (pending.hitOrder == nil or is_non_negative_integer(pending.hitOrder))
+    and (pending.voyageId == nil or combat_protocol.valid_identifier(pending.voyageId))
+    and (pending.entryId == nil or combat_protocol.valid_identifier(pending.entryId))
+    and (pending.remainingSeconds == nil or is_non_negative_number(pending.remainingSeconds))
+    and (pending.timerAnchorSeconds == nil or is_finite_number(pending.timerAnchorSeconds))
+    and (pending.pausedAtSeconds == nil or is_finite_number(pending.pausedAtSeconds))
+    and (pending.frozenBounty == nil or is_non_negative_integer(pending.frozenBounty))
+    and (pending.pauseReasons == nil or is_valid_pause_reasons(pending.pauseReasons))
 end
 
 local function validate_death_history(history)
@@ -367,7 +400,39 @@ local function validate_death_history(history)
     return type(entry) == "table"
       and is_non_empty_string(entry.deathId)
       and (entry.settlementMode == nil or is_non_empty_string(entry.settlementMode))
+      and (entry.route == nil or is_non_empty_string(entry.route))
+      and (entry.requestId == nil or is_non_empty_string(entry.requestId))
+      and (entry.opId == nil or is_non_empty_string(entry.opId))
+      and (entry.entryId == nil or is_non_empty_string(entry.entryId))
+      and (entry.newVoyageId == nil or combat_protocol.valid_identifier(entry.newVoyageId))
+      and (entry.previousVoyageId == nil or combat_protocol.valid_identifier(entry.previousVoyageId))
+      and (entry.settledAtSeconds == nil or is_finite_number(entry.settledAtSeconds))
+      and (entry.receiveSeq == nil or is_non_negative_integer(entry.receiveSeq))
+      and (entry.removedSkill == nil or is_positive_integer(entry.removedSkill))
+      and (entry.spentReviveCount == nil or is_non_negative_integer(entry.spentReviveCount))
   end)
+end
+
+function profile_schema.is_revive_business_id(value)
+  return value == "revive_now" or value == "revive_safe"
+end
+
+local function validate_revive_counts(value)
+  return type(value) == "table"
+    and (value.revive_now == nil or is_non_negative_integer(value.revive_now))
+    and (value.revive_safe == nil or is_non_negative_integer(value.revive_safe))
+end
+
+local function validate_revival_spawn(value)
+  return type(value) == "table"
+    and is_non_empty_string(value.deathId)
+    and combat_protocol.valid_identifier(value.voyageId)
+    and is_non_empty_string(value.settlementMode)
+    and type(value.spawnedConfirmed) == "boolean"
+    and is_finite_number(value.committedAtSeconds)
+    and (value.shieldDurationSeconds == nil or is_non_negative_number(value.shieldDurationSeconds))
+    and (value.firstSpawnAtSeconds == nil or is_finite_number(value.firstSpawnAtSeconds))
+    and (value.shieldUntilSeconds == nil or is_finite_number(value.shieldUntilSeconds))
 end
 
 local function validate_reconciliation_records(records)
@@ -398,7 +463,11 @@ end
 
 local function is_product_count_key(key)
   -- 同一商品同时保存累计份数和各版本份数，例如 diamond_100 与 diamond_100:10002。
-  return type(key) == "string" and catalog.is_valid_business_id(key:match("^[^:]+"))
+  if type(key) ~= "string" then
+    return false
+  end
+  local baseId = key:match("^[^:]+")
+  return catalog.is_valid_business_id(baseId) or baseId == "revive_now" or baseId == "revive_safe"
 end
 
 function profile_schema.validate_profile(record)
@@ -456,6 +525,12 @@ function profile_schema.validate_profile(record)
     if record.pendingDeath ~= nil and type(record.pendingDeath) ~= "table" then
       return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
     end
+    if record.reviveCounts ~= nil and not validate_revive_counts(record.reviveCounts) then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
+    if record.revivalSpawn ~= nil and not validate_revival_spawn(record.revivalSpawn) then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
     return true, nil
   end
 
@@ -477,6 +552,12 @@ function profile_schema.validate_profile(record)
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if record.pendingDeath ~= nil and not validate_pending_death(record.pendingDeath) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if record.reviveCounts ~= nil and not validate_revive_counts(record.reviveCounts) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  if record.revivalSpawn ~= nil and not validate_revival_spawn(record.revivalSpawn) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.entitlements) ~= "table" then
@@ -543,6 +624,7 @@ function profile_schema.upgrade_profile(record)
     fill_missing(draft, "equipment", equipment_rules.new())
     fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
     ensure_table_field(draft, "deathHistory")
+    fill_missing(draft, "reviveCounts", profile_schema.default_revive_counts())
     fill_missing(draft, "entitlements", default_entitlements())
     if draft.pendingDeath and draft.pendingDeath.status == nil then
       draft.pendingDeath.status = "pending"
@@ -550,6 +632,12 @@ function profile_schema.upgrade_profile(record)
     draft.schemaVersion = profile_schema.SCHEMA_VERSION
     local upgraded, invalidReason = profile_schema.validate_profile(draft)
     if not upgraded then return nil, invalidReason end
+  end
+  fill_missing(draft, "reviveCounts", profile_schema.default_revive_counts())
+  draft.reviveCounts.revive_now = math.floor(tonumber(draft.reviveCounts.revive_now) or 0)
+  draft.reviveCounts.revive_safe = math.floor(tonumber(draft.reviveCounts.revive_safe) or 0)
+  if draft.revivalSpawn and draft.revivalSpawn.shieldDurationSeconds == nil then
+    draft.revivalSpawn.shieldDurationSeconds = 5
   end
   normalize_growth(draft.growth)
   draft.testProgress = math.floor(draft.testProgress)
@@ -565,11 +653,16 @@ function profile_schema.upgrade_profile(record)
     normalize_growth(draft.pendingDeath)
     if draft.pendingDeath.growthSnapshot then normalize_growth(draft.pendingDeath.growthSnapshot) end
     ensure_table_field(draft.pendingDeath, "postDeathRewards")
+    ensure_table_field(draft.pendingDeath, "pauseReasons")
+    if draft.pendingDeath.hitOrder then draft.pendingDeath.hitOrder = math.floor(draft.pendingDeath.hitOrder) end
     for _, reward in ipairs(draft.pendingDeath.postDeathRewards) do
       reward.xpQuarters = math.floor(reward.xpQuarters)
       if reward.beri then reward.beri = math.floor(reward.beri) end
+      if reward.hitOrder then reward.hitOrder = math.floor(reward.hitOrder) end
     end
   end
+  local finalValid, finalReason = profile_schema.validate_profile(draft)
+  if not finalValid then return nil, finalReason end
   return draft, nil
 end
 
@@ -611,7 +704,7 @@ function profile_schema.to_session_profile_data(record)
   if type(record) ~= "table" then
     return nil
   end
-  return {
+  local result = {
     confirmedProgress = record.testProgress,
     growth = profile_schema.deep_copy(record.growth),
     wallet = profile_schema.deep_copy(record.wallet),
@@ -623,6 +716,17 @@ function profile_schema.to_session_profile_data(record)
     },
     pendingDeath = profile_schema.deep_copy(record.pendingDeath),
   }
+  if type(record.pendingDeath) == "table" then
+    local rc = record.reviveCounts or profile_schema.default_revive_counts()
+    result.reviveCounts = {
+      revive_now = math.floor(tonumber(rc.revive_now) or 0),
+      revive_safe = math.floor(tonumber(rc.revive_safe) or 0),
+    }
+  end
+  if record.revivalSpawn ~= nil then
+    result.revivalSpawn = profile_schema.deep_copy(record.revivalSpawn)
+  end
+  return result
 end
 
 return profile_schema
