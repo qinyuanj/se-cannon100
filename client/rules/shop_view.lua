@@ -346,4 +346,35 @@ function shop_view.request_reconcile(state, businessId, trigger)
   }
 end
 
+local ammo_shop = require("client.rules.ammo_shop")
+
+shop_view.ammo_shop = ammo_shop
+shop_view.AMMO_SHOP_ORDER = ammo_shop.ORDER
+shop_view.AMMO_SHOP_NAMES = ammo_shop.NAMES
+shop_view.AMMO_SHOP_PRICES = ammo_shop.PRICES
+
+function shop_view.new_ammo_shop()
+  return ammo_shop.new()
+end
+
+function shop_view.apply_ammo_shop_snapshot(state, snapshot, now)
+  return ammo_shop.apply_snapshot(state, snapshot, now)
+end
+
+function shop_view.get_ammo_shop_view(state, now, serverNow)
+  return ammo_shop.project(state, now, serverNow)
+end
+
+function shop_view.request_purchase_ammo(state, ammoId, now)
+  return ammo_shop.request_purchase(state, ammoId, now)
+end
+
+function shop_view.request_select_ammo(state, ammoId, now)
+  return ammo_shop.request_select(state, ammoId, now)
+end
+
+function shop_view.apply_ammo_shop_receipt(state, msg, now)
+  return ammo_shop.apply_receipt(state, msg, now)
+end
+
 return shop_view

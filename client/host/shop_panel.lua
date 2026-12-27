@@ -3,6 +3,8 @@
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local shop_view = require("client.rules.shop_view")
+local ammo_shop_rules = require("client.rules.ammo_shop")
+local ammo_shop_eui = require("client.host.ammo_shop")
 
 local shop_panel = {}
 local PanelMethods = {}
@@ -112,6 +114,10 @@ function shop_panel.create()
     reconcileButton = nil,
     itemWidgets = {},
     connections = {},
+    ammoShopState = ammo_shop_rules.new(),
+    ammoShopWidgets = nil,
+    ammoShopUiBuilt = false,
+    lastSnapshot = nil,
   }
   return setmetatable(panel, PanelMethods)
 end
@@ -332,6 +338,7 @@ function PanelMethods:_ensure_ui()
     buyButton = diamondBuyBtn,
   }
 
+  self:_ensure_ammo_shop_ui(parentRoot)
   self.uiBuilt = true
   self:render()
   return true
@@ -394,6 +401,206 @@ function PanelMethods:render()
       diamondWidgets.buyButton.Disabled = not diamondView.canOpenPanel
     end
   end
+  self:_render_ammo_shop()
+end
+
+function PanelMethods:_get_clock()
+  local rt = self.runtimeInstance
+  if rt and type(rt.elapsedSeconds) == "number" then
+    return rt.elapsedSeconds
+  end
+  return 0
+end
+
+function PanelMethods:_get_server_now()
+  local ok, serverNow = pcall(function()
+    return game:GetService("World"):GetServerTime()
+  end)
+  if ok and type(serverNow) == "number" then
+    return serverNow
+  end
+  return self:_get_clock()
+end
+
+function PanelMethods:_current_snapshot()
+  local rt = self.runtimeInstance
+  return (rt and (rt.currentSnapshot or (rt.syncState and rt.syncState.currentSnapshot)))
+    or self.lastSnapshot
+end
+
+function PanelMethods:_ensure_ammo_shop_ui(parentRoot)
+  if self.ammoShopUiBuilt and self.ammoShopWidgets and self.ammoShopWidgets.root then
+    return true
+  end
+  local rootParent = parentRoot or self:_get_eui_root()
+  if not rootParent then
+    return false
+  end
+  local ok, widgets = pcall(ammo_shop_eui.build, self, rootParent, ammo_shop_rules.ORDER)
+  if not ok or not widgets then
+    return false
+  end
+  self.ammoShopWidgets = widgets
+  self.ammoShopUiBuilt = true
+  return true
+end
+
+function PanelMethods:_render_ammo_shop()
+  if not self.ammoShopUiBuilt then
+    return
+  end
+  local view = ammo_shop_rules.project(
+    self.ammoShopState, self:_get_clock(), self:_get_server_now()
+  )
+  ammo_shop_eui.render(self.ammoShopWidgets, view)
+  return view
+end
+
+function PanelMethods:_sync_ammo_from_snapshot()
+  local snapshot = self:_current_snapshot()
+  if snapshot then
+    local applied = ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
+    if applied.reentered and self.ammoShopState.open then
+      self.ammoShopState.open = false
+    end
+    self:_sync_death_shop_notice()
+  end
+end
+
+function PanelMethods:_send_ammo_ship_action(intent)
+  local rt = self.runtimeInstance
+  if not rt or type(rt.send_ship_action) ~= "function" then
+    return false, "ship_action_unavailable"
+  end
+  local ok, msg, reason = pcall(rt.send_ship_action, rt, intent)
+  if not ok then
+    return false, "send_failed"
+  end
+  if type(msg) == "table" and msg.accepted == false then
+    return false, msg.reason or reason or "send_failed"
+  end
+  if msg == nil or msg == false then
+    return false, reason or "send_failed"
+  end
+  return true, msg
+end
+
+function PanelMethods:_sync_death_shop_notice()
+  local state = self.ammoShopState
+  local shouldNotify = state.open and state.dead
+  if shouldNotify and not state.deathShopNotified then
+    local sent = self:_send_ammo_ship_action({ action = "shop", open = true })
+    if sent then
+      state.deathShopNotified = true
+    end
+  elseif not shouldNotify and state.deathShopNotified then
+    local sent = self:_send_ammo_ship_action({ action = "shop", open = false })
+    if sent then
+      state.deathShopNotified = false
+    end
+  end
+end
+
+function PanelMethods:open_ammo_shop()
+  local snapshot = self:_current_snapshot()
+  if snapshot then
+    ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
+  end
+  self.ammoShopState.open = true
+  safe_call(self.interruptInput)
+  if self:_ensure_ui() then
+    self:_ensure_ammo_shop_ui()
+  end
+  self:_sync_death_shop_notice()
+  self:_render_ammo_shop()
+  return true
+end
+
+function PanelMethods:close_ammo_shop()
+  self.ammoShopState.open = false
+  self:_sync_death_shop_notice()
+  self:_render_ammo_shop()
+  return true
+end
+
+function PanelMethods:is_ammo_shop_open()
+  return self.ammoShopState.open == true
+end
+
+function PanelMethods:request_purchase_ammo(ammoId)
+  local state = self.ammoShopState
+  local snapshot = self:_current_snapshot()
+  if snapshot and not state.hasSnapshot then
+    ammo_shop_rules.apply_snapshot(state, snapshot, self:_get_clock())
+  end
+  local res = ammo_shop_rules.request_purchase(state, ammoId, self:_get_clock())
+  if res.action == "send_ship_action" then
+    local sent, msgOrReason = self:_send_ammo_ship_action(res.intent)
+    res.sent = sent
+    if sent then
+      local operationId = type(msgOrReason) == "table" and msgOrReason.operationId or nil
+      ammo_shop_rules.bind_operation(state, "purchase", res.ammoId, operationId)
+    else
+      ammo_shop_rules.fail_pending_send(state, "purchase", res.ammoId, msgOrReason, self:_get_clock())
+    end
+  end
+  self:_render_ammo_shop()
+  return res
+end
+
+function PanelMethods:request_select_ammo(ammoId)
+  local state = self.ammoShopState
+  local snapshot = self:_current_snapshot()
+  if snapshot and not state.hasSnapshot then
+    ammo_shop_rules.apply_snapshot(state, snapshot, self:_get_clock())
+  end
+  local res = ammo_shop_rules.request_select(state, ammoId, self:_get_clock())
+  if res.action == "send_ship_action" then
+    local sent, msgOrReason = self:_send_ammo_ship_action(res.intent)
+    res.sent = sent
+    if sent then
+      local operationId = type(msgOrReason) == "table" and msgOrReason.operationId or nil
+      ammo_shop_rules.bind_operation(state, "select", res.ammoId, operationId)
+    else
+      ammo_shop_rules.fail_pending_send(state, "select", res.ammoId, msgOrReason, self:_get_clock())
+    end
+  end
+  self:_render_ammo_shop()
+  return res
+end
+
+function PanelMethods:handle_weapon_receipt(runtimeInstance, msg)
+  if runtimeInstance then
+    self.runtimeInstance = runtimeInstance
+  end
+  local res = ammo_shop_rules.apply_receipt(self.ammoShopState, msg, self:_get_clock())
+  self:_sync_ammo_from_snapshot()
+  if res.action ~= "unhandled" then
+    self:_render_ammo_shop()
+  end
+  return res
+end
+
+function PanelMethods:get_ammo_shop_state()
+  self:_sync_ammo_from_snapshot()
+  self:_render_ammo_shop()
+  local view = ammo_shop_rules.project(
+    self.ammoShopState, self:_get_clock(), self:_get_server_now()
+  )
+  view.positions = self:get_ammo_shop_positions()
+  view.isWeaponInputBlockedOpen = self:is_ammo_shop_open()
+  return view
+end
+
+function PanelMethods:get_ammo_shop_positions()
+  if not self.ammoShopUiBuilt then
+    self:_ensure_ammo_shop_ui()
+  end
+  return ammo_shop_eui.compute_positions(self.ammoShopWidgets)
+end
+
+function PanelMethods:get_confirmed_purchase()
+  return self.ammoShopState.lastConfirmedPurchase
 end
 
 function PanelMethods:request_retry_sync()
@@ -470,6 +677,12 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
     return true
   end
 
+  if (payload.action == "purchase_ammo" or payload.action == "select_ammo")
+    and payload.accepted ~= nil and payload.operationId ~= nil then
+    self:handle_weapon_receipt(runtimeInstance, payload)
+    return true
+  end
+
   return false
 end
 
@@ -487,6 +700,10 @@ function PanelMethods:stop()
   self.reconcileButton = nil
   self.itemWidgets = {}
   self.uiBuilt = false
+  self.ammoShopWidgets = nil
+  self.ammoShopUiBuilt = false
+  self.ammoShopState.open = false
+  self.ammoShopState.deathShopNotified = false
 end
 
 function shop_panel.compose_runtime_hooks(panel, baseHooks)
@@ -498,13 +715,31 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
   end
   composed.isWeaponInputBlocked = function(point)
     local root = panel.rootNode
-    return (root and root.Visible and root:HitTest(point)) or safe_call(base.isWeaponInputBlocked, point)
+    if root and root.Visible then
+      local ok, hit = pcall(function() return root:HitTest(point) end)
+      if (ok and hit) or (not ok and ammo_shop_eui.is_point_inside(root, point)) then
+        return true
+      end
+    end
+    if panel:is_ammo_shop_open() and panel.ammoShopWidgets then
+      if ammo_shop_eui.is_point_inside(panel.ammoShopWidgets.root, point) then
+        return true
+      end
+    end
+    if panel.ammoShopWidgets and panel.ammoShopWidgets.entryButton then
+      if ammo_shop_eui.is_point_inside(panel.ammoShopWidgets.entryButton, point) then
+        return true
+      end
+    end
+    return safe_call(base.isWeaponInputBlocked, point)
   end
 
   composed.onSnapshotApplied = function(runtimeInstance, snapshot)
     panel.runtimeInstance = runtimeInstance
     if snapshot then
+      panel.lastSnapshot = snapshot
       shop_view.apply_recovery_status(panel.viewState, snapshot.recoveryStatus, snapshot)
+      panel:_sync_ammo_from_snapshot()
       panel:_ensure_ui()
       panel:render()
     end
@@ -519,6 +754,19 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
     safe_call(base.onSyncStatusChanged, runtimeInstance, recoveryStatus, detail)
   end
 
+  composed.onWeaponReceipt = function(runtimeInstance, msg)
+    panel:handle_weapon_receipt(runtimeInstance, msg)
+    safe_call(base.onWeaponReceipt, runtimeInstance, msg)
+  end
+
+  composed.onWeaponTimeout = function(runtimeInstance, operationId)
+    panel.runtimeInstance = runtimeInstance
+    if ammo_shop_rules.handle_timeout(panel.ammoShopState, operationId, panel:_get_clock()) then
+      panel:_render_ammo_shop()
+    end
+    safe_call(base.onWeaponTimeout, runtimeInstance, operationId)
+  end
+
   composed.onCustomMessage = function(runtimeInstance, payload)
     if panel:handle_server_message(runtimeInstance, payload) then
       return true
@@ -530,6 +778,11 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
     panel.runtimeInstance = runtimeInstance
     if not panel.uiBuilt then
       panel:_ensure_ui()
+    end
+    panel:_sync_ammo_from_snapshot()
+    ammo_shop_rules.tick(panel.ammoShopState, panel:_get_clock())
+    if panel:is_ammo_shop_open() then
+      panel:_render_ammo_shop()
     end
     safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
   end
