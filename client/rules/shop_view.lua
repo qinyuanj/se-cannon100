@@ -155,7 +155,14 @@ function shop_view.apply_recovery_status(state, recoveryStatus, snapshot)
         state.entryId = snapshot.entryId
         state.lastShopSyncVersion = 0
         state.activePanel = nil
+        state.connectionEpoch = nil
       end
+    end
+    if type(snapshot.connectionEpoch) == "number" then
+      if state.connectionEpoch ~= nil and state.connectionEpoch ~= snapshot.connectionEpoch then
+        state.activePanel = nil
+      end
+      state.connectionEpoch = snapshot.connectionEpoch
     end
     if type(snapshot.confirmedProgress) == "number" then
       state.confirmedProgress = snapshot.confirmedProgress
@@ -197,11 +204,21 @@ function shop_view.apply_shop_state_sync(state, payload)
   if not ok then
     return { action = "ignored_invalid" }
   end
+  if payload.connectionEpoch ~= nil and state.connectionEpoch ~= nil
+    and payload.connectionEpoch < state.connectionEpoch then
+    return { action = "ignored_stale_connection" }
+  end
   if state.entryId == payload.entryId and payload.snapshotVersion < state.lastShopSyncVersion then
     return { action = "ignored_stale_version" }
   end
   if state.entryId ~= payload.entryId then
     state.activePanel = nil
+  end
+  if payload.connectionEpoch ~= nil and payload.connectionEpoch ~= state.connectionEpoch then
+    state.activePanel = nil
+  end
+  if payload.connectionEpoch ~= nil then
+    state.connectionEpoch = payload.connectionEpoch
   end
 
   state.entryId = payload.entryId
@@ -269,6 +286,7 @@ function shop_view.request_open_panel(state, businessId)
     businessId = businessId,
     message = protocol.build_shop_open_panel_request({
       entryId = state.entryId,
+      connectionEpoch = state.connectionEpoch,
       businessId = businessId,
     }),
   }
@@ -281,6 +299,10 @@ function shop_view.handle_open_panel_result(state, payload)
   end
   if state.entryId ~= nil and payload.entryId ~= state.entryId then
     return { action = "ignored_entry" }
+  end
+  if payload.connectionEpoch ~= nil and state.connectionEpoch ~= nil
+    and payload.connectionEpoch ~= state.connectionEpoch then
+    return { action = "ignored_stale_connection" }
   end
   if not payload.allowed then
     state.lastBlockReason = payload.reason
@@ -328,6 +350,8 @@ function shop_view.request_toggle_auto_aim(state, enabled, syncState)
     enabled = enabled == true,
     message = protocol.build_auto_aim_toggle_request({
       entryId = state.entryId,
+      connectionEpoch = syncState and syncState.currentSnapshot
+        and syncState.currentSnapshot.connectionEpoch or state.connectionEpoch,
       enabled = enabled == true,
       operationId = syncState and sync_client.next_operation_id(syncState),
     }),
@@ -342,6 +366,7 @@ function shop_view.request_reconcile(state, businessId, trigger)
     action = "send_reconcile_request",
     message = protocol.build_shop_reconcile_request({
       entryId = state.entryId,
+      connectionEpoch = state.connectionEpoch,
       businessId = businessId,
       trigger = trigger or "client_report",
     }),

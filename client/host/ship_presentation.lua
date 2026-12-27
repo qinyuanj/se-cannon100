@@ -585,6 +585,7 @@ function ship_presentation.create(options)
         return
       end
       target_ship(snapshot.entryId, snapshot.voyageId)
+      input_mapper.set_connection_epoch(state.mapper, snapshot.connectionEpoch)
       local wasControllable = state.controllable
       state.controllable = snapshot.controllable == true
       if state.connectionEpoch ~= snapshot.connectionEpoch or not state.controllable then

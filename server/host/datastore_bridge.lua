@@ -208,7 +208,8 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
       and latestSession.state == constants.SESSION_STATE.RECOVERING
       and latestSession.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
     if not stillRecovering then
-      if result and result.ok then
+      local activeLease = self.store:get_active_lease(accountKey)
+      if result and result.ok and activeLease and activeLease.ownerId == ownerId then
         self.store:release_entry({
           accountKey = accountKey,
           entryId = entryId,
@@ -227,10 +228,12 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
         ))
       end
       runtimeInstance:complete_recovery(accountKey, result.sessionProfileData)
+      local currentPlayer = runtimeInstance.playersByAccount
+        and runtimeInstance.playersByAccount[accountKey] or player
       safe_call(
         runtimeInstance.hooks and runtimeInstance.hooks.onRecoveryCompleted,
         runtimeInstance,
-        player,
+        currentPlayer,
         session_registry.get_session(runtimeInstance.registry, accountKey),
         result
       )

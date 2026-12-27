@@ -82,6 +82,7 @@ local constants = {
     IDENTITY_MISMATCH = "identity_mismatch",
     STALE_ENTRY = "stale_entry",
     STALE_VOYAGE = "stale_voyage",
+    STALE_CONNECTION = "stale_connection",
     STALE_INPUT_SEQ = "stale_input_seq",
     SHIP_NOT_FOUND = "ship_not_found",
     SESSION_NOT_ACTIVE = "session_not_active",
