@@ -5,7 +5,8 @@
 ## 验证
 
 - `lua tools/cli.lua --help` 与 `lua tools/cli.lua <子命令> --help` 是命令与参数的单一真源。
-- 提交前在仓库根运行 `lua tools/cli.lua test fast --compact` 和 `lua tools/cli.lua emmylua`；较完整的门禁是 `lua tools/cli.lua test full --compact`。语法用 `luac -p`、lint 用 `luacheck . --no-color --codes`，都要零报错。
+- 日常玩法开发运行 `lua tools/cli.lua test fast --compact`。完整玩法回归用 `test game`。改动工具、探针或工程配置时运行 `test tools`。CI 用 `test full` 覆盖玩法与工具。
+- 提交前在仓库根运行 `lua tools/cli.lua test fast --compact` 和 `lua tools/cli.lua emmylua`。语法用 `luac -p`、lint 用 `luacheck . --no-color --codes`，都要零报错。
 - 这些只证明语法、lint、离线测试与诊断基线通过；不代表编辑器试玩、地图可运行或玩法验收。没有实际做过的验证不要写进回复、文档或提交信息。
 - 增加或移动 Lua 文件，或改 `.luacheckrc` / `.busted` / 工作流 / 结构守卫后，重跑受影响的检查；只有有意改变契约时才改守卫与锚点。
 

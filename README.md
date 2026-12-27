@@ -69,7 +69,9 @@ lua tools/cli.lua deploy
 
 ```sh
 lua tools/cli.lua test                        # 缺省 fast
-lua tools/cli.lua test fast --compact
+lua tools/cli.lua test fast --compact         # 日常玩法开发
+lua tools/cli.lua test game --compact         # 完整玩法回归
+lua tools/cli.lua test tools --compact        # 工具与工程检查
 lua tools/cli.lua test full --compact
 lua tools/cli.lua test full --tracked-only --compact
 lua tools/cli.lua test fast --compact -- --filter=<用例名>
@@ -78,7 +80,11 @@ lua tools/cli.lua emmylua
 
 - **语法**：CI 对 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的 `.lua` 逐个运行 `luac -p`。
 - **lint**：`luacheck . --no-color --codes` 零告警；配置在 `.luacheckrc`。
-- **fast / full**：fast 跑 `tests/native` 与 `tests/unit/se_cannon100`。full 再加 `tests/native/slow` 的临时目录 transport 和 Git 索引测试。`--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
+- **fast** 只跑 `tests/unit/se_cannon100/` 直属的轻量玩法用例。日常开发和 pre-commit 用此档。
+- **game** 在 `fast` 基础上加跑 `tests/unit/se_cannon100/slow/` 的机器人模拟、720 组复活重放和状态枚举。
+- **tools** 单独跑 `tests/native/` 的 CLI、探针与工程检查，以及 `tests/native/slow/` 的传输和 Git 索引测试。
+- **full** 合并 `game` 和 `tools`，裸跑 `busted` 也使用此档。
+- `--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
 - **emmy**：`emmylua` 用 `emmylua_check` 0.25.1 扫描 `client/`、`common/`、`server/`（排除 tests 与 packages），超出 `tools/emmylua_baseline.txt` 基线的诊断即失败；`--update-baseline` 只在没有超额诊断时收窄基线。
 - CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行：语法检查 → Luacheck → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。

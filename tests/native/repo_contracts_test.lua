@@ -124,11 +124,14 @@ describe("仓库机械契约", function()
     local cfg = assert(load(read(".busted"), "@.busted", "t", {}))()
     assert.is_false(cfg._all.recursive)
     assert.is_truthy(fs.exists(ROOT .. "/" .. cfg._all.helper))
-    for _, lane in ipairs({ "fast", "mutate" }) do
-      assert.are.same({ "tests/native", "tests/unit/se_cannon100" }, cfg[lane].ROOT)
-    end
+    local unit, slow = "tests/unit/se_cannon100", "tests/unit/se_cannon100/slow"
+    assert.are.same({ unit }, cfg.fast.ROOT)
+    assert.are.same({ unit, slow }, cfg.game.ROOT)
+    assert.are.same({ "tests/native", "tests/native/slow" }, cfg.tools.ROOT)
+    assert.are.same({ "tests/native", unit, slow }, cfg.mutate.ROOT)
+    assert.are.equal("m2_offline_enumeration_test", cfg.mutate["exclude-pattern"])
     for _, lane in ipairs({ "default", "full" }) do
-      assert.are.same({ "tests/native", "tests/native/slow", "tests/unit/se_cannon100" }, cfg[lane].ROOT)
+      assert.are.same({ "tests/native", "tests/native/slow", unit, slow }, cfg[lane].ROOT)
     end
     local emmy = assert(json.decode(read(".emmyrc.json")))
     assert.are.equal("Lua5.4", emmy.runtime.version)
