@@ -4,7 +4,7 @@
 
 ## 1. 真源与编号口径
 
-- **机器可读单一真源。** 全部 113 项选配条目与缺口记录统一维护于 [official_catalog.lua](../common/assets/official_catalog.lua)（零引擎依赖纯 Lua），机械格式校验与仓库官方资产表溯源由 [official_catalog_test.lua](../tests/unit/se_cannon100/official_catalog_test.lua) 强校验。本文侧重选配依据、视觉复核结论、缺口排期与拍摄标准，不逐行镜像 Lua 源码。
+- **机器可读单一真源。** 全部 114 项选配条目与缺口记录统一维护于 [official_catalog.lua](../common/assets/official_catalog.lua)（零引擎依赖纯 Lua），机械格式校验与仓库官方资产表溯源由 [official_catalog_test.lua](../tests/unit/se_cannon100/official_catalog_test.lua) 强校验。本文侧重选配依据、视觉复核结论、缺口排期与拍摄标准，不逐行镜像 Lua 源码。
 - **两代编号不混用。** 本仓存在两套官方检索源：① 宿主同步导出的 [OfficialAsset.lua](../data/OfficialAsset.lua)（`official://mesh|effect|audio|image/...`，含 `--Duplicated Names!` 同名注释段）；② `.teamai/docs/eggy-se/assets/*.csv` 与 `editor-cli docs search --docset asset`（提供 `WorldUnit`/`RenderUnit`/`EffectUnit` 的 `official://preset/...`、包围盒半长及 AI 外观描述）。严禁按显示名猜拼 URI，也禁止把 CSV 编号直接当作 `OfficialAsset.lua` 编号互换；仅在两侧编号与外观描述完成交叉复核后才登记 `csvRef`。
 - **外观名实核验结论。** 实查 `image.csv` 与 `model.csv` 发现多处“名称与实际外观不符”的条目，选配时均以实际外观描述为准：
   - `official://image/11065` 名称为「对」，实际外观为三峰纯金宝石皇冠（适配榜首称号「海贼王」）；
@@ -18,14 +18,14 @@
 | 分类 (`category`) | 总计 | 已选配 (`selected`) | 待补缺口 (`gap`) | 缺口最晚里程碑分布 |
 | --- | ---: | ---: | ---: | --- |
 | 场景功能物件 (`scene_prop`) | 3 | 3 | 0 | — |
-| 核心战斗特效 (`combat_vfx`) | 8 | 8 | 0 | — |
+| 核心战斗特效 (`combat_vfx`) | 9 | 9 | 0 | — |
 | 核心战斗与界面音效 (`combat_sfx`) | 5 | 5 | 0 | — |
 | 32 项技能图标 (`ui_icon_skill`) | 32 | 27 | 5 | M2: 5 |
 | 28 件配件图标 (`ui_icon_accessory`) | 28 | 13 | 15 | M2: 15 |
 | 24 项商业化商品图标 (`ui_icon_goods`) | 24 | 14 | 10 | M1: 1，M2: 2，M3: 7 |
 | 五榜与称号图标 (`ui_icon_leaderboard_title`) | 6 | 6 | 0 | — |
 | 免费活动图标 (`ui_icon_activity`) | 7 | 5 | 2 | M3: 2 |
-| **合计** | **113** | **81** | **32** | **M1: 1，M2: 22，M3: 9** |
+| **合计** | **114** | **82** | **32** | **M1: 1，M2: 22，M3: 9** |
 
 ## 2. 场景功能物件选配（3 项）
 
@@ -35,9 +35,9 @@
 | `scene_drift_bottle` | 漂流瓶 | `official://mesh/55502` | s10_星云漂流瓶 | `OfficialAsset.lua` / `worldunit.csv#1504256`（`preset=55502`） | 备选 `official://preset/1504256`、`official://mesh/55887`（玻璃瓶）。全海域上限 50 只、每 5 秒刷新 1 只，服务端维护独立刷新批次号寻址，表现件关闭刚体阻挡防止撞偏战舰，摆放时按舰船尺度统一缩放。 |
 | `scene_harbor_forcefield_gate` | 避风港透明力场门 | `official://mesh/50258` | s10_电墙小 | `OfficialAsset.lua` / `model.csv#50258`（浅青色半透明竖直水墙与焦散光影） | 光幕备选 `official://mesh/54479`（青色竖向光幕）、`54193`（浅蓝拱形光墙）、`54192`（浅蓝波浪水幕）；动态门框叠加候选 `official://effect/4174`（方形传送门）、`official://effect/286`（传送门2）。4 港 16 道门独立命名寻址（`harbor_<dir>_gate_<1..4>`）；表现面板关闭对船体的刚体阻挡碰撞以确保双船顺畅通航，服务端以门线全高度几何平面拦截一切炮弹与鱼雷。 |
 
-## 3. 核心战斗特效（8 项）与音效（5 项）选配
+## 3. 核心战斗特效（9 项）与音效（5 项）选配
 
-### 战斗特效（8 项）
+### 战斗特效（9 项）
 
 | 业务键 | 表现用途 | 主选官方 URI | 官方名称 | CSV 复核 | 备选与挂接要点 |
 | --- | --- | --- | --- | --- | --- |
@@ -48,6 +48,7 @@
 | `vfx_ship_wake` | 船体航迹 | `official://effect/2246` | 水面波动-小 | `effectunit.csv#2246` | 备选 `3556`、`2171`；挂接船尾水线，随航速显隐 |
 | `vfx_damage_control_heal` | 损管恢复 | `official://effect/2220` | 治愈光环 | `effectunit.csv#2220` | 备选 `2400`、`3292`；损管 10 次回血期间环绕船体 |
 | `vfx_shield` | 护盾 | `official://effect/3290` | 护盾 | `effectunit.csv#3290` | 备选 `713`、`4645`；复活盾与漂流瓶无敌盾共用，随十杀倍率缩放 |
+| `vfx_rain` | 大风暴暴雨 | `official://effect/1850` | 暴雨 | `effectunit.csv#1850` | 拾取者与被减速的舰船各播放 2 秒 |
 | `vfx_burn_dot` | 点燃持续效果 | `official://effect/786` | 火焰1 | `effectunit.csv#786` | 备选 `2433`（DUP）、`2578`；挂接甲板中心，损管清层即停 |
 
 ### 战斗与界面音效（5 项）
@@ -188,7 +189,7 @@ tmp/asset-previews/
 
 ## 7. 验证记录
 
-对照 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 和 `editor-cli docs search --docset asset` 核查了 113 项需求。81 项已选配，32 项登记为缺口。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua)核对官方标识、类型与出处。场景物件、粒子尺寸和音效仍待对应玩法联调时逐项预览、实听。
+对照 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 和 `editor-cli docs search --docset asset` 核查了 114 项需求。82 项已选配，32 项登记为缺口。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua)核对官方标识、类型与出处。场景物件、粒子尺寸和音效仍待对应玩法联调时逐项预览、实听。
 
 保存重开后，用 `World:CaptureScreenshot` 为 17 艘船、3 种弹体和 3 套岛礁拍摄了 69 张带尺三视图。战舰Lv1 的水线近景中，船底低于方块下沿约 0.2 个编辑器长度单位。探路批人工审图通过后，已完成[样船与弹体 PC 试玩](assets-and-map.md#可驾驶战舰装配与-77-组外观规格)。
 

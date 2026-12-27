@@ -12,7 +12,7 @@ local PICKUP_CATALOG_KEY = { chest = "scene_island_chest", bottle = "scene_drift
 local PICKUP_LABEL = { chest = "宝箱", bottle = "漂流瓶" }
 local PICKUP_SCALE = 1.0
 local MODEL_Y_OFFSET = 0.15
-local DEFAULT_RAIN_EFFECT_URI = "official://effect/1850"
+local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
 local RAIN_Y_OFFSET = 6.0
 local RAIN_SCALE = 2.0
 local PANEL_HEIGHT = 154
@@ -82,11 +82,6 @@ local function set_model_position(model, position)
         model.unit.Position = Vector3.New(position.x, position.y + MODEL_Y_OFFSET, position.z)
     end)
     model.position = copy_position(position)
-end
-
-local function rain_uri()
-    local entry = official_catalog.get_entry("vfx_rain")
-    return entry and entry.assetUri or DEFAULT_RAIN_EFFECT_URI
 end
 
 function reward_presenter.new(options)
@@ -477,7 +472,7 @@ function Methods:_sync_rain(runtimeInstance, snapshot, now)
     self:_destroy_rain()
     local effect = safe_call(function()
         return self.world:CreateUnit("EffectUnit", {
-            Name = "fx_奖励暴雨", EffectId = rain_uri(),
+            Name = "fx_奖励暴雨", EffectId = RAIN_EFFECT_URI,
             Position = Vector3.New(position.x, position.y + RAIN_Y_OFFSET, position.z),
             Scale = Vector3.New(RAIN_SCALE, RAIN_SCALE, RAIN_SCALE),
             Duration = remaining, ForceLoop = false,

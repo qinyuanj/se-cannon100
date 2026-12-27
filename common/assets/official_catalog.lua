@@ -267,6 +267,16 @@ local ENTRIES = {
     notes = "复活 5 秒护盾与漂流瓶 10 秒无敌盾共用，按十杀倍率同步缩放。",
   }),
   selected_entry({
+    key = "vfx_rain",
+    category = C.COMBAT_VFX,
+    displayName = "大风暴暴雨",
+    assetType = T.EFFECT,
+    assetUri = "official://effect/1850",
+    officialName = "暴雨",
+    csvRef = { file = "effectunit.csv", id = "1850", name = "暴雨" },
+    notes = "大风暴命中时，拾取方与被减速的舰船各自播放 2 秒。",
+  }),
+  selected_entry({
     key = "vfx_burn_dot",
     category = C.COMBAT_VFX,
     displayName = "点燃持续效果",
