@@ -132,12 +132,19 @@ describe("齐射回放状态机", function()
     assert.are.same({ "remove_projectile:1" }, action_types(removed))
 
     local hit = { salvoId = "s", shotIndex = 1, position = { x = 10, y = 1, z = 30 }, targetVoyageId = "enemy", hp = 420 }
-    local first = replay:impact(hit, 5.3)
+    local first, firstDuplicate = replay:impact(hit, 5.3)
     assert.are.same({ "impact:impact", "damage_feedback:damage_feedback" }, action_types(first))
-    assert.are.equal(0, #replay:impact(hit, 5.31))
+    assert.is_false(firstDuplicate)
+    local duplicateActions, duplicate = replay:impact(hit, 5.31)
+    assert.are.equal(0, #duplicateActions)
+    assert.is_true(duplicate)
 
-    local otherTarget = replay:impact({ salvoId = "s", shotIndex = 1, position = hit.position, targetVoyageId = "splash", hp = 300 }, 5.32)
+    local otherTarget, otherDuplicate = replay:impact(
+      { salvoId = "s", shotIndex = 1, position = hit.position, targetVoyageId = "splash", hp = 300 },
+      5.32
+    )
     assert.are.same({ "damage_feedback:damage_feedback" }, action_types(otherTarget))
+    assert.is_false(otherDuplicate)
 
     -- 即便旧包又带原 inFlight，已结束序号也不会复活。
     local stale = replay:reconcile_area({ [salvo.id] = make_salvo("s", { 1, 2, 3 }, 5) }, 5.4)
@@ -145,6 +152,53 @@ describe("齐射回放状态机", function()
     local staleOnly = replay:reconcile_area({ [salvo.id] = make_salvo("s", { 1, 3 }, 5) }, 5.5)
     assert.are.same({ "remove_projectile:2" }, action_types(staleOnly))
     assert.are.equal(1, replay:count_active())
+  end)
+
+  it("先见在飞 2、3 后，晚到的个人旧回执不复活已结束的 1", function()
+    local replay = salvo_replay.new()
+    local area = make_salvo("late-receipt", { 2, 3 }, 5)
+    local first = replay:reconcile_area({ [area.id] = area }, 5.5)
+    assert.are.same({ "spawn_projectile:2", "spawn_projectile:3" }, action_types(first))
+
+    local receipt = replay:observe_salvo(make_salvo("late-receipt", { 1, 2, 3 }, 5), 5.6, false)
+    assert.are.same({}, action_types(receipt))
+    assert.are.equal(2, replay:count_active())
+  end)
+
+  it("命中、爆炸与伤害反馈缓存过期后可重新处理", function()
+    local replay = salvo_replay.new()
+    local hit = {
+      salvoId = "expired", shotIndex = 1, position = { x = 10, y = 1, z = 30 },
+      targetVoyageId = "enemy", hp = 420,
+    }
+    local first, firstDuplicate = replay:impact(hit, 5.3)
+    assert.are.same({ "impact:impact", "damage_feedback:damage_feedback" }, action_types(first))
+    assert.is_false(firstDuplicate)
+
+    replay:tick(35.31)
+    local again, againDuplicate = replay:impact(hit, 35.4)
+    assert.are.same({ "impact:impact", "damage_feedback:damage_feedback" }, action_types(again))
+    assert.is_false(againDuplicate)
+  end)
+
+  it("去重缓存有界，超过上限后淘汰最旧记录并保留最新记录", function()
+    local replay = salvo_replay.new()
+    local function hit(index)
+      return {
+        salvoId = "bounded", shotIndex = index,
+        position = { x = index, y = 0, z = 0 }, targetVoyageId = "enemy", hp = 1,
+      }
+    end
+    for index = 1, 4097 do
+      replay:impact(hit(index), 10)
+    end
+
+    local oldest, oldestDuplicate = replay:impact(hit(1), 10.1)
+    assert.are.same({ "impact:impact", "damage_feedback:damage_feedback" }, action_types(oldest))
+    assert.is_false(oldestDuplicate)
+    local newest, newestDuplicate = replay:impact(hit(4097), 10.2)
+    assert.are.same({}, action_types(newest))
+    assert.is_true(newestDuplicate)
   end)
 
   it("新发射火光一轮一次，出视距清理后未到期重入可恢复但不重播火光", function()

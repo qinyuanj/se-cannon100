@@ -1,11 +1,12 @@
 -- 按服务端时间回放的齐射状态机：处理迟到补现、部分终止、去重命中与出视距清理。
 
 local ballistics = require("common.m1.ballistics")
+local weapons = require("common.m1.weapons")
 
 local salvo_replay = {}
 
 local RETAIN_SECONDS = 30
-local MAX_FINISHED_KEYS = 4096
+local MAX_RETAINED_KEYS = 4096
 local FRESH_MUZZLE_SECONDS = 0.2
 
 local function finite_number(value)
@@ -16,11 +17,21 @@ local function copy_position(point)
     return { x = point.x, y = point.y, z = point.z }
 end
 
-local function copy_salvo(salvo)
-    local flight = {}
-    for _, index in ipairs(salvo.inFlight or {}) do
-        flight[#flight + 1] = index
+local function normalize_flight(values)
+    local indices = {}
+    local present = {}
+    for _, index in ipairs(values or {}) do
+        if type(index) == "number" and index >= 1 and index % 1 == 0 and not present[index] then
+            present[index] = true
+            indices[#indices + 1] = index
+        end
     end
+    table.sort(indices)
+    return indices, present, indices[#indices] or 0
+end
+
+local function copy_salvo(salvo)
+    local flight = normalize_flight(salvo.inFlight)
     return {
         kind = "salvo",
         id = salvo.id,
@@ -60,6 +71,18 @@ local function valid_salvo(salvo)
         and type(salvo.target.y) == "number" and type(salvo.target.z) == "number"
 end
 
+local function declared_shot_count(salvo)
+    local tier = salvo.hullTier
+    if not finite_number(tier) or tier < 1 or tier % 1 ~= 0 then
+        return 0
+    end
+    local ok, count = pcall(weapons.shot_count, salvo.weapon, tier)
+    if ok and finite_number(count) and count >= 1 then
+        return math.floor(count)
+    end
+    return 0
+end
+
 local function shot_key(salvoId, index)
     return tostring(salvoId) .. ":" .. tostring(index)
 end
@@ -74,55 +97,87 @@ local function target_key(hit)
     return "unknown"
 end
 
-function salvo_replay.new()
-    local instance = {
-        entries = {},
-        finished = {},
-        impacted = {},
-        hitFeedback = {},
-        muzzlePlayed = {},
-        touchedAt = {},
-        order = {},
+local function new_retention()
+    local retained = {
+        values = {},
+        head = nil,
+        tail = nil,
+        count = 0,
+        lastNow = nil,
     }
 
-    local function touch(key, now)
-        if instance.touchedAt[key] == nil then
-            instance.order[#instance.order + 1] = key
-        end
-        instance.touchedAt[key] = now
-    end
-
-    local function prune(now)
-        for salvoId, firedAt in pairs(instance.muzzlePlayed) do
-            if type(firedAt) == "number" and now - firedAt > RETAIN_SECONDS then
-                instance.muzzlePlayed[salvoId] = nil
-            end
-        end
-        if #instance.order < MAX_FINISHED_KEYS then
-            for key, at in pairs(instance.touchedAt) do
-                if now - at > RETAIN_SECONDS then
-                    instance.touchedAt[key] = nil
-                    instance.finished[key] = nil
-                    instance.impacted[key] = nil
-                    instance.hitFeedback[key] = nil
-                    instance.muzzlePlayed[key] = nil
-                end
-            end
+    local function pop_oldest(self)
+        local node = self.head
+        if not node then
             return
         end
-        local keep = {}
-        for _, key in ipairs(instance.order) do
-            if now - (instance.touchedAt[key] or 0) <= RETAIN_SECONDS then
-                keep[#keep + 1] = key
-            else
-                instance.touchedAt[key] = nil
-                instance.finished[key] = nil
-                instance.impacted[key] = nil
-                instance.hitFeedback[key] = nil
-                instance.muzzlePlayed[key] = nil
-            end
+        self.head = node.next
+        if not self.head then
+            self.tail = nil
         end
-        instance.order = keep
+        self.values[node.key] = nil
+        self.count = self.count - 1
+    end
+
+    function retained:remember(key, value, now)
+        if self.values[key] ~= nil then
+            return
+        end
+        if self.lastNow == nil or now > self.lastNow then
+            self.lastNow = now
+        end
+        self.values[key] = value
+        local node = { key = key, expiresAt = self.lastNow + RETAIN_SECONDS, next = nil }
+        if self.tail then
+            self.tail.next = node
+        else
+            self.head = node
+        end
+        self.tail = node
+        self.count = self.count + 1
+        if self.count > MAX_RETAINED_KEYS then
+            pop_oldest(self)
+        end
+    end
+
+    function retained:prune(now)
+        if self.lastNow == nil or now > self.lastNow then
+            self.lastNow = now
+        end
+        while self.head and now > self.head.expiresAt do
+            pop_oldest(self)
+        end
+    end
+
+    function retained:clear()
+        self.values = {}
+        self.head = nil
+        self.tail = nil
+        self.count = 0
+        self.lastNow = nil
+    end
+
+    return retained
+end
+
+function salvo_replay.new()
+    local finishedCache = new_retention()
+    local impactedCache = new_retention()
+    local feedbackCache = new_retention()
+    local muzzleCache = new_retention()
+    local instance = {
+        entries = {},
+        finished = finishedCache.values,
+        impacted = impactedCache.values,
+        hitFeedback = feedbackCache.values,
+        muzzlePlayed = muzzleCache.values,
+    }
+
+    local function prune(now)
+        finishedCache:prune(now)
+        impactedCache:prune(now)
+        feedbackCache:prune(now)
+        muzzleCache:prune(now)
     end
 
     local function spawn_action(entry, index, now)
@@ -156,24 +211,21 @@ function salvo_replay.new()
     end
 
     local function remove_shot(entry, index, now, markFinished)
-        if entry.shots[index] then
+        local removed = entry.shots[index] ~= nil
+        if removed then
             entry.shots[index] = nil
-            if markFinished then
-                local key = shot_key(entry.salvo.id, index)
-                instance.finished[key] = true
-                touch(key, now)
-            end
-            return {
-                type = "remove_projectile",
-                salvoId = entry.salvo.id,
-                index = index,
-            }
-        elseif markFinished then
-            local key = shot_key(entry.salvo.id, index)
-            instance.finished[key] = true
-            touch(key, now)
         end
-        return nil
+        if markFinished then
+            finishedCache:remember(shot_key(entry.salvo.id, index), true, now)
+        end
+        if not removed then
+            return nil
+        end
+        return {
+            type = "remove_projectile",
+            salvoId = entry.salvo.id,
+            index = index,
+        }
     end
 
     local function drop_entry(salvoId, now, markRemainingFinished)
@@ -203,13 +255,17 @@ function salvo_replay.new()
         end
         local actions = {}
         local entry = instance.entries[salvo.id]
-        local isNew = entry == nil
-        if isNew then
-            entry = { salvo = copy_salvo(salvo), shots = {}, seenInArea = fromArea == true }
+        if entry == nil then
+            entry = {
+                salvo = copy_salvo(salvo),
+                shots = {},
+                seenInArea = fromArea == true,
+                maxShotIndex = declared_shot_count(salvo),
+            }
             instance.entries[salvo.id] = entry
             if now - salvo.firedAt <= FRESH_MUZZLE_SECONDS and now - salvo.firedAt >= -0.2
-                and not instance.muzzlePlayed[salvo.id] then
-                instance.muzzlePlayed[salvo.id] = salvo.firedAt
+                and muzzleCache.values[salvo.id] == nil then
+                muzzleCache:remember(salvo.id, salvo.firedAt, now)
                 actions[#actions + 1] = {
                     type = "muzzle",
                     salvo = entry.salvo,
@@ -220,15 +276,15 @@ function salvo_replay.new()
             entry.seenInArea = true
         end
 
-        entry.salvo.inFlight = {}
-        local flightSet = {}
-        for _, index in ipairs(salvo.inFlight) do
-            if type(index) == "number" and index >= 1 and index % 1 == 0 then
-                flightSet[index] = true
-                entry.salvo.inFlight[#entry.salvo.inFlight + 1] = index
+        local flight, flightSet, maxFlightIndex = normalize_flight(salvo.inFlight)
+        if maxFlightIndex > entry.maxShotIndex then
+            entry.maxShotIndex = maxFlightIndex
+        end
+        for index = 1, entry.maxShotIndex do
+            if not flightSet[index] then
+                finishedCache:remember(shot_key(salvo.id, index), true, now)
             end
         end
-        table.sort(entry.salvo.inFlight)
 
         local existing = {}
         for index in pairs(entry.shots) do
@@ -245,9 +301,19 @@ function salvo_replay.new()
         end
 
         local deadline = salvo.firedAt + salvo.duration
-        for _, index in ipairs(entry.salvo.inFlight) do
+        local nextFlight = {}
+        for _, index in ipairs(flight) do
             local key = shot_key(salvo.id, index)
-            if not entry.shots[index] and not instance.finished[key] and now < deadline then
+            if now >= deadline then
+                finishedCache:remember(key, true, now)
+            elseif finishedCache.values[key] == nil then
+                nextFlight[#nextFlight + 1] = index
+            end
+        end
+        entry.salvo.inFlight = nextFlight
+
+        for _, index in ipairs(nextFlight) do
+            if not entry.shots[index] then
                 actions[#actions + 1] = spawn_action(entry, index, now)
             end
         end
@@ -300,13 +366,15 @@ function salvo_replay.new()
     function instance:impact(hit, now)
         local actions = {}
         if type(hit) ~= "table" or type(hit.salvoId) ~= "string" then
-            return actions
+            return actions, false
         end
         local index = hit.shotIndex
         if type(index) ~= "number" or index < 1 then
-            return actions
+            return actions, false
         end
         local key = shot_key(hit.salvoId, index)
+        local feedbackKey = key .. ":" .. target_key(hit)
+        local duplicate = feedbackCache.values[feedbackKey] ~= nil
         local entry = self.entries[hit.salvoId]
         if entry and entry.shots[index] then
             local action = remove_shot(entry, index, now, true)
@@ -314,13 +382,11 @@ function salvo_replay.new()
                 actions[#actions + 1] = action
             end
         else
-            self.finished[key] = true
-            touch(key, now)
+            finishedCache:remember(key, true, now)
         end
 
-        if not self.impacted[key] then
-            self.impacted[key] = true
-            touch("impact:" .. key, now)
+        if impactedCache.values[key] == nil then
+            impactedCache:remember(key, true, now)
             actions[#actions + 1] = {
                 type = "impact",
                 hit = hit,
@@ -328,18 +394,17 @@ function salvo_replay.new()
             }
         end
 
-        local feedbackKey = key .. ":" .. target_key(hit)
-        if not self.hitFeedback[feedbackKey] then
-            self.hitFeedback[feedbackKey] = true
-            touch("feedback:" .. feedbackKey, now)
+        if feedbackCache.values[feedbackKey] == nil then
+            feedbackCache:remember(feedbackKey, true, now)
             if hit.targetVoyageId ~= nil or type(hit.hp) == "number" then
                 actions[#actions + 1] = { type = "damage_feedback", hit = hit }
             end
         end
-        return actions
+        return actions, duplicate
     end
 
     function instance:tick(now)
+        prune(now)
         local actions = {}
         local ids = {}
         for id in pairs(self.entries) do
@@ -366,18 +431,19 @@ function salvo_replay.new()
                 self.entries[id] = nil
             end
         end
-        prune(now)
         return actions
     end
 
     function instance:reset()
         self.entries = {}
-        self.finished = {}
-        self.impacted = {}
-        self.hitFeedback = {}
-        self.muzzlePlayed = {}
-        self.touchedAt = {}
-        self.order = {}
+        finishedCache:clear()
+        impactedCache:clear()
+        feedbackCache:clear()
+        muzzleCache:clear()
+        self.finished = finishedCache.values
+        self.impacted = impactedCache.values
+        self.hitFeedback = feedbackCache.values
+        self.muzzlePlayed = muzzleCache.values
     end
 
     function instance:count_active()
