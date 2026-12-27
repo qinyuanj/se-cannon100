@@ -29,7 +29,13 @@ return function(failOnce, coreEnabled, focusMode)
     stick = vec(0, 0), InputBegan = signal(), InputChanged = signal(), InputEnded = signal(),
     JoystickStart = signal(), JoystickMove = signal(), JoystickEnd = signal(),
   }
-  if focusMode ~= "missing" then input.WindowFocusReleased = signal() end
+  if focusMode == "throws" then
+    setmetatable(input, { __index = function(_, key)
+      if key == "WindowFocusReleased" then error("未知输入事件 " .. key) end
+    end })
+  elseif focusMode ~= "missing" then
+    input.WindowFocusReleased = signal()
+  end
   function input:ConvertUIToScreenPosition(point) return vec(point.x / 2, (1080 - point.y) / 2) end
   function input:IsKeyDown(key) return self.heldKey == key end
   function input:IsMouseButtonPressed() return self.mouseDown == true end

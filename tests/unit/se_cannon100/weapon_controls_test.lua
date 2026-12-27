@@ -246,19 +246,22 @@ describe("出船后的武器控件", function()
     assert.are.equal("tap", scene.shots[1].aimMode)
   end)
 
-  it("宿主缺少失焦信号时仍可用 Esc 取消，再次点按正常提交", function()
-    local scene = make_scene(nil, nil, "missing")
-    local button = scene.nodes["btn_鱼雷"]
-    local start = { TouchID = 0, BeganPosition = button.Position }
-    local finish = { TouchID = 0, EndedPosition = button.Position }
-    button.OnTouchBegan:Fire(start)
-    scene.input.InputBegan:Fire({ KeyCode = scene.env.Enums.KeyCode.Escape })
-    assert.is_nil(scene.presentation.weaponPreview:now())
-    button.OnTouchEnded:Fire(finish)
-    assert.are.equal(0, #scene.shots)
-    button.OnTouchBegan:Fire(start)
-    button.OnTouchEnded:Fire(finish)
-    assert.are.equal(1, #scene.shots)
+  it("读取失焦信号返回 nil 或抛错时仍可用 Esc 取消，再次点按正常提交", function()
+    for _, focusMode in ipairs({ "missing", "throws" }) do
+      local scene = make_scene(nil, nil, focusMode)
+      local button = scene.nodes["btn_鱼雷"]
+      local start = { TouchID = 0, BeganPosition = button.Position }
+      local finish = { TouchID = 0, EndedPosition = button.Position }
+      button.OnTouchBegan:Fire(start)
+      assert.are.equal("torpedo", scene.presentation.weaponPreview:now().weapon)
+      scene.input.InputBegan:Fire({ KeyCode = scene.env.Enums.KeyCode.Escape })
+      assert.is_nil(scene.presentation.weaponPreview:now())
+      button.OnTouchEnded:Fire(finish)
+      assert.are.equal(0, #scene.shots)
+      button.OnTouchBegan:Fire(start)
+      button.OnTouchEnded:Fire(finish)
+      assert.are.equal(1, #scene.shots)
+    end
   end)
 
   it("引擎取消、Esc、PC 按键状态丢失和心跳中断都撤销瞄准，正常松手仍可发射", function()

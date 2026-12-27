@@ -134,8 +134,9 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
   listen(input.InputBegan, interrupt)
   listen(input.InputChanged, interrupt)
   listen(input.InputEnded, interrupt)
-  local focusReleased = input.WindowFocusReleased
-  if focusReleased then
+  -- 本图实测可订阅 WindowFocusReleased，EggyAPI.lua 尚未导出，旧宿主读取未知成员可能抛错。
+  local ok, focusReleased = pcall(function() return input.WindowFocusReleased end)
+  if ok and focusReleased then
     listen(focusReleased, function() self:cancel() end)
   end
 
