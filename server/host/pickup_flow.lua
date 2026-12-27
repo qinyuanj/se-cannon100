@@ -7,7 +7,7 @@ local Methods = {}
 Methods.__index = Methods
 
 function pickup_flow.new(progression)
-  return setmetatable({ progression = progression, retries = {} }, Methods)
+  return setmetatable({ progression = progression, pending = {} }, Methods)
 end
 
 local function credit(ledger, params, now)
@@ -25,13 +25,16 @@ local function credit(ledger, params, now)
 end
 
 local function submit(self, runtime, session, award)
+  self.pending[award.businessId] = award
+  award.retryAt = nil
   local function retry()
     award.retryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
-    self.retries[award.businessId] = award
   end
   if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry() end
   self.progression:write(runtime, session, credit, award, function(result)
+    if self.pending[award.businessId] ~= award then return end
     if not result.ok then return retry() end
+    self.pending[award.businessId] = nil
     -- 钱包随主档回执更新，迟到的提示只能确认本航次仍在显示的那一批。
     local current = registry.get_session(runtime.registry, award.accountKey)
     local receipt = current and current.combat.pickup
@@ -46,6 +49,7 @@ function Methods:claim(runtime, event)
   local owner, object, reward = event.session, event.object, event.reward
   local session = registry.get_session(runtime.registry, owner.accountKey)
   if not session or session.entryId ~= owner.entryId or session.voyageId ~= owner.voyageId then return end
+  if self.pending[object.id] then return end
   local needsWrite = reward.beri or reward.diamonds or (reward.xpQuarters or 0) > 0
   local receipt = {
     id = object.id, row = reward.row, at = event.time, xpQuarters = reward.xpQuarters,
@@ -64,14 +68,44 @@ function Methods:claim(runtime, event)
   end
 end
 
-function Methods:retry(runtime, now, leaving)
-  for id, award in pairs(self.retries) do
-    local closing = leaving and leaving.entryId == award.entryId
-    if closing or now >= award.retryAt then
-      self.retries[id] = nil
-      local session = registry.get_session(runtime.registry, award.accountKey)
-      if session and session.entryId == award.entryId then
-        submit(self, runtime, session, award)
+local function ordered_awards(self, include)
+  local awards = {}
+  for _, award in pairs(self.pending) do
+    if include(award) then awards[#awards + 1] = award end
+  end
+  table.sort(awards, function(a, b) return a.hitOrder < b.hitOrder end)
+  return awards
+end
+
+function Methods:retry(runtime, now)
+  if not next(self.pending) then return end
+  local due = ordered_awards(self, function(award)
+    return award.retryAt and now >= award.retryAt
+  end)
+  for _, award in ipairs(due) do
+    local session = registry.get_session(runtime.registry, award.accountKey)
+    if session and session.entryId == award.entryId then
+      submit(self, runtime, session, award)
+    end
+  end
+end
+
+-- 在原账号队列的末尾核对，既覆盖退避中的奖励，也覆盖离场时尚未返回的写入。
+function Methods:prepare_leave(session)
+  if not next(self.pending) then return end
+  local awards = ordered_awards(self, function(award) return award.entryId == session.entryId end)
+  if #awards == 0 then return end
+  for _, award in ipairs(awards) do self.pending[award.businessId] = nil end
+  local service = self.progression
+  return function(now)
+    local lease = service.bridge.store:get_active_lease(session.accountKey)
+    if not lease or lease.entryId ~= session.entryId then return end
+    for _, award in ipairs(awards) do
+      local opId = profile_schema.make_event_op_id(award.eventType, award.businessId)
+      if not lease.profile.processedOps[opId] then
+        local ledger = lease.profile.growth.level > service.ledger.maxLevel and service.fullLedger or service.ledger
+        local result = credit(ledger, award, now)
+        if not result.ok then return { opId = opId, reason = result.reason } end
       end
     end
   end

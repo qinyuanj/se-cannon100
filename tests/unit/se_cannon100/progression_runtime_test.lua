@@ -20,6 +20,7 @@ local function start(seed, config)
   local env = setmetatable({
     game = {
       GetService = function(_, name) return services[name] end,
+      BindToClose = function(_, callback) bus.shutdown = callback end,
       GenerateGUID = function()
         guidSeq = guidSeq + 1
         return "bridge-guid-" .. guidSeq
@@ -34,7 +35,7 @@ local function start(seed, config)
   })
   local service = progression.new(bridge)
   local serverHooks = {
-    combat = { scene = scene, sweep = function() end },
+    combat = { scene = scene, sweep = function() end, pickups = cfg.pickups },
     progression = service,
     requiresRecovery = function() return true end,
   }
@@ -242,6 +243,85 @@ describe("拾取回执与个人主档", function()
     bus:drain()
     assert.are.equal(300, bus:record().wallet.diamondBalance)
     assert.are.equal(2, shopUpdates)
+  end)
+
+  local function collect_on_exit()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, pickups = { idPrefix = "leave" },
+    })
+    bus:drain()
+    local key = bridge.store:get_active_lease("alpha").storageKey
+    local function fail_write(kind)
+      storage:queue_update_fault(key, { kind = kind or "unknown_not_committed" })
+      storage:queue_get_fault(key, { message = "暂时不可读" })
+    end
+    local pickups = require("server.rules.pickups")
+    local sea = bus.server.pickups
+    pickups.set_roll(sea, "bottle", 1)
+    bus.server:update_ship_pose("alpha", { x = 120, y = 0.5, z = 60 }, 0)
+    bus:step(0)
+    local bottle = assert(pickups.spawn_bottle(sea, bus.now)).object
+    bottle.position = { x = 120, y = 0.5, z = 60 }
+    fail_write()
+    bus:step(0.1)
+    assert.are.equal("pending", bus:session().combat.pickup.status)
+    function bus:close()
+      function bridge.taskService.Wait(_, seconds)
+        bus.now = bus.now + seconds
+        if tasks[1] then table.remove(tasks, 1)() end
+      end
+      bridge:bind_to_close(self.server)
+      self.shutdown("test")
+    end
+    return bus, bridge.store, fail_write
+  end
+
+  it("拾瓶写入和离场补写连续失败时，释放租约前仍按原批次到账", function()
+    local bus, store, fail_write = collect_on_exit()
+    bus:drain()
+    assert.are.equal(0, bus:record().wallet.beriBalance)
+    fail_write()
+    bus.players.PlayerRemoving:emit(bus.player)
+    assert.is_nil(bus:session())
+    bus:drain()
+    assert.is_nil(store:get_active_lease("alpha"))
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("首次拾取写入未返回就离场，回读失联和写后丢回包仍只给一份", function()
+    local bus, store, fail_write = collect_on_exit()
+    fail_write("unknown_after_commit")
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.is_nil(store:get_active_lease("alpha"))
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+  end)
+
+  it("关服时在原账号队列补回拾取，清空离场任务后释放租约", function()
+    local bus, store, fail_write = collect_on_exit()
+    bus:drain()
+    fail_write()
+    bus:close()
+    local record = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, record.wallet.beriBalance)
+    assert.is_nil(record.lease.ownerId)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
+  end)
+
+  it("离场补写超时以原拾取编号记为未决并停止续约", function()
+    local bus, store, fail_write = collect_on_exit()
+    store.shutdownWaitTimeoutSeconds = 1
+    fail_write()
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local unresolved = store:list_unresolved_saves()
+    assert.are.equal(1, #unresolved)
+    assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
+    assert.is_nil(store:get_active_lease("alpha"))
   end)
 
   it("两批百分比奖励各给 37.5 经验，双端与主档合计 175 经验", function()
