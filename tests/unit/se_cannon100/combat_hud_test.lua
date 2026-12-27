@@ -529,12 +529,18 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.hooks.onWeaponReceipt(s.runtime, {
       weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 102, snapshotVersion = 8,
     })
+    s.hooks.onWeaponReceipt(s.runtime, {
+      weapon = "cannon", accepted = true, snapshotVersion = 7,
+      salvo = make_area_salvo("stale", s.state.serverNow - 0.1, { 1, 2, 3 }),
+    })
     local view = s.combatHud:get_debug_snapshot()
     assert.are.equal(1, view.selectedAmmoId)
     assert.is_false(view.sprintActive)
     assert.is_near(118 - view.serverNow, view.sprintCooldown, 1e-6)
     assert.is_near(106 - view.serverNow, view.cannonCooldown, 1e-6)
     assert.is_nil(view.toast)
+    assert.are.equal(0, view.vfx.activeProjectileCount)
+    assert.are.equal(0, view.vfx.stats.muzzleFlashes)
   end)
 
   it("锁定弹位拦截不发送，冲刺与已购切弹走 send_ship_action 且未回执不伪造状态", function()
@@ -796,14 +802,19 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(2, d.vfx.stats.impacts)
     assert.are.equal(2, d.vfx.activeFloatCount)
     assert.are.equal(1, d.vfx.stats.duplicateHitsIgnored)
-    local texts = {}
+    local labels = {}
     for _, node in ipairs(s.state.sceneNodes) do
       if not node._destroyed and node.Name:match("^float_damage") then
-        texts[#texts + 1] = node:FindFirstChild("label_伤害飘字").Text
+        labels[#labels + 1] = node:FindFirstChild("label_伤害飘字")
       end
     end
-    table.sort(texts)
-    assert.are.same({ "-40", "-40" }, texts)
+    assert.are.equal(2, #labels)
+    assert.are.equal("-40", labels[1].Text)
+    assert.are.equal("-40", labels[2].Text)
+    assert.is_false(rects_overlap(labels[1], labels[2]))
+    for _, label in ipairs(labels) do
+      assert.is_false(rects_overlap(label, s.combatHud.vfx.shipVisuals.enemy1.hpLabel))
+    end
 
     -- 护盾期间命中只出现护盾波纹，不新增伤害飘字；门线/落水无目标命中产生水花且无伤害飘字。
     local shieldShip = { kind = "ship", id = "shieldTarget", position = { x = 0, y = 0, z = 10 }, hp = 500, maxHp = 500, shieldUntil = 106 }

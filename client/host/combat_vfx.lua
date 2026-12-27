@@ -11,8 +11,10 @@ local HP_BAR_IMAGE = "official://image/30007"
 local HP_BG_IMAGE = "official://image/30008"
 local SCENE_NODE_WIDTH = 128
 local SCENE_NODE_HEIGHT = 54
+local HP_BAR_OFFSET_Y = 3.1
 local MAX_HP_DISTANCE = 105
 local FLOAT_DURATION = 1.1
+local FLOAT_WIDTH, FLOAT_HEIGHT = 80, 32
 
 local PROJECTILE_ASSET_KEY = {
     cannon = "projectile_normal",
@@ -489,11 +491,11 @@ function combat_vfx.new(deps)
                     spawn_effect("vfx_shield", pos, 1.6, 0.5)
                     instance.stats.shieldRipples = instance.stats.shieldRipples + 1
                 elseif targetId ~= nil then
-                    spawn_effect("vfx_hit_explosion", pos, 1.5, 0.8)
+                    spawn_effect("vfx_hit_explosion", pos, 0.3, 0.8)
                     play_sound("sfx_cannon_hit", 48)
                     instance.stats.impacts = instance.stats.impacts + 1
                 else
-                    spawn_effect("vfx_water_splash", pos, 1.4, 0.9)
+                    spawn_effect("vfx_water_splash", pos, 0.6, 0.9)
                     play_sound("sfx_cannon_hit", 32)
                     instance.stats.waterSplashes = instance.stats.waterSplashes + 1
                 end
@@ -511,22 +513,24 @@ function combat_vfx.new(deps)
         end
     end
 
-    function instance:_spawn_damage_text(position, text, isShield)
+    function instance:_spawn_damage_text(hit, damage)
+        local visual = self.shipVisuals[hit.targetVoyageId]
+        local position = visual and visual.lastPos or hit.position
         local node = create_scene_node(
-            { x = position.x, y = (position.y or 0) + 2.2, z = position.z },
-            next_name("float_damage"), 150, 36
+            { x = position.x, y = position.y + HP_BAR_OFFSET_Y, z = position.z },
+            next_name("float_damage"), SCENE_NODE_WIDTH + 2 * FLOAT_WIDTH, FLOAT_HEIGHT
         )
         if not node then
             return
         end
         local label = create_eui(self.world, "EUITextLabel", {
             Name = "label_伤害飘字",
-            Text = text,
+            Text = string.format("-%d", math.floor(damage + 0.5)),
             FontSize = 24,
-            TextColor = isShield and Color.New(110, 215, 255, 255) or Color.New(255, 220, 90, 255),
+            TextColor = Color.New(255, 220, 90, 255),
+            OutlineEnabled = true, OutlineWidth = 2, OutlineColor = Color.New(8, 16, 28, 230),
             Anchor = Vector2.New(0.5, 0.5),
-            Position = Vector2.New(75, 18),
-            Size = Vector2.New(150, 32),
+            Size = Vector2.New(FLOAT_WIDTH, FLOAT_HEIGHT),
             TouchEnabled = false,
         })
         if not label then
@@ -537,7 +541,7 @@ function combat_vfx.new(deps)
         self.floats[#self.floats + 1] = {
             node = node,
             label = label,
-            base = { x = position.x, y = (position.y or 0) + 2.2, z = position.z },
+            targetId = hit.targetVoyageId,
             startAt = self.currentNow or 0,
         }
         self.stats.damageTexts = self.stats.damageTexts + 1
@@ -599,7 +603,7 @@ function combat_vfx.new(deps)
         end
         if visual.barNode then
             safe_call(function()
-                visual.barNode.Position = Vector3.New(position.x, position.y + 3.1, position.z)
+                visual.barNode.Position = Vector3.New(position.x, position.y + HP_BAR_OFFSET_Y, position.z)
             end)
             if visual.hpBar and maxHp > 0 then
                 local percent = math.max(0, math.min(100, hp / maxHp * 100))
@@ -612,7 +616,7 @@ function combat_vfx.new(deps)
                 safe_call(function()
                     visual.shieldLabel.Visible = shieldUntil > serverNow
                     if shieldUntil > serverNow then
-                        visual.shieldLabel.Text = string.format("护盾 %.0fs", math.max(0, shieldUntil - serverNow))
+                        visual.shieldLabel.Text = string.format("护盾 %ds", math.ceil(shieldUntil - serverNow))
                     end
                 end)
             end
@@ -730,8 +734,7 @@ function combat_vfx.new(deps)
             local hpBefore = targetId and self.lastHp[targetId] or nil
             local hpAfter = type(hit.hp) == "number" and hit.hp or nil
             if targetId and hpBefore and hpAfter and hpAfter < hpBefore then
-                local pos = hit.position or { x = 0, y = 1, z = 0 }
-                self:_spawn_damage_text(pos, string.format("-%d", math.floor(hpBefore - hpAfter + 0.5)), false)
+                self:_spawn_damage_text(hit, hpBefore - hpAfter)
             end
             if targetId and hpAfter then
                 self.lastHp[targetId] = hpAfter
@@ -775,18 +778,26 @@ function combat_vfx.new(deps)
         end
         self.effects = aliveEffects
 
-        local aliveFloats = {}
+        if #self.floats == 0 then return end
+        local aliveFloats, counts = {}, {}
         for _, item in ipairs(self.floats) do
             local age = serverNow - item.startAt
             if age >= FLOAT_DURATION or age < 0 then
                 destroy_scene_node(item.node)
             else
-                safe_call(function()
-                    item.node.Position = Vector3.New(item.base.x, item.base.y + age * 1.8, item.base.z)
-                    item.node.Opacity = math.max(0, 1 - age / FLOAT_DURATION)
-                end)
                 aliveFloats[#aliveFloats + 1] = item
+                counts[item.targetId] = (counts[item.targetId] or 0) + 1
             end
+        end
+        -- 血条占中间一列。同船新伤害从两侧底行排起，旧伤害向上移。
+        for _, item in ipairs(aliveFloats) do
+            local slot = counts[item.targetId] - 1
+            counts[item.targetId] = slot
+            local progress = (serverNow - item.startAt) / FLOAT_DURATION
+            local x = FLOAT_WIDTH / 2 + (slot % 2) * (SCENE_NODE_WIDTH + FLOAT_WIDTH)
+            local y = FLOAT_HEIGHT * (0.5 + slot // 2 + progress)
+            item.label.Position = Vector2.New(x, y)
+            item.node.Opacity = 1 - progress
         end
         self.floats = aliveFloats
     end

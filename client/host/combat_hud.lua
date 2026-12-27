@@ -1034,13 +1034,13 @@ function Methods:on_receipt(runtimeInstance, msg)
     if type(msg) ~= "table" then
         return
     end
-    local now = self:_now(runtimeInstance)
     local snapshot = self:_current_snapshot(runtimeInstance)
-    if msg.accepted and msg.salvo then
-        self.vfx:observe_salvo(msg.salvo, now)
-    end
     if msg.snapshotVersion and msg.snapshotVersion < (snapshot and snapshot.snapshotVersion or 0) then
         return
+    end
+    local now = self:_now(runtimeInstance)
+    if msg.accepted and msg.salvo then
+        self.vfx:observe_salvo(msg.salvo, now)
     end
 
     if msg.action == "sprint" then

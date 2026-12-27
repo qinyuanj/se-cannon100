@@ -183,7 +183,7 @@ end)
 local cameraService = game:GetService("CameraService")
 local world = game:GetService("World")
 local camera, previousYaw
-local rendered = { cannon = 0, counter = 0, torpedo = 0, maxError = 0 }
+local rendered = { cannon = 0, counter = 0, torpedo = 0, maxError = 0, splitDamage = false, torpedoDamage = false }
 local sampled = {}
 
 local function mesh_error(item)
@@ -202,6 +202,20 @@ local function face_north()
   previousYaw = previousYaw or camera.Yaw
   camera.Yaw = 0
   listen(run.Heartbeat, function()
+    local first
+    for _, item in ipairs(hud.vfx.floats) do
+      local label = item.label
+      if item.targetId ~= state.boundVoyageId and item.node.Visible and label.Visible then
+        if label.Text == "-40" then
+          if first and math.abs(label.Position.x - first.Position.x) >= (label.Size.x + first.Size.x) / 2 then
+            rendered.splitDamage = true
+          end
+          first = label
+        elseif label.Text == "-100" then
+          rendered.torpedoDamage = true
+        end
+      end
+    end
     for key, item in pairs(hud.vfx.projectiles) do
       local delta = mesh_error(item)
       if delta then
@@ -226,11 +240,12 @@ local function duel_view()
       local _, barVisible = cameraService:WorldToViewportPoint(visual.barNode.Position)
       local model = visual.handle and visual.handle.rootUnit
       return string.format("M1_VIEW bot=%s self=%s hull=%s bar=%s model=%s hp=%s px=%.0f,%.0f yaw=%.1f"
-        .. " cannon=%d counter=%d torpedo=%d maxError=%.6f texts=%d",
+        .. " cannon=%d counter=%d torpedo=%d maxError=%.6f texts=%d splitDamage=%s torpedoDamage=%s",
         id, tostring(ownVisible), tostring(visible), tostring(barVisible),
         tostring(model and model.Parent == visual.hull and not visual.hull.ModelVisible),
         visual.hpLabel.Text:gsub("%s+", ""), point.x, point.y, cameraService.LiveCamera.Yaw,
-        rendered.cannon, rendered.counter, rendered.torpedo, rendered.maxError, hud.vfx.stats.damageTexts)
+        rendered.cannon, rendered.counter, rendered.torpedo, rendered.maxError, hud.vfx.stats.damageTexts,
+        tostring(rendered.splitDamage), tostring(rendered.torpedoDamage))
     end
   end
   return "M1_VIEW bot=none"

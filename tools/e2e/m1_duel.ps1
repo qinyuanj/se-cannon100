@@ -285,6 +285,9 @@ function Test-Crossfire {
       [double]$view.maxError -gt 0.002) {
     throw "交火弹体未同屏或网格偏离弹道 $($view | ConvertTo-Json -Compress)"
   }
+  if ($view.texts -ne "5" -or $view.splitDamage -ne "true" -or $view.torpedoDamage -ne "true") {
+    throw "伤害飘字数量不符、霰弹数字重叠或鱼雷伤害缺失 $($view | ConvertTo-Json -Compress)"
+  }
   if ([double]$report.duel.inputs.hp -ne 420 -or [double]$report.duel.inputs.torpedoCd -le 0 -or
       [int]$report.duel.inputs.launched -lt ([int]$report.duel.ready.launched + 7)) {
     throw "HUD 未显示实扣生命、鱼雷装填或双方七发弹体"
