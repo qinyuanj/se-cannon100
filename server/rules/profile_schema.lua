@@ -288,6 +288,8 @@ local function validate_post_death_rewards(rewards)
   return is_dense_sequence(rewards, function(entry)
     return type(entry) == "table"
       and is_non_negative_integer(entry.xpQuarters)
+      and (entry.beri == nil or is_non_negative_integer(entry.beri))
+      and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
       and (entry.businessId == nil or is_non_empty_string(entry.businessId))
       and (entry.eventType == nil or is_non_empty_string(entry.eventType))
   end)
@@ -500,7 +502,12 @@ function profile_schema.upgrade_profile(record)
   normalize_indices(draft.equipment.owned)
   if draft.pendingDeath then
     normalize_growth(draft.pendingDeath)
+    if draft.pendingDeath.growthSnapshot then normalize_growth(draft.pendingDeath.growthSnapshot) end
     ensure_table_field(draft.pendingDeath, "postDeathRewards")
+    for _, reward in ipairs(draft.pendingDeath.postDeathRewards) do
+      reward.xpQuarters = math.floor(reward.xpQuarters)
+      if reward.beri then reward.beri = math.floor(reward.beri) end
+    end
   end
   return draft, nil
 end

@@ -564,6 +564,8 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   nextState.hullTier = nextState.hullTier or session.combat.hullTier
   nextState.ammoId = nextState.ammoId or session.combat.ammoId
   nextState.ownedAmmo = nextState.ownedAmmo or session.combat.ownedAmmo
+  nextState.growth = nextState.growth or session.combat.growth
+  nextState.skin = nextState.skin or session.combat.skin
   session.combat = nextState
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)

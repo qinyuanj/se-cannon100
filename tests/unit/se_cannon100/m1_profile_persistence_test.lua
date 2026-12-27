@@ -414,6 +414,9 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     }, 105)
     assert.is_true(duplicateRequest.ok)
     assert.is_true(duplicateRequest.duplicateNoop)
+    assert.are.equal(2, duplicateRequest.opResult.itemId)
+    assert.are.equal(0, duplicateRequest.opResult.costBeri)
+    assert.are.equal(400, duplicateRequest.result.beriAfter)
     assert.is_false(duplicateRequest.mutated)
     assert.are.equal(400, duplicateRequest.profile.wallet.beriBalance)
 
@@ -465,6 +468,8 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     }, 110)
     assert.is_true(equipAgain.ok)
     assert.is_true(equipAgain.duplicateNoop)
+    assert.are.equal(2, equipAgain.opResult.ammoId)
+    assert.are.equal(2, equipAgain.result.previousAmmoId)
     assert.are.equal(2, equipAgain.profile.equipment.ammoId)
 
     local notOwned = ledger:equip_ammo({
@@ -476,6 +481,24 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_false(notOwned.ok)
     assert.are.equal("ammo_not_owned", notOwned.reason)
     assert.are.equal(2, store:get_active_lease("u_ammo").profile.equipment.ammoId)
+  end)
+
+  it("冻结后未附命中顺序的收益只暂存一次，不能改写本次阵亡基数", function()
+    local store = open_test_store(datastore_fixture.new(), "srv-death-order")
+    assert.is_true(acquire(store, "u", "e", "owner", 100).ok)
+    local ledger = growth_ledger.new({ profileStore = store })
+    assert.is_true(ledger:record_pending_death({ accountKey = "u", entryId = "e", deathId = "d" }, 101).ok)
+    local reward = {
+      accountKey = "u", entryId = "e", eventType = "kill_reward", businessId = "peer",
+      xpQuarters = 200, beri = 60,
+    }
+    local first = ledger:credit_reward(reward, 102)
+    assert.is_true(first.opResult.deferredUntilRevival)
+    local again = ledger:credit_reward(reward, 103)
+    assert.is_true(again.idempotentReplay)
+    assert.are.equal(1, #again.profile.pendingDeath.postDeathRewards)
+    assert.are.equal(0, again.profile.wallet.beriBalance)
+    assert.are.equal(0, again.profile.growth.xpQuarters)
   end)
 
   it("待处理阵亡冻结成长与倒计时，死后收益暂存，重进恢复完整快照并保留双档对账数据", function()

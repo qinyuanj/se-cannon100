@@ -71,10 +71,8 @@ local function should_defer_during_death(pendingDeath, params)
   if type(pendingDeath) ~= "table" or pendingDeath.status ~= growth_ledger.DEATH_STATUS.PENDING then
     return false
   end
-  if params.hitOrder ~= nil then
-    return pendingDeath.hitOrder == nil or params.hitOrder > pendingDeath.hitOrder
-  end
-  return params.deferDuringDeath == true
+  -- 只有明确早于或等于冻结时刻的命中可归入阵亡前收益。
+  return params.hitOrder == nil or pendingDeath.hitOrder == nil or params.hitOrder > pendingDeath.hitOrder
 end
 
 local function append_deferred_reward(pendingDeath, params)
@@ -88,14 +86,20 @@ local function append_deferred_reward(pendingDeath, params)
   }
 end
 
-local function normalize_result(store, result, accountKey, idempotentAbortDetails)
+local function duplicate(reason, receipt)
+  return false, { reason = reason, receipt = receipt }
+end
+
+local function normalize_result(store, result, accountKey)
   result.mutated = result.ok == true and result.idempotentReplay ~= true
   if result.ok then
     result.result = profile_schema.deep_copy(result.opResult)
     return result
   end
   if result.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR and result.detail ~= nil then
-    local detail = tostring(result.detail)
+    local noop = type(result.detail) == "table" and result.detail.receipt
+    local detail = noop and result.detail.reason or tostring(result.detail)
+    result.detail = detail
     result.abortReason = detail
     result.storeReason = result.reason
     local lease = store:get_active_lease(accountKey)
@@ -104,7 +108,12 @@ local function normalize_result(store, result, accountKey, idempotentAbortDetail
       result.sessionProfileData = profile_schema.to_session_profile_data(lease.profile)
       result.revision = lease.profile.revision
     end
-    if type(idempotentAbortDetails) == "table" and idempotentAbortDetails[detail] == true then
+    if noop then
+      noop.eventType = result.eventType
+      noop.businessId = result.businessId
+      noop.duplicateNoop = true
+      result.opResult = profile_schema.deep_copy(noop)
+      result.result = profile_schema.deep_copy(noop)
       result.ok = true
       result.idempotentReplay = true
       result.duplicateNoop = true
@@ -300,6 +309,12 @@ function LedgerMethods:purchase(params, nowSeconds)
     mutator = function(draft)
       local balance = draft.wallet.beriBalance
       local purchase = equipment.purchase(draft.equipment, itemId, draft.growth, balance)
+      if purchase.reason == "already_owned" then
+        return duplicate(purchase.reason, {
+          itemId = itemId, costBeri = 0, beriBefore = balance, beriAfter = balance,
+          owned = draft.equipment.owned,
+        })
+      end
       if not purchase.ok then
         return false, purchase.reason == "insufficient_balance" and "insufficient_beri" or purchase.reason
       end
@@ -316,9 +331,7 @@ function LedgerMethods:purchase(params, nowSeconds)
       }
     end,
   }, nowSeconds)
-  return normalize_result(self.profileStore, result, params.accountKey, {
-    already_owned = true,
-  })
+  return normalize_result(self.profileStore, result, params.accountKey)
 end
 
 function LedgerMethods:equip_ammo(params, nowSeconds)
@@ -339,7 +352,7 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
       local selected = equipment.select_ammo(draft.equipment, ammoId)
       if not selected.ok then return false, selected.reason end
       if draft.equipment.ammoId == ammoId then
-        return false, "ammo_already_equipped"
+        return duplicate("ammo_already_equipped", { previousAmmoId = ammoId, ammoId = ammoId })
       end
       local previous = draft.equipment.ammoId
       draft.equipment = selected.equipment
@@ -351,9 +364,7 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
       }
     end,
   }, nowSeconds)
-  return normalize_result(self.profileStore, result, params.accountKey, {
-    ammo_already_equipped = true,
-  })
+  return normalize_result(self.profileStore, result, params.accountKey)
 end
 
 function LedgerMethods:record_pending_death(params, nowSeconds)
@@ -382,19 +393,19 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
       local pending = draft.pendingDeath
       if type(pending) == "table" and pending.status == growth_ledger.DEATH_STATUS.PENDING then
         if pending.deathId == params.deathId then
-          return false, "death_already_pending"
+          return duplicate("death_already_pending", { deathId = params.deathId, pendingDeath = pending })
         end
         return false, "pending_death_exists"
       end
       if find_death_history(draft, params.deathId) then
-        return false, "death_already_settled"
+        return duplicate("death_already_settled", { deathId = params.deathId })
       end
       local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
       local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
       draft.pendingDeath = {
         deathId = params.deathId,
         status = growth_ledger.DEATH_STATUS.PENDING,
-        hitOrder = params.hitOrder or 0,
+        hitOrder = params.hitOrder,
         level = draft.growth.level,
         xpQuarters = draft.growth.xpQuarters,
         skills = profile_schema.deep_copy(draft.growth.skills),
@@ -412,10 +423,7 @@ function LedgerMethods:record_pending_death(params, nowSeconds)
       }
     end,
   }, nowSeconds)
-  return normalize_result(self.profileStore, result, params.accountKey, {
-    death_already_pending = true,
-    death_already_settled = true,
-  })
+  return normalize_result(self.profileStore, result, params.accountKey)
 end
 
 return growth_ledger
