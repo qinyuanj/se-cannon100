@@ -97,7 +97,7 @@ Start-UiSwipe '1635,277' '1520,313' 5.4
 
 ### 回执与收尾
 
-在单人试玩中只读查询最近一笔新操作。双端编号应与本次 `INTENT` 的 `operationId` 一致。读到上笔编号或 `pending` 时继续回读，取消动作应保持原编号。
+在单人试玩中先记下双端最近的操作编号。有效松手应只增加一个 `INTENT`，等客户端 `syncStats` 和服务端 `weaponReceipts` 都返回该 `operationId` 与 `weapon_unhandled`。读到上笔编号或 `pending` 时继续回读。取消后应同时满足 `intents` 未增加、双端仍为原编号。实弹与伤害归 #29。
 
 ```powershell
 & $CLI @pc exec --platform client "local s = require('client.main').runtime.syncStats return tostring(s.operationId) .. ' ' .. tostring(s.reason)"
@@ -167,8 +167,59 @@ return 'pending'
 - `character_2` 调用角色钩子，四个原生动作键和摇杆均为开启。重建后四键关闭、摇杆开启，旧抬起无效，点鱼雷一次得到 `op:11`。
 - `epoch` 在按住火炮时模拟断连并重请同步，同船代次从 2 到 3。旧抬起仍为 `op:11`。`replay` 用旧代次重发收到 0 条回执，用当前代次重放同号收到 1 条，回执版本 16，本人版本保持 18。重新挂探针后点火炮一次得到 `op:12`，本人版本升至 19。
 
-### 覆盖边界
+### PC 共用触点
 
 两种释放顺序实测的是 WASD 与 EUI 拖动重叠，预览期间 `joystick=0`。另在 `9cea965` 的会话 `b66963d` 复核共用触点。`left-ui` 先滑摇杆再按火炮，武器 `began=0`。`right-left` 先按鱼雷再滑摇杆，左侧移动被记为鱼雷的 `id=0` 拖动，摇杆长度为 0。
 
-桌面锁屏，CUA 操作、真实窗口失焦和触屏双指两种释放顺序均未验。多触点乱序、鼠标丢键、其他弹窗接管、换船与原生键初始关闭的恢复见离线[手势用例](../../tests/unit/se_cannon100/weapon_gesture_test.lua)和[控件用例](../../tests/unit/se_cannon100/weapon_controls_test.lua)。
+多触点乱序、鼠标丢键、其他弹窗接管、换船与原生键初始关闭的恢复见离线[手势用例](../../tests/unit/se_cannon100/weapon_gesture_test.lua)和[控件用例](../../tests/unit/se_cannon100/weapon_controls_test.lua)。
+
+## 七、CUA 复跑与实测
+
+2026-12-27（UTC）使用正式武器控件。回执在 `tmp/m1-a1-a4-1226/cua-<会话>/`。用 `start.json` 对齐 `run`、`entry`、`voyage`，按游戏内秒数对照 `events_<会话>.txt`、`focus_<会话>.txt` 和动作 JSON。每局 `op:1` 归同步探针，后续编号只在本局内比较。
+
+### 真实窗口失焦
+
+出船后挂手势探针，每局另订阅一次窗口信号，随试玩结束释放。用 `log grep M1_CUA_FOCUS` 加上文的会话和日志参数取信号。
+
+```powershell
+$focusLog = @'
+local main = require("client.main")
+local input = game:GetService("UserInputService")
+for _, name in ipairs({ "WindowFocusReleased", "WindowFocused" }) do
+  input[name]:Connect(function()
+    local aim = main.shipPresentation.weaponPreview:now()
+    print(string.format("M1_CUA_FOCUS run=%s input.%s t=%.3f aim=%s",
+      main.runtime.banner.runId, name, main.runtime.elapsedSeconds, tostring(aim and aim.weapon)))
+  end)
+end
+return "armed"
+'@
+& $CLI @pc exec --platform client $focusLog
+```
+
+1. 让试玩窗口位于前台，从后台分步调用 CLI。在火炮或鱼雷中心单独执行 `input touch <x> <y> --phase began`，保持按下，用 `Read-WeaponProbe` 确认 `active=cannon` 或 `active=torpedo`。
+2. 用 CUA 切到计算器。核对 `WindowFocusReleased` 与 `CLEAR` 同时出现，预览变为 `active=none`。切回试玩窗口，确认 `WindowFocused` 后预览仍为空。
+3. 在原坐标补发 `--phase ended`，核对旧松手无提交。用 CUA 鼠标首次点按同一武器，核对仅新增一笔 `tap` 及双端回执。两种武器各测一次。
+
+基线 `557464b`（`510f7e3`）切回后火炮仍为 `active=cannon`，鱼雷失焦和回焦信号均带 `aim=torpedo`。旧松手分别误发 `op:6`、`op:7`。修复版 `8cebccc`（`eb84b27`）两组信号均为 `aim=nil`。
+
+| `eb84b27` 回执 | 失焦清空 → 回焦（秒） | 旧松手（秒）与双端原编号 | CUA 首次点按提交（秒）与双端新编号 |
+|---|---|---|---|
+| `cua-cannon-*` | 614.828 → 638.653 | 648.551，`op:5` | 664.310，`op:6` |
+| `cua-torpedo-*` | 680.903 → 695.281 | 699.572，`op:6` | 739.033，`op:7` |
+
+`double-begin-control.json` 中连续两次 `began` 之间省略抬起，EUI 仅派发一次，`began` 计数两次均为 4。漏掉旧抬起后同号重按、右拖并松手只提交一次，由 `c21d39d` 的[离线控件用例](../../tests/unit/se_cannon100/weapon_controls_test.lua)覆盖。
+
+### 重进后的鼠标拖动与航行
+
+`8cebccc`（`e81c412`）。从各武器中心起拖，CUA 鼠标落点相对游戏画面左上角。下表 `Start-UiSwipe` 示例用 EUI 坐标调用 `ScreenGui:SimulateSwipe`。航行项在西北门外开阔水面复跑，用 CLI `input key` 保持移动。每项结束核对双端回执。
+
+| 动作与复跑顺序 | `e81c412` 的事件与双端编号 |
+|---|---|
+| CUA 短拖火炮到 `(963,680)`，鱼雷拖入取消区，再短拖鱼雷到 `(933,775)` | 火炮 `drag` 为 `op:2`。取消后 `cancelEnds=1`，仍为 `op:2`。鱼雷 `drag` 为 `op:3`。 |
+| CUA 点商店「重试」、把鱼雷拖到商店 `(120,165)`、单独拖左摇杆 | 收到 `SHOP node=m0_retry_sync_btn` 和摇杆 `start/move/end`，三项均无新 `INTENT`，仍为 `op:3`。 |
+| CLI 保持 W，CUA 拖火炮到 `(970,674)`，先松火炮再松 W | `CONTROL seq=107 moving=true`，提交 `op:4`。短拖只采到 1 帧。 |
+| CLI 保持 S，`Start-UiSwipe '1418,240' '1500,310' 17` 拖鱼雷。拖动中用 CUA 按放 `s`，CLI 释放 S | `seq=169 moving=false` 时仍为 `active=torpedo`、`aimMode=drag`，滑动结束才提交 `op:5`。 |
+| CLI 持续按 W，`Start-UiSwipe '1635,277' '1525,310' 4.5` 拖火炮 | [航行中瞄准 32%](../../docs/m1-playtest/sailing-aim.png)对应 `rangeFraction=0.3151`。`seq=172..201`，259 帧均在移动，累计 43.999 米，松炮提交 `op:6`。 |
+
+PC 鼠标与模拟触摸共用 `TouchID=0`。真实触屏双指同时操船与瞄准的两种释放顺序、同号新按下后旧松手才到达的乱序场景仍待实测。
