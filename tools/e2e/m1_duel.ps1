@@ -108,6 +108,20 @@ function Save-DuelResult([string]$Name, [int]$PlayerHp, [int]$BotHp) {
   return $sample.client
 }
 
+function Confirm-DuelHeading {
+  $pose = Read-ShipPose server
+  # 位置纠偏的最后一次按键可能是南行。用最短操船输入朝北，再回读实际船头。
+  $headingToleranceDegrees = 0.2
+  if ([Math]::Abs(([double]$pose.heading + 180) % 360 - 180) -gt $headingToleranceDegrees) {
+    Send-ShipInput D 40
+    $pose = Read-ShipPose server
+  }
+  if ($pose.moving -ne "false" -or [Math]::Abs(([double]$pose.heading + 180) % 360 - 180) -gt $headingToleranceDegrees) {
+    throw "试射点未朝北停稳，实际航向 $($pose.heading)"
+  }
+  return $pose
+}
+
 function Test-DuelInputs {
   $report.duel.scene = Read-DuelProbe server m1_scene_probe
   $scene = Read-ProbeFields $report.duel.scene "M1_SCENE"
@@ -144,7 +158,7 @@ function Test-DuelInputs {
     Move-ShipAxis x $x
     Move-ShipAxis z $z
   }
-  $report.duel.outside = Read-ShipPose server
+  $report.duel.outside = Confirm-DuelHeading
   $before = Wait-Duel {
     $sample = Read-Gestures
     if ($sample.inHarbor -eq "false") { return $sample }
@@ -208,7 +222,7 @@ return tostring(math.abs(($x-p.x)*(q.z-p.z)-($z-p.z)*(q.x-p.x))<0.01 and $x>=p.x
     }
   } "鱼雷门线终止"
   Move-ShipAxis z ([double]$report.duel.outside.z)
-  $report.duel.returned = Read-ShipPose server
+  $report.duel.returned = Confirm-DuelHeading
   Save-Report
 }
 
