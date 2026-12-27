@@ -3,6 +3,9 @@ local combat = require("common.m1.combat_protocol")
 local ballistics = require("common.m1.ballistics")
 local area = {}
 
+area.CLAIM_REPLAY_SECONDS = 10
+area.CLAIM_REPLAY_LIMIT = 32
+
 function area.new(viewDistance)
   return { distance = viewDistance, objects = {}, views = {}, shotsBySalvo = {} }
 end
@@ -138,14 +141,58 @@ local function visible_events(events, field, session, now)
   return relevant
 end
 
+local function claim_key(claim)
+  return claim.item .. "\0" .. claim.id .. "\0" .. tostring(claim.batch)
+end
+
+local function prune_claims(view, now)
+  local kept = {}
+  for _, entry in ipairs(view.claimHistory or {}) do
+    if now - entry.sentAt <= area.CLAIM_REPLAY_SECONDS then kept[#kept + 1] = entry end
+  end
+  view.claimHistory = kept
+end
+
+-- 只为实际收到过该增量的观察者记下归属，数量与时限均有界。
+local function remember_claims(view, claims, now)
+  prune_claims(view, now)
+  local known = {}
+  for _, entry in ipairs(view.claimHistory) do known[claim_key(entry.claim)] = true end
+  for _, claim in ipairs(claims) do
+    local key = claim_key(claim)
+    if not known[key] then
+      known[key] = true
+      view.claimHistory[#view.claimHistory + 1] = {
+        version = view.version, sentAt = now, claim = combat.copy(claim),
+      }
+    end
+  end
+  while #view.claimHistory > area.CLAIM_REPLAY_LIMIT do table.remove(view.claimHistory, 1) end
+end
+
+local function missed_claims(view, appliedVersion, now)
+  prune_claims(view, now)
+  local missed = {}
+  for _, entry in ipairs(view.claimHistory) do
+    if entry.version > appliedVersion then missed[#missed + 1] = combat.copy(entry.claim) end
+  end
+  return missed
+end
+
 function area.refresh(field, session, now, request, hits, claims)
   if not session.shipPosition or not session.voyageId then return nil end
   local view = field.views[session.entryId]
+  local existing = view ~= nil and view.voyageId == session.voyageId
+    and view.connectionEpoch == session.connectionEpoch
+  local appliedVersion = request and existing and request.appliedAreaVersion or nil
   if request then
     if not combat.valid_area_request(request) or request.entryId ~= session.entryId
       or request.voyageId ~= session.voyageId or request.connectionEpoch ~= (session.connectionEpoch or 1) then return nil end
-    if not view or view.voyageId ~= session.voyageId or view.connectionEpoch ~= session.connectionEpoch then
-      view = { version = 0, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch, visible = {} }
+    if not existing then
+      view = {
+        version = 0, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch,
+        visible = {}, claimHistory = {},
+      }
       field.views[session.entryId] = view
     end
   end
@@ -166,10 +213,19 @@ function area.refresh(field, session, now, request, hits, claims)
   if next(changes) or #removed > 0 or #relevant > 0 or #pickups > 0 then
     view.version = view.version + 1
     view.visible = visible
+    if not request and #pickups > 0 then remember_claims(view, pickups, now) end
   elseif not request then
     return nil
   end
-  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, relevant, pickups)
+  local replayClaims
+  if request and appliedVersion ~= nil then
+    local missed = missed_claims(view, appliedVersion, now)
+    if #missed > 0 then replayClaims = missed end
+  end
+  return combat.build_area_message(
+    session, view.version, request, request and visible or changes, removed, relevant,
+    request and replayClaims or pickups, replayClaims ~= nil
+  )
 end
 
 return area
