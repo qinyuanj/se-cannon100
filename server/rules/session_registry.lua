@@ -3,6 +3,7 @@
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
+local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
 
@@ -51,29 +52,61 @@ local function clone_session_view(session)
   }
 end
 
+local function collect_occupied_positions(state)
+  local positions = {}
+  if state.berthAllocator then
+    local reservations = berth_allocator.list_reservations(state.berthAllocator)
+    for index = 1, #reservations do
+      positions[#positions + 1] = reservations[index]
+    end
+  end
+  for _, session in pairs(state.sessionsByAccount) do
+    if session.voyageId ~= nil and session.shipPosition ~= nil then
+      positions[#positions + 1] = copy_position(session.shipPosition)
+    end
+  end
+  return positions
+end
+
 local function allocate_berth(state)
   for _, spawn in ipairs(state.spawnPoints) do
     for slotIndex = 1, spawn.capacity do
       if spawn.occupants[slotIndex] == nil then
-        return spawn, slotIndex
+        if not state.berthAllocator then
+          return spawn, slotIndex, copy_position(spawn.position)
+        end
+        local position = berth_allocator.choose(
+          state.berthAllocator,
+          spawn.position,
+          collect_occupied_positions(state)
+        )
+        if position then
+          return spawn, slotIndex, position
+        end
+        return nil, nil
       end
     end
   end
   return nil, nil
 end
 
-local function release_berth(state, spawnPointId, slotIndex)
-  if not spawnPointId or not slotIndex then
-    return
-  end
-  for _, spawn in ipairs(state.spawnPoints) do
-    if spawn.id == spawnPointId then
-      if spawn.occupants[slotIndex] ~= nil then
-        spawn.occupants[slotIndex] = nil
-        state.occupiedCapacity = state.occupiedCapacity - 1
+local function release_berth(state, spawnPointId, slotIndex, accountKey)
+  if spawnPointId and slotIndex then
+    for _, spawn in ipairs(state.spawnPoints) do
+      if spawn.id == spawnPointId then
+        local occupant = spawn.occupants[slotIndex]
+        if occupant ~= nil and (accountKey == nil or occupant == accountKey) then
+          spawn.occupants[slotIndex] = nil
+          if state.occupiedCapacity > 0 then
+            state.occupiedCapacity = state.occupiedCapacity - 1
+          end
+        end
+        break
       end
-      return
     end
+  end
+  if state.berthAllocator and accountKey then
+    berth_allocator.release(state.berthAllocator, accountKey, spawnPointId, slotIndex)
   end
 end
 
@@ -110,7 +143,7 @@ local function build_snapshot_message(session, requestId)
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds)
-  local spawn, slotIndex = allocate_berth(state)
+  local spawn, slotIndex, position = allocate_berth(state)
   if not spawn then
     return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
   end
@@ -122,12 +155,21 @@ local function spawn_ship_for_session(state, session, nowSeconds)
   session.combat = { cooldowns = {} }
   session.spawnPointId = spawn.id
   session.slotIndex = slotIndex
-  session.shipPosition = copy_position(spawn.position)
+  session.shipPosition = copy_position(position)
   session.shipHeadingDeg = spawn.headingDeg
   session.state = constants.SESSION_STATE.ACTIVE
   session.recoveryStatus = constants.RECOVERY_STATUS.READY
   session.snapshotVersion = session.snapshotVersion + 1
   session.updatedAtSeconds = nowSeconds
+  if state.berthAllocator then
+    berth_allocator.reserve(
+      state.berthAllocator,
+      session.accountKey,
+      spawn.id,
+      slotIndex,
+      session.shipPosition
+    )
+  end
   return true, nil
 end
 
@@ -155,6 +197,7 @@ function session_registry.new(config)
     spawnPoints = spawns,
     totalCapacity = totalCapacity,
     occupiedCapacity = 0,
+    berthAllocator = berth_allocator.new(config.harbor),
     entrySeq = 0,
     voyageSeq = 0,
     sessionsByAccount = {},
@@ -335,6 +378,47 @@ function session_registry.fail_recovery(state, accountKey, nowSeconds)
   }
 end
 
+function session_registry.fail_spawn(state, accountKey, voyageId, nowSeconds)
+  local session = state.sessionsByAccount[accountKey]
+  if not session then
+    return { action = "missing_session", reason = constants.REJECT_REASON.STALE_ENTRY }
+  end
+  if type(voyageId) ~= "string" or #voyageId == 0 or session.voyageId ~= voyageId then
+    return { action = "ignored", reason = constants.REJECT_REASON.STALE_VOYAGE }
+  end
+  if session.state ~= constants.SESSION_STATE.ACTIVE then
+    return { action = "ignored", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
+  end
+
+  local entryId = session.entryId
+  local spawnPointId = session.spawnPointId
+  local slotIndex = session.slotIndex
+  release_berth(state, spawnPointId, slotIndex, accountKey)
+
+  session.voyageId = nil
+  session.weaponReceipts = {}
+  session.combat = { cooldowns = {} }
+  session.spawnPointId = nil
+  session.slotIndex = nil
+  session.shipPosition = nil
+  session.shipHeadingDeg = nil
+  session.state = constants.SESSION_STATE.RECOVERING
+  session.recoveryStatus = constants.RECOVERY_STATUS.FAILED
+  session.snapshotVersion = session.snapshotVersion + 1
+  session.updatedAtSeconds = nowSeconds
+
+  return {
+    action = "spawn_failed",
+    accountKey = accountKey,
+    entryId = entryId,
+    voyageId = voyageId,
+    spawnPointId = spawnPointId,
+    slotIndex = slotIndex,
+    session = clone_session_view(session),
+    message = build_snapshot_message(session, session.lastRequestId),
+  }
+end
+
 function session_registry.handle_sync_request(state, sender, payload, nowSeconds)
   local accountKey = type(sender) == "table" and sender.accountKey or nil
   local actorKind = type(sender) == "table" and sender.actorKind or constants.ACTOR_KINDS.PLAYER
@@ -437,7 +521,7 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
   local spawnPointId = session.spawnPointId
   local slotIndex = session.slotIndex
 
-  release_berth(state, spawnPointId, slotIndex)
+  release_berth(state, spawnPointId, slotIndex, accountKey)
   state.closedEntryIds[entryId] = true
   state.sessionsByAccount[accountKey] = nil
   session.state = constants.SESSION_STATE.LEFT
