@@ -458,6 +458,24 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(1, bus.remote.OnServerEvent.registrations)
   end)
 
+  it("视距内移动只发区域位置增量，重复同一舰船位置不递增观察者版本", function()
+    local bus = fixture.start({ viewDistance = 10 })
+    local bot = bus.server:register_bot({ accountKey = "bot" }).session
+    bus:step(0.05)
+    local state = bus.client.syncState
+    local version = state.area.version
+    assert.are.equal(0, state.area.objects[bot.voyageId].position.x)
+
+    bus.server:update_ship_pose("bot", { x = 4, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.are.equal(version + 1, state.area.version)
+    assert.are.equal(4, state.area.objects[bot.voyageId].position.x)
+
+    bus.server:update_ship_pose("bot", { x = 4, y = 0, z = 0 }, 0)
+    bus:step(0.05)
+    assert.are.equal(version + 1, state.area.version)
+  end)
+
   it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
     local scene = require("common.m1.scene_config").get_scene()
     local bus = fixture.start({ combat = { scene = scene, sweep = function() end } })

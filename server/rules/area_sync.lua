@@ -22,12 +22,18 @@ function area.publish(field, object, shot)
   return true
 end
 
+local function same_position(first, second)
+  return type(first) == "table" and type(second) == "table"
+    and first.x == second.x and first.y == second.y and first.z == second.z
+end
+
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
 function area.publish_ship(field, voyageId, position, state)
   local last = field.objects[voyageId]
   if last and last.hp == state.hp and last.hullTier == state.hullTier and last.skin == state.skin
-    and last.maxHp == state.maxHp and last.shieldUntil == state.shieldUntil then return end
-  area.publish(field, {
+    and last.maxHp == state.maxHp and last.shieldUntil == state.shieldUntil
+    and same_position(last.position, position) then return false end
+  return area.publish(field, {
     kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
     maxHp = state.maxHp, shieldUntil = state.shieldUntil,
   })
@@ -41,10 +47,14 @@ end
 
 function area.move_ship(field, id, position)
   local ship = field.objects[id]
-  if ship and ship.kind == "ship" then
-    ship.position = combat.copy(position)
-    field.dirty = true
-  end
+  if not ship or ship.kind ~= "ship" then return false end
+  if same_position(ship.position, position) then return false end
+  local moved = combat.copy(ship)
+  moved.position = combat.copy(position)
+  if not combat.valid_object(moved) then return false end
+  field.objects[id] = moved
+  field.dirty = true
+  return true
 end
 
 function area.leave(field, entryId, voyageId)

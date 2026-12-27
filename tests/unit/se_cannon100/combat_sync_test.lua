@@ -235,6 +235,51 @@ describe("本人战斗同步", function()
     assert.are.equal(2, client.area.objects.island.batch)
   end)
 
+  it("舰船在视距内移动只发布位置增量，同一坐标重复上报不空转版本", function()
+    local area = require("server.rules.area_sync")
+    local field = area.new(10)
+    local session = {
+      entryId = "entry-observer", voyageId = "observer", connectionEpoch = 1,
+      shipPosition = { x = 0, y = 0, z = 0 },
+    }
+    local ship = { kind = "ship", id = "target", position = { x = 2, y = 0, z = 0 }, hp = 500, maxHp = 500 }
+    local bottle = {
+      kind = "pickup", id = "bottle", item = "bottle", batch = 1, position = { x = 3, y = 0, z = 0 },
+    }
+    assert.is_true(area.publish(field, ship))
+    assert.is_true(area.publish(field, bottle))
+    local request = require("common.m1.combat_protocol").build_area_request(session, "area-open")
+    local initial = area.refresh(field, session, 5, request)
+    assert.are.equal(1, initial.areaVersion)
+    assert.is_not_nil(initial.objects.target)
+    assert.is_not_nil(initial.objects.bottle)
+
+    assert.is_true(area.move_ship(field, "target", { x = 6, y = 0, z = 1 }))
+    local moved = area.refresh(field, session, 5.1)
+    assert.are.equal(2, moved.areaVersion)
+    assert.are.same({ x = 6, y = 0, z = 1 }, moved.objects.target.position)
+    assert.is_nil(moved.objects.bottle)
+    assert.are.same({}, moved.removed)
+    assert.are.equal(500, moved.objects.target.hp)
+
+    assert.is_false(area.move_ship(field, "target", { x = 6, y = 0, z = 1 }))
+    assert.is_nil(area.refresh(field, session, 5.2))
+    assert.are.equal(2, field.views[session.entryId].version)
+
+    local public = { hp = 500, maxHp = 500, hullTier = 1, skin = "basic" }
+    assert.is_true(area.publish_ship(field, "patrol", { x = 1, y = 0, z = 0 }, public))
+    local added = area.refresh(field, session, 5.3)
+    assert.are.equal(3, added.areaVersion)
+    assert.are.same({ x = 1, y = 0, z = 0 }, added.objects.patrol.position)
+    assert.is_false(area.publish_ship(field, "patrol", { x = 1, y = 0, z = 0 }, public))
+    assert.is_nil(area.refresh(field, session, 5.4))
+    assert.is_true(area.publish_ship(field, "patrol", { x = 2, y = 0, z = 0 }, public))
+    local repositioned = area.refresh(field, session, 5.5)
+    assert.are.equal(4, repositioned.areaVersion)
+    assert.are.same({ x = 2, y = 0, z = 0 }, repositioned.objects.patrol.position)
+    assert.are.equal(500, repositioned.objects.patrol.hp)
+  end)
+
   it("区域先丢响应再丢增量，只重请区域，期间本人回执正常到达，旧快照不能覆盖新对象", function()
     local area = require("server.rules.area_sync")
     local server, sender, client = join()

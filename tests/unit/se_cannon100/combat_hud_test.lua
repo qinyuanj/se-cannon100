@@ -863,4 +863,123 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
   end)
+
+  it("角色晚到或重建保留同一航次区域，重建后恢复剩余在飞弹与附近舰船表现", function()
+    for _, repopulateWhileAbsent in ipairs({ false, true }) do
+      local s = make_scene()
+      local salvo = make_area_salvo("rebuild", 99.5, { 1, 2, 3 })
+      local remote = {
+        kind = "ship", id = "v2", position = { x = 60, y = 0, z = 55 },
+        hp = 350, maxHp = 500, hullTier = 1, skin = "basic",
+      }
+      local objects = { rebuild = salvo, v2 = remote }
+      local areaState = { version = 1, objects = objects }
+      s.state.serverNow = 100
+      s.runtime.syncState.area = areaState
+      s.hooks.onAreaChanged(s.runtime, objects, nil)
+      local d = s.combatHud:get_debug_snapshot()
+      assert.are.equal(3, d.vfx.activeProjectileCount)
+      assert.are.equal(1, d.vfx.nearbyHpBars)
+
+      s.runtime.syncState.characterId = nil
+      s.hooks.onCharacterRemoving(s.runtime)
+      d = s.combatHud:get_debug_snapshot()
+      assert.are.equal(0, d.vfx.activeProjectileCount)
+      assert.are.equal(0, d.vfx.activeEffectCount)
+      assert.are.equal(0, d.vfx.nearbyHpBars)
+      assert.is_true(d.previewSubscriptionActive)
+
+      if repopulateWhileAbsent then
+        areaState.version = 2
+        areaState.objects = {
+          rebuild = make_area_salvo("rebuild", 99.5, { 1, 2, 3 }),
+          v2 = remote,
+        }
+        s.hooks.onAreaChanged(s.runtime, areaState.objects, nil)
+        d = s.combatHud:get_debug_snapshot()
+        assert.are.equal(3, d.vfx.activeProjectileCount)
+        assert.are.equal(1, d.vfx.nearbyHpBars)
+      end
+
+      s.runtime.syncState.characterId = "char-2"
+      s.hooks.onBindPresentation(s.runtime, {
+        action = "bind_presentation", entryId = "entry", voyageId = "v1",
+        characterId = "char-2", shipPosition = s.snapshot.shipPosition, shipHeadingDeg = 0,
+      }, {})
+      s.tick(0.05)
+      d = s.combatHud:get_debug_snapshot()
+      assert.are.equal(3, d.vfx.activeProjectileCount)
+      assert.are.equal(1, d.vfx.nearbyHpBars)
+      assert.are.equal("350 / 500", find_scene_node(s.state, "hud_舰船血条"):FindFirstChild("label_生命").Text)
+      for index = 1, 3 do
+        assert.is_not_nil(d.vfx.projectiles["rebuild:" .. index])
+      end
+      s.combatHud:stop()
+    end
+  end)
+
+  it("角色重建不重播已命中弹，复活进入新航次回收旧弹、旧区域表现并挂接晚到新船", function()
+    local s = make_scene()
+    local full = make_area_salvo("persist", 99.5, { 1, 2, 3 })
+    local remote = {
+      kind = "ship", id = "enemy2", position = { x = 60, y = 0, z = 55 },
+      hp = 350, maxHp = 500, hullTier = 1, skin = "basic",
+    }
+    local areaState = { version = 1, objects = { persist = full, enemy2 = remote } }
+    s.state.serverNow = 100
+    s.runtime.syncState.area = areaState
+    s.hooks.onAreaChanged(s.runtime, areaState.objects, nil)
+    local hit = {
+      salvoId = "persist", shotIndex = 1, targetVoyageId = "enemy2", hp = 350,
+      position = { x = 60, y = 1, z = 55 },
+    }
+    local remaining = make_area_salvo("persist", 99.5, { 2, 3 })
+    areaState.version = 2
+    areaState.objects = { persist = remaining, enemy2 = remote }
+    s.hooks.onAreaChanged(s.runtime, areaState.objects, hit)
+    local d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(2, d.vfx.activeProjectileCount)
+    assert.are.equal(1, d.vfx.stats.impacts)
+    assert.is_nil(d.vfx.projectiles["persist:1"])
+
+    s.runtime.syncState.characterId = nil
+    s.hooks.onCharacterRemoving(s.runtime)
+    s.runtime.syncState.characterId = "char-2"
+    s.hooks.onBindPresentation(s.runtime, {
+      action = "bind_presentation", entryId = "entry", voyageId = "v1",
+      characterId = "char-2", shipPosition = s.snapshot.shipPosition, shipHeadingDeg = 0,
+    }, {})
+    s.tick(0.05)
+    s.hooks.onWeaponReceipt(s.runtime, {
+      weapon = "cannon", accepted = true, cooldownUntil = 105, salvo = full,
+    })
+    s.tick(0.05)
+    d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(2, d.vfx.activeProjectileCount)
+    assert.are.equal(1, d.vfx.stats.impacts)
+    assert.is_nil(d.vfx.projectiles["persist:1"])
+    assert.is_not_nil(d.vfx.projectiles["persist:2"])
+    assert.is_not_nil(d.vfx.projectiles["persist:3"])
+
+    -- 复活快照进入新航次时同步层先清空区域对象，HUD 同一拍回收旧画面。
+    s.runtime.syncState.area = { version = 0, objects = {} }
+    s.apply_combat({ hp = 500 }, { voyageId = "v2" })
+    s.tick(0.05)
+    d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(0, d.vfx.activeProjectileCount)
+    assert.are.equal(0, d.vfx.activeEffectCount)
+    assert.are.equal(0, d.vfx.nearbyHpBars)
+    assert.is_nil(s.shipPresentation:get_bound_ship_unit())
+    assert.is_true(s.hull.ModelVisible == nil or s.hull.ModelVisible ~= false)
+
+    local newHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(55, 0, 45), ModelVisible = true,
+    })
+    newHull.Parent = s.worldRoot
+    s.tick(0.1)
+    assert.are.equal(newHull, s.shipPresentation:get_bound_ship_unit())
+    assert.are_not.equal(s.hull, s.shipPresentation:get_bound_ship_unit())
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeProjectileCount)
+    s.combatHud:stop()
+  end)
 end)
