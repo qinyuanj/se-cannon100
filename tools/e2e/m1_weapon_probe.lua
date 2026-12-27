@@ -56,9 +56,10 @@ end
 local motion, lastIntent
 local function describe_motion()
   if not motion then return "frames=0" end
-  return string.format("seq=%d..%d frames=%d joystick=%d wasd=%d moving=%d meters=%.3f from=%.3f,%.3f to=%.3f,%.3f",
+  return string.format("seq=%d..%d frames=%d joystick=%d wasd=%d moving=%d meters=%.3f from=%.3f,%.3f to=%.3f,%.3f"
+    .. " leftFrames=%d rightFrames=%d",
     motion.firstSeq, motion.seq, motion.frames, motion.joystick, motion.wasd, motion.moving, motion.meters,
-    motion.startX, motion.startZ, motion.x, motion.z)
+    motion.startX, motion.startZ, motion.x, motion.z, motion.leftFrames, motion.rightFrames)
 end
 
 local function describe_hud()
@@ -101,7 +102,7 @@ local function record_aim(aim)
     local position = presentation:get_bound_ship_unit():GetPivot().Position
     motion = {
       active = true, firstSeq = state.mapper.inputSeq, seq = state.mapper.inputSeq,
-      frames = 0, joystick = 0, wasd = 0, moving = 0, meters = 0,
+      frames = 0, joystick = 0, wasd = 0, moving = 0, meters = 0, leftFrames = 0, rightFrames = 0,
       startX = position.x, startZ = position.z, x = position.x, z = position.z,
     }
   end
@@ -123,6 +124,16 @@ listen(run.Heartbeat, function()
   motion.meters = motion.meters + math.sqrt(dx * dx + dz * dz)
   motion.x, motion.z = position.x, position.z
   motion.frames = motion.frames + 1
+  local preview = hud and hud.currentPreview
+  if preview and hud.reticleNode.Visible and hud.reticleLabel.Visible then
+    local marker, target = hud.reticleNode.Position, preview.surfaceTarget
+    local errorXZ = (marker.x - target.x) ^ 2 + (marker.z - target.z) ^ 2
+    if errorXZ < 0.002 ^ 2 then
+      local text = hud.reticleLabel.Text
+      if preview.side == "left" and text:find("左舷", 1, true) then motion.leftFrames = motion.leftFrames + 1 end
+      if preview.side == "right" and text:find("右舷", 1, true) then motion.rightFrames = motion.rightFrames + 1 end
+    end
+  end
   local held = input:IsKeyDown(Enums.KeyCode.W) or input:IsKeyDown(Enums.KeyCode.A)
     or input:IsKeyDown(Enums.KeyCode.S) or input:IsKeyDown(Enums.KeyCode.D)
   local length = input:GetJoystickMoveLength()

@@ -169,8 +169,10 @@ function Test-DuelInputs {
   Invoke-DuelCode client "$($gui):SimulateSwipe(Vector2.New($from),Vector2.New($to),5) return 'started'" | Out-Null
   $report.duel.aim = Wait-Duel {
     $sample = Read-Gestures
-    if ($sample.aimMode -eq "drag" -and $sample.preview -in "left","right") { return $sample }
-  } "拖动瞄准"
+    if ($sample.aimMode -eq "drag" -and $sample.preview -eq "left" -and [int]$sample.leftFrames -gt 0) {
+      return $sample
+    }
+  } "出港后左舷落点预览缺失"
   Send-ShipInput A 350
   Save-DuelShot aiming
   $drag = Wait-Duel {
@@ -180,6 +182,9 @@ function Test-DuelInputs {
   $report.duel.drag = $drag
   if ([double]$drag.meters -lt 1 -or [int]$drag.intents -ne ([int]$after.intents + 1)) {
     throw "拖动期间未航行或松手提交次数异常"
+  }
+  if ([int]$drag.rightFrames -lt 1 -or [int]$drag.leftFrames -lt 1) {
+    throw "同一次拖瞄转向前后的左右舷标记或落点坐标异常"
   }
   Send-WeaponTouch torpedo
   Save-DuelShot gate
