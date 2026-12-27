@@ -130,12 +130,22 @@ local function valid_death(death)
     and (death.reviveSafe == nil or integer(death.reviveSafe))
 end
 
+local function valid_pickup(receipt)
+  return only_fields(receipt, {
+    id = true, row = true, status = true, at = true, xpQuarters = true, moved = true,
+  }) and identifier(receipt.id) and integer(receipt.row) and receipt.row >= 2 and receipt.row <= 18
+    and (receipt.status == "pending" or receipt.status == "confirmed") and finite(receipt.at)
+    and (receipt.xpQuarters == nil or integer(receipt.xpQuarters))
+    and (receipt.moved == nil or type(receipt.moved) == "boolean")
+end
+
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
     ownedAmmo = true, equipment = true, sprintUntil = true, stunnedUntil = true, repairUntil = true,
     chainStacks = true, igniteStacks = true,
+    pickup = true, boostUntil = true, stormUntil = true, rainUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
@@ -144,6 +154,10 @@ function combat.valid_state(value)
   return public_ship_fields(value)
     and (value.ammoId == nil or ammo.is_cannon_ammo(value.ammoId))
     and (value.sealedUntil == nil or finite(value.sealedUntil))
+    and (value.boostUntil == nil or finite(value.boostUntil))
+    and (value.stormUntil == nil or finite(value.stormUntil))
+    and (value.rainUntil == nil or finite(value.rainUntil))
+    and (value.pickup == nil or valid_pickup(value.pickup))
     and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, nil, ammo.is_cannon_ammo))
     and (value.stunnedUntil == nil or finite(value.stunnedUntil))
     and (value.repairUntil == nil or finite(value.repairUntil))
@@ -372,13 +386,32 @@ function combat.valid_area_request(msg)
     })
 end
 
-function combat.build_area_message(session, version, request, objects, removed, hits)
+local function valid_claim(claim)
+  return only_fields(claim, {
+    id = true, item = true, batch = true, voyageId = true, position = true, at = true,
+  }) and identifier(claim.id) and identifier(claim.voyageId) and integer(claim.batch)
+    and (claim.item == "chest" or claim.item == "bottle") and position(claim.position) and finite(claim.at)
+end
+
+local function valid_events(events, validate)
+  if events == nil then return true end
+  if type(events) ~= "table" then return false end
+  local count = 0
+  for index, event in pairs(events) do
+    if not integer(index) or index < 1 or index > #events or not validate(event) then return false end
+    count = count + 1
+  end
+  return count == #events
+end
+
+function combat.build_area_message(session, version, request, objects, removed, hits, claims)
   local kind = request and types.AREA_SNAPSHOT or types.AREA_DELTA
   local msg = header(kind, session, request and request.requestId)
   msg.areaVersion = version
   msg.objects = copy(objects)
   msg.removed = request and {} or removed
   if hits and #hits > 0 then msg.hits = copy(hits) end
+  if claims and #claims > 0 then msg.claims = copy(claims) end
   return msg
 end
 
@@ -386,20 +419,12 @@ function combat.valid_area_message(msg)
   if not valid_header(msg) or not integer(msg.areaVersion) or type(msg.objects) ~= "table"
     or type(msg.removed) ~= "table" then return false end
   if msg.type == types.AREA_SNAPSHOT then
-    if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil then return false end
+    if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil or msg.claims ~= nil then return false end
   elseif msg.type ~= types.AREA_DELTA or msg.requestId ~= nil then
     return false
   end
-  if msg.hit ~= nil then return false end
-  if msg.hits ~= nil then
-    if type(msg.hits) ~= "table" then return false end
-    local count = 0
-    for i, hit in pairs(msg.hits) do
-      if not integer(i) or i < 1 or i > #msg.hits or not combat.valid_hit(hit) then return false end
-      count = count + 1
-    end
-    if count ~= #msg.hits then return false end
-  end
+  if msg.hit ~= nil or not valid_events(msg.hits, combat.valid_hit)
+    or not valid_events(msg.claims, valid_claim) then return false end
   for id, object in pairs(msg.objects) do
     if not combat.valid_object(object) or id ~= object.id then return false end
   end

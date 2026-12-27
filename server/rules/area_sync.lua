@@ -127,7 +127,18 @@ local function nearby(observer, object, distance, now)
   return false
 end
 
-function area.refresh(field, session, now, request, hits)
+local function visible_events(events, field, session, now)
+  local relevant = {}
+  for _, event in ipairs(events or {}) do
+    if session.voyageId == event.voyageId or session.voyageId == event.targetVoyageId
+      or nearby(session.shipPosition, event, field.distance, now) then
+      relevant[#relevant + 1] = event
+    end
+  end
+  return relevant
+end
+
+function area.refresh(field, session, now, request, hits, claims)
   if not session.shipPosition or not session.voyageId then return nil end
   local view = field.views[session.entryId]
   if request then
@@ -149,23 +160,16 @@ function area.refresh(field, session, now, request, hits)
   for id in pairs(view.visible) do
     if not visible[id] then removed[#removed + 1] = id end
   end
-  -- 命中是一次性事件，补发只包含现存对象。发射方和受击方也需要本次命中。
-  local relevant = {}
-  if hits and not request then
-    for _, hit in ipairs(hits) do
-      if session.voyageId == hit.voyageId or session.voyageId == hit.targetVoyageId
-        or nearby(session.shipPosition, hit, field.distance, now) then
-        relevant[#relevant + 1] = hit
-      end
-    end
-  end
-  if next(changes) or #removed > 0 or #relevant > 0 then
+  -- 补发只包含现存对象，命中和领取提示仅随本次增量发送。
+  local relevant = visible_events(not request and hits, field, session, now)
+  local pickups = visible_events(not request and claims, field, session, now)
+  if next(changes) or #removed > 0 or #relevant > 0 or #pickups > 0 then
     view.version = view.version + 1
     view.visible = visible
   elseif not request then
     return nil
   end
-  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, relevant)
+  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, relevant, pickups)
 end
 
 return area

@@ -274,7 +274,7 @@ local function handle_area(state, msg, nowSeconds)
   for id, object in pairs(msg.objects) do area.objects[id] = object end
   for _, id in pairs(msg.removed) do area.objects[id] = nil end
   area.version = msg.areaVersion
-  return { action = "area_applied", area = area, hits = msg.hits }
+  return { action = "area_applied", area = area, hits = msg.hits, claims = msg.claims }
 end
 
 local function check_versions(state, msg, nowSeconds)

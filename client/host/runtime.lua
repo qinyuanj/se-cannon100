@@ -144,6 +144,9 @@ function runtime.start(hooks)
         else
           safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil)
         end
+        for _, claim in ipairs(res.claims or {}) do
+          safe_call(instance.hooks.onPickupClaim, instance, claim)
+        end
       elseif res.message then
         send_message(res.message)
       elseif res.action == "rejected" then

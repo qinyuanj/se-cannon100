@@ -308,6 +308,54 @@ describe("本人战斗同步", function()
     assert.are.same({}, client.area.objects)
   end)
 
+  it("宝箱移除随同一增量公布胜者，附近可见，远处与重发不重复播报", function()
+    local combat = require("common.m1.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local _, _, client = join()
+    local observer = client.currentSnapshot
+    local position = { x = 5, y = 0, z = 0 }
+    local box = { kind = "pickup", id = "box:1", item = "chest", batch = 1, position = position }
+    assert.is_true(area.publish(field, box))
+    local request = sync.request_area(client, 3).message
+    sync.handle_server_message(client, area.refresh(field, observer, 3, request), 3)
+    assert.are.same(box, client.area.objects[box.id])
+    local far = {
+      entryId = "other", voyageId = "far", connectionEpoch = 1, shipPosition = { x = 210, y = 0, z = 0 },
+    }
+    area.refresh(field, far, 3, combat.build_area_request(far, "far"))
+
+    area.remove(field, box.id)
+    local claims = { { id = box.id, item = box.item, batch = box.batch, position = position,
+      voyageId = "winner", at = 4 } }
+    local delta = area.refresh(field, observer, 4, nil, nil, claims)
+    local applied = sync.handle_server_message(client, delta, 4)
+    assert.are.same(claims, applied.claims)
+    assert.is_nil(client.area.objects[box.id])
+    assert.is_nil(sync.handle_server_message(client, delta, 4.1).claims)
+    assert.is_nil(area.refresh(field, far, 4, nil, nil, claims))
+    assert.is_nil(area.refresh(field, observer, 4, request, nil, claims).claims)
+    delta.claims[1].balance = 100
+    assert.is_false(combat.valid_area_message(delta))
+  end)
+
+  it("拾取结果仅下发本人，拒收伪造的行号、额外字段和非法截止时间", function()
+    local combat = require("common.m1.combat_protocol")
+    local state = {
+      cooldowns = {}, boostUntil = 14, stormUntil = 17, rainUntil = 9,
+      pickup = { id = "b:7", row = 17, status = "confirmed", at = 7, moved = false },
+    }
+    assert.is_true(combat.valid_state(state))
+    state.pickup.row = 19
+    assert.is_false(combat.valid_state(state))
+    state.pickup.row = 17
+    state.pickup.ownerKey = "forged"
+    assert.is_false(combat.valid_state(state))
+    state.pickup.ownerKey = nil
+    state.rainUntil = math.huge
+    assert.is_false(combat.valid_state(state))
+  end)
+
   it("已就绪后迟到的拒绝不再让商店回到失败态，旧协议拒绝也不终止新请求", function()
     local _, _, client = join()
     local late = protocol.build_sync_rejected(client.currentSnapshot.requestId, "protocol_mismatch")
