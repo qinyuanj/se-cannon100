@@ -199,6 +199,118 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.same({}, selected.profile.growth.choices)
   end)
 
+  it("SE 读回空数组仅归一化已知序列，旧档兼容并保留带 __count=0 的未知对象", function()
+    local backend = datastore_fixture.new()
+    local account = "u_empty_sequences"
+    local store = open_test_store(backend, "srv-empty-writer")
+    local stored = acquire(store, account, "initial", "owner-empty", 100).profile
+    stored.growth.skills = { __count = 0 }
+    stored.growth.choices = { __count = 0 }
+    stored.equipment.owned = { __count = 0 }
+    stored.deathHistory = { __count = 0 }
+    stored.reconciliation.incomingKills = { __count = 0 }
+    stored.reconciliation.outgoingDeaths = { __count = 0 }
+    stored.pendingDeath = {
+      deathId = "death-empty-sequences",
+      status = "pending",
+      level = 1,
+      xpQuarters = 0,
+      skills = { __count = 0 },
+      choices = { __count = 0 },
+      growthSnapshot = {
+        level = 1,
+        xpQuarters = 0,
+        skills = { __count = 0 },
+        choices = { __count = 0 },
+        metadata = { __count = 0, source = "growth_snapshot" },
+      },
+      postDeathRewards = { __count = 0 },
+      metadata = { __count = 0 },
+    }
+    stored.extra = { __count = 0, name = "persist_zero_count" }
+    stored.zeroCountMetadata = { __count = 0 }
+
+    local draft = assert(profile_schema.upgrade_profile(stored))
+    for _, field in ipairs({
+      draft.growth.skills,
+      draft.growth.choices,
+      draft.equipment.owned,
+      draft.deathHistory,
+      draft.reconciliation.incomingKills,
+      draft.reconciliation.outgoingDeaths,
+      draft.pendingDeath.skills,
+      draft.pendingDeath.choices,
+      draft.pendingDeath.growthSnapshot.skills,
+      draft.pendingDeath.growthSnapshot.choices,
+      draft.pendingDeath.postDeathRewards,
+    }) do
+      assert.are.same({}, field)
+    end
+    assert.are.same({ __count = 0, name = "persist_zero_count" }, draft.extra)
+    assert.are.same({ __count = 0 }, draft.zeroCountMetadata)
+    assert.are.same({ __count = 0, source = "growth_snapshot" }, draft.pendingDeath.growthSnapshot.metadata)
+    assert.are.same({ __count = 0 }, draft.pendingDeath.metadata)
+    assert.are.same({ __count = 0 }, stored.growth.skills)
+
+    local wrongLength = profile_schema.deep_copy(stored)
+    wrongLength.growth.skills = { 10, __count = 0 }
+    assert.is_nil(profile_schema.upgrade_profile(wrongLength))
+
+    local sparse = profile_schema.deep_copy(stored)
+    sparse.reconciliation.outgoingDeaths = {
+      [1] = { deathId = "d1" },
+      [3] = { deathId = "d3" },
+      __count = 3,
+    }
+    assert.is_nil(profile_schema.upgrade_profile(sparse))
+
+    local objectInSequence = profile_schema.deep_copy(stored)
+    objectInSequence.deathHistory = { __count = 0, note = "not_an_array" }
+    assert.is_nil(profile_schema.upgrade_profile(objectInSequence))
+
+    backend:seed_raw("se_cannon100_m1_profile_test", "m1_profile_scope", account, stored)
+    local readStore = open_test_store(backend, "srv-empty-reader")
+    local acquired = acquire(readStore, account, "rejoin", "owner-empty-2", 170)
+    assert.is_true(acquired.ok)
+    assert.is_false(acquired.createdNew)
+    assert.are.same({}, acquired.profile.growth.skills)
+    assert.are.same({}, acquired.profile.pendingDeath.postDeathRewards)
+    assert.are.same({ __count = 0, name = "persist_zero_count" }, acquired.profile.extra)
+    assert.are.same({ __count = 0 }, acquired.profile.zeroCountMetadata)
+
+    local legacy = legacy_v1_profile("u_legacy_empty", base_isolation("test_alpha"))
+    legacy.growth = {
+      level = 1,
+      xpQuarters = 0,
+      skills = { __count = 0 },
+      choices = { __count = 0 },
+    }
+    legacy.equipment = { owned = { __count = 0 }, ammoId = 1 }
+    legacy.deathHistory = { __count = 0 }
+    legacy.reconciliation = {
+      incomingKills = { __count = 0 },
+      outgoingDeaths = { __count = 0 },
+      metadata = { __count = 0 },
+    }
+    legacy.pendingDeath = {
+      deathId = "legacy-empty-sequences",
+      level = 1,
+      xpQuarters = 0,
+      skills = { __count = 0 },
+      choices = { __count = 0 },
+      postDeathRewards = { __count = 0 },
+    }
+    local upgradedLegacy = assert(profile_schema.upgrade_profile(legacy))
+    assert.are.equal(2, upgradedLegacy.schemaVersion)
+    assert.are.same({}, upgradedLegacy.growth.skills)
+    assert.are.same({}, upgradedLegacy.equipment.owned)
+    assert.are.same({}, upgradedLegacy.deathHistory)
+    assert.are.same({}, upgradedLegacy.reconciliation.incomingKills)
+    assert.are.same({}, upgradedLegacy.reconciliation.outgoingDeaths)
+    assert.are.same({}, upgradedLegacy.pendingDeath.postDeathRewards)
+    assert.are.same({ __count = 0 }, upgradedLegacy.reconciliation.metadata)
+  end)
+
   it("M0 schemaVersion=1 旧档连续加载两次保持进度、钻石、永久自瞄开关、操作与商品累计份数并保留未知字段", function()
     local backend = datastore_fixture.new()
     local legacy = legacy_v1_profile("u_veteran", base_isolation("test_alpha"))
