@@ -172,7 +172,7 @@ local function pickup_event(pickup, key, baseline)
     if baseline then return nil end
     local confirmed = pickup.status == "confirmed"
     return {
-        key = key .. "|" .. pickup.status,
+        key = key,
         kind = confirmed and "confirmed" or "pending",
         text = pickup.title .. "奖励" .. pickup.statusText .. "：" .. pickup.value,
         duration = confirmed and 2.8 or 2.6,
@@ -183,7 +183,7 @@ local function kill_event(kill, baseline)
     if baseline then return nil end
     local confirmed = kill.status == "confirmed"
     return {
-        key = "k|" .. kill.deathId .. "|" .. kill.status,
+        key = "k|" .. kill.deathId,
         kind = confirmed and "confirmed" or "pending",
         text = "击沉收益" .. kill.statusText .. "：" .. format_beri(kill.beri)
             .. " + " .. format_quarters(kill.xpQuarters) .. " 经验",
@@ -267,7 +267,7 @@ function reward_view.apply_snapshot(state, snapshot, now)
                 or (summary.streak > 10 and ("超神 " .. summary.streak .. " 连杀") or (summary.streak .. " 连杀"))
             local parts = { label }
             if summary.bounty ~= nil then parts[#parts + 1] = "赏格 " .. format_beri(summary.bounty) end
-            if summary.bountyEarned ~= nil then
+            if summary.bountyEarned ~= nil and (not kill or kill.status ~= "pending" or earnedUp) then
                 parts[#parts + 1] = "本局赏金 " .. format_beri(summary.bountyEarned)
             end
             text = table.concat(parts, " · ")

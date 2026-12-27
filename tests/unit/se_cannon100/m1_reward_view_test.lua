@@ -612,6 +612,7 @@ describe("M1 奖励宿主表现与生命周期", function()
             pickup = { id = "chest_1", row = 2, status = "confirmed", at = 102.3 },
             killReward = { deathId = "d1", status = "pending", beri = 60, xpQuarters = 200 },
         })
+        assert.are.equal("confirmed", h.presenter:get_notice().kind)
         h.tick(2.6)
         assert.are.equal("宝箱奖励已到账：300 万贝里", h.presenter:get_notice().text)
         assert.are.equal("confirmed", h.presenter:get_notice().kind)
@@ -795,13 +796,40 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(0, alive_count(h.state, "EffectUnit"))
     end)
 
-    it("奖励面板固定在右侧中部，避开左上样品窗、顶部 HUD、武器与损管控件", function()
+    it("先后确认两笔收益时，屏幕和队列中对应的待核对提示都及时替换", function()
+        local h = make_host(1920, 1080)
+        local hooks = h.hooks_with({})
+        apply_snapshot(h, hooks, { hp = 500, streak = 0, bounty = 60, bountyEarned = 0 })
+        local labels = h.presenter.labels
+        local panel = find_unit(h.state, "panel_奖励状态")
+        local initialHeight = panel.Size.y
+        assert.is_true(labels.summary.Position.y > labels.earned.Position.y)
+        for _, status in ipairs({ "pending", "confirmed" }) do
+            apply_snapshot(h, hooks, {
+                hp = 500, streak = 0, bounty = 60, bountyEarned = 0,
+                pickup = { id = "c", row = 2, status = status, at = 100 },
+                killReward = { deathId = "d", status = status, beri = 105, xpQuarters = 300 },
+            })
+            assert.are.equal(status, h.presenter:get_notice().kind)
+        end
+        assert.is_true(panel.Size.y > initialHeight)
+        assert.is_true(labels.earned.Position.y > labels.kill.Position.y)
+        assert.is_true(labels.kill.Position.y > labels.pickup.Position.y)
+        h.tick(3)
+        assert.are.equal("击沉收益已到账：105 万贝里 + 75 经验", h.presenter:get_notice().text)
+        h.tick(3)
+        assert.is_nil(h.presenter:get_notice())
+        hooks.onStop(h.runtime)
+    end)
+
+    it("右上奖励区避开样品窗、战斗 HUD、武器与损管控件", function()
         for _, size in ipairs({ { 960, 540 }, { 1280, 720 }, { 1920, 1080 } }) do
             local h = make_host(size[1], size[2])
             local hooks = h.hooks_with({})
             apply_snapshot(h, hooks, {
                 hp = 500, streak = 2, bounty = 105, bountyEarned = 120,
                 stormUntil = 110, shieldUntil = 108,
+                killReward = { deathId = "d", status = "confirmed", beri = 105, xpQuarters = 300 },
                 pickup = { id = "chest_1", row = 2, status = "confirmed", at = 100 },
             })
             local panel_rect = node_rect(find_unit(h.state, "panel_奖励状态"))
@@ -838,6 +866,7 @@ describe("M1 奖励宿主表现与生命周期", function()
                 assert.is_false(rects_overlap(notice_rect, rect), "奖励提示遮挡 " .. name)
             end
             assert.is_true(panel_rect.left >= size[1] * 0.6 and panel_rect.top >= 230)
+            assert.is_true(notice_rect.top + notice_rect.height < panel_rect.top)
             assert.is_true(panel_rect.left + panel_rect.width <= size[1] and panel_rect.top + panel_rect.height <= size[2])
             hooks.onStop(h.runtime)
         end

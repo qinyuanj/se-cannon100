@@ -15,8 +15,9 @@ local MODEL_Y_OFFSET = 0.15
 local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
 local RAIN_Y_OFFSET = 6.0
 local RAIN_SCALE = 2.0
-local PANEL_HEIGHT = 154
-local NOTICE_HEIGHT = 34
+local ROW_HEIGHT = 28
+local PANEL_PADDING = 10
+local NOTICE_HEIGHT = 40
 local NOTICE_GAP = 9
 
 local function safe_call(fn, ...)
@@ -228,21 +229,19 @@ function Methods:_ensure_ui()
         self.uiBuilt = false
         self:_clear_transient()
     end)
-    local noticeW = math.min(380, math.max(240, screen.x * 0.30))
-    local panelW = math.min(320, math.max(220, screen.x * 0.25))
-    local radius = math.min(screen.x * 0.078, screen.y * 0.13)
-    local panelY = math.max(232, 1.85 * radius + radius * 0.58 + 10)
-    local noticeY = panelY + PANEL_HEIGHT + NOTICE_GAP + NOTICE_HEIGHT * 0.5
+    local panelW = math.min(464, math.floor(screen.x * 0.32))
+    local panelY = screen.y - math.min(196, math.floor(screen.y * 0.14))
+    local font = math.min(20, math.floor((panelW - 28) / 20))
     local notice = self:_create_eui("EUIImage", {
-        Parent = root, Name = "panel_奖励提示", Anchor = Vector2.New(1, 0.5),
-        Position = Vector2.New(screen.x - 16, noticeY), Size = Vector2.New(noticeW, NOTICE_HEIGHT),
+        Parent = root, Name = "panel_奖励提示", Anchor = Vector2.New(1, 1),
+        Position = Vector2.New(screen.x - 16, panelY), Size = Vector2.New(panelW, NOTICE_HEIGHT),
         Image = IMAGE_PANEL, Color = self.colors.notice, LocalZOrder = 18,
         TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
     })
     local panel = self:_create_eui("EUIImage", {
-        Parent = root, Name = "panel_奖励状态", Anchor = Vector2.New(1, 0),
+        Parent = root, Name = "panel_奖励状态", Anchor = Vector2.New(1, 1),
         Position = Vector2.New(screen.x - 16, panelY),
-        Size = Vector2.New(panelW, PANEL_HEIGHT), Image = IMAGE_PANEL, Color = self.colors.panel,
+        Size = Vector2.New(panelW, ROW_HEIGHT), Image = IMAGE_PANEL, Color = self.colors.panel,
         LocalZOrder = 18, TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
     })
     if not notice or not panel then
@@ -250,19 +249,20 @@ function Methods:_ensure_ui()
         return false
     end
     self.noticeNode, self.panelNode = notice, panel
-    self.noticeLabel = self:_label(notice, "label_奖励提示", "", 19, self.colors.gold,
-        Vector2.New(noticeW * 0.5, 17), Vector2.New(noticeW - 16, 28), false)
+    self.noticeLabel = self:_label(notice, "label_奖励提示", "", font, self.colors.gold,
+        Vector2.New(panelW * 0.5, NOTICE_HEIGHT * 0.5), Vector2.New(panelW - 16, ROW_HEIGHT), false)
     local rows = {
-        { "summary", "label_奖励摘要", 19, 16, self.colors.gold },
-        { "earned", "label_奖励本局赏金", 43, 15, self.colors.text },
-        { "kill", "label_奖励击沉收益", 67, 14, self.colors.text },
-        { "pickup", "label_奖励领取", 90, 15, self.colors.text },
-        { "effectsA", "label_奖励效果一", 113, 14, self.colors.cyan },
-        { "effectsB", "label_奖励效果二", 136, 14, self.colors.cyan },
+        { "summary", "label_奖励摘要" },
+        { "earned", "label_奖励本局赏金" },
+        { "kill", "label_奖励击沉收益" },
+        { "pickup", "label_奖励领取" },
+        { "effectsA", "label_奖励效果一" },
+        { "effectsB", "label_奖励效果二" },
     }
     for _, row in ipairs(rows) do
-        self.labels[row[1]] = self:_label(panel, row[2], "", row[4], row[5],
-            Vector2.New(14, row[3]), Vector2.New(panelW - 28, 20), true)
+        local size = row[1] == "summary" and font + 2 or font
+        self.labels[row[1]] = self:_label(panel, row[2], "", size, self.colors.text,
+            Vector2.New(14, 0), Vector2.New(panelW - 28, ROW_HEIGHT), true)
     end
     if not self.noticeLabel or not self.labels.summary then
         self:destroy_ui()
@@ -300,18 +300,19 @@ function Methods:_pump_notice(now)
 end
 
 function Methods:_enqueue_events(events, now)
+    if not events or #events == 0 then return end
     local existing = {}
-    if self.currentNotice then existing[self.currentNotice.key] = true end
-    for _, queued in ipairs(self.noticeQueue) do existing[queued.key] = true end
-    for _, event in ipairs(events or {}) do
-        if event and not existing[event.key] then
-            existing[event.key] = true
-            local duration = finite(event.duration) and event.duration or 2.2
-            self.noticeQueue[#self.noticeQueue + 1] = {
-                key = event.key, text = event.text, kind = event.kind,
-                duration = duration,
-            }
+    if self.currentNotice then existing[self.currentNotice.key] = self.currentNotice end
+    for _, queued in ipairs(self.noticeQueue) do existing[queued.key] = queued end
+    for _, event in ipairs(events) do
+        local notice = existing[event.key]
+        if not notice then
+            notice = { key = event.key }
+            existing[event.key] = notice
+            self.noticeQueue[#self.noticeQueue + 1] = notice
         end
+        notice.text, notice.kind, notice.duration = event.text, event.kind, event.duration
+        if notice == self.currentNotice then notice.expiresAt = now + event.duration end
     end
     self:_pump_notice(now)
 end
@@ -352,12 +353,27 @@ function Methods:_render_ui(runtimeInstance, nowSeconds)
         { "effectsA", desc.effectsLineA, colors.cyan },
         { "effectsB", desc.effectsLineB, colors.cyan },
     }
+    local count = 0
+    for _, item in ipairs(lines) do
+        if item[2] and item[2] ~= "" then count = count + 1 end
+    end
+    local height = count * ROW_HEIGHT + 2 * PANEL_PADDING
+    local panel = self.panelNode
+    if panel.Size.y ~= height then
+        panel.Size = Vector2.New(panel.Size.x, height)
+        self.noticeNode.Position = Vector2.New(panel.Position.x, panel.Position.y - height - NOTICE_GAP)
+    end
+    local y = height - PANEL_PADDING - ROW_HEIGHT * 0.5
     for _, item in ipairs(lines) do
         local label = self.labels[item[1]]
         if label then
-            label.Text = item[2] or ""
             label.Visible = item[2] ~= nil and item[2] ~= ""
+            label.Text = item[2] or ""
             label.TextColor = item[3]
+            if label.Visible then
+                if label.Position.y ~= y then label.Position = Vector2.New(14, y) end
+                y = y - ROW_HEIGHT
+            end
         end
     end
 end
