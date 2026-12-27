@@ -332,9 +332,9 @@ function ship_presentation.create(options)
   end
 
   local function detach_ship()
-    if state.destroying then
-      state.destroying:Disconnect()
-      state.destroying = nil
+    if state.ancestryConnection then
+      state.ancestryConnection:Disconnect()
+      state.ancestryConnection = nil
     end
     destroy_weapons()
     detach_current_appearance()
@@ -467,7 +467,12 @@ function ship_presentation.create(options)
     if isNewShip then
       detach_ship()
       state.shipUnit = shipUnit
-      state.destroying = shipUnit.Destroying and shipUnit.Destroying:Connect(release_ship)
+      -- SE 的 Destroying 可能晚于船体离开场景后的第一次心跳。
+      if shipUnit.AncestryChanged then
+        state.ancestryConnection = shipUnit.AncestryChanged:Connect(function(child, parent)
+          if child == state.shipUnit and not parent then release_ship() end
+        end)
+      end
       state.boundEntryId = state.targetEntryId
       state.boundVoyageId = state.targetVoyageId
       attach_current_appearance()

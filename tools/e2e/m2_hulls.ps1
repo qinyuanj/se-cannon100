@@ -71,6 +71,7 @@ function Invoke-Hulls {
       matrix = "七阶各测基础舰和三款整船皮肤，每组测普通与十杀尺寸"
       progression = "普通组经 grant_xp 与 choose 推导舰体阶数。十杀组由七阶经 apply_death_penalty 逐次降阶"
       model = "基础舰按阶切换预设，三款皮肤各自跨阶共用一套预设。每例从另一款预设切换"
+      lifecycle = "快照切换预设并重复一次，心跳跟随船体，最后用同外观换船、阵亡快照或实体销毁解除绑定"
       mount = "核对四向枢轴跟随、甲板和炮口标定、临时对象回收。弹道采用对应阶基础舰炮口"
       shots = "客户端核对单舷炮数、单轮雷数、在途序号与弹道采样。服务端实弹另见 -Duel"
       tenKill = "十杀尺寸按 ∛1.5 构造，连杀触发与服务端碰撞另验"
@@ -131,8 +132,8 @@ function Invoke-Hulls {
         $watch.Stop()
         if (-not $probe.ok) { throw "探针传输失败: $($probe.text)" }
         $row = Read-ProbeFields $probe.text "M2_HULL"
+        if ($row.ok -ne "true") { throw $probe.text }
         $problems = @()
-        if ($row.ok -ne "true") { $problems += "ok=$($row.ok) err=$($row.err) detail=$($row.detail)" }
         if ($row.case -cne $spec.id -or [int]$row.tier -ne $spec.tier -or
             $row.skin -cne $spec.skinLabel -or $row.scaled -ne $scaledText) {
           $problems += "矩阵标识不符"
@@ -147,6 +148,8 @@ function Invoke-Hulls {
         if ([int]$row.cannon -ne $spec.expectedCannon -or [int]$row.torpedo -ne $spec.expectedTorpedo) {
           $problems += "炮雷发数不符 ($($row.cannon)/$($row.torpedo))"
         }
+        $expectedDetach = if ($spec.skinKey -eq "skin_10") { "destroy" } elseif ($spec.scaled) { "death" } else { "voyage" }
+        if ($row.detach -cne $expectedDetach) { $problems += "解绑路径不符 ($($row.detach))" }
         if ([int]$row.follows -ne 4 -or [double]$row.pivotErr -ge 0.001 -or
             [int]$row.residual -ne 0 -or $row.cleanup -cne "ok") {
           $problems += "跟随或回收不符 (follows=$($row.follows) err=$($row.pivotErr) residual=$($row.residual) cleanup=$($row.cleanup))"
@@ -175,6 +178,7 @@ function Invoke-Hulls {
           cannonCount = [int]$row.cannon
           torpedoCount = [int]$row.torpedo
           pivotMaxError = [double]$row.pivotErr
+          detach = $row.detach
           elapsedMs = [int][Math]::Round($watch.Elapsed.TotalMilliseconds)
           residual = [int]$row.residual
           cleanup = $row.cleanup

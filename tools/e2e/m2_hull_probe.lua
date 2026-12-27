@@ -14,7 +14,8 @@ local PROBE_PREFIX = "M2_HULL_PROBE_"
 local PIVOT_EPSILON = 1e-3
 
 local phase = "guard"
-local hull, activeAdapter, activeHandle = nil, nil, nil
+local hull, presentation, camera, previousTarget
+local hullNamePrefix
 local cleanupProblems = {}
 local growth_module, ship_stats_module, manifest_module, presentation_module
 local weapons_module, m1_weapons_module, ballistics_module
@@ -114,39 +115,23 @@ local function count_probe_hulls(world)
   local count = 0
   for _, child in ipairs(world:GetChildren()) do
     local name = tostring(child.Name)
-    if name:sub(1, #PROBE_PREFIX) == PROBE_PREFIX then count = count + 1 end
+    if name:sub(1, #hullNamePrefix) == hullNamePrefix then count = count + 1 end
   end
   return count
 end
 
-local function detach_active()
-  if activeHandle then
-    local adapter, handle = activeAdapter, activeHandle
-    local okDetach, detachErr = pcall(adapter.detach, handle, hull)
-    activeAdapter, activeHandle = nil, nil
-    check(okDetach, "detach_error", detachErr)
-  end
-  check(hull.ModelVisible == true, "detach_hull_visible")
-  local children = hull:GetChildren()
-  check(#children == 0, "detach_residual_children", #children)
-end
-
-local function attach_and_check(modelAdapter, label, voyageId)
-  activeAdapter = modelAdapter
-  activeHandle = modelAdapter.attach(hull, {
-    entryId = "m2_hull_probe_entry",
-    voyageId = voyageId,
-    appearanceId = modelAdapter.id,
-  })
-  check(activeHandle and activeHandle.rootUnit, "attach_failed", label)
-  local root = activeHandle.rootUnit
+local function check_attachment(label)
+  check(presentation:get_bound_ship_unit() == hull, "bound_to_wrong_hull", label)
+  local handle = presentation.state.appearanceHandle
+  check(handle and handle.rootUnit, "attach_failed", label)
+  local root = handle.rootUnit
   check(root.Parent == hull and hull.ModelVisible == false, "attach_parent", label)
   check(not root.CanCollide and not root.CanQuery and not root.CanTouch and not root.PhysicsActive,
     "attach_collision", label)
-  return activeHandle
+  return handle
 end
 
-local function verify_follow(modelAdapter, handle)
+local function verify_follow(handle)
   local maxError = 0
   local origins = {
     { 0, 0, 0, 0 },
@@ -159,7 +144,7 @@ local function verify_follow(modelAdapter, handle)
     hull:PivotTo(CFrame.New(-72 + pose[1], 5 + pose[2], 90 + pose[3])
       * CFrame.FromEulerAnglesYXZ(0, math.rad(pose[4]), 0))
     local shipPivot = hull:GetPivot()
-    modelAdapter.follow(handle, shipPivot)
+    presentation.hooks.onHeartbeat({}, 0, 0)
     local relative = shipPivot:ToObjectSpace(handle.rootUnit:GetPivot())
     local expected = handle.localPivot
     local posError = (relative.Position - expected.Position).Magnitude
@@ -241,20 +226,22 @@ local function run_case()
   if skinKey ~= "" then check(ship.skinKey == skinKey, "stats_skin_key", tostring(ship.skinKey)) end
 
   phase = "world"
+  hullNamePrefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX .. PROBE_PREFIX
   check(count_probe_hulls(world) == 0, "pre_residual_probe_hull")
+  camera = game:GetService("CameraService").LiveCamera
+  previousTarget = camera.TrackingUnit
   hull = assert(game:CreateUnit("RenderUnit", {
     Parent = world,
-    Name = PROBE_PREFIX .. runTag,
+    Name = hullNamePrefix .. runTag,
     RenderMeshId = "official://mesh/20201038",
     SkinId = "official://skin/20201038_0",
     CFrame = CFrame.New(-72, 5, 90),
   }), "hull_create_failed")
   check(hull.ModelVisible == true, "hull_initial_visible")
-  local voyageId = "m2_hull_probe_" .. runTag
+  local voyageId = PROBE_PREFIX .. runTag
 
-  -- 前一外观完整回收后才加载目标预设，使峰值场景内始终只有一个预设根。
   phase = "switch_from_plan"
-  local presentation = presentation_module.create({
+  presentation = presentation_module.create({
     shipKey = fromKey,
     fallbackShipKey = fromKey,
     tenKillScaled = tenKillScaled,
@@ -265,21 +252,22 @@ local function run_case()
   check(fromAdapter.presetUri ~= expectedPresetUri, "from_preset_not_distinct")
 
   phase = "switch_from_attach"
-  attach_and_check(fromAdapter, "from", voyageId)
-  verify_follow(fromAdapter, activeHandle)
-  phase = "switch_from_detach"
-  detach_active()
-
-  phase = "target_plan"
   local ownSnapshot = {
     entryId = "m2_hull_probe_entry", voyageId = voyageId, connectionEpoch = 1,
-    combat = { hullTier = ship.hullTier, skin = ship.skinKey },
+    controllable = false, combat = { hp = 500 },
   }
   presentation.hooks.onSnapshotApplied({}, ownSnapshot)
-  local targetAdapter = presentation:get_appearance_adapter()
+  presentation.hooks.onBindPresentation({}, ownSnapshot, nil)
+  verify_follow(check_attachment("from"))
+
+  phase = "target_plan"
+  ownSnapshot.combat = { hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey }
   presentation.hooks.onSnapshotApplied({}, ownSnapshot)
-  check(presentation:get_appearance_adapter() == targetAdapter, "snapshot_reattached")
-  presentation:stop()
+  local targetAdapter = presentation:get_appearance_adapter()
+  local targetHandle = check_attachment("target")
+  presentation.hooks.onSnapshotApplied({}, ownSnapshot)
+  check(check_attachment("repeat").rootUnit == targetHandle.rootUnit, "snapshot_reattached")
+  check(#hull:GetChildren() == 1, "switch_residual_children")
   local plan = require("client.rules.ship_appearance_resolver").resolve({
     shipKey = modelKey,
     fallbackShipKey = baseKey,
@@ -311,10 +299,9 @@ local function run_case()
     and near_vec(targetAdapter.muzzleOffset, expectedMuzzle, 1e-4), "mount_offsets")
 
   phase = "target_attach"
-  local targetHandle = attach_and_check(targetAdapter, "target", voyageId)
   check(targetHandle.presetUri == expectedPresetUri
     and near_vec(targetHandle.localPivot.Position, plan.localOffset, 1e-4), "target_handle_pivot")
-  local maxPivotError = verify_follow(targetAdapter, targetHandle)
+  local maxPivotError = verify_follow(targetHandle)
 
   local pose = {
     accountKey = "m2_hull_probe_account",
@@ -355,19 +342,34 @@ local function run_case()
   end
 
   phase = "detach_target"
-  detach_active()
-  phase = "destroy_hull"
+  local detachReason
+  if skinKey == "skin_10" then
+    detachReason = "destroy"
+  else
+    if tenKillScaled then
+      detachReason = "death"
+      ownSnapshot.combat = { hp = 0, death = { id = runTag, reviveAt = 1234 } }
+    else
+      detachReason = "voyage"
+      ownSnapshot.voyageId = voyageId .. "_next"
+    end
+    presentation.hooks.onSnapshotApplied({}, ownSnapshot)
+    check(hull.ModelVisible == true, "detach_hull_visible")
+    check(#hull:GetChildren() == 0, "detach_residual_children")
+  end
   hull:Destroy()
   hull = nil
+  presentation.hooks.onHeartbeat({}, 0, 0)
+  check(not presentation:get_bound_ship_unit() and not presentation.state.appearanceHandle, "still_bound")
   phase = "residual_check"
   local residual = count_probe_hulls(world)
   check(residual == 0, "residual_probe_hull", residual)
 
   return string.format(
-    "%s ok=true case=%s tier=%d skin=%s scaled=%s direction=%s tierSource=%s level=%d skills=%d penalties=%d trace=%s fromKey=%s key=%s resolvedKey=%s presetUri=%s scale=%.6f follows=4 pivotErr=%.6f cannon=%d torpedo=%d residual=%d cleanup=ok",
+    "%s ok=true case=%s tier=%d skin=%s scaled=%s direction=%s tierSource=%s level=%d skills=%d penalties=%d trace=%s fromKey=%s key=%s resolvedKey=%s presetUri=%s scale=%.6f follows=4 pivotErr=%.6f cannon=%d torpedo=%d detach=%s residual=%d cleanup=ok",
     PREFIX, runTag, targetTier, skinLabel, tostring(tenKillScaled), direction, tierSource,
     growthState.level, #growthState.skills, penalties, trace, fromKey, modelKey, plan.resolvedKey,
-    plan.presetUri, plan.scale, maxPivotError, counts.cannon, counts.torpedo, residual
+    plan.presetUri, plan.scale, maxPivotError, counts.cannon, counts.torpedo, detachReason, residual
   )
 end
 
@@ -392,12 +394,12 @@ if not okRunEnv then
 end
 
 local ok, receiptOrError = xpcall(run_case, function(err) return tostring(err) end)
+if presentation then
+  local stopped, stopErr = pcall(presentation.stop, presentation)
+  if not stopped then cleanupProblems[#cleanupProblems + 1] = "stop:" .. tostring(stopErr) end
+end
+if camera and previousTarget then camera.TrackingUnit = previousTarget end
 if hull then
-  if activeHandle then
-    local okDetach, detachErr = pcall(activeAdapter.detach, activeHandle, hull)
-    if not okDetach then cleanupProblems[#cleanupProblems + 1] = "detach:" .. tostring(detachErr) end
-    activeAdapter, activeHandle = nil, nil
-  end
   local okChildren, children = pcall(function() return hull:GetChildren() end)
   if okChildren and type(children) == "table" then
     for _, child in ipairs(children) do
@@ -414,6 +416,9 @@ if hull then
 end
 
 local cleanup = #cleanupProblems == 0 and "ok" or table.concat(cleanupProblems, ",")
+if ok and cleanup ~= "ok" then
+  return PREFIX .. " ok=false err=cleanup_failed phase=cleanup cleanup=" .. token(cleanup)
+end
 if not ok then
   local message = tostring(receiptOrError)
   local code, detail = message:match("^.-:%d+: ([%w_]+):(.*)$")

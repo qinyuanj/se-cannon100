@@ -33,6 +33,7 @@ local function make_node(kind, props)
   node.OnTouchMoved = signal()
   node.OnTouchEnded = signal()
   node.OnClicked = signal()
+  node.AncestryChanged = signal()
   node.Destroying = signal()
   if kind:match("^EUI") and not node.Anchor then
     node.Anchor = vec(0.5, 0.5)
@@ -109,10 +110,11 @@ local function make_node(kind, props)
   end
   function methods.Destroy(target)
     if target._destroyed then return end
+    target.Parent = nil
+    target.AncestryChanged:Fire(target, nil)
     target.Destroying:Fire()
     local children = target:GetChildren()
     for _, child in ipairs(children) do child:Destroy() end
-    target.Parent = nil
     target.Visible = false
     target._destroyed = true
   end
@@ -150,7 +152,7 @@ clone_tree = function(template)
   local props = {}
   for key, value in pairs(template) do
     if key ~= "Parent" and key ~= "_children" and key ~= "_parent" and type(value) ~= "function"
-      and not key:match("^On") and key ~= "Destroying" then
+      and not key:match("^On") and key ~= "Destroying" and key ~= "AncestryChanged" then
       props[key] = value
     end
   end
@@ -662,8 +664,13 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       assert.are.equal(s.hull, camera.TrackingUnit)
       assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.shieldEffectCount)
       if destroyFirst then
-        s.hull:Destroy()
+        s.hull.AncestryChanged:Fire(s.hull, s.worldRoot)
+        assert.are.equal(s.hull, s.shipPresentation:get_bound_ship_unit())
+        s.hull.Parent = nil
+        s.hull.AncestryChanged:Fire(s.hull, nil)
         assert.is_nil(s.shipPresentation:get_bound_ship_unit())
+        s.tick(0.1)
+        s.hull:Destroy()
       end
       local reads = 0
       s.hull.GetPivot = function() reads = reads + 1 end
@@ -694,7 +701,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     client:stop()
     assert.are.equal(0, player.CharacterAdded:listener_count())
     assert.are.equal(0, s.input.InputBegan:listener_count())
-    assert.are.equal(0, s.hull.Destroying:listener_count())
+    assert.are.equal(0, s.hull.AncestryChanged:listener_count())
     assert.is_nil(s.shipPresentation:get_bound_ship_unit())
     assert.is_false(s.shopPanel.uiBuilt)
     assert.is_false(s.combatHud.uiBuilt)

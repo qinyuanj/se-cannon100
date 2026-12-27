@@ -577,12 +577,7 @@ function combat_vfx.new(deps)
 
     local function find_ship_unit(shipPresentation, voyageId, isSelf)
         if isSelf and shipPresentation and shipPresentation.get_bound_ship_unit then
-            local unit = safe_call(function()
-                return shipPresentation:get_bound_ship_unit()
-            end)
-            if unit then
-                return unit
-            end
+            return shipPresentation:get_bound_ship_unit()
         end
         return ship_presentation.find_authoritative_ship(instance.world, voyageId)
     end
