@@ -22,6 +22,9 @@ function Invoke-Growth {
   if (-not $legacy.Contains("M1_PROFILE_RAW ") -or -not $legacy.Contains("M1_PROFILE_AFTER ")) {
     throw "旧档原始形状或升级读回记录缺失"
   }
+  if (-not $legacy.Contains("M1_PROFILE_SHOP valid=true autoAim=1 packs=2 diamond=275")) {
+    throw "缺少重进后的商店权益与余额回执"
+  }
   $report.phase = "growth_sail"
   $result = Read-GrowthResult m2_growth_probe.lua M2_GROWTH "stage=complete passed=true"
   $server = Read-ProbeFields $result M2_GROWTH

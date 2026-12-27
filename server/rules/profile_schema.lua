@@ -1,3 +1,4 @@
+local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local combat_protocol = require("common.m1.combat_protocol")
 local growth_rules = require("common.m2.growth")
@@ -171,7 +172,7 @@ local function normalize_sequence_field(container, field)
   container[field] = normalize_empty_counted_sequence(container[field])
 end
 
-local function normalize_stored_empty_sequences(draft)
+local function normalize_stored_sequences(draft)
   if type(draft) ~= "table" then
     return
   end
@@ -181,6 +182,15 @@ local function normalize_stored_empty_sequences(draft)
   normalize_sequence_field(draft.equipment, "owned")
   normalize_sequence_field(draft.reconciliation, "incomingKills")
   normalize_sequence_field(draft.reconciliation, "outgoingDeaths")
+  if type(draft.entitlements) == "table" then
+    -- 旧账本向 SE 空数组追加记录后仍可能带着 __count=0。保留已有记录，再校验连续下标。
+    for _, field in ipairs({ "pendingVerifications", "revocationRecords" }) do
+      local entries = draft.entitlements[field]
+      if type(entries) == "table" and entries.__count == 0 then
+        entries.__count = nil
+      end
+    end
+  end
   if type(draft.pendingDeath) == "table" then
     normalize_sequence_field(draft.pendingDeath, "skills")
     normalize_sequence_field(draft.pendingDeath, "choices")
@@ -386,6 +396,11 @@ local function validate_equipment(equipment)
     and equipment.ammoId <= 5
 end
 
+local function is_product_count_key(key)
+  -- 同一商品同时保存累计份数和各版本份数，例如 diamond_100 与 diamond_100:10002。
+  return type(key) == "string" and catalog.is_valid_business_id(key:match("^[^:]+"))
+end
+
 function profile_schema.validate_profile(record)
   if type(record) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
@@ -472,10 +487,15 @@ function profile_schema.validate_profile(record)
     or type(entitlements.autoAimEnabled) ~= "boolean"
     or type(entitlements.creditedCounts) ~= "table"
     or type(entitlements.deliveryEvidence) ~= "table"
-    or type(entitlements.pendingVerifications) ~= "table"
-    or type(entitlements.revocationRecords) ~= "table"
+    or not is_dense_sequence(entitlements.pendingVerifications)
+    or not is_dense_sequence(entitlements.revocationRecords)
     or type(entitlements.pendingReconcile) ~= "boolean" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+  for key, value in pairs(entitlements.creditedCounts) do
+    if is_product_count_key(key) and not is_non_negative_integer(tonumber(value)) then
+      return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+    end
   end
   return true, nil
 end
@@ -511,7 +531,7 @@ end
 
 function profile_schema.upgrade_profile(record)
   local draft = profile_schema.deep_copy(record, true)
-  normalize_stored_empty_sequences(draft)
+  normalize_stored_sequences(draft)
   local valid, reason = profile_schema.validate_profile(draft)
   if not valid then
     return nil, reason
@@ -533,7 +553,12 @@ function profile_schema.upgrade_profile(record)
   end
   normalize_growth(draft.growth)
   draft.testProgress = math.floor(draft.testProgress)
+  draft.wallet.diamondBalance = math.floor(draft.wallet.diamondBalance)
   draft.wallet.beriBalance = math.floor(draft.wallet.beriBalance)
+  local counts = draft.entitlements.creditedCounts
+  for key, value in pairs(counts) do
+    if is_product_count_key(key) then counts[key] = math.floor(tonumber(value)) end
+  end
   draft.equipment.ammoId = math.floor(draft.equipment.ammoId)
   normalize_indices(draft.equipment.owned)
   if draft.pendingDeath then

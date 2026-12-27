@@ -3,6 +3,9 @@
 local profile_schema = require("server.rules.profile_schema")
 local growth_ledger = require("server.rules.growth_ledger")
 local datastore_bridge = require("server.host.datastore_bridge")
+local entitlement_ledger = require("server.rules.entitlement_ledger")
+local catalog = require("common.m0.catalog")
+local protocol = require("common.m0.protocol")
 
 local PROBE_DATASTORE_NAME = "se_cannon100_m1_b1_probe"
 local PROBE_TEST_SCOPE = "m1_b1_probe"
@@ -101,21 +104,21 @@ local function run_probe(runId)
         result = { testProgress = 7 },
       },
     },
-    wallet = { diamondBalance = 275 },
+    wallet = { diamondBalance = 275.0 },
     entitlements = {
       autoAimOwned = true,
       autoAimEnabled = false,
       creditedCounts = {
-        auto_aim = 1,
-        diamond_100 = 2,
-        ["diamond_100:10002"] = 2,
+        auto_aim = 1.0,
+        diamond_100 = 2.0,
+        ["diamond_100:10002"] = 2.0,
       },
       deliveryEvidence = {
         auto_aim = { source = "m0_fixture", owned = true },
         diamond_100 = { source = "m0_fixture", deliveries = { "legacy-dlv-1", "legacy-dlv-2" } },
       },
-      pendingVerifications = {},
-      revocationRecords = {},
+      pendingVerifications = { __count = 0 },
+      revocationRecords = { __count = 0 },
       pendingReconcile = false,
     },
     legacyNote = "keep_unknown_v1_field",
@@ -266,6 +269,16 @@ local function run_probe(runId)
   assert(finalProfile.entitlements.autoAimOwned == true and finalProfile.entitlements.autoAimEnabled == false, "读回自瞄权益不符")
   assert(finalProfile.entitlements.creditedCounts.diamond_100 == 2, "读回商品累计份数不符")
   assert(finalProfile.legacyNote == "keep_unknown_v1_field", "读回未知字段丢失")
+  assert(next(finalProfile.entitlements.pendingVerifications) == nil
+    and next(finalProfile.entitlements.revocationRecords) == nil, "空权益序列仍含旧长度标记")
+  local shop = entitlement_ledger.new({
+    profileStore = bridge2.store,
+    envCatalog = catalog.build_environment_catalog(PROBE_ENVIRONMENT),
+  }):build_account_shop_state({ accountKey = accountKey, entryId = entry2, runtimeGoods = {} })
+  assert(protocol.validate_shop_state_sync(shop), "重进后商店快照未通过协议校验")
+  local counts = {}
+  for _, item in ipairs(shop.items) do counts[item.businessId] = item.creditedCount end
+  assert(counts.auto_aim == 1 and counts.diamond_100 == 2 and shop.diamondBalance == 275, "商店权益或余额不符")
   local owned = {}
   for index = 1, #finalProfile.equipment.owned do
     owned[index] = tostring(finalProfile.equipment.owned[index])
@@ -287,6 +300,8 @@ local function run_probe(runId)
     ),
     firstPass.beforeLine,
     rawShape,
+    string.format("M1_PROFILE_SHOP valid=true autoAim=%d packs=%d diamond=%d",
+      counts.auto_aim, counts.diamond_100, shop.diamondBalance),
     string.format(
       "M1_PROFILE_WRITE first=%s second=%s replay=%s purchase=%s equip=%s",
       tostring(firstPass.firstMutated),

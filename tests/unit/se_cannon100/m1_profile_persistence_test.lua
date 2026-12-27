@@ -206,6 +206,27 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.equal(1, legacy.entitlements.autoAimOwned)
   end)
 
+  it("恢复旧账本已追加的权益列表，拒绝断档和非整数份数，保留未知商品记录", function()
+    local legacy = legacy_v1_profile("shop", base_isolation())
+    local entitlements = legacy.entitlements
+    entitlements.pendingVerifications = { { verificationId = "v1" }, __count = 0 }
+    entitlements.revocationRecords = { { revocationId = "r1" }, __count = 0 }
+    entitlements.creditedCounts.unknown = { __count = 0 }
+    local restored = assert(profile_schema.upgrade_profile(legacy))
+    assert.are.same({ { verificationId = "v1" } }, restored.entitlements.pendingVerifications)
+    assert.are.same({ { revocationId = "r1" } }, restored.entitlements.revocationRecords)
+    assert.are.same({ __count = 0 }, restored.entitlements.creditedCounts.unknown)
+    assert.are.equal(0, entitlements.revocationRecords.__count)
+    entitlements.revocationRecords[3] = { revocationId = "r3" }
+    assert.is_nil(profile_schema.upgrade_profile(legacy))
+    for _, key in ipairs({ "diamond_100", "diamond_100:10002", "auto_aim" }) do
+      restored.entitlements.creditedCounts[key] = 1.5
+      assert.is_false(profile_schema.validate_profile(restored))
+      assert.is_nil(profile_schema.upgrade_profile(restored))
+      restored.entitlements.creditedCounts[key] = 1
+    end
+  end)
+
   it("SE 读回非空数组带 __count，重进、追加和操作回执仍为稠密数组", function()
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "writer")
