@@ -724,6 +724,30 @@ function combat_vfx.new(deps)
         end
     end
 
+    local function update_damage_texts(serverNow)
+        if #instance.floats == 0 then return end
+        local alive, counts = {}, {}
+        for _, item in ipairs(instance.floats) do
+            local age = serverNow - item.startAt
+            if age >= FLOAT_DURATION or age < 0 then
+                destroy_scene_node(item.node)
+            else
+                alive[#alive + 1] = item
+                counts[item.targetId] = (counts[item.targetId] or 0) + 1
+            end
+        end
+        for _, item in ipairs(alive) do
+            local slot = counts[item.targetId] - 1
+            counts[item.targetId] = slot
+            local progress = (serverNow - item.startAt) / FLOAT_DURATION
+            local x = FLOAT_WIDTH / 2 + (slot % 2) * (SCENE_NODE_WIDTH + FLOAT_WIDTH)
+            local y = FLOAT_HEIGHT * (0.5 + slot // 2 + progress)
+            item.label.Position = Vector2.New(x, y)
+            item.node.Opacity = 1 - progress
+        end
+        instance.floats = alive
+    end
+
     function instance:update(serverNow)
         if self.destroyed then
             return
@@ -778,28 +802,7 @@ function combat_vfx.new(deps)
         end
         self.effects = aliveEffects
 
-        if #self.floats == 0 then return end
-        local aliveFloats, counts = {}, {}
-        for _, item in ipairs(self.floats) do
-            local age = serverNow - item.startAt
-            if age >= FLOAT_DURATION or age < 0 then
-                destroy_scene_node(item.node)
-            else
-                aliveFloats[#aliveFloats + 1] = item
-                counts[item.targetId] = (counts[item.targetId] or 0) + 1
-            end
-        end
-        -- 血条占中间一列。同船新伤害从两侧底行排起，旧伤害向上移。
-        for _, item in ipairs(aliveFloats) do
-            local slot = counts[item.targetId] - 1
-            counts[item.targetId] = slot
-            local progress = (serverNow - item.startAt) / FLOAT_DURATION
-            local x = FLOAT_WIDTH / 2 + (slot % 2) * (SCENE_NODE_WIDTH + FLOAT_WIDTH)
-            local y = FLOAT_HEIGHT * (0.5 + slot // 2 + progress)
-            item.label.Position = Vector2.New(x, y)
-            item.node.Opacity = 1 - progress
-        end
-        self.floats = aliveFloats
+        update_damage_texts(serverNow)
     end
 
     function instance:clear()

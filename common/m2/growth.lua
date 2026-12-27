@@ -144,14 +144,15 @@ function growth.legal_skills(skills, dealLevel)
   return result
 end
 
--- rng 与 math.random(min, max) 同签名；选卡等级按已学数加一，跨级补选也逐次递增。
+---@param rng? fun(minimum: integer, maximum: integer): integer
 function growth.deal(value, rng)
   local skills = value and value.skills or {}
   if #skills >= growth.MAX_LEVEL then
     return {}
   end
   local random = rng or math.random
-  local legal = growth.legal_skills(skills, #skills + 1)
+  local dealLevel = #skills + 1
+  local legal = growth.legal_skills(skills, dealLevel)
   if #legal <= 3 then
     return legal
   end
@@ -225,7 +226,6 @@ function growth.cumulative_xp_quarters(value)
   return info.totalXp * 4 + xpQuarters
 end
 
--- maxLevel 缺省 32；联调传 2 时经验停在 2 级 150/150，正式满级 32 级仍封顶于本级 0 经验。
 function growth.grant_xp(value, quarters, rng, maxLevel)
   local level = value and value.level or 1
   local currentQuarters = value and value.xpQuarters or 0
@@ -252,6 +252,7 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
     levelsGained = levelsGained + 1
   end
   if result.level == targetMax then
+    -- 联调封顶时仍可积累到下一级门槛。正式满级的 xpToNext 为 0。
     local capQuarters = growth.level_info(result.level).xpToNext * 4
     result.xpQuarters = math.min(result.xpQuarters, capQuarters)
   end

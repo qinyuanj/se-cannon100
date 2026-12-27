@@ -1,4 +1,3 @@
--- 港区为凸多边形，门线与顶点属于保护区。两端共用同一条线段裁剪规则。
 local geometry = {}
 local EPSILON = 1e-9
 
@@ -28,6 +27,7 @@ local function harbor_winding_sign(vertices)
   return twiceArea >= 0 and 1 or -1
 end
 
+-- 港界为凸多边形，返回包含门线和顶点的闭区间。
 function geometry.harbor_interval(harbor, from, to)
   local vertices = harbor.boundary
   local sign = harbor_winding_sign(vertices)

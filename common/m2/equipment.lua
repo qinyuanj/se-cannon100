@@ -1,6 +1,6 @@
--- M2 28 件弹药与配件目录、跨档补差购买与当前生效状态。余额与价格单位均为万贝里。
 local growth = require("common.m2.growth")
 
+-- 价格、余额和补差金额的单位均为万贝里。
 local equipment = {}
 
 local items = {}
@@ -131,7 +131,6 @@ function equipment.is_owned(owned, itemId)
   return type(owned) == "table" and contains(owned, itemId)
 end
 
--- 只按当前成长计算已购配件是否生效；停用不会从 owned 移除，重新满足条件即恢复。
 function equipment.effective(current, skills, level)
   current = current or {}
   local owned = {}

@@ -1,4 +1,3 @@
--- M1/M2 共用的整船纯属性计算。兼容 M1 扁平字段，也接受 { growth, equipment, skinKey }。
 local constants = require("common.m0.constants")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
