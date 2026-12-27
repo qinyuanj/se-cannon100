@@ -71,6 +71,7 @@ function runtime.start(hooks)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
   local budgets = {}
   local weaponQueue, personalMessages = {}, {}
+  local progression = activeHooks.progression
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
@@ -202,7 +203,42 @@ function runtime.start(hooks)
     return message
   end
 
+  function instance:respawn(session, spawn, now)
+    local result = session_registry.respawn(registry, session.accountKey, session.entryId, spawn, now, function(nextSession)
+      return safe_call(activeHooks.onSessionSpawned, self, nextSession, self.playersByAccount[session.accountKey])
+    end)
+    if result.action == "spawned" then
+      if result.previousVoyageId then area.remove(field, result.previousVoyageId) end
+      local ship = result.session
+      area.publish_ship(field, ship.voyageId, ship.shipPosition, ship.combat)
+      queue_personal(ship.accountKey, result.message)
+    end
+    return result
+  end
+
+  function instance:apply_profile(session, profile)
+    local message = session_registry.apply_profile(self.registry, session.accountKey, session.entryId, profile)
+    if not message then return end
+    if message.voyageId then area.publish_ship(field, message.voyageId, message.shipPosition, message.combat) end
+    queue_personal(session.accountKey, message)
+  end
+
+  local function complete_intent(sender, payload, decision)
+    local result = session_registry.finish_intent(registry, sender, payload, decision)
+    if result.message then queue_personal(sender.accountKey, result.message) end
+    return result
+  end
+
   function instance:submit_weapon_intent(sender, payload, now)
+    if progression and type(payload) == "table" and progression.handles(payload.action) then
+      local known, session = session_registry.begin_intent(registry, sender, payload)
+      if known then return known end
+      local result
+      progression:submit(self, session, payload, now or server_now(), function(decision)
+        result = complete_intent(sender, payload, decision)
+      end)
+      return result or { action = "pending" }
+    end
     local rule = self.hooks.onWeaponIntent
     local result = session_registry.handle_weapon_intent(
       registry, sender, payload, now or server_now(), rule and function(session, intent, nowSeconds)
@@ -417,7 +453,7 @@ function runtime.start(hooks)
             return
           end
           local session = session_registry.get_session(registry, accountKey)
-          if session.combat.hp ~= 0 and not session.combat.death then
+          if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat) then
             safe_call(instance.hooks.onControlInput, instance, sender, payload, session)
           end
           return
@@ -517,6 +553,13 @@ function runtime.start(hooks)
     local player = self.playersByAccount[accountKey]
     if result.action == "spawned" then
       result = spawned(result, player)
+      local session = result.session
+      if progression and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
+        and result.action == "spawned" and combat.needs_first_choice(session.combat) then
+        local first = combat.build_ship_action(session.entryId, session.voyageId, session.voyageId .. ":first",
+          { action = "choose_skill", choiceNumber = 1, skillId = 10 }, session.connectionEpoch)
+        self:submit_weapon_intent(session, first)
+      end
     end
     if result.message then
       fire_to_account(accountKey, result.message)

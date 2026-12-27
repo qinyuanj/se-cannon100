@@ -1,0 +1,70 @@
+local combat = require("common.m1.combat_protocol")
+local growth_ledger = require("server.rules.growth_ledger")
+local growth = require("common.m2.growth")
+
+local progression = {}
+local Methods = {}
+Methods.__index = Methods
+
+function progression.new(bridge)
+  return setmetatable({
+    bridge = bridge,
+    ledger = growth_ledger.new({ profileStore = bridge.store }),
+    fullLedger = growth_ledger.new({ profileStore = bridge.store, maxLevel = growth.MAX_LEVEL }),
+  }, Methods)
+end
+
+local profileActions = {
+  choose_skill = function(ledger, params, now) return ledger:choose_skill(params, now) end,
+  purchase_ammo = function(ledger, params, now) return ledger:purchase(params, now) end,
+  select_ammo = function(ledger, params, now) return ledger:equip_ammo(params, now) end,
+}
+
+function Methods.handles(action)
+  return profileActions[action] ~= nil or action == "shop" or action == "revive"
+end
+
+function Methods:write(runtime, session, method, params, callback)
+  params.accountKey, params.entryId = session.accountKey, session.entryId
+  local current = session.combat.growth
+  local ledger = current and current.level > self.ledger.maxLevel and self.fullLedger or self.ledger
+  self.bridge:enqueue_write(runtime, params, function(_, fields, now)
+    return method(ledger, fields, now)
+  end, function(result, valid)
+    if not valid then return end
+    if result.ok and result.sessionProfileData then
+      runtime:apply_profile(session, result.sessionProfileData)
+    end
+    if callback then callback(result) end
+  end)
+end
+
+function Methods:credit_reward(runtime, session, reward, callback)
+  self:write(runtime, session, function(ledger, params, now)
+    return ledger:credit_reward(params, now)
+  end, reward, callback)
+end
+
+function Methods:submit(runtime, session, intent, _now, complete)
+  local death = session.combat.death
+  if death and (not combat.can_use_while_sunk(intent.action) or intent.deathId ~= death.id) then
+    return complete({ accepted = false, reason = "dead" })
+  end
+  if not death and combat.needs_first_choice(session.combat) and intent.action ~= "choose_skill" then
+    return complete({ accepted = false, reason = "first_choice_required" })
+  end
+  local method = profileActions[intent.action]
+  if not method then return complete({ accepted = false, reason = "invalid_action" }) end
+  self:write(runtime, session, method, {
+    businessId = session.entryId .. ":" .. intent.operationId,
+    choiceNumber = intent.choiceNumber, skillId = intent.skillId, itemId = intent.ammoId, ammoId = intent.ammoId,
+  }, function(result)
+    if not result.ok then
+      complete({ accepted = false, reason = result.reason or "write_failed" })
+      return
+    end
+    complete({ accepted = true, ammoId = intent.ammoId })
+  end)
+end
+
+return progression

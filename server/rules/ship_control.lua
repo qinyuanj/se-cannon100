@@ -229,19 +229,12 @@ function ship_control.register_ship(state, params, nowSeconds)
   }
 end
 
-function ship_control.unregister_ship(state, accountKey, entryId, voyageId)
-  if type(entryId) == "string" and #entryId > 0 then
-    state.closedEntryIds[entryId] = true
-  end
-  if type(voyageId) == "string" and #voyageId > 0 then
-    state.closedVoyageIds[voyageId] = true
-  end
-
+function ship_control.unregister_ship(state, accountKey, entryId, voyageId, keepEntry)
   local ship = state.shipsByAccount[accountKey]
-  if not ship then
+  if not ship or (entryId and ship.entryId ~= entryId) or (voyageId and ship.voyageId ~= voyageId) then
     return { action = "ignored" }
   end
-  state.closedEntryIds[ship.entryId] = true
+  if not keepEntry then state.closedEntryIds[ship.entryId] = true end
   state.closedVoyageIds[ship.voyageId] = true
   state.shipsByAccount[accountKey] = nil
   return {
@@ -451,10 +444,17 @@ end
 
 local function travel_distance(ship, session, now, dt)
   local speed = ship.baseSpeed * ship.throttle
-  local expiry = session and session.voyageId == ship.voyageId and session.combat.sprintUntil
-  if not expiry then return speed * dt end
-  local sprintTime = math.min(expiry, now) - math.max(expiry - sprint.duration, now - dt)
-  return speed * (dt + math.max(0, sprintTime) * (sprint.speedMultiplier - 1))
+  if not session or session.voyageId ~= ship.voyageId then return speed * dt end
+  local combat = session.combat
+  local start = math.max(now - dt, combat.stunnedUntil or -math.huge)
+  if start >= now then return 0 end
+  local distance = (now - start) * (1 - 0.2 * (combat.chainStacks or 0))
+  if combat.sprintUntil then
+    local sprintStart = math.max(start, combat.sprintUntil - sprint.duration)
+    local sprintTime = math.max(0, math.min(combat.sprintUntil, now) - sprintStart)
+    distance = distance + sprintTime * (sprint.speedMultiplier - 1)
+  end
+  return speed * distance
 end
 
 function ship_control.step(state, dtSeconds, nowSeconds, externalResolver, sessions)

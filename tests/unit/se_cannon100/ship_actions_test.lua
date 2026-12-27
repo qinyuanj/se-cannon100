@@ -164,6 +164,25 @@ describe("战舰动作", function()
     assert.is_near(7, move(10.3), 1e-6)
   end)
 
+  it("复活沿用入场，旧船的延迟清理不会关掉新船操控", function()
+    local state = control.new()
+    local ship = { accountKey = "alpha", entryId = "e", voyageId = "old" }
+    control.register_ship(state, ship, 0)
+    control.unregister_ship(state, "alpha", "e", "old", true)
+    ship.voyageId = "new"
+    control.register_ship(state, ship, 1)
+    control.unregister_ship(state, "alpha", "e", "old", true)
+    local input = protocol.build_control_input({
+      entryId = "e", voyageId = "old", inputSeq = 1, dirX = 0, dirZ = 1, throttle = 1, isStop = false,
+    })
+    assert.is_false(control.submit_input(state, ship, input, 1).accepted)
+    input.voyageId = "new"
+    assert.is_true(control.submit_input(state, ship, input, 1).accepted)
+    local sessions = { alpha = { voyageId = "new", combat = { stunnedUntil = 1.1, chainStacks = 3, sprintUntil = 6 } } }
+    local moved = control.step(state, 0.2, 1.2, nil, sessions).ships[1]
+    assert.is_near(1.4, moved.position.z, 1e-6)
+  end)
+
   it("客户端不能指定冲刺时长、伪造弹种所有权或重放旧代次动作", function()
     local bus, results = start()
     local msg = bus.client:send_ship_action({ action = "select_ammo", ammoId = 2 })

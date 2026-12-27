@@ -83,7 +83,7 @@ local function next_entry_id(state)
   return string.format("%s:entry:%d", state.runId, state.entrySeq), state.entrySeq
 end
 
-local function next_voyage_id(state)
+function session_registry.next_voyage_id(state)
   state.voyageSeq = state.voyageSeq + 1
   return string.format("%s:voyage:%d", state.runId, state.voyageSeq)
 end
@@ -106,7 +106,8 @@ local function build_snapshot_message(session, requestId)
     entitlements = session.entitlements,
     controllable = session.state == constants.SESSION_STATE.ACTIVE
       and session.recoveryStatus == constants.RECOVERY_STATUS.READY
-      and session.voyageId ~= nil and not combat.is_sunk(session.combat),
+      and session.voyageId ~= nil and not combat.is_sunk(session.combat)
+      and not combat.needs_first_choice(session.combat),
   })
 end
 
@@ -138,15 +139,45 @@ local function restore_combat(profile, nowSeconds)
   local stats = ship_stats.resolve(result)
   result.hp, result.maxHp = stats.maxHp, stats.maxHp
   result.hullTier, result.skin = stats.hullTier, stats.skinKey
-  local death = profile.pendingDeath
+  local death, spawn = profile.pendingDeath, profile.revivalSpawn
   if death then
+    local counts = profile.reviveCounts
     result.hp = 0
-    result.death = { id = death.deathId, reviveAt = death.reviveAtSeconds or nowSeconds }
+    result.death = {
+      id = death.deathId, reviveAt = death.reviveAtSeconds or nowSeconds,
+      paused = death.pauseReasons and next(death.pauseReasons) ~= nil,
+      reviveNow = counts and counts.revive_now, reviveSafe = counts and counts.revive_safe,
+    }
+  elseif spawn and not spawn.spawnedConfirmed then
+    result.hp = 0
+    result.death = { id = spawn.deathId, reviveAt = nowSeconds, settling = true }
+  elseif spawn and spawn.shieldUntilSeconds and spawn.shieldUntilSeconds > nowSeconds then
+    result.shieldUntil = spawn.shieldUntilSeconds
   end
   return result
 end
 
-local function spawn_ship_for_session(state, session, nowSeconds)
+-- 回执到达时，当前航次可能已受击、换过武器或启动了冷却。
+function session_registry.apply_profile(state, accountKey, entryId, profile)
+  local session = state.sessionsByAccount[accountKey]
+  if not session or session.entryId ~= entryId or not session.combat then return nil end
+  local current = session.combat
+  local restored = restore_combat(profile, session.updatedAtSeconds)
+  local before, after = ship_stats.resolve(current), ship_stats.resolve(restored)
+  if not combat.is_sunk(current) then
+    current.hp = ship_stats.adjust_hp(current.hp, before, after)
+  end
+  if current.death and restored.death and current.death.id == restored.death.id then
+    current.death = restored.death
+  end
+  current.maxHp, current.hullTier = after.maxHp, after.hullTier
+  current.growth, current.equipment, current.skin = restored.growth, restored.equipment, restored.skin
+  current.ownedAmmo, current.ammoId = restored.ownedAmmo, restored.ammoId
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session)
+end
+
+local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
   local spawn, slotIndex, position = allocate_berth(state)
   if not spawn then
     return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
@@ -154,7 +185,7 @@ local function spawn_ship_for_session(state, session, nowSeconds)
   spawn.occupants[slotIndex] = session.accountKey
   state.occupiedCapacity = state.occupiedCapacity + 1
 
-  session.voyageId = next_voyage_id(state)
+  session.voyageId = voyageId or session_registry.next_voyage_id(state)
   session.weaponReceipts = {}
   session.combat = session.combat or restore_combat({}, nowSeconds)
   session.spawnPointId = spawn.id
@@ -167,6 +198,37 @@ local function spawn_ship_for_session(state, session, nowSeconds)
   session.snapshotVersion = session.snapshotVersion + 1
   session.updatedAtSeconds = nowSeconds
   return true, nil
+end
+
+-- 已扣次的阵亡可以反复申请泊位。船体创建成功后才对外发布新航次。
+function session_registry.respawn(state, accountKey, entryId, spawn, nowSeconds, createShip)
+  local previous = state.sessionsByAccount[accountKey]
+  if not previous or previous.entryId ~= entryId or previous.state ~= constants.SESSION_STATE.ACTIVE then
+    return { action = "ignored", reason = "inactive_entry" }
+  end
+  local death = previous.combat.death
+  if not death or death.id ~= spawn.deathId or previous.voyageId == spawn.voyageId then
+    return { action = "ignored", reason = "stale_death" }
+  end
+  release_berth(state, previous)
+  previous.slotIndex, previous.spawnPointId, previous.berthPosition = nil, nil, nil
+  local nextSession = clone_session_view(previous)
+  nextSession.combat = restore_combat(spawn.profile, nowSeconds)
+  nextSession.combat.death = nil
+  nextSession.combat.hp = nextSession.combat.maxHp
+  nextSession.combat.streak = 0
+  nextSession.combat.shieldUntil = nowSeconds + spawn.shieldDurationSeconds
+  local ok, reason = spawn_ship_for_session(state, nextSession, nowSeconds, spawn.voyageId)
+  if not ok then return { action = "waiting_berth", reason = reason } end
+  if createShip(nextSession) == false then
+    release_berth(state, nextSession)
+    return { action = "spawn_failed" }
+  end
+  state.sessionsByAccount[accountKey] = nextSession
+  return {
+    action = "spawned", previousVoyageId = previous.voyageId, session = clone_session_view(nextSession),
+    message = build_snapshot_message(nextSession),
+  }
 end
 
 function session_registry.new(config)
@@ -290,6 +352,7 @@ function session_registry.register_player(state, params, nowSeconds)
     confirmedProgress = 0,
     entitlements = copy_entitlements(params.entitlements),
     lastRequestId = nil,
+    weaponReceipts = {},
     runId = state.runId,
     updatedAtSeconds = nowSeconds,
   }
@@ -581,16 +644,20 @@ end
 function session_registry.check_weapon_intent(state, sender, payload)
   local valid, reason = combat.validate_intent(payload)
   if not valid then return { action = "reject", reason = reason } end
-  local authorized, denied = session_registry.validate_action_authority(
-    state, sender, payload.entryId, payload.voyageId
-  )
+  local session = type(sender) == "table" and state.sessionsByAccount[sender.accountKey]
+  local authorized, denied = session_registry.validate_action_authority(state, sender, payload.entryId, payload.voyageId)
+  if payload.deathId then
+    local death = session and session.combat and session.combat.death
+    authorized = death and death.id == payload.deathId and session.entryId == payload.entryId
+      and session.voyageId == payload.voyageId and session.state == constants.SESSION_STATE.ACTIVE
+    denied = "stale_death"
+  end
   if not authorized then
     return {
       action = "reject", reason = denied,
       message = combat.build_receipt(payload, nil, { accepted = false, reason = denied }),
     }
   end
-  local session = state.sessionsByAccount[sender.accountKey]
   if session.connectionEpoch ~= payload.connectionEpoch then return { action = "reject", reason = "stale_connection" } end
   local receipts = session.weaponReceipts
   local id = payload.operationId
@@ -603,34 +670,43 @@ function session_registry.check_weapon_intent(state, sender, payload)
   return nil
 end
 
-function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+function session_registry.begin_intent(state, sender, payload)
   local known = session_registry.check_weapon_intent(state, sender, payload)
   if known then return known end
   local session = state.sessionsByAccount[sender.accountKey]
-  local receipts = session.weaponReceipts
-  local id = payload.operationId
+  session.weaponReceipts[payload.operationId] = false
+  return nil, clone_session_view(session)
+end
 
-  -- 回调让出执行权期间，同号重试只等待原裁定。顶号可能沿用同一 Player 与出船。
-  local epoch = session.connectionEpoch
-  receipts[id] = false
-  local result
-  if rule then
-    local ok, decision = pcall(rule, clone_session_view(session), combat.copy(payload), nowSeconds)
-    result = ok and decision or { accepted = false, reason = "weapon_rule_failed" }
-  else
-    result = { accepted = false, reason = "weapon_unhandled" }
-  end
-  if state.sessionsByAccount[sender.accountKey] ~= session or session.voyageId ~= payload.voyageId then
+function session_registry.finish_intent(state, sender, payload, result)
+  local session = state.sessionsByAccount[sender.accountKey]
+  if not session or session.entryId ~= payload.entryId or session.voyageId ~= payload.voyageId then
     return { action = "reject", reason = constants.REJECT_REASON.STALE_VOYAGE }
   end
-  if session.connectionEpoch ~= epoch or session.state ~= constants.SESSION_STATE.ACTIVE then
+  if session.connectionEpoch ~= payload.connectionEpoch or session.state ~= constants.SESSION_STATE.ACTIVE
+    or session.weaponReceipts[payload.operationId] ~= false then
     return { action = "reject", reason = "stale_connection" }
   end
   session.snapshotVersion = session.snapshotVersion + 1
   local receipt = combat.build_receipt(payload, session.snapshotVersion, result)
-  receipts[id] = combat.copy(receipt)
+  session.weaponReceipts[payload.operationId] = combat.copy(receipt)
   combat.apply_receipt(session.combat, receipt)
   return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
+end
+
+function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule)
+  local known, session = session_registry.begin_intent(state, sender, payload)
+  if known then return known end
+  local result
+  if combat.needs_first_choice(session.combat) and not session.combat.death then
+    result = { accepted = false, reason = "first_choice_required" }
+  elseif rule then
+    local ok, decision = pcall(rule, session, combat.copy(payload), nowSeconds)
+    result = ok and decision or { accepted = false, reason = "weapon_rule_failed" }
+  else
+    result = { accepted = false, reason = "weapon_unhandled" }
+  end
+  return session_registry.finish_intent(state, sender, payload, result)
 end
 
 function session_registry.update_ship_pose(state, accountKey, position, headingDeg)

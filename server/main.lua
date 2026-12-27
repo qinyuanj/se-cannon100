@@ -4,6 +4,7 @@ local runtime = require("server.host.runtime")
 local ship_body = require("server.host.ship_body")
 local projectile_cast = require("server.host.projectile_cast")
 local datastore_bridge = require("server.host.datastore_bridge")
+local progression = require("server.host.progression")
 local route_tracker = require("server.host.route_tracker")
 local commodity_bridge = require("server.host.commodity_bridge")
 local bot_runner = require("server.host.bot_runner")
@@ -23,6 +24,7 @@ local baseHooks = datastore_bridge.create_runtime_hooks(
 local botRunner = nil
 local composedHooks = commodity_bridge.compose_runtime_hooks(commodityBridge, baseHooks)
 composedHooks.combat = { scene = scene, sweep = projectile_cast.new(scene) }
+composedHooks.progression = progression.new(profileBridge)
 local origOnSimulationStep = composedHooks.onSimulationStep
 composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
   if type(origOnSimulationStep) == "function" then
@@ -56,6 +58,7 @@ return {
   shipBody = shipBody,
   profileBridge = profileBridge,
   profileStore = profileBridge.store,
+  progression = composedHooks.progression,
   routeTracker = routeTracker,
   commodityBridge = commodityBridge,
   entitlementLedger = commodityBridge.ledger,

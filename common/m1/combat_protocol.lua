@@ -3,6 +3,8 @@ local constants = require("common.m0.constants")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m1.weapons")
 local equipment = require("common.m2.equipment")
+local ammo = require("common.m2.weapons")
+local growth_rules = require("common.m2.growth")
 local MAX_ID_BYTES = 160
 local DIRECTION_LENGTH_SQUARED_TOLERANCE = 0.001
 local types = constants.MESSAGE_TYPES
@@ -113,27 +115,46 @@ function combat.is_sunk(state)
   return state ~= nil and (state.death ~= nil or state.hp == 0)
 end
 
+function combat.needs_first_choice(state)
+  local growth = state and state.growth
+  return growth ~= nil and #growth.skills == 0 and #growth.choices > 0
+end
+
+local function valid_death(death)
+  return only_fields(death, {
+    id = true, reviveAt = true, paused = true, reviveNow = true, reviveSafe = true, settling = true,
+  }) and identifier(death.id) and finite(death.reviveAt)
+    and (death.paused == nil or type(death.paused) == "boolean")
+    and (death.settling == nil or type(death.settling) == "boolean")
+    and (death.reviveNow == nil or integer(death.reviveNow))
+    and (death.reviveSafe == nil or integer(death.reviveSafe))
+end
+
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
-    ownedAmmo = true, equipment = true, sprintUntil = true,
+    ownedAmmo = true, equipment = true, sprintUntil = true, stunnedUntil = true, repairUntil = true,
+    chainStacks = true, igniteStacks = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
   end
   local death = value.death
   return public_ship_fields(value)
-    and (value.ammoId == nil or weapons.is_cannon_ammo(value.ammoId))
+    and (value.ammoId == nil or ammo.is_cannon_ammo(value.ammoId))
     and (value.sealedUntil == nil or finite(value.sealedUntil))
-    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, nil, weapons.is_cannon_ammo))
+    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, nil, ammo.is_cannon_ammo))
+    and (value.stunnedUntil == nil or finite(value.stunnedUntil))
+    and (value.repairUntil == nil or finite(value.repairUntil))
+    and (value.chainStacks == nil or (integer(value.chainStacks) and value.chainStacks <= 3))
+    and (value.igniteStacks == nil or (integer(value.igniteStacks) and value.igniteStacks <= 10))
     and (value.equipment == nil or (only_fields(value.equipment, { owned = true })
       and valid_indices(value.equipment.owned, nil, is_gear)))
     and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
     and (value.growth == nil or valid_growth(value.growth))
-    and (death == nil or (only_fields(death, { id = true, reviveAt = true })
-      and identifier(death.id) and finite(death.reviveAt)))
+    and (death == nil or valid_death(death))
 end
 
 local function header(kind, session, requestId)
@@ -194,44 +215,81 @@ function combat.build_weapon_intent(entryId, voyageId, operationId, intent, conn
   return copy(msg)
 end
 
-local actionFields = {
-  connectionEpoch = true, type = true, protocolVersion = true, buildTag = true,
-  entryId = true, voyageId = true, operationId = true, action = true, ammoId = true,
+local actionHeader = {
+  connectionEpoch = true, type = true, protocolVersion = true, buildTag = true, entryId = true,
+  voyageId = true, operationId = true, action = true, deathId = true,
 }
+
+local function skill_number(value)
+  return integer(value) and growth_rules.skill_info(value) ~= nil
+end
+
+local actionFields = {
+  sprint = {},
+  repair = {},
+  choose_skill = { choiceNumber = skill_number, skillId = skill_number },
+  select_ammo = { ammoId = weapons.is_cannon_ammo },
+  purchase_ammo = { ammoId = function(id) return id == 2 end },
+  shop = { open = function(value) return type(value) == "boolean" end },
+  revive = { route = function(route) return route == "revive_now" or route == "revive_safe" end },
+}
+
+function combat.can_use_while_sunk(action)
+  return action == "shop" or action == "purchase_ammo" or action == "select_ammo" or action == "revive"
+end
+
+local function valid_action_header(msg)
+  if msg.deathId ~= nil then
+    return combat.can_use_while_sunk(msg.action) and identifier(msg.deathId) and valid_header(msg, true)
+  end
+  return msg.action ~= "revive" and valid_header(msg)
+end
 
 function combat.validate_intent(msg)
   if type(msg) ~= "table" or msg.type ~= types.SHIP_ACTION then return combat.validate_weapon_intent(msg) end
   if not same_protocol(msg) then return false, reject.PROTOCOL_MISMATCH end
-  if not only_fields(msg, actionFields) or not valid_header(msg) or not identifier(msg.operationId) then
+  local fields = actionFields[msg.action]
+  if not fields or not valid_action_header(msg) or not identifier(msg.operationId) then
     return false, reject.INVALID_PAYLOAD
   end
-  if msg.action == "sprint" and msg.ammoId == nil then return true end
-  if msg.action == "select_ammo" and weapons.is_cannon_ammo(msg.ammoId) then return true end
-  return false, reject.INVALID_PAYLOAD
+  for key in pairs(msg) do
+    if not actionHeader[key] and not fields[key] then return false, reject.INVALID_PAYLOAD end
+  end
+  for key, validate in pairs(fields) do
+    if not validate(msg[key]) then return false, reject.INVALID_PAYLOAD end
+  end
+  return true
 end
 
 function combat.build_ship_action(entryId, voyageId, operationId, intent, connectionEpoch)
   if type(intent) ~= "table" then return nil, reject.INVALID_PAYLOAD end
   local msg = header(types.SHIP_ACTION, { entryId = entryId, voyageId = voyageId, connectionEpoch = connectionEpoch })
-  msg.operationId, msg.action, msg.ammoId = operationId, intent.action, intent.ammoId
+  msg.operationId, msg.action, msg.deathId = operationId, intent.action, intent.deathId
+  for key in pairs(actionFields[intent.action] or {}) do msg[key] = intent[key] end
   local valid, reason = combat.validate_intent(msg)
   if not valid then return nil, reason end
   return msg
 end
 
 function combat.valid_receipt(msg)
-  if not valid_header(msg) or not identifier(msg.operationId)
+  if type(msg) ~= "table" or not valid_action_header(msg) or not identifier(msg.operationId)
     or (msg.snapshotVersion ~= nil and (not integer(msg.snapshotVersion) or msg.snapshotVersion == 0))
     or (msg.cooldownUntil ~= nil and not finite(msg.cooldownUntil)) then return false end
   if msg.type == types.SHIP_ACTION_RECEIPT then
-    if msg.weapon or msg.salvo or (msg.action ~= "sprint" and msg.action ~= "select_ammo") then return false end
+    if msg.weapon or msg.salvo or not actionFields[msg.action] then return false end
     if msg.accepted == false then return identifier(msg.reason) and msg.ammoId == nil and msg.sprintUntil == nil end
     if msg.accepted ~= true or msg.reason ~= nil or msg.snapshotVersion == nil then return false end
     if msg.action == "sprint" then
       return msg.ammoId == nil and finite(msg.sprintUntil) and finite(msg.cooldownUntil)
         and msg.sprintUntil <= msg.cooldownUntil
     end
-    return msg.sprintUntil == nil and msg.cooldownUntil == nil and weapons.is_cannon_ammo(msg.ammoId)
+    if msg.sprintUntil ~= nil then return false end
+    if msg.action == "repair" then return msg.ammoId == nil and finite(msg.cooldownUntil) end
+    if msg.cooldownUntil ~= nil then return false end
+    if msg.action == "select_ammo" or msg.action == "purchase_ammo" then
+      return actionFields[msg.action].ammoId(msg.ammoId)
+    end
+    return msg.ammoId == nil
   end
   if msg.type ~= types.WEAPON_RECEIPT or msg.action ~= nil or not weapons.is_known(msg.weapon) then return false end
   if msg.accepted == false then return identifier(msg.reason) and msg.salvo == nil end
@@ -245,7 +303,8 @@ function combat.build_receipt(intent, version, result)
   local receipt = header(kind, intent)
   receipt.operationId, receipt.weapon = intent.operationId, intent.weapon
   if intent.action then
-    receipt.action, receipt.ammoId, receipt.sprintUntil = intent.action, result.ammoId, result.sprintUntil
+    receipt.action, receipt.deathId = intent.action, intent.deathId
+    receipt.ammoId, receipt.sprintUntil = result.ammoId, result.sprintUntil
   end
   receipt.snapshotVersion, receipt.accepted = version, result.accepted
   receipt.reason, receipt.cooldownUntil, receipt.salvo = result.reason, result.cooldownUntil, result.salvo

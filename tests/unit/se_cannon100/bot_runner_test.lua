@@ -128,6 +128,7 @@ local function start_bus()
 
   local baseHooks = {
     combat = { scene = scene, sweep = function() end },
+    progression = require("server.host.progression").new(profileBridge),
     onSessionSpawned = function(_, session)
       ship_control.register_ship(controller, {
         accountKey = session.accountKey,
