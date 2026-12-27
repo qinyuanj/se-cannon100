@@ -1,7 +1,11 @@
--- 每个观察者仅为自己实际收到的变化编号。对象替换产生新版本，移动只参与视距筛选。
+local constants = require("common.m0.constants")
 local combat = require("common.m1.combat_protocol")
 local ballistics = require("common.m1.ballistics")
 local area = {}
+
+area.CLAIM_REPLAY_SECONDS = constants.SYNC_RETRY_INTERVAL_SECONDS * constants.SYNC_MAX_RETRY_COUNT
+-- 视野内全部 50 只瓶子、10 秒内的两次补瓶和岛上宝箱可以同时补发。
+area.CLAIM_REPLAY_LIMIT = 64
 
 function area.new(viewDistance)
   return { distance = viewDistance, objects = {}, views = {}, shotsBySalvo = {} }
@@ -138,18 +142,60 @@ local function visible_events(events, field, session, now)
   return relevant
 end
 
+local function claim_key(claim)
+  return claim.item .. "\0" .. claim.id .. "\0" .. tostring(claim.batch)
+end
+
+local function prune_claims(view, now)
+  local kept = {}
+  for _, entry in ipairs(view.claimHistory or {}) do
+    if now - entry.sentAt <= area.CLAIM_REPLAY_SECONDS then kept[#kept + 1] = entry end
+  end
+  view.claimHistory = kept
+end
+
+local function remember_claims(view, claims, now)
+  prune_claims(view, now)
+  local known = {}
+  for _, entry in ipairs(view.claimHistory) do known[claim_key(entry.claim)] = true end
+  for _, claim in ipairs(claims) do
+    local key = claim_key(claim)
+    if not known[key] then
+      known[key] = true
+      view.claimHistory[#view.claimHistory + 1] = {
+        version = view.version, sentAt = now, claim = combat.copy(claim),
+      }
+    end
+  end
+  while #view.claimHistory > area.CLAIM_REPLAY_LIMIT do table.remove(view.claimHistory, 1) end
+end
+
+local function missed_claims(view, appliedVersion, now)
+  prune_claims(view, now)
+  local missed = {}
+  for _, entry in ipairs(view.claimHistory) do
+    if entry.version > appliedVersion then missed[#missed + 1] = entry.claim end
+  end
+  return missed
+end
+
 function area.refresh(field, session, now, request, hits, claims)
   if not session.shipPosition or not session.voyageId then return nil end
   local view = field.views[session.entryId]
+  local existing = view ~= nil and view.voyageId == session.voyageId
+    and view.connectionEpoch == session.connectionEpoch
   if request then
     if not combat.valid_area_request(request) or request.entryId ~= session.entryId
       or request.voyageId ~= session.voyageId or request.connectionEpoch ~= (session.connectionEpoch or 1) then return nil end
-    if not view or view.voyageId ~= session.voyageId or view.connectionEpoch ~= session.connectionEpoch then
-      view = { version = 0, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch, visible = {} }
+    if not existing then
+      view = {
+        version = 0, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch,
+        visible = {}, claimHistory = {},
+      }
       field.views[session.entryId] = view
     end
   end
-  if not view or view.voyageId ~= session.voyageId or view.connectionEpoch ~= session.connectionEpoch then return nil end
+  if not existing and not request then return nil end
   local visible, changes, removed = {}, {}, {}
   for id, object in pairs(field.objects) do
     if nearby(session.shipPosition, object, field.distance, now) then
@@ -160,16 +206,21 @@ function area.refresh(field, session, now, request, hits, claims)
   for id in pairs(view.visible) do
     if not visible[id] then removed[#removed + 1] = id end
   end
-  -- 补发只包含现存对象，命中和领取提示仅随本次增量发送。
   local relevant = visible_events(not request and hits, field, session, now)
   local pickups = visible_events(not request and claims, field, session, now)
   if next(changes) or #removed > 0 or #relevant > 0 or #pickups > 0 then
     view.version = view.version + 1
     view.visible = visible
+    if not request and #pickups > 0 then remember_claims(view, pickups, now) end
   elseif not request then
     return nil
   end
-  return combat.build_area_message(session, view.version, request, request and visible or changes, removed, relevant, pickups)
+  if request and existing and request.appliedAreaVersion ~= nil then
+    pickups = missed_claims(view, request.appliedAreaVersion, now)
+  end
+  return combat.build_area_message(
+    session, view.version, request, request and visible or changes, removed, relevant, pickups
+  )
 end
 
 return area

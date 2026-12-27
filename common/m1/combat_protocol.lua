@@ -383,8 +383,10 @@ function combat.valid_versions(msg)
     and integer(msg.snapshotVersion) and msg.snapshotVersion > 0 and integer(msg.areaVersion)
 end
 
-function combat.build_area_request(snapshot, requestId)
-  return header(types.AREA_REQUEST, snapshot, requestId)
+function combat.build_area_request(snapshot, requestId, appliedAreaVersion)
+  local msg = header(types.AREA_REQUEST, snapshot, requestId)
+  if appliedAreaVersion ~= nil then msg.appliedAreaVersion = appliedAreaVersion end
+  return msg
 end
 
 function combat.valid_area_request(msg)
@@ -392,7 +394,8 @@ function combat.valid_area_request(msg)
     and only_fields(msg, {
       connectionEpoch = true,
       type = true, protocolVersion = true, buildTag = true, entryId = true, voyageId = true, requestId = true,
-    })
+      appliedAreaVersion = true,
+    }) and (msg.appliedAreaVersion == nil or (integer(msg.appliedAreaVersion) and msg.appliedAreaVersion >= 0))
 end
 
 local function valid_claim(claim)
@@ -420,20 +423,30 @@ function combat.build_area_message(session, version, request, objects, removed, 
   msg.objects = copy(objects)
   msg.removed = request and {} or removed
   if hits and #hits > 0 then msg.hits = copy(hits) end
-  if claims and #claims > 0 then msg.claims = copy(claims) end
+  if claims and #claims > 0 then
+    msg.claims = copy(claims)
+    if request and request.appliedAreaVersion ~= nil then msg.claimReplay = true end
+  end
   return msg
 end
 
 function combat.valid_area_message(msg)
   if not valid_header(msg) or not integer(msg.areaVersion) or type(msg.objects) ~= "table"
     or type(msg.removed) ~= "table" then return false end
+  local replay = false
   if msg.type == types.AREA_SNAPSHOT then
-    if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil or msg.claims ~= nil then return false end
+    if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil
+      or (msg.claimReplay ~= nil and msg.claimReplay ~= true) then return false end
+    replay = msg.claimReplay == true
+    if replay ~= (msg.claims ~= nil) then return false end
   elseif msg.type ~= types.AREA_DELTA or msg.requestId ~= nil then
+    return false
+  elseif msg.claimReplay ~= nil then
     return false
   end
   if msg.hit ~= nil or not valid_events(msg.hits, combat.valid_hit)
     or not valid_events(msg.claims, valid_claim) then return false end
+  if replay and #msg.claims == 0 then return false end
   for id, object in pairs(msg.objects) do
     if not combat.valid_object(object) or id ~= object.id then return false end
   end
