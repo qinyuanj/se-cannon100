@@ -479,6 +479,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
 
     s.hull:PivotTo(ship_fixture.cframe(187.5, 0, 0, 0))
     s.apply_combat({ cooldowns = {} }, { shipPosition = { x = 187.5, y = 0, z = 0 } })
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().cannonCooldown)
     assert.is_true(s.combatHud.combatState:now().inHarbor)
     assert.is_truthy(s.screen:FindFirstChild("label_战斗状态", true).Text:find("港内", 1, true))
     cannon = s.shipPresentation.get_weapon_buttons().cannon
@@ -487,6 +488,26 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(2, #s.state.shots)
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "in_harbor" })
     assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("港内禁攻", 1, true))
+  end)
+
+  it("补发快照后到达的旧回执不能切回旧弹种、冲刺或装填时间", function()
+    local s = make_scene()
+    s.apply_combat({
+      ammoId = 1, ownedAmmo = { 1, 2 }, sprintUntil = 0, cooldowns = { cannon = 106, sprint = 118 },
+    }, { snapshotVersion = 9 })
+    s.hooks.onWeaponReceipt(s.runtime, { action = "select_ammo", accepted = true, ammoId = 2, snapshotVersion = 6 })
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "sprint", accepted = true, sprintUntil = 103, cooldownUntil = 128, snapshotVersion = 7,
+    })
+    s.hooks.onWeaponReceipt(s.runtime, {
+      weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 102, snapshotVersion = 8,
+    })
+    local view = s.combatHud:get_debug_snapshot()
+    assert.are.equal(1, view.selectedAmmoId)
+    assert.is_false(view.sprintActive)
+    assert.is_near(118 - view.serverNow, view.sprintCooldown, 1e-6)
+    assert.is_near(106 - view.serverNow, view.cannonCooldown, 1e-6)
+    assert.is_nil(view.toast)
   end)
 
   it("锁定弹位拦截不发送，冲刺与已购切弹走 send_ship_action 且未回执不伪造状态", function()
@@ -566,6 +587,19 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, #s.state.shots)
     assert.is_nil(s.combatHud:get_debug_snapshot().preview)
     assert.is_false(find_scene_node(s.state, "hud_落点准星").Visible)
+  end)
+
+  it("首帧横移和停船后反向起步时尾迹均在本次位移后方", function()
+    local s = make_scene()
+    for _, x in ipairs({ 51, 50 }) do
+      s.hull:PivotTo(ship_fixture.cframe(x, 0, 50, 0))
+      s.tick(0.1)
+      local wake = assert(s.combatHud.vfx.shipVisuals.v1.wakeFx)
+      assert.is_near(x == 51 and 48.4 or 52.6, wake.Position.x, 1e-6)
+      assert.is_near(50, wake.Position.z, 1e-6)
+      s.tick(0.1)
+      assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+    end
   end)
 
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()

@@ -1,5 +1,3 @@
--- 战斗 3D 表现、附近舰船头顶血条、护盾/尾迹与伤害飘字。所有节点均显式回收。
-
 local ship_presentation = require("client.host.ship_presentation")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
@@ -588,21 +586,15 @@ function combat_vfx.new(deps)
         return ship_presentation.find_authoritative_ship(instance.world, voyageId)
     end
 
-    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, yawRad, serverNow, showBar)
-        visual.lastPos = position
-        visual.shieldUntil = shieldUntil or 0
-        if visual.voyageId then
-            instance.shieldUntilById[visual.voyageId] = shieldUntil or 0
+    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
+        local dx, dz, speed = 0, 0, 0
+        if visual.lastPos and serverNow > visual.lastAt then
+            dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
+            speed = math.sqrt(dx * dx + dz * dz) / (serverNow - visual.lastAt)
         end
-        if visual.prevPos and serverNow > (visual.prevAt or serverNow) then
-            local dt = serverNow - visual.prevAt
-            local dx, dz = position.x - visual.prevPos.x, position.z - visual.prevPos.z
-            visual.speed = math.sqrt(dx * dx + dz * dz) / dt
-        else
-            visual.speed = 0
-        end
-        visual.prevPos = { x = position.x, y = position.y, z = position.z }
-        visual.prevAt = serverNow
+        visual.lastPos = { x = position.x, y = position.y, z = position.z }
+        visual.lastAt = serverNow
+        instance.shieldUntilById[visual.voyageId] = shieldUntil
 
         if showBar then
             ensure_ship_bar(visual)
@@ -630,15 +622,16 @@ function combat_vfx.new(deps)
             end
         end
 
-        ensure_ship_fx(visual, shieldUntil > serverNow, visual.speed > 0.9)
+        ensure_ship_fx(visual, shieldUntil > serverNow, speed > 0.9)
         if visual.wakeFx then
-            local backX = -math.sin(yawRad or 0) * 2.6
-            local backZ = -math.cos(yawRad or 0) * 2.6
+            local yawRad = math.atan(dx, dz)
+            local backX = -math.sin(yawRad) * 2.6
+            local backZ = -math.cos(yawRad) * 2.6
             safe_call(function()
                 visual.wakeFx.Position = Vector3.New(position.x + backX, position.y + 0.05, position.z + backZ)
                 local q = rawget(_G, "Quaternion")
                 if q and q.FromEulerAngles then
-                    visual.wakeFx.Rotation = q.FromEulerAngles(0, yawRad or 0, 0)
+                    visual.wakeFx.Rotation = q.FromEulerAngles(0, yawRad, 0)
                 end
             end)
         end
@@ -699,17 +692,6 @@ function combat_vfx.new(deps)
             local position = livePos or visual.areaPos or (isSelf and snapshot.shipPosition)
             if position then
                 activeKeys[key] = true
-                local headingDeg = isSelf and snapshot.shipHeadingDeg or (object and object.headingDeg) or 0
-                if visual.speed and visual.speed > 0.2 and visual.prevPos then
-                    -- 航向优先使用位移方向生成尾迹，船头朝向不影响尾迹位置。
-                    local prev = visual.lastPositionForHeading or position
-                    local dx, dz = position.x - prev.x, position.z - prev.z
-                    if dx * dx + dz * dz > 1e-4 then
-                        visual.headingYaw = math.atan(dx, dz)
-                    end
-                end
-                visual.lastPositionForHeading = { x = position.x, y = position.y, z = position.z }
-                local yawRad = visual.headingYaw or math.rad(headingDeg)
                 local hp = isSelf and (combat.hp or 500) or (object and object.hp) or 500
                 local maxHp = isSelf and (combat.maxHp or (object and object.maxHp)) or (object and object.maxHp)
                 if type(maxHp) ~= "number" or maxHp <= 0 then
@@ -722,7 +704,7 @@ function combat_vfx.new(deps)
                 end
                 update_one_ship(
                     visual, position, hp, maxHp, shieldUntil,
-                    yawRad, serverNow, object ~= nil and not isSelf
+                    serverNow, object ~= nil and not isSelf
                 )
             else
                 remove_ship_bar(visual)

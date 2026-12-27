@@ -1,7 +1,4 @@
--- PC 战斗 HUD、武器冷却叠加、落点预览准星与服务端时钟反馈。只经 EUI 信号交互。
-
 local official_catalog = require("common.assets.official_catalog")
--- EmmyLua 工作区忽略 common/packages 镜像。
 ---@diagnostic disable-next-line: unresolved-require
 local spoke = require("common.packages.spoke.api")
 local ballistics = require("common.m1.ballistics")
@@ -116,9 +113,6 @@ function combat_hud.new(options)
         ammoFlashUntil = {},
         weaponFlashUntil = {},
         previewDots = {},
-        receipt = {
-            cooldowns = {},
-        },
         feedbackLog = {},
         lastFeedback = nil,
         toastUntil = 0,
@@ -661,25 +655,9 @@ end
 function Methods:_current_view(runtimeInstance)
     local snapshot = self:_current_snapshot(runtimeInstance)
     local pose = self:_ship_pose(snapshot)
-    local now = self:_now(runtimeInstance)
-    local r = self.receipt
-    local cooldowns = snapshot and snapshot.combat and snapshot.combat.cooldowns or {}
-    local overrides = {
+    return combat_view.build(snapshot, self:_now(runtimeInstance), {
         shipPosition = pose and pose.position,
-        ammoId = r.ammoId,
-        sprintUntil = r.sprintUntil,
-        sprintCooldownUntil = r.sprintCooldownUntil or (r.cooldowns and r.cooldowns.sprint),
-        cannonCooldownUntil = r.cooldowns.cannon or cooldowns.cannon,
-        torpedoCooldownUntil = r.cooldowns.torpedo or cooldowns.torpedo,
-    }
-    -- 若快照已给出更新后的对应字段，清掉回执临时覆盖，避免遮住后续服务端变化。
-    if r.ammoId and snapshot and snapshot.combat and snapshot.combat.ammoId == r.ammoId then
-        r.ammoId = nil
-    end
-    if r.sprintUntil and snapshot and snapshot.combat and snapshot.combat.sprintUntil == r.sprintUntil then
-        r.sprintUntil = nil
-    end
-    return combat_view.build(snapshot, now, overrides, self.scene)
+    }, self.scene)
 end
 
 function Methods:render(snapshot)
@@ -1026,7 +1004,6 @@ function Methods:_check_scope(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
         self.vfx:clear()
         self.lastAreaObjects = {}
-        self.receipt = { cooldowns = {} }
         self.currentPreview = nil
         self.latestAim = nil
         if self.reticleNode then self.reticleNode.Visible = false end
@@ -1067,21 +1044,18 @@ function Methods:on_receipt(runtimeInstance, msg)
         return
     end
     local now = self:_now(runtimeInstance)
-    local r = self.receipt
-    if type(msg.cooldownUntil) == "number" then
-        if msg.action == "sprint" then
-            r.sprintCooldownUntil = msg.cooldownUntil
-        elseif msg.weapon == "cannon" or msg.weapon == "torpedo" then
-            r.cooldowns[msg.weapon] = msg.cooldownUntil
-        end
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    if msg.accepted and msg.salvo then
+        self.vfx:observe_salvo(msg.salvo, now)
+    end
+    if msg.snapshotVersion and msg.snapshotVersion < (snapshot and snapshot.snapshotVersion or 0) then
+        return
     end
 
     if msg.action == "sprint" then
         if msg.accepted then
-            local snapshot = self:_current_snapshot(runtimeInstance)
             local combat = snapshot and snapshot.combat or {}
-            r.sprintUntil = msg.sprintUntil or combat.sprintUntil
-            local activeUntil = r.sprintUntil or 0
+            local activeUntil = msg.sprintUntil or combat.sprintUntil or 0
             if activeUntil > now then
                 self:notify("冲刺已生效", nil)
             else
@@ -1093,9 +1067,7 @@ function Methods:on_receipt(runtimeInstance, msg)
         end
     elseif msg.action == "select_ammo" then
         if msg.accepted then
-            local snapshot = self:_current_snapshot(runtimeInstance)
             local ammoId = msg.ammoId or (snapshot and snapshot.combat and snapshot.combat.ammoId)
-            r.ammoId = ammoId
             local ammoName = combat_view.AMMO_NAMES[ammoId] or tostring(ammoId)
             self:notify("已切换：" .. ammoName, nil)
         else
@@ -1104,19 +1076,11 @@ function Methods:on_receipt(runtimeInstance, msg)
             end
             self:notify("切弹失败：" .. combat_view.reason_text(msg.reason, msg.cooldownUntil, now), msg.reason)
         end
-    elseif msg.action ~= nil then
-        if not msg.accepted then
-            self:notify(combat_view.reason_text(msg.reason, msg.cooldownUntil, now, msg.action), msg.reason)
-        end
-    elseif msg.weapon == "cannon" or msg.weapon == "torpedo" then
-        if msg.accepted then
-            if type(msg.salvo) == "table" then
-                self.vfx:observe_salvo(msg.salvo, now)
-            end
-        else
+    elseif not msg.accepted then
+        if msg.weapon == "cannon" or msg.weapon == "torpedo" then
             self.weaponFlashUntil[msg.weapon] = now + 0.45
-            self:notify(combat_view.reason_text(msg.reason, msg.cooldownUntil, now), msg.reason)
         end
+        self:notify(combat_view.reason_text(msg.reason, msg.cooldownUntil, now, msg.action), msg.reason)
     end
     if not self.uiBuilt then self:_ensure_ui() end
     self:_render_now()

@@ -1,5 +1,3 @@
--- 战斗 HUD 纯视图规则：不依赖引擎，统一使用服务时钟秒数。
-
 local ballistics = require("common.m1.ballistics")
 local harbor_geometry = require("common.m1.harbor_geometry")
 local ship_stats = require("common.m1.ship_stats")

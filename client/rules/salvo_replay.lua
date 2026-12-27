@@ -1,5 +1,3 @@
--- 按服务端时间回放的齐射状态机：处理迟到补现、部分终止、去重命中与出视距清理。
-
 local ballistics = require("common.m1.ballistics")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m1.weapons")
@@ -226,6 +224,27 @@ function salvo_replay.new()
         return actions
     end
 
+    local function reconcile_flight_indices(entry, inFlight, now, actions)
+        local flightSet = {}
+        for _, index in ipairs(inFlight) do
+            flightSet[index] = true
+        end
+        local salvo = entry.salvo
+        local deadline = salvo.firedAt + salvo.duration
+        local nextFlight = {}
+        for index = 1, entry.shotCount do
+            if not flightSet[index] or now >= deadline then
+                local action = remove_shot(entry, index, now, true)
+                if action then
+                    actions[#actions + 1] = action
+                end
+            elseif not finishedCache.values[shot_key(salvo.id, index)] then
+                nextFlight[#nextFlight + 1] = index
+            end
+        end
+        salvo.inFlight = nextFlight
+    end
+
     local function observe(salvo, now, fromArea)
         if not valid_salvo(salvo) then
             return {}
@@ -253,26 +272,8 @@ function salvo_replay.new()
             entry.seenInArea = true
         end
 
-        local flightSet = {}
-        for _, index in ipairs(salvo.inFlight) do
-            flightSet[index] = true
-        end
-        local deadline = entry.salvo.firedAt + entry.salvo.duration
-        local nextFlight = {}
-        -- 首次入视距就可能缺弹。按发射时的全轮发数标记结束，迟到的个人回执不能把它补回。
-        for index = 1, entry.shotCount do
-            if not flightSet[index] or now >= deadline then
-                local action = remove_shot(entry, index, now, true)
-                if action then
-                    actions[#actions + 1] = action
-                end
-            elseif not finishedCache.values[shot_key(salvo.id, index)] then
-                nextFlight[#nextFlight + 1] = index
-            end
-        end
-        entry.salvo.inFlight = nextFlight
-
-        for _, index in ipairs(nextFlight) do
+        reconcile_flight_indices(entry, salvo.inFlight, now, actions)
+        for _, index in ipairs(entry.salvo.inFlight) do
             if not entry.shots[index] then
                 actions[#actions + 1] = spawn_action(entry, index, now)
             end

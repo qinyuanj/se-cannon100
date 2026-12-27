@@ -1,4 +1,3 @@
--- 客户端正常入口：自动启动 M0 同步、船体外观挂接、操控输入采集、样品商店与战斗 HUD。
 local constants = require("common.m0.constants")
 local runtime = require("client.host.runtime")
 local ship_presentation = require("client.host.ship_presentation")

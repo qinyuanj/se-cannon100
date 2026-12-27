@@ -1,19 +1,17 @@
--- 服务端 Studio 双船剧本机器人：按真实操船规则从第二泊位出港，绕开停泊玩家后
--- 建成面对面试射线。只生成操控计划与站位判定，不直接改船位、航向或战斗状态。
 local constants = require("common.m0.constants")
 local route_config = require("common.m0.route_config")
 
+local FIRING_TOLERANCE_METERS = 0.05
 local duel_bot = {
   DISTANCE_METERS = 30.65,
-  DISTANCE_TOLERANCE_METERS = 0.05,
-  LATERAL_TOLERANCE_METERS = 0.05,
+  DISTANCE_TOLERANCE_METERS = FIRING_TOLERANCE_METERS,
+  LATERAL_TOLERANCE_METERS = FIRING_TOLERANCE_METERS,
   HEADING_SOUTH_DEG = 180,
   HEADING_TOLERANCE_DEG = 0.05,
   PLAYER_MARK_RADIUS_METERS = 4,
   PLAYER_NORTH_COS_MIN = 0.999,
   BOT_BERTH_RADIUS_METERS = 0.5,
-  -- SE 实船在首个折点曾停在目标外 0.7 毫米。到点容差取对射容差的十分之一。
-  STOP_EPSILON_METERS = 0.005,
+  STOP_EPSILON_METERS = FIRING_TOLERANCE_METERS / 10,
   PATH_PLAYER_MARGIN_METERS = 1,
 }
 
@@ -153,7 +151,6 @@ function duel_bot.build_waypoints(anchor, harbor)
     }
   end
 
-  -- 门外从西侧出口向东北绕开停在第六折点的玩家，再回北侧对齐正南航线。
   local bypassX = gate.b.x - 0.5
   local bypassZ = anchor.position.z + 1
   local topZ = anchor.position.z + 38.5
@@ -236,21 +233,18 @@ function duel_bot.step(state, botPose, nowSeconds)
     local dx = waypoint.x - botPose.position.x
     local dz = waypoint.z - botPose.position.z
     local final = waypoint.final == true
-    -- 最后一段只向南行驶，上一段对齐后的横向余量无法再靠向南移动消除。
-    local remaining = final and math.max(0, -dz) or math.sqrt(dx * dx + dz * dz)
+    if final then
+      dx, dz = 0, math.min(0, dz)
+    end
+    local remaining = math.sqrt(dx * dx + dz * dz)
     if remaining > duel_bot.STOP_EPSILON_METERS then
-      local dirX, dirZ = dx / remaining, dz / remaining
-      if final then
-        dirX, dirZ = 0, -1
-      end
       local baseSpeed = finite(botPose.baseSpeed) and botPose.baseSpeed > 0
         and botPose.baseSpeed or constants.SHIP_BASE_SPEED
-      -- 以规则允许的最大单步位移限速，任意合法仿真步长都不会跨过目标点。
       local maxStepDistance = baseSpeed * constants.SHIP_MAX_STEP_SECONDS
       return {
         action = "turn",
-        dirX = dirX,
-        dirZ = dirZ,
+        dirX = dx / remaining,
+        dirZ = dz / remaining,
         throttle = math.min(1, remaining / maxStepDistance),
         phase = state.phase,
         waypointIndex = state.legIndex,
