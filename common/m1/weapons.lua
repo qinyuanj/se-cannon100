@@ -12,6 +12,10 @@ function weapons.is_known(weapon)
   return definitions[weapon] ~= nil
 end
 
+function weapons.is_cannon_ammo(ammoId)
+  return ammoId == 1 or ammoId == 2
+end
+
 function weapons.shot_count(weapon, tier)
   return definitions[weapon].count(tier)
 end
@@ -20,7 +24,7 @@ function weapons.snapshot(ship, weapon, firedAt)
   if not definitions[weapon] then
     return nil, "invalid_weapon"
   end
-  if weapon == "cannon" and ship.ammoId ~= 1 and ship.ammoId ~= 2 then
+  if weapon == "cannon" and not weapons.is_cannon_ammo(ship.ammoId) then
     return nil, "invalid_ammo"
   end
   return shared.snapshot(ship, weapon, firedAt)

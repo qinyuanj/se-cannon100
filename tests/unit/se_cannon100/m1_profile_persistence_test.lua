@@ -358,11 +358,14 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.equal(400, otherEventType.profile.wallet.beriBalance)
   end)
 
-  it("买弹、换弹、余额与回执同次提交，重复购买不扣款，余额不足整笔回滚并保留 equipment.effective", function()
+  it("M2 账本买弹、换弹、余额与回执同次提交，重复购买不扣款，余额不足整笔回滚并保留 equipment.effective", function()
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "srv-ammo")
     assert.is_true(acquire(store, "u_ammo", "entry-ammo", "owner-ammo", 100).ok)
-    local ledger = growth_ledger.new({ profileStore = store })
+    local ledger = growth_ledger.new({
+      profileStore = store,
+      is_cannon_ammo = require("common.m2.weapons").is_cannon_ammo,
+    })
     local grant = ledger:credit_reward({
       accountKey = "u_ammo",
       entryId = "entry-ammo",
@@ -481,6 +484,139 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_false(notOwned.ok)
     assert.are.equal("ammo_not_owned", notOwned.reason)
     assert.are.equal(2, store:get_active_lease("u_ammo").profile.equipment.ammoId)
+
+    local moreBeri = ledger:credit_reward({
+      accountKey = "u_ammo",
+      entryId = "entry-ammo",
+      eventType = "test_grant",
+      businessId = "grant-m2-ammo",
+      beri = 1000,
+    }, 112)
+    assert.is_true(moreBeri.ok)
+    for _, ammoId in ipairs({ 4, 5 }) do
+      local bought = ledger:purchase({
+        accountKey = "u_ammo",
+        entryId = "entry-ammo",
+        businessId = "buy-ammo-m2-" .. ammoId,
+        itemId = ammoId,
+      }, 113)
+      assert.is_true(bought.ok)
+      local equipped = ledger:equip_ammo({
+        accountKey = "u_ammo",
+        entryId = "entry-ammo",
+        businessId = "equip-ammo-m2-" .. ammoId,
+        ammoId = ammoId,
+      }, 114)
+      assert.is_true(equipped.ok)
+      assert.are.equal(ammoId, equipped.profile.equipment.ammoId)
+    end
+  end)
+
+  it("M1 默认账本与快照统一只放行弹种 1、2，拒绝 3..5 与错包且无扣款不改档", function()
+    local m1_weapons = require("common.m1.weapons")
+    local m2_weapons = require("common.m2.weapons")
+    local ship_stats = require("common.m1.ship_stats")
+    for ammoId = 1, 5 do
+      assert.are.equal(ammoId <= 2, m1_weapons.is_cannon_ammo(ammoId))
+      assert.is_true(m2_weapons.is_cannon_ammo(ammoId))
+      local shot, reason = m1_weapons.snapshot(ship_stats.resolve({ ammoId = ammoId }), "cannon", 10)
+      if ammoId <= 2 then
+        assert.is_not_nil(shot)
+      else
+        assert.is_nil(shot)
+        assert.are.equal("invalid_ammo", reason)
+      end
+    end
+    assert.is_false(m1_weapons.is_cannon_ammo("1"))
+    assert.is_false(m1_weapons.is_cannon_ammo(nil))
+
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "srv-m1-ammo-scope")
+    local account, entry = "u_m1_scope", "entry-m1-scope"
+    assert.is_true(acquire(store, account, entry, "owner-m1-scope", 100).ok)
+    local ledger = growth_ledger.new({ profileStore = store })
+    assert.is_true(ledger:credit_reward({
+      accountKey = account, entryId = entry, eventType = "test_grant", businessId = "grant-m1-scope", beri = 5000,
+    }, 101).ok)
+    local seeded = store:apply_account_mutation({
+      accountKey = account, entryId = entry, opId = "seed-legacy-ammo", opType = "seed_legacy_ammo",
+      mutator = function(draft)
+        draft.growth.level = 8
+        draft.equipment.owned = { 1, 3, 5, 6, 14, 20 }
+        return true
+      end,
+    }, 102)
+    assert.is_true(seeded.ok)
+
+    local function assertProfileUnchanged(beforeProfile, label)
+      local current = store:get_active_lease(account).profile
+      assert.are.same(beforeProfile, current, label)
+      assert.is_true(profile_schema.validate_profile(current))
+    end
+
+    local beforeReject = store:get_active_lease(account).profile
+    for _, ammoId in ipairs({ 3, 4, 5 }) do
+      local rejectedBuy = ledger:purchase({
+        accountKey = account, entryId = entry, businessId = "buy-locked-" .. ammoId, itemId = ammoId,
+      }, 103)
+      assert.is_false(rejectedBuy.ok)
+      assert.are.equal("invalid_ammo", rejectedBuy.reason)
+      local rejectedEquip = ledger:equip_ammo({
+        accountKey = account, entryId = entry, businessId = "equip-locked-" .. ammoId, ammoId = ammoId,
+      }, 104)
+      assert.is_false(rejectedEquip.ok)
+      assert.are.equal("invalid_ammo", rejectedEquip.reason)
+      assertProfileUnchanged(beforeReject, "未开放弹种不得扣款或改档 " .. ammoId)
+      assert.is_nil(store:get_active_lease(account).profile.processedOps["ammo_purchase:buy-locked-" .. ammoId])
+      assert.is_nil(store:get_active_lease(account).profile.processedOps["ammo_equip:equip-locked-" .. ammoId])
+    end
+
+    for index, badAmmoId in ipairs({ "3", 1.5, 0, 6, {}, true }) do
+      local badEquip = ledger:equip_ammo({
+        accountKey = account, entryId = entry, businessId = "bad-equip-" .. index, ammoId = badAmmoId,
+      }, 105)
+      assert.is_false(badEquip.ok)
+      assert.are.equal("invalid_ammo", badEquip.reason)
+    end
+    local badNilEquip = ledger:equip_ammo({
+      accountKey = account, entryId = entry, businessId = "bad-equip-nil", ammoId = nil,
+    }, 105)
+    assert.is_false(badNilEquip.ok)
+    assert.are.equal("invalid_ammo", badNilEquip.reason)
+    for index, badItemId in ipairs({ "2", 2.5, 0, 99, {} }) do
+      local badBuy = ledger:purchase({
+        accountKey = account, entryId = entry, businessId = "bad-buy-" .. index, itemId = badItemId,
+      }, 106)
+      assert.is_false(badBuy.ok)
+    end
+    assertProfileUnchanged(beforeReject, "错包不得扣款或改档")
+
+    local buy2 = {
+      accountKey = account, entryId = entry, businessId = "m1-buy-2", itemId = 2,
+    }
+    local bought2 = ledger:purchase(buy2, 107)
+    assert.is_true(bought2.ok)
+    assert.are.equal(4900, bought2.profile.wallet.beriBalance)
+    assert.are.same({ 1, 2, 3, 5, 6, 14, 20 }, bought2.profile.equipment.owned)
+    local replayBuy2 = ledger:purchase(buy2, 108)
+    assert.is_true(replayBuy2.idempotentReplay)
+    assert.are.equal(4900, replayBuy2.profile.wallet.beriBalance)
+    assert.are.same(bought2.profile.equipment.owned, replayBuy2.profile.equipment.owned)
+
+    local equip2 = {
+      accountKey = account, entryId = entry, businessId = "m1-equip-2", ammoId = 2,
+    }
+    assert.is_true(ledger:equip_ammo(equip2, 109).ok)
+    assert.is_true(ledger:equip_ammo(equip2, 110).idempotentReplay)
+    assert.are.equal(2, store:get_active_lease(account).profile.equipment.ammoId)
+
+    local buyCannon = ledger:purchase({
+      accountKey = account, entryId = entry, businessId = "m1-buy-cannon-15", itemId = 15,
+    }, 111)
+    assert.is_true(buyCannon.ok)
+    assert.are.equal(4830, buyCannon.profile.wallet.beriBalance)
+    assert.is_true(require("common.m2.equipment").is_owned(buyCannon.profile.equipment.owned, 15))
+    assert.is_true(require("common.m2.equipment").is_owned(buyCannon.profile.equipment.owned, 3))
   end)
 
   it("冻结后未附命中顺序的收益只暂存一次，不能改写本次阵亡基数", function()

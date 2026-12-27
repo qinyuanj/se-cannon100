@@ -2,6 +2,7 @@ local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
 local ship_stats = require("common.m1.ship_stats")
+local m1_weapons = require("common.m1.weapons")
 
 local growth_ledger = {
   EVENT_TYPE = {
@@ -129,10 +130,12 @@ end
 function growth_ledger.new(config)
   assert(type(config) == "table", "config must be a table")
   assert(type(config.profileStore) == "table", "profileStore must be a table")
+  assert(config.is_cannon_ammo == nil or type(config.is_cannon_ammo) == "function", "is_cannon_ammo must be a function")
   return setmetatable({
     profileStore = config.profileStore,
     maxLevel = config.maxLevel or ship_stats.M1_LEVEL_CAP,
     rng = config.rng,
+    is_cannon_ammo = config.is_cannon_ammo or m1_weapons.is_cannon_ammo,
   }, LedgerMethods)
 end
 
@@ -298,6 +301,9 @@ function LedgerMethods:purchase(params, nowSeconds)
   local itemId = params.itemId
   local item = equipment.item_info(itemId)
   if not item then return { ok = false, reason = "invalid_item" } end
+  if item.category == "ammo" and not self.is_cannon_ammo(itemId) then
+    return { ok = false, reason = "invalid_ammo" }
+  end
   local eventType = item.category == "ammo" and growth_ledger.EVENT_TYPE.AMMO_PURCHASE
     or growth_ledger.EVENT_TYPE.EQUIPMENT_PURCHASE
 
@@ -340,7 +346,9 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
   assert(is_non_empty_string(params.entryId), "entryId required")
   assert(is_non_empty_string(params.businessId), "businessId required")
   local ammoId = params.ammoId
-  assert(is_positive_integer(ammoId) and ammoId <= 5, "ammoId must be an integer in 1..5")
+  if not is_positive_integer(ammoId) or ammoId > 5 or not self.is_cannon_ammo(ammoId) then
+    return { ok = false, reason = "invalid_ammo" }
+  end
   local eventType = growth_ledger.EVENT_TYPE.AMMO_EQUIP
 
   local result = self.profileStore:apply_business_event({
