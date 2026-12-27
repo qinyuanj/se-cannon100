@@ -1,6 +1,7 @@
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
+local m1_ship_stats = require("common.m1.ship_stats")
 
 local function first_index(minimum)
   return minimum
@@ -221,5 +222,15 @@ describe("M2 28 件配件与整船属性", function()
     })
     assert.are.equal(6450, withArmor.maxHp)
     assert.are.equal(3750, ship_stats.adjust_hp(3000, bare, withArmor))
+  end)
+
+  it("M1 ship_stats 直接导出共享函数引用且保留 M1_LEVEL_CAP", function()
+    assert.are.equal(2, m1_ship_stats.M1_LEVEL_CAP)
+    assert.are.equal(ship_stats.level_info, m1_ship_stats.level_info)
+    assert.are.equal(ship_stats.gun_columns, m1_ship_stats.gun_columns)
+    assert.are.equal(ship_stats.cannon_count, m1_ship_stats.cannon_count)
+    assert.are.equal(ship_stats.torpedo_count, m1_ship_stats.torpedo_count)
+    assert.are.equal(ship_stats.resolve, m1_ship_stats.resolve)
+    assert.are.equal(ship_stats.adjust_hp, m1_ship_stats.adjust_hp)
   end)
 end)

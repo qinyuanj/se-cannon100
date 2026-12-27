@@ -227,18 +227,23 @@ function growth.cumulative_xp_quarters(value)
   return info.totalXp * 4 + xpQuarters
 end
 
-function growth.grant_xp(value, quarters, rng)
+-- maxLevel 缺省 32；联调传 2 时经验停在 2 级 150/150，正式满级 32 级仍封顶于本级 0 经验。
+function growth.grant_xp(value, quarters, rng, maxLevel)
   local level = value and value.level or 1
   local currentQuarters = value and value.xpQuarters or 0
+  local targetMax = maxLevel or growth.MAX_LEVEL
   if math.type(quarters) ~= "integer" or quarters < 0
     or math.type(level) ~= "integer" or level < 1 or level > growth.MAX_LEVEL
     or math.type(currentQuarters) ~= "integer" or currentQuarters < 0 then
     return { ok = false, reason = "invalid_xp" }
   end
+  if math.type(targetMax) ~= "integer" or targetMax < 1 or targetMax > growth.MAX_LEVEL then
+    return { ok = false, reason = "invalid_level_cap" }
+  end
   local result = copy_growth(value)
   result.xpQuarters = currentQuarters + quarters
   local levelsGained = 0
-  while result.level < growth.MAX_LEVEL do
+  while result.level < targetMax do
     local neededQuarters = growth.level_info(result.level).xpToNext * 4
     if neededQuarters <= 0 or result.xpQuarters < neededQuarters then
       break
@@ -247,9 +252,12 @@ function growth.grant_xp(value, quarters, rng)
     result.level = result.level + 1
     levelsGained = levelsGained + 1
   end
-  if result.level >= growth.MAX_LEVEL then
+  if result.level == growth.MAX_LEVEL then
     result.level = growth.MAX_LEVEL
     result.xpQuarters = 0
+  elseif result.level == targetMax then
+    local capQuarters = growth.level_info(result.level).xpToNext * 4
+    result.xpQuarters = math.min(result.xpQuarters, capQuarters)
   end
   if growth.pending_count(result) == 0 then
     result.choices = {}
@@ -259,14 +267,14 @@ function growth.grant_xp(value, quarters, rng)
   return { ok = true, growth = result, levelsGained = levelsGained }
 end
 
-function growth.grant_xp_fraction(value, numerator, denominator, rng)
+function growth.grant_xp_fraction(value, numerator, denominator, rng, maxLevel)
   if math.type(numerator) ~= "integer" or numerator < 0
     or math.type(denominator) ~= "integer" or denominator <= 0 then
     return { ok = false, reason = "invalid_xp" }
   end
   local level = math.min(growth.MAX_LEVEL, math.max(1, value and value.level or 1))
   local quarters = growth.level_info(level).xpToNext * 4 * numerator // denominator
-  return growth.grant_xp(value, quarters, rng)
+  return growth.grant_xp(value, quarters, rng, maxLevel)
 end
 
 function growth.apply_death_penalty(value, rng)

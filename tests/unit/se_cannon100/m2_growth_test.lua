@@ -194,6 +194,37 @@ describe("M2 成长与选卡规则", function()
     assert.are.same({}, nearMax.choices)
   end)
 
+  it("grant_xp 末尾 maxLevel=2 停在 2 级 150/150 且选卡可继续，缺省仍升过 2 级", function()
+    local base = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    local cappedResult = growth.grant_xp(base, 400 + 600 + 9999, first_index, 2)
+    assert.is_true(cappedResult.ok)
+    assert.are.equal(1, cappedResult.levelsGained)
+    local capped = cappedResult.growth
+    assert.are.equal(2, capped.level)
+    assert.are.equal(600, capped.xpQuarters)
+    assert.are.equal(1000, growth.cumulative_xp_quarters(capped))
+    assert.are.equal(1, growth.pending_count(capped))
+    assert.are.equal(3, #capped.choices)
+
+    capped = growth.grant_xp_fraction(capped, 1, 2, first_index, 2).growth
+    assert.are.equal(600, capped.xpQuarters)
+    local chosen = growth.choose(capped, capped.choices[1], first_index)
+    assert.is_true(chosen.ok)
+    assert.are.equal(2, #chosen.growth.skills)
+    assert.are.same({}, chosen.growth.choices)
+    local stillCapped = growth.grant_xp(chosen.growth, 9999, first_index, 2).growth
+    assert.are.equal(2, stillCapped.level)
+    assert.are.equal(600, stillCapped.xpQuarters)
+    assert.are.same({}, stillCapped.choices)
+
+    local defaultResult = growth.grant_xp(base, 1000, first_index)
+    assert.is_true(defaultResult.ok)
+    assert.are.equal(3, defaultResult.growth.level)
+    assert.are.equal(0, defaultResult.growth.xpQuarters)
+    assert.are.equal("invalid_level_cap", growth.grant_xp(base, 100, nil, 0).reason)
+    assert.are.equal("invalid_level_cap", growth.grant_xp(base, 100, nil, 33).reason)
+  end)
+
   it("普通复活一级只清本级经验，多级降一级移除最后学会项并重发含必出的候选", function()
     local levelOne = { level = 1, xpQuarters = 300, skills = { 10 }, choices = {} }
     local revivedOne = growth.apply_death_penalty(levelOne, first_index).growth
