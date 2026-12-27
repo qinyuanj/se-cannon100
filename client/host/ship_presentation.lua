@@ -459,6 +459,10 @@ function ship_presentation.create(options)
     return self.state.appearanceAdapter
   end
 
+  function instance.get_weapon_buttons()
+    return weapons and weapons.buttons or nil
+  end
+
   function instance:stop()
     destroy_weapons()
     detach_current_appearance()
@@ -541,7 +545,17 @@ function ship_presentation.create(options)
           instance.weaponReleased:invoke({
             intent = intent, operationId = message and message.operationId, reason = reason,
           })
-        end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked)
+        end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked, {
+          canUseWeapon = function(weapon)
+            local guard = runtimeInstance.hooks and runtimeInstance.hooks.canUseWeapon
+            if type(guard) ~= "function" then return true end
+            return guard(weapon)
+          end,
+          onDenied = function(weapon, reason)
+            local notify = runtimeInstance.hooks and runtimeInstance.hooks.onWeaponDenied
+            if type(notify) == "function" then notify(weapon, reason) end
+          end,
+        })
       end
       if weapons then weapons:update(userInputService, deltaTime) end
       local rawInput = sample_raw_input()

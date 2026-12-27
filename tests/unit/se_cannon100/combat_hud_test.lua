@@ -1,0 +1,685 @@
+local signal = require("tests.support.ordered_signal")
+local ship_fixture = require("tests.support.ship_probe_fixture")
+local constants = require("common.m0.constants")
+local ballistics = require("common.m1.ballistics")
+local ship_stats = require("common.m1.ship_stats")
+
+local vec = ship_fixture.vector
+local clone_tree
+local screen_position
+
+screen_position = function(node)
+  if not node.Parent or not node.Parent.Kind or not node.Parent.Kind:match("^EUI") then
+    return node.Position
+  end
+  local parent = node.Parent
+  local parentPos = screen_position(parent)
+  local parentAnchor = parent.Anchor or vec(0, 0)
+  return vec(
+    parentPos.x - parent.Size.x * parentAnchor.x + node.Position.x,
+    parentPos.y - parent.Size.y * parentAnchor.y + node.Position.y
+  )
+end
+
+local function make_node(kind, props)
+  local node = {}
+  for key, value in pairs(props or {}) do
+    node[key] = value
+  end
+  node.Kind = kind
+  node._children = {}
+  node._destroyed = false
+  node.OnTouchBegan = signal()
+  node.OnTouchMoved = signal()
+  node.OnTouchEnded = signal()
+  node.OnClicked = signal()
+  node.Destroying = signal()
+  if kind:match("^EUI") and not node.Anchor then
+    node.Anchor = vec(0.5, 0.5)
+  end
+  node.Position = node.Position or (kind == "EUISceneNode" and vec(0, 0, 0) or vec(0, 0, 0))
+
+  local methods = {}
+  function methods.GetChildren(target)
+    local list = {}
+    for _, child in ipairs(target._children) do
+      if not child._destroyed then list[#list + 1] = child end
+    end
+    return list
+  end
+  function methods.FindFirstChild(target, name, recursive)
+    for _, child in ipairs(target._children) do
+      if not child._destroyed and child.Name == name then return child end
+    end
+    if recursive then
+      for _, child in ipairs(target._children) do
+        if not child._destroyed then
+          local found = child:FindFirstChild(name, true)
+          if found then return found end
+        end
+      end
+    end
+    return nil
+  end
+  function methods.RemoveFromParent(target)
+    target.Parent = nil
+  end
+  function methods.HitTest(target, point)
+    if target._destroyed or target.Visible == false then return false end
+    local anchor = target.Anchor or vec(0.5, 0.5)
+    local pos = screen_position(target)
+    local left = pos.x - target.Size.x * anchor.x
+    local bottom = pos.y - target.Size.y * anchor.y
+    return point.x >= left and point.x <= left + target.Size.x
+      and point.y >= bottom and point.y <= bottom + target.Size.y
+  end
+  function methods.IsA(target, className)
+    if target.Kind == className or className == "Unit" then return true end
+    if className == "BasePart" and (target.Kind == "WorldUnit" or target.Kind == "RenderUnit") then
+      return true
+    end
+    return false
+  end
+  function methods.GetPivot(target)
+    if target._pivot then return target._pivot end
+    local p = target.Position or vec(0, 0, 0)
+    return ship_fixture.cframe(p.x, p.y, p.z, math.rad(target.HeadingDeg or 0))
+  end
+  function methods.PivotTo(target, cf)
+    target._pivot = cf
+    target.Position = cf.Position
+  end
+  function methods.ScaleTo(target, factor)
+    target.ScaleFactor = (target.ScaleFactor or 1) * factor
+  end
+  function methods.Clone(target)
+    return clone_tree(target)
+  end
+  function methods.Destroy(target)
+    if target._destroyed then return end
+    target.Destroying:Fire()
+    local children = target:GetChildren()
+    for _, child in ipairs(children) do child:Destroy() end
+    target.Parent = nil
+    target.Visible = false
+    target._destroyed = true
+  end
+
+  setmetatable(node, {
+    __index = methods,
+    __newindex = function(target, key, value)
+      if key == "Parent" then
+        local old = rawget(target, "_parent")
+        if old and old._children then
+          for index, child in ipairs(old._children) do
+            if child == target then table.remove(old._children, index) break end
+          end
+        end
+        rawset(target, "_parent", value)
+        rawset(target, "Parent", value)
+        if value and value._children then
+          value._children[#value._children + 1] = target
+        end
+      else
+        rawset(target, key, value)
+      end
+    end,
+  })
+  if props and props.Parent then
+    local parent = props.Parent
+    node.Parent = nil
+    node.Parent = parent
+  end
+  return node
+end
+
+clone_tree = function(template)
+  local props = {}
+  for key, value in pairs(template) do
+    if key ~= "Parent" and key ~= "_children" and key ~= "_parent" and type(value) ~= "function"
+      and not key:match("^On") and key ~= "Destroying" then
+      props[key] = value
+    end
+  end
+  local copy = make_node(template.Kind, props)
+  for _, child in ipairs(template._children) do
+    local childCopy = clone_tree(child)
+    childCopy.Parent = copy
+  end
+  return copy
+end
+
+local function rects_overlap(a, b)
+  local function bounds(node)
+    local anchor = node.Anchor or vec(0.5, 0.5)
+    local pos = screen_position(node)
+    local left = pos.x - node.Size.x * anchor.x
+    local bottom = pos.y - node.Size.y * anchor.y
+    return left, bottom, left + node.Size.x, bottom + node.Size.y
+  end
+  local l1, b1, r1, t1 = bounds(a)
+  local l2, b2, r2, t2 = bounds(b)
+  return l1 < r2 and r1 > l2 and b1 < t2 and t1 > b2
+end
+
+local function make_scene()
+  local state = {
+    serverNow = 100,
+    groundHeight = nil,
+    sceneNodes = {},
+    sounds = {},
+    loads = {},
+    shipActions = {},
+    shots = {},
+    controls = {},
+    coreEnabled = { true, true, true, true, true },
+  }
+  local worldRoot = make_node("World", { Name = "World" })
+  local world = {
+    _children = worldRoot._children,
+    FindFirstChild = function(target, name)
+      for _, child in ipairs(target._children) do
+        if not child._destroyed and child.Name == name then return child end
+      end
+      return nil
+    end,
+    GetDescendants = function(target)
+      local list = {}
+      for _, child in ipairs(target._children) do
+        if not child._destroyed then list[#list + 1] = child end
+      end
+      return list
+    end,
+    GetServerTime = function() return state.serverNow end,
+    CreateUnit = function(_, kind, props)
+      local node = make_node(kind, props)
+      if node.Parent == nil and not kind:match("^EUI") then node.Parent = worldRoot end
+      return node
+    end,
+  }
+
+  local screen = make_node("EUILayout", { Name = "EuiRoot", Size = vec(1920, 1080), Anchor = vec(0, 0), Position = vec(0, 0), Visible = true })
+  local manager = {
+    GetRootNode = function() return screen end,
+    GetDeviceResolution = function() return vec(1920, 1080) end,
+  }
+  local sceneGui
+  sceneGui = {
+    EuiManager = {
+      CreateSceneNodeAtPosition = function(_, position, info)
+        return sceneGui:CreateSceneNodeAtPosition(position, info)
+      end,
+    },
+    CreateSceneNodeAtPosition = function(_, position, info)
+      local node = make_node("EUISceneNode", {
+        Name = (info and info.Name) or "SceneNode", Position = position, Size = vec(100, 30), Visible = true,
+      })
+      state.sceneNodes[#state.sceneNodes + 1] = node
+      return node
+    end,
+  }
+  local assetService = {
+    LoadUnitAssetByData = function(_, uri, overrides)
+      state.loads[#state.loads + 1] = uri
+      local root = make_node("ModelUnit", { Name = "prefab_root", Position = overrides.Position, ModelVisible = true })
+      local meshId = uri:find("668de777", 1, true) and "official://mesh/400799" or "official://mesh/90001"
+      local child = make_node("WorldUnit", {
+        Name = "弹体网格", Parent = root, Position = overrides.Position, RenderMeshId = meshId, ModelVisible = true,
+      })
+      return { root, child }
+    end,
+  }
+  local soundService = {
+    PlayLocalSound = function(_, uri, volume, rate)
+      state.sounds[#state.sounds + 1] = { uri = uri, volume = volume, rate = rate }
+    end,
+  }
+  local physics = {
+    Raycast = function(_, origin)
+      if not state.groundHeight then return nil end
+      return { Position = vec(origin.x, state.groundHeight, origin.z) }
+    end,
+  }
+  local input = {
+    stick = vec(0, 0), InputBegan = signal(), InputChanged = signal(), InputEnded = signal(),
+    JoystickStart = signal(), JoystickMove = signal(), JoystickEnd = signal(), WindowFocusReleased = signal(),
+    IsKeyDown = function() return false end,
+    IsMouseButtonPressed = function() return false end,
+    GetLastInputType = function() return nil end,
+    GetJoystickMoveVector = function(target) return target.stick end,
+    GetJoystickMoveLength = function(target) return target.stick.Magnitude end,
+    ConvertUIToScreenPosition = function(_, point) return vec(point.x / 2, (1080 - point.y) / 2) end,
+  }
+  local services = {
+    RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = signal() },
+    World = world, CameraService = { LiveCamera = { CFrame = ship_fixture.cframe(0, 20, 30, 0) } },
+    UserInputService = input, Players = { LocalPlayer = { PlayerGui = { EuiManager = manager } } },
+    SceneGui = sceneGui, AssetService = assetService, SoundService = soundService, PhysicsService = physics,
+    StarterGui = {
+      GetCoreGuiEnabled = function(_, kind) return state.coreEnabled[kind] ~= false end,
+      SetCoreGuiEnabled = function(_, kind, enabled) state.coreEnabled[kind] = enabled end,
+    },
+  }
+  local env
+  env = setmetatable({
+    game = { GetService = function(_, name) return services[name] end, CreateUnit = world.CreateUnit },
+    Vector2 = { New = vec }, Vector3 = { New = vec },
+    CFrame = {
+      New = ship_fixture.cframe,
+      LookAlong = function(pos, dir) return ship_fixture.cframe(pos.x, pos.y, pos.z, math.atan(dir.x, dir.z)) end,
+    },
+    Quaternion = { FromEulerAngles = function(x, y, z) return { x = x, y = y, z = z } end },
+    RaycastParams = { New = function() return {} end },
+    Color = { New = function(...) return { ... } end },
+    Enums = {
+      CoreGuiType = { All = 0, Joystick = 1, JumpButton = 2, RollButton = 3, RushButton = 4, LiftButton = 5 },
+      EUITextHorizontalAlignment = { Left = 0, Center = 1 }, EUITextVerticalAlignment = { Center = 1 },
+      KeyCode = { Escape = 27, W = 87, A = 65, S = 83, D = 68 }, CameraMode = { FOLLOW = 1 },
+      UserInputState = { Cancel = 3 }, UserInputType = { None = 0, MouseButton1 = 1, Keyboard = 6, Touch = 7 },
+      RaycastFilterType = { Include = 1, Exclude = 2 }, EUIProgressDirection = { Normal = 0 },
+    },
+  }, { __index = _G })
+  env._G = env
+  env.require = function(name)
+    if name:match("^client%.host%.") then
+      return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
+    end
+    return require(name)
+  end
+
+  local hull = make_node("WorldUnit", {
+    Name = constants.SHIP_UNIT_NAME_PREFIX .. "v1", Position = vec(50, 0, 50), ModelVisible = true,
+  })
+  hull.Parent = worldRoot
+  local island = make_node("WorldUnit", { Name = "海岛2", Position = vec(150, 0, 150) })
+  island.Parent = worldRoot
+
+  local presentation = env.require("client.host.ship_presentation")
+  local shipPresentation = presentation.create({ appearanceAdapter = presentation.create_simplified_hull_adapter() })
+  local shop_panel = env.require("client.host.shop_panel")
+  local combat_hud = env.require("client.host.combat_hud")
+  local shopPanel = shop_panel.create()
+  local combatHud = combat_hud.new({
+    world = world, sceneGui = sceneGui, shipPresentation = shipPresentation,
+  })
+
+  local snapshot = {
+    entryId = "entry", voyageId = "v1", connectionEpoch = 1, controllable = true,
+    shipPosition = { x = 50, y = 0, z = 50 }, shipHeadingDeg = 0,
+    combat = { hp = 500, maxHp = 500, ammoId = 1, ownedAmmo = { 1 }, cooldowns = {}, sprintUntil = 0 },
+  }
+  local runtime = {
+    banner = { runId = "test-run" }, elapsedSeconds = 0,
+    syncState = { currentSnapshot = snapshot, characterId = "char-1" },
+    send_weapon_intent = function(_, intent)
+      state.shots[#state.shots + 1] = intent
+      return { operationId = "op:" .. tostring(#state.shots) }
+    end,
+    send_control_input = function(_, message) state.controls[#state.controls + 1] = message end,
+    send_ship_action = function(_, action)
+      state.shipActions[#state.shipActions + 1] = action
+      return { operationId = "ship-op:" .. tostring(#state.shipActions) }
+    end,
+  }
+  local hooks = shop_panel.compose_runtime_hooks(
+    shopPanel, combat_hud.compose_runtime_hooks(combatHud, shipPresentation.hooks)
+  )
+  runtime.hooks = hooks
+
+  local character = {}
+  local function tick(seconds)
+    state.serverNow = state.serverNow + (seconds or 0)
+    runtime.elapsedSeconds = runtime.elapsedSeconds + (seconds or 0)
+    hooks.onHeartbeat(runtime, seconds or 0, runtime.elapsedSeconds)
+  end
+  local function apply_combat(patch, topPatch)
+    local combat = {}
+    for key, value in pairs(snapshot.combat) do combat[key] = value end
+    for key, value in pairs(patch or {}) do combat[key] = value end
+    snapshot.combat = combat
+    for key, value in pairs(topPatch or {}) do snapshot[key] = value end
+    runtime.syncState.currentSnapshot = snapshot
+    hooks.onSnapshotApplied(runtime, snapshot)
+  end
+  local function bind()
+    runtime.syncState.currentSnapshot = snapshot
+    hooks.onSnapshotApplied(runtime, snapshot)
+    hooks.onBindPresentation(runtime, snapshot, character)
+    tick(0.05)
+  end
+  bind()
+
+  return {
+    env = env, world = world, worldRoot = worldRoot, screen = screen, state = state, input = input,
+    hull = hull, island = island, shipPresentation = shipPresentation, shopPanel = shopPanel,
+    combatHud = combatHud, hooks = hooks, runtime = runtime, snapshot = snapshot,
+    tick = tick, apply_combat = apply_combat, character = character,
+  }
+end
+
+local function find_scene_node(state, name)
+  for _, node in ipairs(state.sceneNodes) do
+    if not node._destroyed and node.Name == name then return node end
+  end
+  return nil
+end
+
+local function make_area_salvo(id, firedAt, inFlight)
+  return {
+    kind = "salvo", id = id, voyageId = "v1", firedAt = firedAt, duration = 1.25,
+    weapon = "cannon", ammo = "grape", side = "right", hullTier = 1, scale = 1, shipHeadingDeg = 0,
+    origin = { x = 51.1, y = 0.4, z = 50.547 }, target = { x = 51.1, y = 0, z = 75.547 },
+    inFlight = inFlight or { 1, 2, 3 }, radius = 3,
+  }
+end
+
+describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
+  it("保留武器按钮与商店坐标，五弹位顺序正确且所有交互区互不遮挡", function()
+    local s = make_scene()
+    local buttons = s.shipPresentation.get_weapon_buttons()
+    local cannon, torpedo, cancel = buttons.cannon, buttons.torpedo, buttons.cancel
+    assert.is_near(1653.24, cannon.Position.x, 0.01)
+    assert.is_near(259.74, cannon.Position.y, 0.01)
+    assert.is_near(1449.66, torpedo.Position.x, 0.01)
+    assert.is_near(224.64, torpedo.Position.y, 0.01)
+    assert.is_near(1554.96, cancel.Position.x, 0.01)
+    assert.is_near(245.7, cancel.Size.x, 0.01)
+    assert.is_near(95.472, cancel.Size.y, 0.01)
+
+    local b2 = s.screen:FindFirstChild("btn_弹位_2", true)
+    local b1 = s.screen:FindFirstChild("btn_弹位_1", true)
+    local b3 = s.screen:FindFirstChild("btn_弹位_3", true)
+    local b4 = s.screen:FindFirstChild("btn_弹位_4", true)
+    local b5 = s.screen:FindFirstChild("btn_弹位_5", true)
+    assert.is_true(b2.Position.x < b1.Position.x and b1.Position.x < b3.Position.x)
+    assert.is_true(b3.Position.x < b4.Position.x and b4.Position.x < b5.Position.x)
+    assert.is_true(b2:FindFirstChild("img_弹位锁").Visible)
+    assert.is_false(b1:FindFirstChild("img_弹位锁").Visible)
+    assert.is_true(b2:FindFirstChild("label_弹位锁定").Visible)
+    assert.is_false(b1:FindFirstChild("label_弹位锁定").Visible)
+
+    local sprint = s.screen:FindFirstChild("btn_冲刺", true)
+    local shopRect = s.shopPanel.rootNode
+    local wasdRect = { Position = vec(170, 170), Size = vec(340, 340), Anchor = vec(0.5, 0.5) }
+    local interactive = { sprint, b2, b1, b3, b4, b5 }
+    for i, a in ipairs(interactive) do
+      assert.is_false(rects_overlap(a, cannon))
+      assert.is_false(rects_overlap(a, torpedo))
+      assert.is_false(rects_overlap(a, cancel))
+      assert.is_false(rects_overlap(a, shopRect))
+      assert.is_false(rects_overlap(a, wasdRect))
+      for j = i + 1, #interactive do
+        assert.is_false(rects_overlap(a, interactive[j]))
+      end
+    end
+    local overlay = s.screen:FindFirstChild("overlay_火炮冷却", true)
+    assert.is_not_nil(overlay)
+    assert.is_false(overlay.TouchEnabled)
+    assert.is_false(overlay:FindFirstChild("ring_装填遮罩").TouchEnabled)
+  end)
+
+  it("装填、冲刺读服务时钟；冷却与港内点按照发请求并由拒绝回执提示", function()
+    local s = make_scene()
+    s.apply_combat({ cooldowns = { cannon = 105, sprint = 118 }, sprintUntil = 104 })
+    s.runtime.elapsedSeconds = 888
+    s.state.serverNow = 100
+    s.tick(1)
+    local d = s.combatHud:get_debug_snapshot()
+    assert.is_near(101, d.serverNow, 1e-6) -- serverNow 由 tick 推进，而非 elapsedSeconds=888
+    assert.is_near(4, d.cannonCooldown, 1e-6)
+    assert.is_true(d.sprintActive)
+    assert.is_near(3, d.sprintRemaining, 1e-6)
+    local cdText = s.screen:FindFirstChild("overlay_火炮冷却", true):FindFirstChild("label_冷却秒数")
+    assert.is_true(cdText.Visible)
+    assert.are.equal("4.0", cdText.Text)
+
+    local cannon = s.shipPresentation.get_weapon_buttons().cannon
+    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = cannon.Position })
+    cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = cannon.Position })
+    assert.are.equal(1, #s.state.shots)
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 110 })
+    assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("装填未就绪", 1, true))
+
+    s.hull:PivotTo(ship_fixture.cframe(187.5, 0, 0, 0))
+    s.apply_combat({ cooldowns = {} }, { shipPosition = { x = 187.5, y = 0, z = 0 } })
+    assert.is_true(s.combatHud.combatState:now().inHarbor)
+    assert.is_truthy(s.screen:FindFirstChild("label_战斗状态", true).Text:find("港内", 1, true))
+    cannon = s.shipPresentation.get_weapon_buttons().cannon
+    cannon.OnTouchBegan:Fire({ TouchID = 2, BeganPosition = cannon.Position })
+    cannon.OnTouchEnded:Fire({ TouchID = 2, EndedPosition = cannon.Position })
+    assert.are.equal(2, #s.state.shots)
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "in_harbor" })
+    assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("港内禁攻", 1, true))
+  end)
+
+  it("锁定弹位拦截不发送，冲刺与已购切弹走 send_ship_action 且未回执不伪造状态", function()
+    local s = make_scene()
+    s.screen:FindFirstChild("btn_弹位_2", true).OnClicked:Fire()
+    assert.are.equal(0, #s.state.shipActions)
+    assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
+
+    s.screen:FindFirstChild("btn_冲刺", true).OnClicked:Fire()
+    assert.are.same({ { action = "sprint" } }, s.state.shipActions)
+    assert.is_false(s.combatHud:get_debug_snapshot().sprintActive)
+    s.hooks.onWeaponReceipt(s.runtime, { action = "sprint", accepted = false, reason = "cooldown", cooldownUntil = 106 })
+    local d = s.combatHud:get_debug_snapshot()
+    assert.is_truthy(d.toast:find("冲刺冷却中", 1, true))
+    assert.is_false(d.sprintActive)
+
+    s.apply_combat({ sprintUntil = 106, cooldowns = { sprint = 130 } })
+    s.hooks.onWeaponReceipt(s.runtime, { action = "sprint", accepted = true, sprintUntil = 106, cooldownUntil = 130 })
+    assert.is_true(s.combatHud:get_debug_snapshot().sprintActive)
+    assert.are.equal("冲刺已生效", s.combatHud:get_debug_snapshot().toast)
+
+    s.apply_combat({ ammoId = 4, ownedAmmo = { 1 } })
+    local cannon = s.shipPresentation.get_weapon_buttons().cannon
+    cannon.OnTouchBegan:Fire({ TouchID = 5, BeganPosition = cannon.Position })
+    cannon.OnTouchEnded:Fire({ TouchID = 5, EndedPosition = cannon.Position })
+    assert.are.equal(0, #s.state.shots)
+    assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
+
+    s.apply_combat({ ammoId = 1, ownedAmmo = { 1, 2 } })
+    s.screen:FindFirstChild("btn_弹位_2", true).OnClicked:Fire()
+    assert.are.same({ action = "select_ammo", ammoId = 2 }, s.state.shipActions[#s.state.shipActions])
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().selectedAmmoId)
+    s.apply_combat({ ammoId = 2 })
+    s.hooks.onWeaponReceipt(s.runtime, { action = "select_ammo", accepted = true, ammoId = 2 })
+    assert.are.equal(2, s.combatHud:get_debug_snapshot().selectedAmmoId)
+    assert.are.equal("已切换：实心弹", s.combatHud:get_debug_snapshot().toast)
+    s.hooks.onWeaponReceipt(s.runtime, { action = "select_ammo", accepted = false, reason = "ammo_locked", ammoId = 5 })
+    assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("弹位未解锁", 1, true))
+  end)
+
+  it("预览读实时船体位姿与海/岛面落点，左右挂点与 A3 参数一致，拖入取消区不发射", function()
+    local s = make_scene()
+    local buttons = s.shipPresentation.get_weapon_buttons()
+    local cannon = buttons.cannon
+    s.hull:PivotTo(ship_fixture.cframe(50, 0, 50, 0))
+    s.tick(0.03)
+    cannon.OnTouchBegan:Fire({ TouchID = 9, BeganPosition = cannon.Position })
+    local dragPoint = vec(cannon.Position.x + 45, cannon.Position.y)
+    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = dragPoint })
+    local aim = s.shipPresentation.weaponPreview:now()
+    assert.is_not_nil(aim)
+    assert.is_not_nil(s.combatHud.currentPreview)
+    assert.are.equal("right", s.combatHud.currentPreview.side)
+    assert.is_true(s.combatHud.currentPreview.origin.x > 50)
+    local firstTarget = { x = s.combatHud.currentPreview.salvo.target.x, z = s.combatHud.currentPreview.salvo.target.z }
+
+    s.hull:PivotTo(ship_fixture.cframe(55, 0, 52, math.rad(90)))
+    s.tick(0.05)
+    local stats = ship_stats.resolve({ level = 1, ammoId = 1 })
+    local expected = ballistics.project(stats, {
+      position = { x = 55, y = 0, z = 52 }, headingDeg = 90, voyageId = "v1",
+    }, { weapon = "cannon", aimMode = aim.aimMode, direction = { x = aim.direction.x, z = aim.direction.z }, rangeFraction = aim.rangeFraction }, s.state.serverNow, "preview")
+    assert.is_near(expected.salvo.origin.x, s.combatHud.currentPreview.origin.x, 1e-6)
+    assert.is_near(expected.salvo.target.x, s.combatHud.currentPreview.salvo.target.x, 1e-6)
+    assert.is_near(expected.salvo.target.z, s.combatHud.currentPreview.salvo.target.z, 1e-6)
+    assert.is_true(math.abs(firstTarget.x - expected.salvo.target.x) > 0.1
+      or math.abs(firstTarget.z - expected.salvo.target.z) > 0.1)
+    assert.is_near(0, s.combatHud.currentPreview.surfaceTarget.y, 1e-6)
+
+    s.state.groundHeight = 1.2
+    s.combatHud:_render_preview(s.runtime)
+    assert.is_near(1.2, s.combatHud:get_debug_snapshot().preview.target.y, 1e-6)
+    s.state.groundHeight = nil
+
+    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = buttons.cancel.Position })
+    cannon.OnTouchEnded:Fire({ TouchID = 9, EndedPosition = buttons.cancel.Position })
+    assert.are.equal(0, #s.state.shots)
+    assert.is_nil(s.combatHud:get_debug_snapshot().preview)
+    assert.is_false(find_scene_node(s.state, "hud_落点准星").Visible)
+  end)
+
+  it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
+    local s = make_scene()
+    local remoteHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(65, 0, 55),
+    })
+    remoteHull.Parent = s.worldRoot
+    local remote = { kind = "ship", id = "v2", position = { x = 1, y = 0, z = 1 }, hp = 350, maxHp = 500, shieldUntil = 104 }
+    s.hooks.onAreaChanged(s.runtime, { v2 = remote }, nil)
+    s.tick(0.1)
+    local d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(1, d.vfx.nearbyHpBars)
+    assert.is_true(d.vfx.shieldEffectCount >= 1)
+    local barNode = find_scene_node(s.state, "hud_舰船血条")
+    assert.is_near(65, barNode.Position.x, 1e-6)
+    assert.is_near(55, barNode.Position.z, 1e-6)
+    assert.is_near(70, barNode:FindFirstChild("bar_生命").Percent, 1e-6)
+
+    remoteHull:PivotTo(ship_fixture.cframe(72, 0, 58, 0))
+    s.tick(0.1)
+    assert.is_near(72, barNode.Position.x, 1e-6)
+    s.state.serverNow = 105
+    s.tick(0.1)
+    assert.is_false(barNode:FindFirstChild("label_护盾").Visible)
+
+    local connCount = d.connectionCount
+    s.apply_combat({}, { voyageId = "next", connectionEpoch = 2 })
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
+    assert.are.equal(connCount, s.combatHud:get_debug_snapshot().connectionCount)
+    s.hooks.onCharacterRemoving(s.runtime)
+    assert.is_nil(s.shipPresentation.weaponPreview:now())
+    assert.is_true(s.combatHud:get_debug_snapshot().previewSubscriptionActive)
+
+    s.combatHud:stop()
+    s.combatHud:stop()
+    assert.is_false(s.combatHud:get_debug_snapshot().uiBuilt)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().connectionCount)
+    assert.is_false(s.combatHud:get_debug_snapshot().previewSubscriptionActive)
+    s.tick(0.1)
+    assert.is_false(s.combatHud:get_debug_snapshot().uiBuilt)
+    s.shipPresentation:stop()
+    assert.are.equal(0, s.input.InputBegan:listener_count())
+  end)
+
+  it("迟到补现、三发平行轨迹与鱼雷尾迹、命中/护盾/门线与飘字去重和清理", function()
+    local s = make_scene()
+    local late = make_area_salvo("late", 99.5, { 2, 3 })
+    s.state.serverNow = 100
+    s.hooks.onAreaChanged(s.runtime, { [late.id] = late }, nil)
+    s.tick(0)
+    local d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(2, d.vfx.activeProjectileCount)
+    assert.are.equal(0, d.vfx.stats.muzzleFlashes)
+    local expected = ballistics.sample(late, 2, 100)
+    assert.is_near(expected.x, d.vfx.projectiles["late:2"].position.x, 1e-6)
+    assert.is_near(expected.y, d.vfx.projectiles["late:2"].position.y, 1e-6)
+    assert.is_near(expected.z, d.vfx.projectiles["late:2"].position.z, 1e-6)
+
+    -- 同一区域帧两个命中广播（inFlight 已是最终 {3}，area hp 已是最终 420）。
+    local enemyHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "enemy1", Position = vec(0, 0, 8),
+    })
+    enemyHull.Parent = s.worldRoot
+    s.hooks.onAreaChanged(s.runtime, {}, nil)
+    local shipBefore = { kind = "ship", id = "enemy1", position = { x = 0, y = 0, z = 8 }, hp = 500, maxHp = 500 }
+    local salvo = make_area_salvo("multi", 101, { 1, 2, 3 })
+    salvo.origin = { x = 0, y = 0.4, z = 0 }
+    salvo.target = { x = 0, y = 0, z = 25 }
+    s.state.serverNow = 101.05
+    s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = true, cooldownUntil = 105, salvo = salvo })
+    s.hooks.onAreaChanged(s.runtime, { multi = salvo, enemy1 = shipBefore }, nil)
+    s.tick(0.05) -- serverNow=101.1
+    d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(3, d.vfx.activeProjectileCount)
+    assert.are.equal(1, d.vfx.stats.muzzleFlashes)
+    for index = 1, 3 do
+      local pose = d.vfx.projectiles["multi:" .. index].position
+      local expectedPose = ballistics.sample(salvo, index, 101.1)
+      assert.is_near(expectedPose.x, pose.x, 1e-6)
+      assert.is_near(expectedPose.y, pose.y, 1e-6)
+      assert.is_near(expectedPose.z, pose.z, 1e-6)
+    end
+    local p1, p2 = d.vfx.projectiles["multi:1"].position, d.vfx.projectiles["multi:2"].position
+    local p3 = d.vfx.projectiles["multi:3"].position
+    assert.is_near(0.547, math.sqrt((p2.x - p1.x) ^ 2 + (p2.z - p1.z) ^ 2), 1e-6)
+    assert.is_near(0.547, math.sqrt((p3.x - p2.x) ^ 2 + (p3.z - p2.z) ^ 2), 1e-6)
+
+    local shipAfter = { kind = "ship", id = "enemy1", position = shipBefore.position, hp = 420, maxHp = 500 }
+    local afterTwo = {}
+    for key, value in pairs(salvo) do afterTwo[key] = value end
+    afterTwo.inFlight = { 3 }
+    local objects = { multi = afterTwo, enemy1 = shipAfter }
+    local hit1 = { salvoId = "multi", shotIndex = 1, position = { x = 0, y = 1, z = 8 }, targetVoyageId = "enemy1", hp = 460 }
+    local hit2 = { salvoId = "multi", shotIndex = 2, position = { x = 0, y = 1, z = 9 }, targetVoyageId = "enemy1", hp = 420 }
+    s.hooks.onAreaChanged(s.runtime, objects, hit1)
+    s.hooks.onAreaChanged(s.runtime, objects, hit2)
+    s.hooks.onAreaChanged(s.runtime, objects, hit1) -- 重复命中广播
+    s.tick(0.05)
+    d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(1, d.vfx.activeProjectileCount)
+    assert.are.equal(2, d.vfx.stats.impacts)
+    assert.are.equal(2, d.vfx.activeFloatCount)
+    assert.are.equal(1, d.vfx.stats.duplicateHitsIgnored)
+    local texts = {}
+    for _, node in ipairs(s.state.sceneNodes) do
+      if not node._destroyed and node.Name:match("^float_damage") then
+        texts[#texts + 1] = node:FindFirstChild("label_伤害飘字").Text
+      end
+    end
+    table.sort(texts)
+    assert.are.same({ "-40", "-40" }, texts)
+
+    -- 护盾期间命中只出现护盾波纹，不新增伤害飘字；门线/落水无目标命中产生水花且无伤害飘字。
+    local shieldShip = { kind = "ship", id = "shieldTarget", position = { x = 0, y = 0, z = 10 }, hp = 500, maxHp = 500, shieldUntil = 106 }
+    s.hooks.onAreaChanged(s.runtime, { enemy1 = shipAfter, shieldTarget = shieldShip }, nil)
+    local rippleBefore = d.vfx.stats.shieldRipples
+    local floatBefore = s.combatHud:get_debug_snapshot().vfx.activeFloatCount
+    s.combatHud.vfx:impact({ salvoId = "shieldShot", shotIndex = 1, position = { x = 0, y = 1, z = 10 }, targetVoyageId = "shieldTarget", hp = 500 }, s.state.serverNow)
+    s.combatHud.vfx:impact({ salvoId = "gateShot", shotIndex = 1, position = { x = 160, y = 0.5, z = 9 } }, s.state.serverNow)
+    s.tick(0.05)
+    d = s.combatHud:get_debug_snapshot()
+    assert.are.equal(rippleBefore + 1, d.vfx.stats.shieldRipples)
+    assert.are.equal(1, d.vfx.stats.waterSplashes)
+    assert.are.equal(floatBefore, d.vfx.activeFloatCount)
+
+    -- 鱼雷尾迹与持续位置回放。
+    s.combatHud:clear_effects()
+    local torpedo = {
+      kind = "salvo", id = "torp", voyageId = "v1", firedAt = s.state.serverNow, duration = 3,
+      weapon = "torpedo", ammo = "salted_fish", side = "bow", hullTier = 1, scale = 1, shipHeadingDeg = 0,
+      origin = { x = 10, y = -0.5, z = 10 }, target = { x = 10, y = -0.5, z = 70 },
+      inFlight = { 1 }, radius = 2.5,
+    }
+    s.hooks.onAreaChanged(s.runtime, { torp = torpedo }, nil)
+    s.tick(0.2)
+    d = s.combatHud:get_debug_snapshot()
+    assert.is_true(d.vfx.projectiles["torp:1"].hasTrail)
+    local tp = d.vfx.projectiles["torp:1"].position
+    local te = ballistics.sample(torpedo, 1, s.state.serverNow)
+    assert.is_near(te.x, tp.x, 1e-6)
+    assert.is_near(te.z, tp.z, 1e-6)
+
+    -- 服务时间到期即清掉剩余在途弹与尾迹；离场再次清空。
+    s.state.serverNow = torpedo.firedAt + torpedo.duration + 0.1
+    s.tick(0.05)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeProjectileCount)
+    assert.is_nil(next(s.combatHud.vfx.projectiles))
+    s.hooks.onCharacterRemoving(s.runtime)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+end)
+
