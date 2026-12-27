@@ -406,6 +406,42 @@ describe("正式齐射、击沉双档与回港", function()
     assert.are.equal("confirmed", bus:other_record().reconciliation.outgoingDeaths[1].status)
   end)
 
+  it("互杀的两笔到账均晚于普通复活时，只有阵亡后的余弹经验留给新船", function()
+    local bus, store = duel()
+    local original = store.apply_account_mutation
+    local hold = true
+    function store:apply_account_mutation(params, now)
+      if hold and params.opType == "kill_credit" then
+        return { ok = false, reason = "payment_delayed" }
+      end
+      return original(self, params, now)
+    end
+    bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
+    local bot = line_up(bus)
+    assert(bus.client:send_weapon_intent(aim("torpedo")))
+    bus:step(0)
+    bus:step(0.2)
+    fire_back(bus, bot)
+    bus:step(2.5)
+    bus:drain()
+    assert.is_true(bus:other_record().pendingDeath.hitOrder < bus:record().pendingDeath.hitOrder)
+    revive(bus, bus:session())
+    assert.are.equal(1, #bus:record().deathHistory)
+    assert.are.equal(1, #bus:other_record().deathHistory)
+    assert.are.equal(200, bus:record().wallet.beriBalance)
+    hold = false
+    bus:step(3)
+    bus:drain()
+    local player, opponent = bus:record(), bus:other_record()
+    assert.are.same({ 0, 260, 50, 60 }, {
+      player.growth.xpQuarters / 4, player.wallet.beriBalance,
+      opponent.growth.xpQuarters / 4, opponent.wallet.beriBalance,
+    })
+    local state = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 0, 260, 60 }, { state.growth.experience, state.growth.balance, state.bountyEarned })
+    assert.are.equal("confirmed", opponent.reconciliation.outgoingDeaths[1].status)
+  end)
+
   it("同一物理步先中炮再由余雷反杀，普通复活先惩罚再领阵亡后收益", function()
     local bus = duel()
     local alpha = bus:session()

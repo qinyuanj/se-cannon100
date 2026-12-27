@@ -175,11 +175,11 @@ local function plan_growth(ledger, params, eventType, resolve)
   local opId = profile_schema.make_event_op_id(eventType, params.businessId)
   if lease.profile.processedOps[opId] then return nil end
   local before = lease.profile.growth
-  return { before = before, result = resolve(before) }
+  return { before = before, result = resolve(before, lease.profile) }
 end
 
 local function apply_growth(draft, plan)
-  if not plan then return false, "growth_changed" end
+  if not plan or not plan.result then return false, "growth_changed" end
   local current, before = draft.growth, plan.before
   if current.level ~= before.level or current.xpQuarters ~= before.xpQuarters
     or not same_ids(current.skills, before.skills) or not same_ids(current.choices, before.choices) then
@@ -338,7 +338,8 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
   local eventType = growth_ledger.EVENT_TYPE.KILL_CREDIT
   local plan
   if xpQuarters > 0 then
-    plan = plan_growth(self, params, eventType, function(value)
+    plan = plan_growth(self, params, eventType, function(value, profile)
+      if revival_rules.xp_forfeited(profile, params.killerVoyageId, params.hitOrder) then return nil end
       return growth.grant_xp(value, xpQuarters, self.rng, math.max(self.maxLevel, value.level))
     end)
   end
@@ -363,7 +364,9 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
       end
       if entry.status ~= kill_settlement.INCOMING.CLUE_PENDING then return false, "clue_cancelled" end
 
-      local deferred = should_defer_during_death(draft.pendingDeath, params)
+      local forfeited = revival_rules.xp_forfeited(draft, entry.killerVoyageId, entry.hitOrder)
+      local creditedXp = forfeited and 0 or xpQuarters
+      local deferred = not forfeited and should_defer_during_death(draft.pendingDeath, params)
       local beriBefore, beriAfter = draft.wallet.beriBalance, draft.wallet.beriBalance
       if deferred then
         append_deferred_reward(draft.pendingDeath, {
@@ -375,7 +378,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
         if not beriAfter then
           return false, "balance_overflow"
         end
-        if xpQuarters > 0 then
+        if creditedXp > 0 then
           local ok, reason = apply_growth(draft, plan)
           if not ok then return false, reason end
         end
@@ -391,7 +394,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
         businessId = params.deathId,
         deathId = params.deathId,
         deferredUntilRevival = deferred,
-        xpQuartersDelta = xpQuarters,
+        xpQuartersDelta = creditedXp,
         beriDelta = beri,
         beriBefore = beriBefore,
         beriAfter = beriAfter,

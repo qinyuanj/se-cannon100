@@ -1,6 +1,7 @@
 local constants = require("common.m0.constants")
 local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
+local revival = require("server.rules.revival")
 local settlement = require("server.rules.kill_settlement")
 
 local kill_coordinator = {}
@@ -38,7 +39,12 @@ local function credited(runtime, flow, lease)
   end
   local showing = session.combat.killReward
   local fields = { bountyEarned = earned }
-  if not showing or showing.deathId == flow.deathId then fields.killReward = receipt(flow, "confirmed") end
+  if not showing or showing.deathId == flow.deathId then
+    fields.killReward = receipt(flow, "confirmed")
+    if revival.xp_forfeited(lease.profile, flow.killerVoyageId, flow.hitOrder) then
+      fields.killReward.xpQuarters = 0
+    end
+  end
   publish(runtime, flow, fields)
 end
 

@@ -38,6 +38,20 @@ local PAUSE_FIELD_TO_REASON = {
   offline = "offline",
 }
 
+-- 存档回读可能跨过整次复活。只用同一旧船的致死顺序判断迟到经验是否已随惩罚清零。
+function revival.xp_forfeited(profile, voyageId, hitOrder)
+  if not voyageId or not hitOrder then return false end
+  for index = #profile.deathHistory, 1, -1 do
+    local death = profile.deathHistory[index]
+    if death.previousVoyageId == voyageId then
+      local route = death.settlementMode or death.route
+      return (route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW)
+        and death.hitOrder ~= nil and hitOrder < death.hitOrder
+    end
+  end
+  return false
+end
+
 local function is_non_empty_string(value)
   return type(value) == "string" and #value > 0
 end
@@ -444,6 +458,7 @@ function revival.settle(ctx, params, nowSeconds)
           opId = opId,
           entryId = params.entryId,
           receiveSeq = receiveSeq or 0,
+          hitOrder = currentPending.hitOrder,
           previousVoyageId = currentPending.voyageId,
           newVoyageId = newVoyageId,
           settledAtSeconds = nowSeconds,

@@ -362,6 +362,34 @@ describe("#36 击沉规则与四步账本", function()
     assert.are.equal(0, preAfter.growth.xpQuarters)
   end)
 
+  it("先击沉后阵亡的迟到收益按原航次复活路线处理，免惩罚保留经验", function()
+    for _, route in ipairs({ "normal", "revive_now", "revive_safe" }) do
+      local env = new_env()
+      env.acquire("alpha", "entry_alpha", function(draft)
+        draft.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+        draft.reviveCounts = { revive_now = 1, revive_safe = 1 }
+      end)
+      local params = clue_params()
+      assert.is_true(env.ledger:register_kill_clue(params, 1000).ok)
+      assert.is_true(env.ledger:record_pending_death({
+        accountKey = "alpha", entryId = "entry_alpha", deathId = "lost",
+        hitOrder = 11, voyageId = params.killerVoyageId, reviveAtSeconds = 1016,
+      }, 1001).ok)
+      local revived = env.ledger:settle_revival({
+        accountKey = "alpha", entryId = "entry_alpha", deathId = "lost",
+        route = route, newVoyageId = "new_ship", requestId = "revive",
+      }, 1016)
+      assert.is_true(revived.settled, revived.reason)
+      assert.is_true(env.ledger:credit_kill_reward(params, 1017).ok)
+      assert.is_true(env.ledger:credit_kill_reward(params, 1018).ok)
+      local saved = env.store:get_active_lease("alpha").profile
+      assert.are.equal(11, saved.deathHistory[1].hitOrder)
+      assert.are.equal(route == "revive_safe" and 200 or 0, saved.growth.xpQuarters)
+      assert.are.equal(60, saved.wallet.beriBalance)
+      assert.are.equal(200, saved.reconciliation.incomingKills[1].xpQuarters)
+    end
+  end)
+
   it("撤销守卫只在乙同代释放或 epoch 前进且查无记录时放行，读失败一律保留线索", function()
     local clue = clue_params("entry_alpha", "death_cancel")
     local activeRecord = {

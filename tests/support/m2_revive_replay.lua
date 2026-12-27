@@ -149,6 +149,7 @@ local function expected_history(expected, entryId, settledAt, deferredReward)
     opId = profile_schema.make_event_op_id(revival.EVENT_TYPE.SETTLE, M.DEATH_ID),
     entryId = entryId,
     receiveSeq = expected.receiveSeq,
+    hitOrder = 100,
     previousVoyageId = M.SUNK_VOYAGE_ID,
     newVoyageId = M.NEW_VOYAGE_ID,
     settledAtSeconds = settledAt,

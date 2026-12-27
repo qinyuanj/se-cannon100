@@ -408,6 +408,7 @@ local function validate_death_history(history)
       and (entry.previousVoyageId == nil or combat_protocol.valid_identifier(entry.previousVoyageId))
       and (entry.settledAtSeconds == nil or is_finite_number(entry.settledAtSeconds))
       and (entry.receiveSeq == nil or is_non_negative_integer(entry.receiveSeq))
+      and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
       and (entry.removedSkill == nil or is_positive_integer(entry.removedSkill))
       and (entry.spentReviveCount == nil or is_non_negative_integer(entry.spentReviveCount))
   end)
@@ -681,6 +682,9 @@ function profile_schema.upgrade_profile(record)
       if reward.beri then reward.beri = math.floor(reward.beri) end
       if reward.hitOrder then reward.hitOrder = math.floor(reward.hitOrder) end
     end
+  end
+  for _, death in ipairs(draft.deathHistory) do
+    if death.hitOrder then death.hitOrder = math.floor(death.hitOrder) end
   end
   for _, field in ipairs({ "incomingKills", "outgoingDeaths" }) do
     for _, entry in ipairs(draft.reconciliation[field] or {}) do
