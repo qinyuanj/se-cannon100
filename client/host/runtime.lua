@@ -188,6 +188,7 @@ function runtime.start(hooks)
       )
     end
     instance.connections[#instance.connections + 1] = localPlayer.CharacterAdded:Connect(function(character)
+      if instance.stopped or (localPlayer.Character and localPlayer.Character ~= character) then return end
       instance.currentCharacter = character
       dispatch_presentation_if_needed(
         sync_client.set_character_ready(syncState, true, tostring(character))

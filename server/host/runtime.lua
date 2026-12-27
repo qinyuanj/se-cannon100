@@ -349,6 +349,9 @@ function runtime.start(hooks)
     instance.playerConnections[accountKey] = conns
 
     conns[#conns + 1] = player.CharacterAdded:Connect(function(character)
+      if instance.playerConnections[accountKey] ~= conns or (player.Character and player.Character ~= character) then
+        return
+      end
       local charId = tostring(character)
       local rebind = session_registry.handle_character_rebind(registry, accountKey, charId)
       if rebind.action == "rebind_visual" then
@@ -357,6 +360,7 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.LoseClient:Connect(function()
+      if instance.playerConnections[accountKey] ~= conns then return end
       local disc = session_registry.mark_disconnected(registry, accountKey, server_now())
       if disc.action == "disconnected" then
         if revival then revival:connection(instance, disc.session, false) end
@@ -365,6 +369,7 @@ function runtime.start(hooks)
     end)
 
     conns[#conns + 1] = player.OnRelay:Connect(function()
+      if instance.playerConnections[accountKey] ~= conns then return end
       budgets[accountKey] = nil
       instance.connectionSeq = instance.connectionSeq + 1
       local result = session_registry.register_player(registry, {
@@ -639,6 +644,7 @@ function runtime.start(hooks)
     if result.action == "spawned" then
       result = spawned(result, player)
       local session = result.session
+      if progression and result.action == "spawned" then progression:reconcile_kills(self, session) end
       if progression and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
         and result.action == "spawned" and combat.needs_first_choice(session.combat) then
         local first = combat.build_ship_action(session.entryId, session.voyageId, session.voyageId .. ":first",

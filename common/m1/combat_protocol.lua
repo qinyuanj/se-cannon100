@@ -139,12 +139,18 @@ local function valid_pickup(receipt)
     and (receipt.moved == nil or type(receipt.moved) == "boolean")
 end
 
+local function valid_kill_reward(value)
+  return only_fields(value, { deathId = true, status = true, beri = true, xpQuarters = true })
+    and identifier(value.deathId) and (value.status == "pending" or value.status == "confirmed")
+    and integer(value.beri) and integer(value.xpQuarters)
+end
+
 function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
     ownedAmmo = true, equipment = true, sprintUntil = true, stunnedUntil = true, repairUntil = true,
-    chainStacks = true, igniteStacks = true,
+    chainStacks = true, igniteStacks = true, bounty = true, bountyEarned = true, killReward = true,
     pickup = true, boostUntil = true, stormUntil = true, rainUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
@@ -167,6 +173,9 @@ function combat.valid_state(value)
       and valid_indices(value.equipment.owned, nil, is_gear)))
     and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
+    and (value.bounty == nil or integer(value.bounty))
+    and (value.bountyEarned == nil or integer(value.bountyEarned))
+    and (value.killReward == nil or valid_kill_reward(value.killReward))
     and (value.growth == nil or valid_growth(value.growth))
     and (death == nil or valid_death(death))
 end
