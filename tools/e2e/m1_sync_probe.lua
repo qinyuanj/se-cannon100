@@ -9,14 +9,17 @@ local pending = false
 local weapons, areas = stats.weapons, stats.areas
 
 if side == "server" then
-  assert(not runtime.hooks.onWeaponIntent, "本探针仅核对 A4 未接裁定时的回执")
-  for _, player in ipairs(require("server.rules.session_registry").list_active_sessions(runtime.registry)) do
+  for _, player in pairs(runtime.registry.sessionsByAccount) do
     if player.actorKind == "player" then
       assert(not session, "需要单个 PC 玩家")
       session = player
     end
   end
   assert(session and session.state == "active", "玩家尚未出船")
+  local harbor = require("common.m1.scene_config").get_scene().harbor
+  assert(require("server.rules.combat_geometry").in_harbor(harbor, session.shipPosition), "请停在港内再检查同步")
+  local receipt = session.weaponReceipts[stats.operationId]
+  reason = receipt and receipt.reason
 else
   local state = runtime.syncState
   session = assert(state.currentSnapshot, "本人快照尚未到达")

@@ -444,7 +444,9 @@ describe("SE 同名 RemoteEvent 双端接入", function()
   end)
 
   it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
-    local bus = fixture.start()
+    local scene = require("common.m1.scene_config").get_scene()
+    local bus = fixture.start({ combat = { scene = scene, sweep = function() end } })
+    bus.server:update_ship_pose("alpha", scene.harbor.berths[1], 0)
     local function probe(side, phase)
       return fixture.probe(bus, side, phase)
     end
@@ -461,10 +463,10 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       assert.is_truthy(line:find("operation=" .. operation, 1, true))
       assert.is_truthy(line:find("request=" .. request, 1, true))
       assert.matches("listeners=1 weapons=1 areas=2", line)
+      assert.matches("reason=in_harbor", line)
     end
     local result = probe("client", "RESULT")
     assert.matches("pending=false", result)
-    assert.matches("reason=weapon_unhandled", result)
     for i = #bus.received, 1, -1 do
       if bus.received[i].type == "area_snapshot" then
         bus.remote.OnClientEvent:emit(bus.received[i])
