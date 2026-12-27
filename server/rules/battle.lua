@@ -41,10 +41,7 @@ function battle.fire(state, session, intent, now)
   local deadline = combat.cooldowns[intent.weapon]
   if deadline and now < deadline then return deny("cooldown", deadline) end
 
-  local growth = combat.growth or {}
-  local ship = ship_stats.resolve({
-    level = growth.level, skills = growth.skills, ammoId = combat.ammoId, skinKey = combat.skin,
-  })
+  local ship = ship_stats.resolve(combat)
   local pose = {
     accountKey = session.accountKey, entryId = session.entryId, voyageId = session.voyageId,
     position = session.shipPosition, headingDeg = session.shipHeadingDeg,

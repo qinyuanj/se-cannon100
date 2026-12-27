@@ -4,6 +4,8 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
+local weapons = require("common.m1.weapons")
+local equipment_rules = require("common.m2.equipment")
 local berth_allocator = require("server.rules.berth_allocator")
 
 local session_registry = {}
@@ -111,20 +113,20 @@ end
 local function restore_combat(profile, nowSeconds)
   local growth = profile.growth
   local equipment = profile.equipment or {}
-  local ownedAmmo = { 1 }
+  local ownedAmmo, gear = { 1 }, {}
   for _, id in ipairs(equipment.owned or {}) do
-    if id == 2 then
-      ownedAmmo[2] = 2
-      break
+    local item = equipment_rules.item_info(id)
+    if item and item.category ~= "ammo" then
+      gear[#gear + 1] = id
+    elseif id ~= 1 and weapons.is_cannon_ammo(id) then
+      ownedAmmo[#ownedAmmo + 1] = id
     end
   end
-  local stats = ship_stats.resolve({
-    level = growth and growth.level, skills = growth and growth.skills, skinKey = equipment.skinKey,
-    ammoId = ownedAmmo[equipment.ammoId] or 1,
-  })
   local result = {
-    cooldowns = {}, hp = stats.maxHp, maxHp = stats.maxHp,
-    hullTier = stats.hullTier, ammoId = stats.ammoId, ownedAmmo = ownedAmmo, skin = stats.skinKey,
+    cooldowns = {}, ownedAmmo = ownedAmmo,
+    ammoId = equipment_rules.is_owned(ownedAmmo, equipment.ammoId) and equipment.ammoId or 1,
+    equipment = #gear > 0 and { owned = gear } or nil,
+    skin = equipment.skinKey,
   }
   if growth then
     result.growth = {
@@ -133,6 +135,9 @@ local function restore_combat(profile, nowSeconds)
       pendingChoices = math.max(0, growth.level - #growth.skills),
     }
   end
+  local stats = ship_stats.resolve(result)
+  result.hp, result.maxHp = stats.maxHp, stats.maxHp
+  result.hullTier, result.skin = stats.hullTier, stats.skinKey
   local death = profile.pendingDeath
   if death then
     result.hp = 0
@@ -564,6 +569,7 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   nextState.hullTier = nextState.hullTier or session.combat.hullTier
   nextState.ammoId = nextState.ammoId or session.combat.ammoId
   nextState.ownedAmmo = nextState.ownedAmmo or session.combat.ownedAmmo
+  nextState.equipment = nextState.equipment or session.combat.equipment
   nextState.growth = nextState.growth or session.combat.growth
   nextState.skin = nextState.skin or session.combat.skin
   session.combat = nextState

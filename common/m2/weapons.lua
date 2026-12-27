@@ -22,20 +22,15 @@ local ammoRows = {
 local torpedoRange = 60
 local torpedoRadius = 2.5
 local torpedoSpeedBonus = { 2, 4, 6, 8 }
-local torpedoCooldowns = { 10, 9, 8, 7, 6 }
-local cannonCooldowns = { 6, 5, 4, 3, 2 }
+local reloads = {
+  torpedo = { skills = { 6, 7, 8, 9 }, seconds = { 10, 9, 8, 7, 6 } },
+  cannon = { skills = { 19, 20, 21, 22 }, seconds = { 6, 5, 4, 3, 2 } },
+}
 
-local function cannon_reload(ship)
-  local rank = growth.chain_rank(ship.learned or {}, ship.level or 1, { 19, 20, 21, 22 })
-  return cannonCooldowns[rank + 1]
-end
-
-local function torpedo_speed_and_cooldown(ship)
-  local learned = ship.learned or {}
-  local level = ship.level or 1
-  local speedRank = growth.chain_rank(learned, level, { 2, 3, 4, 5 })
-  local cooldownRank = growth.chain_rank(learned, level, { 6, 7, 8, 9 })
-  return (speedRank > 0 and torpedoSpeedBonus[speedRank] or 0), torpedoCooldowns[cooldownRank + 1]
+function weapons.cooldown(weapon, level, learned)
+  local reload = reloads[weapon]
+  local rank = growth.chain_rank(learned or {}, level or 1, reload.skills)
+  return reload.seconds[rank + 1]
 end
 
 function weapons.is_cannon_ammo(ammoId)
@@ -64,7 +59,6 @@ local function cannon(ship)
   if not cannonRow or not ammoRow then
     return nil, not cannonRow and "invalid_cannon" or "invalid_ammo"
   end
-  local cooldown = cannon_reload(ship)
   return {
     weaponId = cannonId,
     pounds = equipment.item_info(cannonId).pounds,
@@ -76,7 +70,7 @@ local function cannon(ship)
     arcHeight = weapons.CANNON_ARC_HEIGHT,
     damage = weapons.direct_damage(cannonId, ammoId, ship.skinKey),
     radius = ammoRow.radius,
-    cooldown = cooldown,
+    cooldown = weapons.cooldown("cannon", ship.level, ship.learned),
   }
 end
 
@@ -86,17 +80,17 @@ local function torpedo(ship)
   if not row or row.category ~= "torpedo" then
     return nil, "invalid_torpedo"
   end
-  local speedBonus, cooldown = torpedo_speed_and_cooldown(ship)
+  local speedRank = growth.chain_rank(ship.learned or {}, ship.level or 1, { 2, 3, 4, 5 })
   return {
     weaponId = torpedoId,
     ammo = row.ammo,
     count = ship.torpedoCount,
     range = torpedoRange,
-    speed = row.speed + speedBonus,
+    speed = row.speed + (torpedoSpeedBonus[speedRank] or 0),
     arcHeight = 0,
     damage = row.damage + ship_stats.skin_modifiers(ship.skinKey).torpedoDamage,
     radius = torpedoRadius,
-    cooldown = cooldown,
+    cooldown = weapons.cooldown("torpedo", ship.level, ship.learned),
   }
 end
 

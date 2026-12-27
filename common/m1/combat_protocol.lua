@@ -2,6 +2,7 @@
 local constants = require("common.m0.constants")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m1.weapons")
+local equipment = require("common.m2.equipment")
 local MAX_ID_BYTES = 160
 local DIRECTION_LENGTH_SQUARED_TOLERANCE = 0.001
 local types = constants.MESSAGE_TYPES
@@ -51,18 +52,24 @@ local function valid_tier(tier)
   return integer(tier) and ship_stats.gun_columns(tier) ~= nil
 end
 
-local function valid_indices(values, limit)
+local function valid_indices(values, limit, accepts)
   if type(values) ~= "table" then return false end
   local seen = {}
   for i, n in pairs(values) do
     if not integer(i) or i < 1 or i > #values or not integer(n) or n < 1 or seen[n] then return false end
     if limit and n > limit then return false end
+    if accepts and not accepts(n) then return false end
     seen[n] = true
   end
   for i = 1, #values do
     if values[i] == nil then return false end
   end
   return true
+end
+
+local function is_gear(id)
+  local item = equipment.item_info(id)
+  return item ~= nil and item.category ~= "ammo"
 end
 
 local salvoFields = {
@@ -104,16 +111,18 @@ function combat.valid_state(value)
   if not only_fields(value, {
     cooldowns = true, hp = true, maxHp = true, growth = true, death = true, shieldUntil = true, streak = true,
     hullTier = true, skin = true, ammoId = true, sealedUntil = true,
-    ownedAmmo = true, sprintUntil = true,
+    ownedAmmo = true, equipment = true, sprintUntil = true,
   }) or type(value.cooldowns) ~= "table" then return false end
   for weapon, deadline in pairs(value.cooldowns) do
     if not identifier(weapon) or not finite(deadline) then return false end
   end
   local death = value.death
   return public_ship_fields(value)
-    and (value.ammoId == nil or value.ammoId == 1 or value.ammoId == 2)
+    and (value.ammoId == nil or weapons.is_cannon_ammo(value.ammoId))
     and (value.sealedUntil == nil or finite(value.sealedUntil))
-    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, 2))
+    and (value.ownedAmmo == nil or valid_indices(value.ownedAmmo, nil, weapons.is_cannon_ammo))
+    and (value.equipment == nil or (only_fields(value.equipment, { owned = true })
+      and valid_indices(value.equipment.owned, nil, is_gear)))
     and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
     and (value.growth == nil or valid_growth(value.growth))
@@ -191,7 +200,7 @@ function combat.validate_intent(msg)
     return false, reject.INVALID_PAYLOAD
   end
   if msg.action == "sprint" and msg.ammoId == nil then return true end
-  if msg.action == "select_ammo" and (msg.ammoId == 1 or msg.ammoId == 2) then return true end
+  if msg.action == "select_ammo" and weapons.is_cannon_ammo(msg.ammoId) then return true end
   return false, reject.INVALID_PAYLOAD
 end
 
@@ -216,7 +225,7 @@ function combat.valid_receipt(msg)
       return msg.ammoId == nil and finite(msg.sprintUntil) and finite(msg.cooldownUntil)
         and msg.sprintUntil <= msg.cooldownUntil
     end
-    return msg.sprintUntil == nil and msg.cooldownUntil == nil and (msg.ammoId == 1 or msg.ammoId == 2)
+    return msg.sprintUntil == nil and msg.cooldownUntil == nil and weapons.is_cannon_ammo(msg.ammoId)
   end
   if msg.type ~= types.WEAPON_RECEIPT or msg.action ~= nil or not weapons.is_known(msg.weapon) then return false end
   if msg.accepted == false then return identifier(msg.reason) and msg.salvo == nil end

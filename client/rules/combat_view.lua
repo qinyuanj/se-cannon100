@@ -3,6 +3,7 @@
 local ballistics = require("common.m1.ballistics")
 local harbor_geometry = require("common.m1.harbor_geometry")
 local ship_stats = require("common.m1.ship_stats")
+local weapons = require("common.m2.weapons")
 
 local combat_view = {}
 
@@ -192,8 +193,6 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
 
     local sealed = sealedUntil > serverNow
     local sprintRemaining = math.max(0, sprintCooldownUntil - serverNow)
-    local cannonTotal = (level >= 2 and learned[19]) and 5 or 6
-    local torpedoTotal = (level >= 2 and learned[6]) and 9 or 10
     return {
         voyageId = snapshot.voyageId or combat.voyageId or voyage.voyageId,
         hp = math.max(0, math.min(maxHp, hp)),
@@ -214,10 +213,10 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
         slots = slots,
         cannonCooldown = math.max(0, cannonCooldownUntil - serverNow),
         cannonCooldownUntil = cannonCooldownUntil,
-        cannonTotal = cannonTotal,
+        cannonTotal = weapons.cooldown("cannon", level, learned),
         torpedoCooldown = math.max(0, torpedoCooldownUntil - serverNow),
         torpedoCooldownUntil = torpedoCooldownUntil,
-        torpedoTotal = torpedoTotal,
+        torpedoTotal = weapons.cooldown("torpedo", level, learned),
         sprintCooldown = sprintRemaining,
         sprintCooldownUntil = sprintCooldownUntil,
         sprintActive = sprintUntil > serverNow,
@@ -249,10 +248,6 @@ function combat_view.can_use_weapon(weapon, snapshot, overrides)
     return true, nil
 end
 
----@param combat table|nil
----@param weapon string
----@param voyageId string|nil
----@return number
 ---@param pose table 含 position（x/y/z 或 Vector3）与 headingRad（或 headingDeg / forward）
 ---@param aim table|nil weapon_controls 的预览状态
 ---@param combat table|nil
@@ -303,6 +298,7 @@ function combat_view.project_aim(pose, aim, combat, serverNow, seaY, profile)
     local statsProfile = {
         level = growth.level or combat.level or (profile and profile.level) or 1,
         skills = type(growth.skills) == "table" and growth.skills or {},
+        equipment = combat.equipment,
         ammoId = selectedAmmo,
         skinKey = combat.skin,
     }

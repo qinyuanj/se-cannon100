@@ -1,6 +1,7 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
 local constants = require("common.m0.constants")
 local migrated_manifest = require("common.assets.migrated_manifest")
+local ship_stats = require("common.m1.ship_stats")
 local host_utils = require("server.host.host_utils")
 local ship_control = require("server.rules.ship_control")
 
@@ -9,7 +10,6 @@ local ship_body = {}
 local HULL_SIZE = constants.SHIP_HULL_SIZE
 local SHORE_CAST_SKIN_METERS = 0.08
 local DIRECTION_EPSILON = constants.SHIP_DIRECTION_EPSILON
-local deckOffset = migrated_manifest.resolve_ship_appearance(migrated_manifest.DEFAULT_SHIP_KEY).calibration.deckOffset
 
 local function build_ship_cframe(position, headingDeg)
   local rad = math.rad(headingDeg or 0)
@@ -24,7 +24,7 @@ local function destroy_unit_safely(unit)
   end
 end
 
-local function place_on_deck(player, shipPivot)
+local function place_on_deck(player, shipPivot, deckOffset)
   if player and player.Character then
     player.Character:PivotTo(shipPivot * CFrame.New(deckOffset.x, deckOffset.y, deckOffset.z))
   end
@@ -64,6 +64,7 @@ function ship_body.create(options)
   local manager = {
     controller = controller,
     unitsByAccount = {},
+    deckOffsets = {},
     lastAppliedHeading = {},
     simClockSeconds = 0,
     onAfterStep = opts.onAfterStep,
@@ -166,7 +167,7 @@ function ship_body.create(options)
       local pivot = build_ship_cframe(shipSnap.position, shipSnap.headingDeg)
       unit:PivotTo(pivot)
       local players = runtimeInstance and runtimeInstance.playersByAccount
-      place_on_deck(players and players[shipSnap.accountKey], pivot)
+      place_on_deck(players and players[shipSnap.accountKey], pivot, manager.deckOffsets[shipSnap.accountKey])
       manager.lastAppliedHeading[shipSnap.accountKey] = shipSnap.headingDeg
     end
   end
@@ -188,12 +189,17 @@ function ship_body.create(options)
       print(string.format("[se-cannon100] 建船失败 voyage=%s reason=%s", session.voyageId, tostring(unit)))
       return nil
     end
+    local stats = ship_stats.resolve(session.combat)
+    local baseKey = "ship_lv" .. stats.hullTier
+    local appearance = migrated_manifest.resolve_ship_appearance(stats.skinKey or baseKey, { fallbackShipKey = baseKey })
+    self.deckOffsets[session.accountKey] = appearance.calibration.deckOffset
     local reg = ship_control.register_ship(self.controller, {
       accountKey = session.accountKey,
       entryId = session.entryId,
       voyageId = session.voyageId,
       position = session.shipPosition,
       headingDeg = session.shipHeadingDeg,
+      baseSpeed = opts.baseSpeed or stats.speed,
     }, read_server_time())
 
     self.lastAppliedHeading[session.accountKey] = reg.ship.headingDeg
@@ -211,6 +217,7 @@ function ship_body.create(options)
       self.unitsByAccount[cleanup.accountKey] = nil
     end
     self.lastAppliedHeading[cleanup.accountKey] = nil
+    self.deckOffsets[cleanup.accountKey] = nil
   end
 
   function manager:handle_disconnected(disc)
@@ -297,6 +304,7 @@ function ship_body.create(options)
       destroy_unit_safely(unit)
       self.unitsByAccount[accountKey] = nil
     end
+    self.deckOffsets = {}
   end
 
   manager.hooks = {
@@ -312,14 +320,14 @@ function ship_body.create(options)
       end
       local unit = manager:get_ship_unit(rebind.accountKey)
       if unit then
-        place_on_deck(player, unit:GetPivot())
+        place_on_deck(player, unit:GetPivot(), manager.deckOffsets[rebind.accountKey])
       end
     end,
     onSessionSpawned = function(_runtimeInstance, session, player)
       local _, unit = manager:spawn_for_session(session)
       if not unit then return false end
       if player then
-        place_on_deck(player, unit:GetPivot())
+        place_on_deck(player, unit:GetPivot(), manager.deckOffsets[session.accountKey])
       end
       return true
     end,

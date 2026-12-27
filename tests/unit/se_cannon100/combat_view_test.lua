@@ -73,6 +73,14 @@ describe("战斗 HUD 纯视图与预览", function()
     assert.are.equal(24, later.sprintCooldown)
   end)
 
+  it("高阶玩家重进后火炮与鱼雷装填圈使用整条技能链", function()
+    local view = combat_view.build({ combat = {
+      growth = { level = 9, skills = { 10, 19, 20, 21, 22, 6, 7, 8, 9 } },
+    } }, 10)
+    assert.are.equal(2, view.cannonTotal)
+    assert.are.equal(6, view.torpedoTotal)
+  end)
+
   it("左右拖动选对应舷侧挂点，落点贴合海平面，intent.target 保留岛面高度且不篡改 ammo", function()
     local pose = { position = { x = 50, y = 0, z = 50 }, headingDeg = 0 }
     local right = combat_view.project_aim(pose, {
