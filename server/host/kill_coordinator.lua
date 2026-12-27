@@ -177,8 +177,8 @@ function Methods:advance(runtime, flow)
     end
     flow.registered = true
   end
-  if flow.receiptOnly then return finish_receipt(self, runtime, flow) end
   if flow.registered then return confirm(self, runtime, flow) end
+  if flow.receiptOnly then return finish_receipt(self, runtime, flow) end
   if not killer or killer.entryId ~= flow.killerEntryId then return cancel(self, runtime, flow) end
   write(self, runtime, flow, killer, "register_kill_clue", function()
     flow.registered = true
@@ -233,7 +233,8 @@ function Methods:reconcile_session(runtime, session)
   end
   local records = lease.profile.reconciliation
   for _, item in ipairs(records.incomingKills) do
-    if item.status == settlement.INCOMING.CLUE_PENDING then restore(item, false) end
+    if item.status == settlement.INCOMING.CLUE_PENDING
+      or item.status == settlement.INCOMING.CREDITED then restore(item, false) end
   end
   for _, item in ipairs(records.outgoingDeaths) do
     if item.status == settlement.OUTGOING.PENDING then restore(item, true) end
