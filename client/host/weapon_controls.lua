@@ -134,6 +134,11 @@ function weapon_controls.Init(preview, readView, submit, isBlocked)
   listen(input.InputBegan, interrupt)
   listen(input.InputChanged, interrupt)
   listen(input.InputEnded, interrupt)
+  -- 本图实测可订阅 WindowFocusReleased，EggyAPI.lua 尚未导出，旧宿主读取未知成员可能抛错。
+  local ok, focusReleased = pcall(function() return input.WindowFocusReleased end)
+  if ok and focusReleased then
+    listen(focusReleased, function() self:cancel() end)
+  end
 
   -- 触摸位置和根节点同为左下原点。取消区只做命中判断，保持原按钮持有触点。
   local function over_cancel(point)

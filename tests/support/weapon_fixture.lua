@@ -17,7 +17,7 @@ local function probe_session(scene)
   return assert(loadfile("tools/e2e/m1_weapon_probe.lua", "t", env)), main, logs
 end
 
-return function(failOnce, coreEnabled)
+return function(failOnce, coreEnabled, focusMode)
   local nodes, shots, controls = {}, {}, {}
   local screen = { Size = vec(1920, 1080) }
   function screen:FindFirstChild(name) return nodes[name] end
@@ -29,6 +29,13 @@ return function(failOnce, coreEnabled)
     stick = vec(0, 0), InputBegan = signal(), InputChanged = signal(), InputEnded = signal(),
     JoystickStart = signal(), JoystickMove = signal(), JoystickEnd = signal(),
   }
+  if focusMode == "throws" then
+    setmetatable(input, { __index = function(_, key)
+      if key == "WindowFocusReleased" then error("未知输入事件 " .. key) end
+    end })
+  elseif focusMode ~= "missing" then
+    input.WindowFocusReleased = signal()
+  end
   function input:ConvertUIToScreenPosition(point) return vec(point.x / 2, (1080 - point.y) / 2) end
   function input:IsKeyDown(key) return self.heldKey == key end
   function input:IsMouseButtonPressed() return self.mouseDown == true end
