@@ -6,6 +6,7 @@ local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
 local combat = require("common.m1.combat_protocol")
 local battle = require("server.rules.battle")
+local auto_aim_rule = require("server.rules.auto_aim")
 local pickup_flow = require("server.host.pickup_flow")
 
 local runtime = {}
@@ -15,6 +16,7 @@ local disconnect_list = host_utils.disconnect_list
 -- 按 SE 每秒 30 个逻辑帧给每类新消息独立的突发额度。溢出的包由客户端按原编号补发。
 local COMBAT_REQUESTS_PER_SECOND = 30
 local BUDGET_WINDOW_SECONDS = 1
+local AUTO_AIM_LOG_LIMIT = 256
 
 local function read_spawn_points(world)
   local list = {}
@@ -102,6 +104,8 @@ function runtime.start(hooks)
     effectsByAccount = fighting and fighting.effects.byAccount,
     pickups = fighting and fighting.pickups,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
+    autoAimLog = {},
+    autoAimLogEnabled = runService and runService.IsStudio and runService:IsStudio() == true or false,
     hooks = activeHooks,
     playersByAccount = {},
     playerConnections = {},
@@ -309,7 +313,118 @@ function runtime.start(hooks)
     for i = index, #claims do claim_pickup(claims[i]) end
   end
 
-  function instance:submit_weapon_intent(sender, payload, now)
+  local AUTO_AIM_REJECT_RETRY_SECONDS = 0.25
+  local autoAimRejectRetry = {}
+  local autoOperationSeq = 0
+
+  local function is_auto_shooter(session)
+    local ent = session and session.entitlements
+    return ent ~= nil and ent.autoAimOwned == true and ent.autoAimEnabled == true
+      and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition ~= nil
+  end
+
+  local function run_auto_aim(now, manualWeapons)
+    if not fighting then return end
+    local by_account = registry.sessionsByAccount or {}
+    local has_shooter = false
+    for _, session in pairs(by_account) do
+      if is_auto_shooter(session) then has_shooter = true break end
+    end
+    if not has_shooter then return end
+
+    -- 仅收集浅引用，避免无权益或无开启玩家时深拷贝全服会话与战斗表。
+    local candidates = {}
+    local shooters = {}
+    for _, session in pairs(by_account) do
+      candidates[#candidates + 1] = session
+      if is_auto_shooter(session) then shooters[#shooters + 1] = session end
+    end
+    for account_key in pairs(autoAimRejectRetry) do
+      if by_account[account_key] == nil then autoAimRejectRetry[account_key] = nil end
+    end
+    table.sort(shooters, function(a, b)
+      return tostring(a.accountKey) < tostring(b.accountKey)
+    end)
+
+    local any_submitted = false
+    for _, session in ipairs(shooters) do
+      local manualByWeapon = manualWeapons[session.accountKey] or {}
+      local retry_for_account = autoAimRejectRetry[session.accountKey]
+      local submitted = false
+      for _, weapon in ipairs(auto_aim_rule.WEAPONS) do
+        local retry_at = retry_for_account and retry_for_account[weapon] or nil
+        if not manualByWeapon[weapon] and (not retry_at or now >= retry_at) then
+          local target = auto_aim_rule.select_target(fighting, session, weapon, now, candidates)
+          if target then
+            autoOperationSeq = autoOperationSeq + 1
+            local pos = target.shipPosition
+            local payload = combat.build_weapon_intent(
+              session.entryId,
+              session.voyageId,
+              string.format("%s:auto_aim:%s:%s:%d",
+                registry.runId, session.voyageId, weapon, autoOperationSeq),
+              {
+                weapon = weapon,
+                aimMode = "drag",
+                target = { x = pos.x, y = fighting.scene.sea.y, z = pos.z },
+              },
+              session.connectionEpoch
+            )
+            if payload then
+              local result = instance:submit_weapon_intent({
+                accountKey = session.accountKey,
+                displayName = session.displayName,
+                actorKind = session.actorKind,
+                connectionId = session.connectionId,
+              }, payload, now, { deferSnapshot = true, skipReceiptMessage = true })
+              if result and result.action == "receipt" and result.message.accepted == true then
+                submitted = true
+                if retry_for_account then retry_for_account[weapon] = nil end
+              else
+                if not retry_for_account then
+                  retry_for_account = {}
+                  autoAimRejectRetry[session.accountKey] = retry_for_account
+                end
+                retry_for_account[weapon] = now + AUTO_AIM_REJECT_RETRY_SECONDS
+              end
+              if instance.autoAimLogEnabled == true and result and result.action == "receipt" then
+                local receipt = result.message
+                instance.autoAimLog[#instance.autoAimLog + 1] = {
+                  accountKey = session.accountKey,
+                  voyageId = session.voyageId,
+                  operationId = receipt.operationId,
+                  weapon = receipt.weapon,
+                  accepted = receipt.accepted == true,
+                  reason = receipt.reason,
+                  cooldownUntil = receipt.cooldownUntil,
+                  salvoId = receipt.salvo and receipt.salvo.id,
+                  target = { x = payload.target.x, y = payload.target.y, z = payload.target.z },
+                  firedAt = receipt.accepted and now or nil,
+                  time = now,
+                  now = now,
+                }
+                if #instance.autoAimLog > AUTO_AIM_LOG_LIMIT then
+                  table.remove(instance.autoAimLog, 1)
+                end
+              end
+            end
+          end
+        end
+      end
+      if submitted then
+        local message = session_registry.bump_snapshot(
+          registry, session.accountKey, session.entryId, session.voyageId
+        )
+        if message then
+          queue_personal(session.accountKey, message)
+          any_submitted = true
+        end
+      end
+    end
+    if any_submitted then flush_personal() end
+  end
+
+  function instance:submit_weapon_intent(sender, payload, now, options)
     if fighting and type(payload) == "table" and payload.action == "repair" then
       local repairs = {}
       local known = begin_repair(repairs, sender, payload)
@@ -330,12 +445,13 @@ function runtime.start(hooks)
     local result = session_registry.handle_weapon_intent(
       registry, sender, payload, now or server_now(), rule and function(session, intent, nowSeconds)
         return rule(self, session, intent, nowSeconds)
-      end
+      end, options
     )
     if result.action == "receipt" and result.message.salvo then
       area.publish(field, result.message.salvo, result.shot)
     end
-    if result.action == "receipt" and self.playersByAccount[sender.accountKey] then
+    if result.action == "receipt" and self.playersByAccount[sender.accountKey]
+      and not (options and options.skipReceiptMessage == true) then
       queue_personal(sender.accountKey, result.message)
     end
     return result
@@ -612,11 +728,18 @@ function runtime.start(hooks)
         if loot then loot:retry(instance, simulatedThrough) end
         resolve_battle(simulatedThrough, repairs)
       end
+      local manualWeapons = {}
       for _, item in ipairs(batch) do
         if not fighting or item.payload.action ~= "repair" then
-          instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
+          local result = instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
+          if item.payload.weapon and result and result.action == "receipt"
+            and result.message and result.message.accepted == true then
+            manualWeapons[item.sender.accountKey] = manualWeapons[item.sender.accountKey] or {}
+            manualWeapons[item.sender.accountKey][item.payload.weapon] = true
+          end
         end
       end
+      run_auto_aim(simulatedThrough, manualWeapons)
       if revival then revival:step(instance, simulatedThrough) end
     end)
   end

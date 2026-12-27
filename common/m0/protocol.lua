@@ -392,6 +392,7 @@ function protocol.build_auto_aim_toggle_request(fields)
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     enabled = fields.enabled == true,
+    operationId = fields.operationId,
   }
 end
 
@@ -409,7 +410,9 @@ function protocol.validate_auto_aim_toggle_request(payload, authorityAccountKey,
     or not check_spoofed_identity(payload, authorityAccountKey, authorityActorKind) then
     return false, constants.REJECT_REASON.IDENTITY_MISMATCH
   end
-  if not is_non_empty_string(payload.entryId) or type(payload.enabled) ~= "boolean" then
+  if not is_non_empty_string(payload.entryId) or type(payload.enabled) ~= "boolean"
+    or (payload.operationId ~= nil and (not is_non_empty_string(payload.operationId)
+      or #payload.operationId > 160)) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   return true, nil

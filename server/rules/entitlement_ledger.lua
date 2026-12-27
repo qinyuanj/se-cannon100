@@ -635,6 +635,7 @@ function LedgerMethods:set_auto_aim_enabled(params)
   assert(is_non_empty_string(params.accountKey), "accountKey required")
   assert(is_non_empty_string(params.entryId), "entryId required")
   assert(type(params.enabled) == "boolean", "enabled must be boolean")
+  assert(params.opId == nil or is_non_empty_string(params.opId), "opId must be non-empty string")
 
   local active = self:_has_active_lease_for(params.accountKey, params.entryId)
   if not active then
@@ -654,6 +655,7 @@ function LedgerMethods:set_auto_aim_enabled(params)
       deliveryBasis = "none",
       grantOutcome = "rejected_not_owned",
       profileRevision = active.profile.revision,
+      opId = params.opId,
     })
     return {
       ok = false,
@@ -682,21 +684,27 @@ function LedgerMethods:set_auto_aim_enabled(params)
     }
   end
 
-  append_audit(self, {
-    timestampSeconds = params.nowSeconds,
-    source = "client_toggle",
-    callbackName = "AutoAimToggle",
-    accountKey = params.accountKey,
-    entryId = active.entryId,
-    businessId = catalog.BUSINESS_IDS.AUTO_AIM,
-    deliveryBasis = "profile_permanent_record",
-    grantOutcome = "toggle_updated",
-    profileRevision = commitRes.revision,
-    opId = params.opId,
-  })
+  local isReplay = commitRes.idempotentReplay == true
+  if not isReplay then
+    append_audit(self, {
+      timestampSeconds = params.nowSeconds,
+      source = "client_toggle",
+      callbackName = "AutoAimToggle",
+      accountKey = params.accountKey,
+      entryId = active.entryId,
+      businessId = catalog.BUSINESS_IDS.AUTO_AIM,
+      deliveryBasis = "profile_permanent_record",
+      grantOutcome = "toggle_updated",
+      profileRevision = commitRes.revision,
+      opId = params.opId,
+    })
+  end
 
   return {
     ok = true,
+    mutated = not isReplay,
+    idempotentReplay = isReplay,
+    opId = commitRes.opId or params.opId,
     autoAimOwned = commitRes.profile.entitlements.autoAimOwned == true,
     autoAimEnabled = commitRes.profile.entitlements.autoAimEnabled == true,
     revision = commitRes.revision,
