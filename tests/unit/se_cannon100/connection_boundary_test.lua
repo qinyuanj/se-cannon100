@@ -99,7 +99,8 @@ local function start_shop_bus()
   local bus
   local tasks = {}
   local backendFixture = datastore_fixture.new()
-  local cFixture = commodity_fixture.new()
+  local bindings, goods = commodity_fixture.shop_catalog()
+  local cFixture = commodity_fixture.new({ runtimeGoods = goods })
   cFixture:set_commodity_count("alpha", 10001, 1)
   local commodityService = {
     GetGoods = function() return cFixture:get_goods() end,
@@ -137,12 +138,20 @@ local function start_shop_bus()
     leaseTtlSeconds = 300,
   })
   local cBridge = commodity_bridge.new(bridge, {
-    catalogBindings = commodity_fixture.build_default_bindings(),
+    catalogBindings = bindings,
   })
   local serverHooks = commodity_bridge.compose_runtime_hooks(
     cBridge, datastore_bridge.create_runtime_hooks(bridge)
   )
-  bus = fixture.start(serverHooks, {})
+  local shop = shop_view.new()
+  bus = fixture.start(serverHooks, {
+    onCustomMessage = function(_, msg)
+      if msg.type == constants.MESSAGE_TYPES.SHOP_STATE_SYNC then shop_view.apply_shop_state_sync(shop, msg) end
+    end,
+  })
+  function bus:item(id)
+    return shop_view.get_item_view(shop, id)
+  end
   function bus:drain()
     while #tasks > 0 do table.remove(tasks, 1)() end
     self:step(0)
@@ -153,7 +162,7 @@ local function start_shop_bus()
   bus:drain()
   bus:drain()
   bus.client:retry_sync()
-  return bus, bridge, cFixture
+  return bus, bridge, cFixture, commodityService, bindings
 end
 
 describe("C2 服务器会话与连接边界", function()
@@ -512,7 +521,7 @@ describe("C2 服务器会话与连接边界", function()
     assert.are.equal(not initialEnabled, bus:session().entitlements.autoAimEnabled)
   end)
 
-  it("排队中的旧连接核对不写入新连接，当前客户端可继续按累计份数核对", function()
+  it("排队中的旧连接核对不写入新连接，当前客户端只能挂起无凭据库存", function()
     local bus, bridge, goods = start_shop_bus()
     local session = bus:session()
     goods:set_commodity_count("alpha", 10002, 1)
@@ -530,10 +539,136 @@ describe("C2 服务器会话与连接边界", function()
     bus.player.OnRelay:emit()
     bus:drain()
     assert.are.equal(0, balance())
+    assert.are.equal(0, #bridge.store:get_active_lease("alpha").profile.entitlements.pendingVerifications)
     query(bus:session().connectionEpoch)
     bus:drain()
-    assert.are.equal(100, balance())
-    assert.are.equal(100, bus:session().entitlements.diamondBalance)
+    assert.are.equal(0, balance())
+    assert.are.equal(0, bus:session().entitlements.diamondBalance)
+    local pending = bridge.store:get_active_lease("alpha").profile.entitlements.pendingVerifications
+    assert.are.equal(1, #pending)
+    assert.are.equal("diamond_100", pending[1].businessId)
+  end)
+
+  it("M2 商城成长跨过 175 时主动推送新手礼包，已展示不再弹", function()
+    local bus, bridge = start_shop_bus()
+    local service = progression.new(bridge)
+    local function reward(id, quarters)
+      service:credit_reward(bus.server, bus:session(), { eventType = "chest", businessId = id, xpQuarters = quarters })
+      bus:drain()
+      return bus:item("starter_pack").offer
+    end
+    assert.is_false(reward("first", 699))
+    assert.is_true(reward("second", 2))
+    local session = bus:session()
+    bus.remote:FireServer(protocol.build_shop_action_request({
+      entryId = session.entryId, connectionEpoch = session.connectionEpoch,
+      action = "show_pack", businessId = "starter_pack", operationId = "shown",
+    }))
+    bus:drain()
+    assert.is_false(reward("third", 400))
+  end)
+
+  it("M2 商城从购买通知到主档换装与快照，开窗限购和重放共读一份权益", function()
+    local bus, bridge, goods, service, bindings = start_shop_bus()
+    local function grant(id)
+      goods:set_commodity_count("alpha", bindings[id].commodityId, 1)
+      service.GoodsPurchaseCompleted:emit(bindings[id].rawId, 1, bus.player)
+      bus:drain()
+    end
+    local function send(id, action)
+      local session = bus:session()
+      local request = protocol.build_shop_action_request({
+        entryId = session.entryId, connectionEpoch = session.connectionEpoch,
+        action = action, businessId = id, operationId = action .. id,
+      })
+      bus.remote:FireServer(request)
+      bus:drain()
+    end
+    grant("ship_pack")
+    assert.are.equal(6800, bus:session().entitlements.diamondBalance)
+    assert.is_true(bus:item("ship_pack").owned)
+    assert.is_false(bus:item("ship_pack").canOpenPanel)
+    assert.is_true(bus:item("skin_01").canBuyDiamonds)
+    local voyage = bus:session().voyageId
+    send("skin_01", "buy_skin")
+    assert.are.equal("skin_01", bus:session().combat.skin)
+    assert.are.equal(0, bus:session().entitlements.diamondBalance)
+    assert.is_true(bus:item("skin_01").equipped)
+    assert.is_false(bus:item("skin_01").canOpenPanel)
+    grant("skin_01")
+    grant("skin_01")
+    assert.are.equal(6800, bus:session().entitlements.diamondBalance)
+    grant("skin_02")
+    assert.are.equal("skin_02", bus:session().combat.skin)
+    send("skin_01", "buy_skin")
+    assert.are.equal("skin_02", bus:session().combat.skin)
+    send("skin_01", "equip_skin")
+    assert.are.equal("skin_01", bus:session().combat.skin)
+    send("default", "equip_skin")
+    assert.is_nil(bus:session().combat.skin)
+    assert.are.equal(voyage, bus:session().voyageId)
+    assert.are.equal(6800, bridge.store:get_active_lease("alpha").profile.wallet.diamondBalance)
+  end)
+
+  it("M2 商城开窗后改装，迟到金豆权益只解锁，主动核对可恢复查询失败", function()
+    local bus, _, goods, service, bindings = start_shop_bus()
+    local session = bus:session()
+    local function send(builder, id, kind)
+      bus.remote:FireServer(builder({
+        entryId = session.entryId, connectionEpoch = session.connectionEpoch,
+        action = kind, businessId = id, operationId = kind,
+      }))
+      bus:drain()
+    end
+    send(protocol.build_shop_open_panel_request, "skin_01")
+    local last = bus.received[#bus.received]
+    assert.is_true(last.allowed)
+    goods:set_commodity_count("alpha", bindings.skin_02.commodityId, 1)
+    service.GoodsPurchaseCompleted:emit(bindings.skin_02.rawId, 1, bus.player)
+    bus:drain()
+    goods:set_commodity_count("alpha", bindings.skin_01.commodityId, 1)
+    service.GoodsPurchaseCompleted:emit(bindings.skin_01.rawId, 1, bus.player)
+    bus:drain()
+    assert.are.equal("skin_02", bus:session().combat.skin)
+    send(protocol.build_shop_action_request, "skin_01", "equip_skin")
+    assert.are.equal("skin_01", bus:session().combat.skin)
+    local original = service.HasCommodity
+    service.HasCommodity = function() error("读取失败") end
+    send(protocol.build_shop_reconcile_request, "skin_03")
+    assert.are.equal("核对中", bus:item("skin_03").statusLabel)
+    service.HasCommodity = original
+    send(protocol.build_shop_reconcile_request)
+    assert.is_true(bus:item("skin_03").canOpenPanel)
+  end)
+
+  it("M2 商城永久礼包在通知先到时显示待核对，持有确认后只到账一次", function()
+    local bus, _, goods, service, bindings = start_shop_bus()
+    local item = bindings.starter_pack
+    service.GoodsPurchaseCompleted:emit(item.rawId, 1, bus.player)
+    bus:drain()
+    assert.are.equal("待核对", bus:item("starter_pack").statusLabel)
+    assert.is_false(bus:item("starter_pack").offer)
+    assert.is_false(bus:item("starter_pack").canOpenPanel)
+    assert.are.equal(0, bus:session().combat.growth.balance)
+    goods:set_commodity_count("alpha", item.commodityId, 1)
+    for _ = 1, 2 do
+      service.CommodityObtain:emit(item.commodityId, 1, bus.player, true)
+      bus:drain()
+      assert.is_true(bus:item("starter_pack").owned)
+      assert.are.equal(0, bus:item("starter_pack").pendingVerificationCount)
+      assert.are.equal(150, bus:session().combat.growth.balance)
+    end
+  end)
+
+  it("购买通知先到且查无凭据，重放只保留一份待核对", function()
+    local bus, bridge, _, service = start_shop_bus()
+    for _ = 1, 2 do
+      service.GoodsPurchaseCompleted:emit("raw_diamond_100_001", 2, bus.player)
+      bus:drain()
+    end
+    local profile = bridge.store:get_active_lease("alpha").profile
+    assert.are.equal(0, profile.wallet.diamondBalance)
+    assert.are.equal(1, #profile.entitlements.pendingVerifications)
   end)
 
   it("旧代次开窗、旧入场或旧代次核对请求被拒绝且不污染新会话商店视图", function()

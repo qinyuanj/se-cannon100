@@ -230,6 +230,8 @@ local function default_entitlements()
   return {
     autoAimOwned = false,
     autoAimEnabled = false,
+    packs = {},
+    skins = {},
     creditedCounts = {},
     deliveryEvidence = {},
     pendingVerifications = {},
@@ -490,7 +492,30 @@ local function is_product_count_key(key)
     return false
   end
   local baseId = key:match("^[^:]+")
-  return catalog.is_valid_business_id(baseId) or baseId == "revive_now" or baseId == "revive_safe"
+  return catalog.is_valid_business_id(baseId)
+end
+
+local function valid_shop_records(entitlements)
+  if entitlements.packs ~= nil then
+    if type(entitlements.packs) ~= "table" then return false end
+    for id, pack in pairs(entitlements.packs) do
+      local item = catalog.get_default_item(id)
+      if not item or not item.pack or type(pack) ~= "table"
+        or type(pack.shown) ~= "boolean" or type(pack.purchased) ~= "boolean"
+        or type(pack.granted) ~= "boolean" or (pack.granted and not pack.purchased) then return false end
+    end
+  end
+  if entitlements.skins ~= nil then
+    if type(entitlements.skins) ~= "table" then return false end
+    for id, skin in pairs(entitlements.skins) do
+      local item = catalog.get_default_item(id)
+      if not item or not item.diamondPrice or type(skin) ~= "table"
+        or not is_non_negative_integer(skin.paid) or type(skin.gold) ~= "boolean"
+        or type(skin.refunded) ~= "boolean" or (skin.refunded and not skin.gold)
+        or (not skin.gold and skin.paid == 0) then return false end
+    end
+  end
+  return true
 end
 
 function profile_schema.validate_profile(record)
@@ -589,6 +614,7 @@ function profile_schema.validate_profile(record)
   local entitlements = record.entitlements
   if type(entitlements.autoAimOwned) ~= "boolean"
     or type(entitlements.autoAimEnabled) ~= "boolean"
+    or not valid_shop_records(entitlements)
     or type(entitlements.creditedCounts) ~= "table"
     or type(entitlements.deliveryEvidence) ~= "table"
     or not is_dense_sequence(entitlements.pendingVerifications)
@@ -662,6 +688,9 @@ function profile_schema.upgrade_profile(record)
   if draft.revivalSpawn and draft.revivalSpawn.shieldDurationSeconds == nil then
     draft.revivalSpawn.shieldDurationSeconds = 5
   end
+  ensure_table_field(draft.entitlements, "packs")
+  ensure_table_field(draft.entitlements, "skins")
+  for _, skin in pairs(draft.entitlements.skins) do skin.paid = math.floor(skin.paid) end
   normalize_growth(draft.growth)
   draft.testProgress = math.floor(draft.testProgress)
   draft.wallet.diamondBalance = math.floor(draft.wallet.diamondBalance)

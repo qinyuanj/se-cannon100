@@ -1,4 +1,3 @@
--- 客户端两件样品商品最小 EUI 入口与系统购买面板装配层（不搭建 24 项完整商店）。
 -- 约束：传给 EUI 的向量与颜色统一使用 Vector2.New / Color.New；销毁节点先隐藏再移除并 Destroy。
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
@@ -7,6 +6,7 @@ local ammo_shop_rules = require("client.rules.ammo_shop")
 local ammo_shop_eui = require("client.host.ammo_shop")
 local set_button_enabled = require("client.host.set_button_enabled")
 
+local market = require("client.host.market")
 local shop_panel = {}
 local PanelMethods = {}
 PanelMethods.__index = PanelMethods
@@ -144,7 +144,7 @@ function PanelMethods:_create_label(parent, name, x, y, w, h, text, fontSize)
     Parent = parent,
     Name = name,
     Anchor = Vector2.New(0, 1),
-    Position = Vector2.New(x, PANEL_HEIGHT - y),
+    Position = Vector2.New(x, parent.Size.y - y),
     Size = Vector2.New(w, h),
     Text = text,
     TextColor = self.colors.white,
@@ -165,7 +165,7 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
     Parent = parent,
     Name = name,
     Anchor = Vector2.New(0, 1),
-    Position = Vector2.New(x, PANEL_HEIGHT - y),
+    Position = Vector2.New(x, parent.Size.y - y),
     Size = Vector2.New(w, h),
     ButtonText = text,
     NormalImage = BUTTON_NORMAL_IMAGE,
@@ -233,7 +233,7 @@ function PanelMethods:_ensure_ui()
     HEADER_POS_Y,
     HEADER_WIDTH,
     HEADER_HEIGHT,
-    "M0 样品商店 | 进度: 0 | 钻石: 0",
+    "海战商店 | 万贝里: 0 | 钻石: 0",
     FONT_SIZE_HEADER
   )
   self.statusLabel = self:_create_label(
@@ -339,6 +339,7 @@ function PanelMethods:_ensure_ui()
     buyButton = diamondBuyBtn,
   }
 
+  self.market = market.build(self, parentRoot)
   self:_ensure_ammo_shop_ui(parentRoot)
   self.uiBuilt = true
   self:render()
@@ -352,8 +353,8 @@ function PanelMethods:render()
   local summary = shop_view.get_status_summary(self.viewState)
   if self.headerLabel then
     self.headerLabel.Text = string.format(
-      "M0 样品商店 | 进度: %d | 钻石: %d",
-      tonumber(summary.confirmedProgress) or 0,
+      "海战商店 | 万贝里: %d | 钻石: %d",
+      tonumber(self.ammoShopState.balance) or 0,
       tonumber(summary.diamondBalance) or 0
     )
   end
@@ -379,6 +380,7 @@ function PanelMethods:render()
       autoAimWidgets.label.Text = string.format("自瞄: %s", autoAimView.statusLabel)
     end
     if autoAimWidgets.buyButton then
+      autoAimWidgets.buyButton.ButtonText = autoAimView.priceLabel
       set_button_enabled(autoAimWidgets.buyButton, autoAimView.canOpenPanel)
     end
     if autoAimWidgets.toggleButton then
@@ -399,10 +401,34 @@ function PanelMethods:render()
       )
     end
     if diamondWidgets.buyButton then
+      diamondWidgets.buyButton.ButtonText = diamondView.priceLabel
       set_button_enabled(diamondWidgets.buyButton, diamondView.canOpenPanel)
     end
   end
   self:_render_ammo_shop()
+  market.render(self)
+  self:_sync_death_shop_notice()
+end
+
+function PanelMethods:send_shop_action(action, id)
+  local runtime = self.runtimeInstance
+  local message = shop_view.request_action(self.viewState, runtime.syncState, action, id)
+  if message then runtime:send_message(message) end
+end
+
+function PanelMethods:open_market(tab)
+  self.ammoShopState.open = false
+  self.market.tab, self.market.page = tab, 1
+  self:render()
+end
+
+function PanelMethods:close_market()
+  self.market.tab = nil
+  self:render()
+end
+
+function PanelMethods:is_market_open()
+  return self.market ~= nil and (self.market.tab ~= nil or self.market.packId ~= nil)
 end
 
 function PanelMethods:_get_clock()
@@ -496,7 +522,7 @@ function PanelMethods:_sync_death_shop_notice()
     shop_view.handle_panel_cancelled(self.viewState, active.businessId)
   end
   local state = self.ammoShopState
-  local shouldNotify = state.dead and (state.open or self:is_purchase_panel_open())
+  local shouldNotify = state.dead and (state.open or self:is_market_open() or self:is_purchase_panel_open())
   if shouldNotify and not state.deathShopNotified then
     local sent = self:_send_ammo_ship_action({ action = "shop", open = true })
     if sent then
@@ -517,6 +543,7 @@ function PanelMethods:open_ammo_shop()
     ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
   end
   self.ammoShopState.open = true
+  if self.market then self:close_market() end
   safe_call(self.interruptInput)
   if self:_ensure_ui() then
     self:_ensure_ammo_shop_ui()
@@ -720,6 +747,7 @@ function PanelMethods:stop()
   self.reconcileButton = nil
   self.itemWidgets = {}
   self.uiBuilt = false
+  self.market = nil
   self.ammoShopWidgets = nil
   self.ammoShopUiBuilt = false
   self.ammoShopState.open = false
@@ -739,6 +767,7 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
     safe_call(base.onPlayInput, runtimeInstance)
   end
   composed.isWeaponInputBlocked = function(point)
+    if market.contains(panel.market, point) then return true end
     local root = panel.rootNode
     if root and root.Visible then
       local ok, hit = pcall(function() return root:HitTest(point) end)

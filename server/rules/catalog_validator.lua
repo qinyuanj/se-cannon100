@@ -263,7 +263,7 @@ function catalog_validator.validate_open_panel(params)
   end
 
   local creditedCount = tonumber(accountState.creditedCount) or 0
-  if businessId == catalog.BUSINESS_IDS.AUTO_AIM and accountState.autoAimOwned == true then
+  if accountState.owned or (businessId == catalog.BUSINESS_IDS.AUTO_AIM and accountState.autoAimOwned == true) then
     return {
       allowed = false,
       businessId = businessId,

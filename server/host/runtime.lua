@@ -255,6 +255,9 @@ function runtime.start(hooks)
     if newSpeed then safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed) end
     publish_ship_update(session.accountKey, message)
     queue_personal(session.accountKey, message)
+    if profile.growth and self.playersByAccount[session.accountKey] then
+      safe_call(activeHooks.onGrowthApplied, self, session, profile.growth)
+    end
     if diamondsChanged and self.playersByAccount[session.accountKey] then
       safe_call(activeHooks.onDiamondBalanceChanged, self, session)
     end
