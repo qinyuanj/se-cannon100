@@ -1,5 +1,7 @@
 local fixture = require("tests.support.bot_runner_fixture")
 local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local datastore_governor = require("server.rules.datastore_governor")
 local ledger = require("server.rules.entitlement_ledger")
 local controls = require("server.rules.ship_control")
 local registry = require("server.rules.session_registry")
@@ -73,7 +75,6 @@ describe("样板负载 PC 探针", function()
 
   it("持久档分阶段统计显式读、更新内读、回读、重试与 311，并给出固定窗和滚动 60 秒峰值", function()
     local datastore = require("tests.support.datastore_fixture")
-    local constants = require("common.core.constants")
     local scope = "m1_contest_loadmetrics"
     local bus = fixture.start_bus({ scope = scope })
     local backendFixture = datastore.new()
@@ -288,6 +289,124 @@ describe("样板负载 PC 探针", function()
     assert.equal(101, stats.periods.steady.rolling60sPeakReads)
     assert.equal(3, stats.periods.cleanup.totalReads)
     assert.equal(stats.totalReads, stats.byStage.settlement.totalReads)
+  end)
+
+  it("J 探针区分实际派发、准入拒绝、排队等待、真实重试、311与未知回读，阶段切换保留整局滚动窗", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadadmission"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = datastore:open_handle("m2_load_stage_admission", scope, "world"),
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local stats = bridge.loadStats
+    local function mutate(opId, now)
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "a", opType = "test_progress", opId = opId,
+        mutator = function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, now)
+    end
+    local function read(requestId)
+      return store:read_account_profile({
+        accountKey = "alpha", nowSeconds = bus.now, stage = "settlement", requestId = requestId,
+      })
+    end
+    bridge.setLoadReadPhase("coldStart")
+    bus.now = 50
+    assert.is_true(store:acquire_entry({
+      accountKey = "alpha", entryId = "a", ownerId = "owner",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }, bus.now).ok)
+    local baseline = bridge.readLoadStats()
+
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", message = "311 NormalReadSpaceThrottle",
+    })
+    local throttled = mutate("j-op", bus.now)
+    assert.is_false(throttled.ok)
+    assert.is_true(throttled.throttled)
+    local afterThrottle = bridge.readLoadStats()
+    assert.equal(baseline.dispatches.actual + 1, afterThrottle.dispatches.actual)
+    assert.equal(baseline.dispatches.failed + 1, afterThrottle.dispatches.failed)
+    assert.equal(baseline.throttle311 + 1, afterThrottle.throttle311)
+    assert.equal(baseline.retries, afterThrottle.retries)
+    assert.equal(baseline.admission.notDispatched, afterThrottle.admission.notDispatched)
+
+    bus.now = 51
+    local blocked = mutate("j-op", bus.now)
+    assert.is_true(blocked.notDispatched)
+    local afterBlocked = bridge.readLoadStats()
+    assert.equal(afterThrottle.dispatches.actual, afterBlocked.dispatches.actual)
+    assert.equal(afterThrottle.admission.notDispatched + 1, afterBlocked.admission.notDispatched)
+    assert.equal(afterThrottle.admission.deniedCooldown + 1, afterBlocked.admission.deniedCooldown)
+    assert.equal(afterThrottle.retries, afterBlocked.retries, "准入拒绝不得计为真实重试")
+
+    bus.now = 52
+    local resumed = mutate("j-op", bus.now)
+    assert.is_true(resumed.ok)
+    local afterResume = bridge.readLoadStats()
+    assert.equal(afterBlocked.dispatches.actual + 1, afterResume.dispatches.actual)
+    assert.equal(afterBlocked.retries + 1, afterResume.retries)
+    assert.equal(1, stats.mutationRetries)
+
+    bus.now = 53
+    local beforeStructured = bridge.readLoadStats()
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected",
+    })
+    assert.is_true(mutate("j-op-2", bus.now).throttled)
+    assert.is_true(bridge.readLoadStats().throttle311 >= beforeStructured.throttle311 + 1,
+      "结构化 311 即使消息不含数字也必须计入探针 311")
+    bus.now = 57
+    local probeTicket = assert(store.governor:acquire({
+      kind = "read", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = bus.now,
+    }))
+    local afterProbeAcquire = bridge.readLoadStats()
+    local denied = read("j-denied")
+    assert.is_false(denied.ok)
+    assert.is_true(denied.notDispatched)
+    assert.is_true(denied.queued)
+    local afterDenied = bridge.readLoadStats()
+    assert.equal(afterProbeAcquire.dispatches.actual, afterDenied.dispatches.actual)
+    assert.equal(afterProbeAcquire.admission.notDispatched + 1, afterDenied.admission.notDispatched)
+    assert.equal(afterProbeAcquire.admission.queued + 1, afterDenied.admission.queued)
+    assert.equal(afterProbeAcquire.admission.deniedProbeInProgress + 1,
+      afterDenied.admission.deniedProbeInProgress)
+    assert.equal(afterProbeAcquire.retries, afterDenied.retries)
+    store.governor:complete(probeTicket, { ok = true, nowSeconds = bus.now })
+
+    bus.now = 58
+    datastore:queue_update_fault("alpha", { kind = "unknown_not_committed", message = "reply_lost" })
+    local beforeUnknown = bridge.readLoadStats()
+    local reconciled = mutate("j-unknown", bus.now)
+    assert.is_true(reconciled.ok)
+    assert.is_true(reconciled.retriedAfterReconcile)
+    local afterUnknown = bridge.readLoadStats()
+    assert.equal(beforeUnknown.unknown.readbacks + 1, afterUnknown.unknown.readbacks)
+    assert.equal(beforeUnknown.unknownReadbacks + 1, afterUnknown.unknownReadbacks)
+    assert.equal(beforeUnknown.dispatches.updates + 2, afterUnknown.dispatches.updates)
+    assert.equal(beforeUnknown.dispatches.reads + 1, afterUnknown.dispatches.reads)
+    assert.equal(beforeUnknown.retries + 1, afterUnknown.retries)
+    assert.equal(0, afterUnknown.unknown.unresolvedSaves)
+
+    local beforePhase = bridge.readLoadStats()
+    bridge.setLoadReadPhase("steady")
+    bus.now = 60
+    assert.is_true(read("phase-read-1").ok)
+    assert.is_true(read("phase-read-2").ok)
+    local afterPhase = bridge.readLoadStats()
+    assert.equal(beforePhase.periods.steady.totalReads + 2, afterPhase.periods.steady.totalReads)
+    assert.equal(beforePhase.periods.cleanup.totalReads, afterPhase.periods.cleanup.totalReads)
+    assert.equal(beforePhase.totalReads + 2, afterPhase.totalReads)
+    assert.equal(beforePhase.dispatches.reads + 2, afterPhase.dispatches.reads)
+    assert.is_true(afterPhase.rolling60sPeakReads >= beforePhase.rolling60sPeakReads + 2)
+    assert.equal(2, afterPhase.periods.steady.rolling60sPeakReads)
+    assert.is_true(afterPhase.rolling60sPeakReads > afterPhase.periods.steady.rolling60sPeakReads)
   end)
 
   local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize)
