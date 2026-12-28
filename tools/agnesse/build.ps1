@@ -6,15 +6,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$source = Join-Path ([IO.Path]::GetTempPath()) "agnesse-build-$([guid]::NewGuid().ToString('N'))"
+$source = Join-Path ([IO.Path]::GetTempPath()) "agn-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 $previousJava = $env:JAVA_HOME
 New-Item -ItemType Directory -Path $source | Out-Null
 Push-Location -LiteralPath $source
 try {
-  Write-Host "[check] 首次构建 AgNesse $($Commit.Substring(0, 8))"
-  # 上游构建用 git ls-files 收集内置 wiki，必须是 Git 检出。
+  Write-Host "[check] 首次构建 AgNesse $Commit"
+  # 上游构建用 git ls-files 收集内置 wiki，必须是 Git 检出。wiki 目录很深，需放开 Windows 路径长度限制。
   foreach ($step in @(
       @("init", "-q"),
+      @("config", "core.longpaths", "true"),
       @("-c", "core.autocrlf=false", "fetch", "-q", "--depth", "1", "https://github.com/unclebob/agnesse.git", $Commit),
       @("-c", "core.autocrlf=false", "checkout", "-q", "FETCH_HEAD"))) {
     & git @step | Out-Host
