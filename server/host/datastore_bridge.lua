@@ -463,6 +463,9 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
       if renewing then
         interval = shared_wait(renewed)
         if interval <= 0 then interval = constants.SYNC_RETRY_INTERVAL_SECONDS end
+      else
+        -- 续租恢复了写权限，立即用同一补写编号重试，不沿用刚才针对失败续租的等待。
+        interval = 0
       end
     end
     remaining = math.min(remaining, time_left())

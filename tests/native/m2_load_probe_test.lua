@@ -4,6 +4,7 @@ local constants = require("common.core.constants")
 local datastore_governor = require("server.rules.datastore_governor")
 local ledger = require("server.rules.entitlement_ledger")
 local controls = require("server.rules.ship_control")
+local profile_schema = require("server.rules.profile_schema")
 local registry = require("server.rules.session_registry")
 local signal = require("tests.support.ordered_signal")
 
@@ -346,6 +347,16 @@ describe("样板负载 PC 探针", function()
     assert.equal(afterThrottle.admission.deniedCooldown + 1, afterBlocked.admission.deniedCooldown)
     assert.equal(afterThrottle.retries, afterBlocked.retries, "准入拒绝不得计为真实重试")
 
+    local beforeRenewBlocked = bridge.readLoadStats()
+    local renewBlocked = store:renew_lease("alpha", "a", bus.now)
+    assert.is_false(renewBlocked.ok)
+    assert.is_true(renewBlocked.notDispatched)
+    local afterRenewBlocked = bridge.readLoadStats()
+    assert.equal(beforeRenewBlocked.dispatches.actual, afterRenewBlocked.dispatches.actual)
+    assert.equal(beforeRenewBlocked.admission.notDispatched + 1, afterRenewBlocked.admission.notDispatched)
+    assert.equal(beforeRenewBlocked.admission.deniedCooldown + 1, afterRenewBlocked.admission.deniedCooldown)
+    assert.equal(beforeRenewBlocked.retries, afterRenewBlocked.retries)
+
     bus.now = 52
     local resumed = mutate("j-op", bus.now)
     assert.is_true(resumed.ok)
@@ -394,9 +405,30 @@ describe("样板负载 PC 探针", function()
     assert.equal(beforeUnknown.retries + 1, afterUnknown.retries)
     assert.equal(0, afterUnknown.unknown.unresolvedSaves)
 
+    bus.now = 59
+    datastore:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "reply_lost" })
+    datastore:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 2 })
+    local lateLost = mutate("j-late-receipt", bus.now)
+    assert.equal(profile_schema.COMMIT_STATUS.UNKNOWN, lateLost.status)
+    assert.is_true(lateLost.readbackRequired)
+    local beforeReceiptRecovery = bridge.readLoadStats()
+    local mutationRetriesBefore = stats.mutationRetries
+    bus.now = 61
+    local receiptRecovered = mutate("j-late-receipt", bus.now)
+    assert.is_true(receiptRecovered.ok)
+    assert.is_true(receiptRecovered.recoveredFromUnknown)
+    local afterReceiptRecovery = bridge.readLoadStats()
+    assert.equal(beforeReceiptRecovery.dispatches.updates, afterReceiptRecovery.dispatches.updates,
+      "回读确认已落盘后不得再次派发 Update")
+    assert.equal(beforeReceiptRecovery.dispatches.reads + 1, afterReceiptRecovery.dispatches.reads)
+    assert.equal(beforeReceiptRecovery.unknown.readbacks + 1, afterReceiptRecovery.unknown.readbacks)
+    assert.equal(beforeReceiptRecovery.retries, afterReceiptRecovery.retries,
+      "后续只靠无缓存回执确认成功时不计作重试派发")
+    assert.equal(mutationRetriesBefore, stats.mutationRetries)
+
     local beforePhase = bridge.readLoadStats()
     bridge.setLoadReadPhase("steady")
-    bus.now = 60
+    bus.now = 62
     assert.is_true(read("phase-read-1").ok)
     assert.is_true(read("phase-read-2").ok)
     local afterPhase = bridge.readLoadStats()
@@ -407,6 +439,63 @@ describe("样板负载 PC 探针", function()
     assert.is_true(afterPhase.rolling60sPeakReads >= beforePhase.rolling60sPeakReads + 2)
     assert.equal(2, afterPhase.periods.steady.rolling60sPeakReads)
     assert.is_true(afterPhase.rolling60sPeakReads > afterPhase.periods.steady.rolling60sPeakReads)
+
+    local before312 = bridge.readLoadStats()
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 312, message = "rejected", retryAfterSeconds = 311,
+    })
+    assert.is_true(mutate("j-312", bus.now).throttled)
+    local after312 = bridge.readLoadStats()
+    assert.equal(before312.throttle311, after312.throttle311,
+      "retry-after 数值 311 不得被误认成错误码 311")
+  end)
+
+  it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadacquirestats"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_acquire", scope, "world")
+    local originalGet = storage.get
+    local getCalls = 0
+    storage.get = function(...)
+      getCalls = getCalls + 1
+      if getCalls == 2 then
+        error({ message = "rejected", code = 311, retryAfterSeconds = 2 }, 0)
+      end
+      return originalGet(...)
+    end
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = storage,
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local beta = {
+      accountKey = "beta", entryId = "b", ownerId = "owner-b", actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    bus.now = 100
+    datastore:queue_update_fault("beta", { kind = "unknown_after_commit", message = "claim_reply_lost" })
+    local first = store:acquire_entry(beta, bus.now)
+    assert.is_false(first.ok)
+    assert.is_true(first.readbackRequired)
+    assert.is_true(first.readbackDeferred)
+    local stages = bridge.loadStageMetrics.byStage
+    assert.equal(1, stages.forming.readbacks)
+    local statsBefore = bridge.readLoadStats()
+    local retriesBefore = bridge.loadStats.acquireRetries
+    bus.now = 102
+    local resumed = store:acquire_entry(beta, bus.now)
+    assert.is_true(resumed.ok)
+    assert.is_true(resumed.recoveredFromUnknown)
+    assert.is_true(resumed.createdNew)
+    assert.is_table(resumed.keyInfo)
+    assert.equal(2, stages.forming.readbacks)
+    assert.equal(1, stages.forming.explicitReads)
+    local statsAfter = bridge.readLoadStats()
+    assert.equal(statsBefore.dispatches.reads + 1, statsAfter.dispatches.reads)
+    assert.equal(statsBefore.dispatches.updates, statsAfter.dispatches.updates)
+    assert.equal(statsBefore.retries, statsAfter.retries)
+    assert.equal(retriesBefore, bridge.loadStats.acquireRetries)
   end)
 
   local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize)

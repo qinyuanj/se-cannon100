@@ -21,6 +21,7 @@ return function(engine, bridge, full, persistent)
   end
   local seed = full and full_growth()
   local schema = require("server.rules.profile_schema")
+  local profileStore = require("server.rules.profile_store")
   local storage = bridge.store.storage
   local store = bridge.store
   local update, get = storage.update, storage.get
@@ -147,18 +148,9 @@ return function(engine, bridge, full, persistent)
     return requestByThread[coroutine.running()]
   end
 
-  local function mentions_311(value, seen)
-    if type(value) == "table" then
-      seen = seen or {}
-      if seen[value] then return false end
-      seen[value] = true
-      for _, item in pairs(value) do
-        if mentions_311(item, seen) then return true end
-      end
-      return false
-    end
-    if type(value) == "number" then return value == 311 end
-    return tostring(value or ""):find("%f[%d]311%f[%D]") ~= nil
+  local function is_311(value)
+    local ok, classified = pcall(profileStore.classify_datastore_error, value)
+    return ok and type(classified) == "table" and classified.code == 311
   end
   local function error_text(value)
     if type(value) == "table" then
@@ -262,7 +254,7 @@ return function(engine, bridge, full, persistent)
     record_read(stage, kind, at)
     local ok, value, keyInfo = pcall(get, key, options)
     if not ok then
-      if mentions_311(value) then record_311(stage) end
+      if is_311(value) then record_311(stage) end
       error(value, 0)
     end
     return value, keyInfo
@@ -296,7 +288,7 @@ return function(engine, bridge, full, persistent)
     if not ok then
       stats.writeErrors = stats.writeErrors + 1
       stats.lastError = error_text(value):gsub("%s+", "_"):sub(1, 180)
-      if mentions_311(value) then record_311(stage) end
+      if is_311(value) then record_311(stage) end
       if frame then frame.failed = true end
       print("M2_LOAD_WRITE error=" .. stats.lastError .. " attempt=" .. attempt)
       error(value, 0)
@@ -310,14 +302,14 @@ return function(engine, bridge, full, persistent)
     return value, keyInfo
   end
 
-  local function actual_dispatch_count()
+  local function admission_counts()
     local governor = store.governor
-    if type(governor) ~= "table" or type(governor.snapshot) ~= "function" then return nil end
+    if type(governor) ~= "table" or type(governor.snapshot) ~= "function" then return nil, nil end
     local ok, snapshot = pcall(governor.snapshot, governor)
     if ok and type(snapshot) == "table" and type(snapshot.admission) == "table" then
-      return snapshot.admission.actualDispatches or 0
+      return snapshot.admission.actualDispatches or 0, snapshot.admission.dispatchFailures or 0
     end
-    return nil
+    return nil, nil
   end
 
   local function wrap_failed_method(name, stageFor, keyFor, counterField)
@@ -329,28 +321,35 @@ return function(engine, bridge, full, persistent)
       local stage = stageFor(args)
       local key = keyFor(args)
       if name == "release_entry" then stats.releaseAttempts = stats.releaseAttempts + 1 end
-      local dispatchesBefore = actual_dispatch_count()
+      local dispatchesBefore, failuresBefore = admission_counts()
       local results = table.pack(try_with_stage(stage, original, self, ...))
       if not results[1] then error(results[2], 0) end
       local first = results[2]
-      local dispatchesAfter = actual_dispatch_count()
+      local dispatchesAfter, failuresAfter = admission_counts()
       local actuallyDispatched
       if dispatchesBefore and dispatchesAfter then
         actuallyDispatched = dispatchesAfter > dispatchesBefore
       else
         actuallyDispatched = type(first) == "table" and first.notDispatched ~= true
       end
-      if key and failed[key] and actuallyDispatched then
+      local unsuccessful = type(first) ~= "table" or first.ok ~= true
+      local dispatchFailed = (failuresBefore and failuresAfter and failuresAfter > failuresBefore)
+        or (failuresBefore == nil and unsuccessful and actuallyDispatched)
+      local confirmedByReadback = type(first) == "table"
+        and (first.recoveredFromUnknown == true or first.recoveredCommittedOp == true)
+      if key and failed[key] and actuallyDispatched
+        and not confirmedByReadback then
         -- 只有上一次确实派发失败后再次真实派发才算重试；准入拒绝与等待单列。
         stats[counterField] = stats[counterField] + 1
         record_retry(stage)
         failed[key] = nil
       end
-      local unsuccessful = not first or first.ok ~= true
       if key then
-        if unsuccessful and actuallyDispatched then
+        if not unsuccessful then
+          failed[key] = nil
+        elseif dispatchFailed then
           failed[key] = true
-        elseif not unsuccessful then
+        elseif confirmedByReadback then
           failed[key] = nil
         end
       end

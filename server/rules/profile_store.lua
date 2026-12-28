@@ -212,6 +212,7 @@ local function classify_datastore_error(err)
   end
   return { kind = "unknown", code = structuredCode }
 end
+profile_store.classify_datastore_error = classify_datastore_error
 
 local function resolve_now(store, fallbackNow)
   local fallback = is_finite_number(fallbackNow) and fallbackNow or nil
@@ -349,10 +350,15 @@ end
 local function read_without_cache(store, storageKey, options)
   local opts = type(options) == "table" and options or {}
   local nowSeconds = resolve_now(store, opts.nowSeconds)
+  local dispatchNow = nowSeconds
+  if type(store.writeClock) == "function" then
+    local ok, value = pcall(store.writeClock)
+    if ok and is_finite_number(value) then dispatchNow = math.max(dispatchNow, value) end
+  end
   local ticket, admission = store.governor:acquire({
     kind = "read",
     priority = opts.priority or datastore_governor.PRIORITY.BUSINESS,
-    nowSeconds = nowSeconds,
+    nowSeconds = dispatchNow,
     deadlineSeconds = opts.deadlineSeconds or math.huge,
   })
   if not ticket then
@@ -378,7 +384,7 @@ local function read_without_cache(store, storageKey, options)
     local err = extract_error_message(recordOrErr)
     local errorClass = classify_datastore_error(recordOrErr)
     local throttled = errorClass.kind == "read_throttle"
-    local completionNow = resolve_now(store, opts.nowSeconds)
+    local completionNow = resolve_now(store, dispatchNow)
     local completion = store.governor:complete(ticket, {
       ok = false,
       throttled = throttled,
@@ -401,7 +407,7 @@ local function read_without_cache(store, storageKey, options)
     end
     return false, err, nil, "read_failed", metadata
   end
-  store.governor:complete(ticket, { ok = true, nowSeconds = resolve_now(store, opts.nowSeconds) })
+  store.governor:complete(ticket, { ok = true, nowSeconds = resolve_now(store, dispatchNow) })
   if recordOrErr ~= nil then
     local upgraded, reason = profile_schema.upgrade_profile(recordOrErr)
     if not upgraded then return false, recordOrErr, keyInfo, reason end
@@ -1018,7 +1024,7 @@ function StoreMethods:acquire_entry(params, nowSeconds)
   local pendingReadback = self.pendingAcquireReadbacks[storageKey]
   local allowCreateNew
 
-  local function activate_owned(latestRecord, latestKeyInfo, readbackAt, attempts, recovered)
+  local function activate_owned(latestRecord, latestKeyInfo, readbackAt, attempts, recovered, createdNewClaim)
     local recoveredProfile = profile_schema.clone_profile(latestRecord)
     self.activeLeases[params.accountKey] = {
       accountKey = params.accountKey,
@@ -1039,7 +1045,8 @@ function StoreMethods:acquire_entry(params, nowSeconds)
       state = "ready",
       allowSpawn = true,
       recoveredFromUnknown = recovered,
-      createdNew = allowCreateNew and recoveredProfile.revision == 1,
+      createdNew = (createdNewClaim == true or (createdNewClaim == nil and allowCreateNew))
+        and recoveredProfile.revision == 1,
       takeover = not allowCreateNew and recoveredProfile.lease.epoch > 1,
       ownerId = params.ownerId,
       epoch = recoveredProfile.lease.epoch,
@@ -1057,10 +1064,14 @@ function StoreMethods:acquire_entry(params, nowSeconds)
     }
   end
 
-  local readOk, existingOrErr, _, readReason, precheckMetadata = read_without_cache(
+  local readOk, existingOrErr, precheckKeyInfo, readReason, precheckMetadata = read_without_cache(
     self,
     storageKey,
-    { nowSeconds = nowSeconds, readKind = "acquire_precheck", retryKey = params.accountKey }
+    {
+      nowSeconds = nowSeconds,
+      readKind = pendingReadback and "unknown_readback" or "acquire_precheck",
+      retryKey = params.accountKey,
+    }
   )
   if not readOk and readReason == "read_failed" then
     return {
@@ -1094,7 +1105,14 @@ function StoreMethods:acquire_entry(params, nowSeconds)
     if type(lease) == "table" and lease.ownerId == params.ownerId and lease.entryId == params.entryId
       and lease.expiresAtSeconds > readbackNow then
       self.pendingAcquireReadbacks[storageKey] = nil
-      return activate_owned(existingRecord, nil, readbackNow, pendingReadback.attempts, true)
+      return activate_owned(
+        existingRecord,
+        precheckKeyInfo,
+        readbackNow,
+        pendingReadback.attempts,
+        true,
+        pendingReadback.createdNew == true
+      )
     end
     self.pendingAcquireReadbacks[storageKey] = nil
   end
@@ -1151,6 +1169,7 @@ function StoreMethods:acquire_entry(params, nowSeconds)
         reason = outcome.reason or "claim_unknown",
         error = outcome.error,
         attempts = outcome.attempts or 0,
+        createdNew = allowCreateNew,
       }
     end
     local readbackDeferred = outcome.readbackRequired == true
@@ -1162,18 +1181,19 @@ function StoreMethods:acquire_entry(params, nowSeconds)
         storageKey,
         { nowSeconds = readbackNow, readKind = "unknown_readback", retryKey = params.accountKey .. ":acquire" }
       )
+      local backfillNow = resolve_now(self, readbackNow)
       if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table"
         and latestRecord.lease.ownerId == params.ownerId
         and latestRecord.lease.entryId == params.entryId
-        and latestRecord.lease.expiresAtSeconds > readbackNow then
+        and latestRecord.lease.expiresAtSeconds > backfillNow then
         self.pendingAcquireReadbacks[storageKey] = nil
-        return activate_owned(latestRecord, latestKeyInfo, readbackNow, outcome.attempts, true)
+        return activate_owned(latestRecord, latestKeyInfo, backfillNow, outcome.attempts, true)
       end
       if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table" then
         local lease = latestRecord.lease
-        if lease.ownerId ~= nil and lease.ownerId ~= params.ownerId and readbackNow < lease.expiresAtSeconds then
+        if lease.ownerId ~= nil and lease.ownerId ~= params.ownerId and backfillNow < lease.expiresAtSeconds then
           self.pendingAcquireReadbacks[storageKey] = nil
-          local remaining = lease.expiresAtSeconds - readbackNow
+          local remaining = lease.expiresAtSeconds - backfillNow
           return {
             ok = false,
             status = profile_schema.COMMIT_STATUS.CANCELLED,
@@ -1426,13 +1446,19 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   -- 普通冷却跨越本地到期时交点尚未派发，不销毁本地记录也不延长租约。
   local sharedRetryAfter = self.governor:retry_after(currentNow)
   if sharedRetryAfter > 0 then
+    local _, denied = self.governor:acquire({
+      kind = active.renewReadbackRequired and "read" or "update",
+      priority = datastore_governor.PRIORITY.RENEWAL,
+      nowSeconds = currentNow,
+    })
+    local deniedRetry = denied and admission_retry(denied) or sharedRetryAfter
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
-      retryAfterSeconds = sharedRetryAfter,
-      sharedRetryAfterSeconds = sharedRetryAfter,
-      retryAtSeconds = currentNow + sharedRetryAfter,
+      retryAfterSeconds = deniedRetry,
+      sharedRetryAfterSeconds = deniedRetry,
+      retryAtSeconds = denied and denied.retryAtSeconds or currentNow + deniedRetry,
       throttled = true,
       notDispatched = true,
       admissionReason = "cooldown",
@@ -1620,13 +1646,13 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         elseif not recOk and readMetadata and readMetadata.notDispatched then
           active.renewReadbackRequired = true
         elseif not recOk and readMetadata and readMetadata.throttled then
-          active.renewReadbackRequired = nil
+          active.renewReadbackRequired = true
           outcome.readThrottled = true
           outcome.retryAfterSeconds = readMetadata.retryAfterSeconds
           outcome.sharedRetryAfterSeconds = readMetadata.sharedRetryAfterSeconds
           outcome.retryAtSeconds = readMetadata.retryAtSeconds
         else
-          active.renewReadbackRequired = recOk and nil or true
+          active.renewReadbackRequired = not (recOk and latestRecord == nil)
         end
       end
     end
@@ -1722,10 +1748,19 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
 end
 
 local function renewal_due_at(store, active, phaseDelay)
-  if active.renewRetry then return active.renewRetry.atSeconds end
-  local safetySeconds = math.min(constants.SYNC_RETRY_INTERVAL_SECONDS, store.leaseTtlSeconds / 2)
-  return math.min(active.renewedAtSeconds + store.leaseRenewIntervalSeconds + phaseDelay,
-    active.expiresAtSeconds - safetySeconds)
+  local dueAt
+  if active.renewRetry then
+    dueAt = active.renewRetry.atSeconds
+  else
+    local safetySeconds = math.min(constants.SYNC_RETRY_INTERVAL_SECONDS, store.leaseTtlSeconds / 2)
+    dueAt = math.min(active.renewedAtSeconds + store.leaseRenewIntervalSeconds + phaseDelay,
+      active.expiresAtSeconds - safetySeconds)
+  end
+  -- 未确认续租的最晚可能到期是硬边界；退避不得把调度推到该时刻之后。
+  if active.renewUnconfirmedUntilSeconds then
+    return math.min(dueAt, active.renewUnconfirmedUntilSeconds)
+  end
+  return dueAt
 end
 
 function StoreMethods:tick_renewals(nowSeconds, schedule)
@@ -1909,7 +1944,8 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
             status = profile_schema.COMMIT_STATUS.CANCELLED,
             reason = profile_schema.CANCEL_REASON.LEASE_LOST,
             recoveredCommittedOp = true,
-            opId = pending.opId,
+            recoveredOpId = pending.opId,
+            opId = params.opId,
             attempts = pending.attempts,
           }, readMetadata
         end
@@ -1918,6 +1954,10 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
           active.profileUnconfirmed = nil
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
           active.renewedAtSeconds = recovered.lease.renewedAtSeconds
+        end
+        -- 账号只有一个待核对槽；旧操作确认落盘后更新基线，但不能把它的回执交给新操作。
+        if pending.opId ~= params.opId then
+          return "prior_recovered", nil, readMetadata
         end
         return "recovered", {
           ok = true,
@@ -1942,7 +1982,9 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
   if pendingBefore then
     local status, recovered, readMetadata = reconcile_pending_readback()
     if status == "recovered" then return recovered end
-    if status == "deferred" then
+    if status == "prior_recovered" then
+      retriedAfterReconcile = false
+    elseif status == "deferred" then
       return finalize_unknown({
         reason = pendingBefore.reason,
         error = pendingBefore.error,
@@ -1960,8 +2002,9 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         retryAtSeconds = readMetadata and readMetadata.retryAtSeconds or nil,
         retryable = true,
       }, pendingBefore.opId)
+    else
+      retriedAfterReconcile = pendingBefore.opId == params.opId
     end
-    retriedAfterReconcile = true
   end
 
   local outcome = run_mutation_once()
@@ -2205,6 +2248,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         throttled = metadata and metadata.throttled == true or false,
         notDispatched = metadata and metadata.notDispatched == true or false,
         queued = metadata and metadata.queued == true or false,
+        admissionReason = metadata and metadata.admissionReason or nil,
         transformRan = false,
         readbackRequired = true,
         readbackDeferred = true,
@@ -2713,11 +2757,20 @@ function StoreMethods:run_leave_save_task(taskKey, nowSeconds, writeFailure, ret
     if not nextAttempt or self.pendingSaveTasks[taskKey] ~= task then break end
     nowSeconds = nextAttempt
     if self.activeLeases[task.accountKey] ~= active then
-      result = {
-        ok = false,
-        status = profile_schema.COMMIT_STATUS.CANCELLED,
-        reason = profile_schema.CANCEL_REASON.LEASE_LOST,
-      }
+      local writeUncertain = result.transformRan == true or result.unconfirmed == true
+      result = writeUncertain and {
+          ok = false,
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = "leave_write_unconfirmed",
+          opId = result.opId or releaseParams.opId,
+          transformRan = result.transformRan,
+          unconfirmed = true,
+          remoteReleased = false,
+        } or {
+          ok = false,
+          status = profile_schema.COMMIT_STATUS.CANCELLED,
+          reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+        }
       break
     end
     result = self:release_entry(releaseParams, nowSeconds, releaseOptions)

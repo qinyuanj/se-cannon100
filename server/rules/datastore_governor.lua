@@ -247,6 +247,10 @@ end
 
 function Methods:_record_success(ticket)
   self.stats.successfulDispatches = self.stats.successfulDispatches + 1
+  -- 新代冷却可能由在高优先级保留槽内失败的请求开启；旧代探测的迟到成功不能代它放行。
+  if ticket.generation < self.throttleGeneration then
+    return
+  end
   if ticket.probe and self.probePending then
     self.probePending = false
     self.recoverySuccesses = 0

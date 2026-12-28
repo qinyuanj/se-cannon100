@@ -1673,23 +1673,20 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.is_true(uncertain.leaseUnconfirmed)
     assert.are.equal(130, store:get_active_lease("u_alpha").expiresAtSeconds)
 
-    -- 上一轮写后丢回包已经确认进入变换，本轮即便在变换前再次遇 311 也不能把待确认降级。
+    -- 读回自身遇到冷却后仍保留待核对，下一次必须先无缓存确认已落盘的续租。
     now = 118
-    backend:queue_update_fault("u_alpha", {
-      kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
-    })
     local retried = store:renew_lease("u_alpha", "srv-a:entry:1", 118)
-    assert.is_false(retried.ok)
-    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, retried.status)
-    assert.is_true(retried.leaseUnconfirmed)
-    assert.is_not_nil(store:get_active_lease("u_alpha"))
-
-    now = 132
-    local recovered = store:renew_lease("u_alpha", "srv-a:entry:1", 132)
-    assert.is_true(recovered.ok)
-    assert.is_true(recovered.recoveredFromUnknown)
-    assert.are.equal(145, recovered.expiresAtSeconds)
+    assert.is_true(retried.ok)
+    assert.is_true(retried.recoveredFromUnknown)
+    assert.are.equal(145, retried.expiresAtSeconds)
     assert.are.equal(145, store:get_active_lease("u_alpha").expiresAtSeconds)
+    local updates, reads = 0, 0
+    for _, call in ipairs(backend.calls) do
+      if call.op == "update" then updates = updates + 1 end
+      if call.op == "get" and not call.useCache then reads = reads + 1 end
+    end
+    assert.are.equal(2, updates, "仅建档与首次续租各写一次，回读恢复后不得再发未核对的重写")
+    assert.are.equal(3, reads, "建档预读、遇 311 的核对读、冷却后的成功核对读各一次")
   end)
 
   it("32 档正常续租按确定性秒位错峰，311 并发只触发一次共享退避且冷却内零额外派发", function()
