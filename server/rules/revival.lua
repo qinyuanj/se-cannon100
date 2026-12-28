@@ -39,15 +39,18 @@ local PAUSE_FIELD_TO_REASON = {
   offline = "offline",
 }
 
--- 存档回读可能跨过整次复活。只用同一旧船的致死顺序判断迟到经验是否已随惩罚清零。
+-- ADR 0004：同一出船按命中顺序定位，阵亡后收益从下一次惩罚开始补算。
 function revival.penalty_index(profile, voyageId, hitOrder)
   if not voyageId or not hitOrder then return nil end
   for index = #profile.deathHistory, 1, -1 do
     local death = profile.deathHistory[index]
     if death.previousVoyageId == voyageId then
-      local route = death.settlementMode or death.route
-      if (route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW)
-        and death.hitOrder ~= nil and hitOrder < death.hitOrder then return index end
+      local first = death.hitOrder and hitOrder < death.hitOrder and index or index + 1
+      for i = first, #profile.deathHistory do
+        local entry = profile.deathHistory[i]
+        local route = entry.settlementMode or entry.route
+        if route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW then return i end
+      end
       break
     end
   end

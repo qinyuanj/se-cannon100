@@ -163,7 +163,7 @@ describe("M2 三路复活单组故障重放", function()
                   if nextValue and not corrupted then
                     corrupted = true
                     nextValue.growth.xpQuarters = 0
-                    nextValue.growth.choices = { 1, 2, 6 }
+                    nextValue.growth.choices = { 1, 6, 28 }
                     nextValue.equipment.owned = { 1, 6, 14, 20 }
                     nextValue.reviveCounts.revive_now = 0
                     nextValue.reviveCounts.revive_safe = 0
@@ -188,6 +188,7 @@ describe("M2 三路复活单组故障重放", function()
     assert.are.equal(false, row.passed)
     assert.are.equal(110, row.beriBalance)
     assert.are.equal(0, row.xpQuarters)
+    assert.are.same({ 1, 6, 28 }, row.choices)
     assert.are.equal(0, row.reviveNowLeft)
     assert.are.equal(0, row.reviveSafeLeft)
     for _, label in ipairs({
