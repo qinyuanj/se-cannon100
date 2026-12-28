@@ -196,14 +196,15 @@ return table.concat({
 }
 
 function Read-C3Shop {
-  # m1_shop_probe 无重复挂载保护，只读探针实例避免叠加 send_ship_action 包装。
   $s = Read-ProbeFields (Invoke-DuelCode client "return require('client.main').shopProbe.read()") "M1_SHOP"
   $s["_line"] = ($s | ConvertTo-Json -Compress)
   return $s
 }
 
 function Invoke-C3CleanupStep([scriptblock]$Action, [string]$Label) {
-  try { & $Action | Out-Null } catch { Write-Warning "C3 清理步骤 $Label 异常：$_" }
+  try { & $Action | Out-Null } catch {
+    $report.c3.cleanupError = "$($report.c3.cleanupError) $Label $_".Trim()
+  }
 }
 
 function Stop-C3ContestProbes([bool]$ServerContest) {
@@ -223,12 +224,29 @@ return "probes_stopped"
     Invoke-DuelCode client @'
 local m = require("client.main")
 for _, name in ipairs({ "contestProbe", "shopProbe", "combatProbe", "weaponProbe" }) do
-  if m[name] then pcall(function() m[name].stop() end) end
+  if m[name] then m[name].stop() end
 end
-if m.joinProbe then pcall(function() m.joinProbe.stop() end) end
+if m.joinProbe then m.joinProbe.stop() end
 return "client_stopped"
 '@
   } "停止客户端探针"
+  if ($Scenario -eq "Join") {
+    Invoke-C3CleanupStep {
+      Invoke-DuelCode server "require('server.main').botRunner:stop() return 'stopped'" | Out-Null
+      Wait-Duel {
+        $line = Invoke-DuelCode server @'
+local m = require("server.main")
+local registry = m.runtime.registry
+if registry.occupiedCapacity == 1 and #m.shipBody:list_ship_poses() == 1
+  and not registry.sessionsByAccount.bot_auto_1 and not m.profileStore:get_active_lease("bot_auto_1") then
+  return "clean"
+end
+return "waiting"
+'@
+        if ($line -eq "clean") { return $line }
+      } "回收自主机器人" 25 | Out-Null
+    } "回收自主机器人"
+  }
   if ($ServerContest) {
     Invoke-C3CleanupStep {
       Invoke-DuelCode server "local p=require('server.main').contestProbe if p then p.interrupt() end return 'resumed'" | Out-Null
@@ -246,8 +264,7 @@ function Invoke-C3Shop {
   Read-DuelProbe client m1_contest_probe | Out-Null
   Read-DuelProbe server m1_contest_probe | Out-Null
   $b = Wait-C3Contest B @{ chosen = "10"; hull = "true"; hp = 500 } "乙机器人入场并首选 10" 30
-  $scope = $b.scope
-  Assert-C3 ($scope -cmatch '^m1_contest_%w+$') "非 m1_contest_ 隔离域 $scope"
+  Assert-C3 ($b.scope -ceq $TestScope) "乙与甲的隔离域不符 $($b.scope)"
   $init = Wait-C3Contest A @{ chosen = "10"; level = 1; hp = 500; ammo = 1; wallet = 0; balance = 0; history = 0; death = "nil" } "甲初始隔离档"
   Assert-C3 ($init.entry -ceq $script:C3Entry -and $init.voyage -ceq $script:C3Voyage) "首包与当前船不一致 $($init._line)"
 
@@ -267,7 +284,7 @@ function Invoke-C3Shop {
   Save-C3Step "shop_dead" ([ordered]@{
     deathId = $deathId; salvo = $salvo; oldVoyage = $script:C3Voyage
     serverHp = [double]$dead.hp; clientHp = [double]$pcDead.hp; wallet = [double]$dead.wallet
-  }) -Screenshot "c3_${script:C3Scenario}_dead.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   $rev = Wait-Duel {
     $p = Read-ProbeFields (Read-DuelProbe client m1_progression_probe) "M1_PROGRESS"
@@ -316,7 +333,7 @@ function Invoke-C3Shop {
   Save-C3Step "shop_replay_paused" ([ordered]@{
     buyOp = $buyOp; replayOp = $replayOp; revision = [int]$profReplay.A.revision
     balance = 50; remaining = [double]$switched.a.remaining; paused = $switched.a.paused; ammo = 2; owned = $switched.shop.owned
-  }) -Screenshot "c3_${script:C3Scenario}_paused.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   Send-WeaponTouch close tap $switched.shop.close_px
   Wait-Duel {
@@ -324,13 +341,11 @@ function Invoke-C3Shop {
     $c = Read-C3Contest A
     if ($s.open -eq "false" -and ($c.paused -eq "false" -or $c.death -eq "nil")) { return $true }
   } "关店后未恢复剩余倒计时" 12 | Out-Null
-  $revived = Wait-Duel {
-    $c = Read-C3Contest A
-    if ($c.death -eq "nil" -and $c.hull -eq "true" -and $c.hp -eq "500" -and $c.ammo -eq "2" -and
-        $c.wallet -eq "50" -and $c.balance -eq "50" -and $c.history -eq "1" -and $c.route -eq "normal" -and
-        $c.voyage -cne $script:C3Voyage -and $c.lastDeath -ceq $deathId -and $c.shieldDuration -ne "nil") { return $c }
-  } "走完最后 1 秒后未普通复活" 30
-  Assert-C3 ([math]::Abs([double]$revived.shieldDuration - 5) -lt 0.05) "复活护盾时长非 5 秒 $($revived.shieldDuration)"
+  $revived = Wait-C3Contest A @{
+    death = "nil"; hull = "true"; hp = 500; ammo = 2; wallet = 50; balance = 50; history = 1
+    route = "normal"; lastDeath = $deathId; shieldDuration = 5
+  } "关店后未完成普通复活与护盾确认" 30
+  Assert-C3 ($revived.voyage -cne $script:C3Voyage) "复活后仍沿用旧航次"
   $profFinal = Wait-C3Profiles "bot_contest" @{
     balance = 50; ammo = 2; history = 1; pending = "nil"; lastDeath = $deathId; route = "normal"; skills = "10"
   } $null "复活后持久化主档不符" 20
@@ -344,13 +359,10 @@ function Invoke-C3Shop {
     deathId = $deathId; previousVoyage = $remembered; newVoyage = $revived.voyage; revision = [int]$profFinal.A.revision
     serverWallet = [double]$revived.wallet; clientWallet = [double]$pc.wallet; ammo = [int]$revived.ammo
     history = [int]$profFinal.A.history; route = $profFinal.A.route; shieldDuration = [double]$revived.shieldDuration
-  }) -Screenshot "c3_${script:C3Scenario}_revived.png" | Out-Null
+  }) -Screenshot | Out-Null
 }
 
 function Invoke-C3ShopBack {
-  $init = Read-C3Preflight
-  Assert-C3 ($init.scope -cmatch '^m1_contest_%w+$') "非 m1_contest_ 隔离域 $($init.scope)"
-  Assert-C3 ($init.entry -ceq $serverEntry -and $init.voyage -ceq $serverVoyage) "重进首包与主线程入场航次不一致 $($init | ConvertTo-Json -Compress)"
   $serverProgress = Read-ProbeFields (Read-DuelProbe server m1_progression_probe) "M1_PROGRESS"
   Assert-C3Fields $serverProgress @{
     entry = $serverEntry; voyage = $serverVoyage; level = 1; skills = "10"; dbSkills = "10"
@@ -377,7 +389,7 @@ function Invoke-C3ShopBack {
     entry = $serverEntry; voyage = $serverVoyage; revision = [int]$prof.A.revision
     serverBalance = $serverProgress.dbBalance; clientWallet = $client.wallet; ammo = [int]$prof.A.ammo
     history = [int]$prof.A.history; lastDeath = $prof.A.lastDeath; route = $prof.A.route; shieldDuration = [double]$prof.A.shieldDuration
-  }) -Screenshot "c3_${script:C3Scenario}_back.png" | Out-Null
+  }) -Screenshot | Out-Null
 }
 
 function Prepare-C3Mutual([bool]$Leave) {
@@ -386,7 +398,7 @@ function Prepare-C3Mutual([bool]$Leave) {
   Read-DuelProbe server m1_contest_probe | Out-Null
   Read-DuelProbe server m1_mutual_probe | Out-Null
   $bot = Wait-C3Contest B @{ chosen = "10"; hull = "true" } "乙机器人就绪" 30
-  Assert-C3 ($bot.scope -cmatch '^m1_contest_%w+$') "非隔离域 $($bot.scope)"
+  Assert-C3 ($bot.scope -ceq $TestScope) "乙与甲的隔离域不符 $($bot.scope)"
   Wait-C3Contest A @{ chosen = "10"; level = 1; xp = 0; balance = 0; hp = 500; ammo = 1 } "甲全新 1 级档" | Out-Null
   Invoke-DuelCode server "return require('server.main').mutualProbe.prepare()" | Out-Null
   Wait-C3Contest A @{ ammo = 2; wallet = 0; balance = 0 } "甲买弹并扣款至 0" 20 | Out-Null
@@ -410,7 +422,7 @@ function Invoke-C3Mutual {
   Invoke-DuelCode client "return require('client.main').contestProbe.remember()" | Out-Null
   Save-C3Step "mutual_ready" ([ordered]@{
     aHp = 80; bHp = 80; ammo = 2; wallet = 0; xp = 0; aVoyage = $oldAVoyage; bVoyage = $oldBVoyage
-  }) -Screenshot "c3_${script:C3Scenario}_ready.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_death_confirm')" | Out-Null
   Send-WeaponTouch cannon tap $ready.cannon
@@ -433,7 +445,7 @@ function Invoke-C3Mutual {
   Save-C3Step "mutual_sunk" ([ordered]@{
     aDeath = $aDeath; bDeath = $bDeath; bSunkAt = [double]$mut.BSunkAt; aSunkAt = [double]$mut.ASunkAt
     sunkGap = $sunkGap; replyDelay = $replyDelay; aBalance = 0; bBalance = 0
-  }) -Screenshot "c3_${script:C3Scenario}_sunk.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_credit')" | Out-Null
   $interruptedWrites = Wait-Duel {
@@ -457,12 +469,11 @@ function Invoke-C3Mutual {
     aBalance = 60; bBalance = 60
   }) | Out-Null
 
-  $ra = Wait-C3Contest A @{ death = "nil"; hull = "true"; hp = 500; ammo = 2; balance = 60; xp = 0; history = 1; route = "normal"; lastDeath = $aDeath } `
+  $ra = Wait-C3Contest A @{ death = "nil"; hull = "true"; hp = 500; ammo = 2; balance = 60; xp = 0; history = 1; route = "normal"; lastDeath = $aDeath; shieldDuration = 5 } `
     "甲普通复活且经验清零" 40
-  $rb = Wait-C3Contest B @{ death = "nil"; hull = "true"; hp = 500; ammo = 2; balance = 60; xp = 50; history = 1; route = "normal"; lastDeath = $bDeath } `
+  $rb = Wait-C3Contest B @{ death = "nil"; hull = "true"; hp = 500; ammo = 2; balance = 60; xp = 50; history = 1; route = "normal"; lastDeath = $bDeath; shieldDuration = 5 } `
     "乙普通复活且惩罚后保留 50 经验" 30
   Assert-C3 ($ra.voyage -cne $oldAVoyage -and $rb.voyage -cne $oldBVoyage) "双方复活后未更换出船编号"
-  Assert-C3 ([math]::Abs([double]$ra.shieldDuration - 5) -lt 0.05 -and [math]::Abs([double]$rb.shieldDuration - 5) -lt 0.05) "双方复活护盾非 5 秒"
   $profRevived = Wait-C3Profiles "bot_contest" @{
     balance = 60; xp = 0; history = 1; lastDeath = $aDeath; inCount = 1; outCount = 1
   } @{
@@ -474,7 +485,7 @@ function Invoke-C3Mutual {
   Save-C3Step "mutual_revived" ([ordered]@{
     aXp = [double]$profRevived.A.xp; bXp = [double]$profRevived.B.xp; aBalance = 60; bBalance = 60
     aVoyage = $ra.voyage; bVoyage = $rb.voyage; clientWallet = [double]$pc.wallet; aHistory = 1; bHistory = 1
-  }) -Screenshot "c3_${script:C3Scenario}_revived.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   $beforeRev = @($profRevived.A.revision, $profRevived.B.revision)
   Invoke-DuelCode server "return require('server.main').mutualProbe.replay_ledger()" | Out-Null
@@ -504,7 +515,7 @@ function Invoke-C3Leave {
   $ready = Prepare-C3Mutual $true
   Save-C3Step "leave_ready" ([ordered]@{
     aHp = 80; bHp = 80; ammo = 2; bVoyage = $ready.b.voyage
-  }) -Screenshot "c3_${script:C3Scenario}_ready.png" | Out-Null
+  }) -Screenshot | Out-Null
   Send-WeaponTouch cannon tap $ready.cannon
   $mut = Wait-Duel {
     $m = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').mutualProbe.read()") "M1_MUTUAL"
@@ -545,7 +556,7 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
   Save-C3Step "leave_cleanup" ([ordered]@{
     deathId = $bDeathId; beforeLeave = $true; cleared = $true; leaveGapSeconds = $leaveGap
     salvos = 0; bodies = 1; aHp = 80; clientHp = [double]$pc.hp; aBalance = 60; aXp = 50; bOffline = $true
-  }) -Screenshot "c3_${script:C3Scenario}_cleanup.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   # 同域内让乙以同一账号正式重新入场：离线暂停解除、剩余倒计时推进、普通复活并确认回执。
   Wait-Duel {
@@ -554,9 +565,8 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
   } "旧争夺探针未完全退出" 15 | Out-Null
   Invoke-DuelCode server "if require('server.main').mutualProbe then require('server.main').mutualProbe.stop() end return 'stopped'" | Out-Null
   Read-DuelProbe server m1_contest_probe | Out-Null
-  $rb = Wait-C3Contest B @{ death = "nil"; hull = "true"; hp = 500; history = 1; route = "normal"; lastDeath = $bDeathId } `
+  $rb = Wait-C3Contest B @{ death = "nil"; hull = "true"; hp = 500; history = 1; route = "normal"; lastDeath = $bDeathId; shieldDuration = 5 } `
     "乙重入后普通复活" 50
-  Assert-C3 ([math]::Abs([double]$rb.shieldDuration - 5) -lt 0.05) "乙重入复活护盾时长非 5 秒 $($rb.shieldDuration)"
   $final = Wait-C3Profiles "bot_contest" @{
     balance = 60; xp = 50; inCount = 1; history = 0
   } @{
@@ -564,12 +574,12 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
   } "乙重入复活后甲到账与乙回执双档核验" 30
   Assert-C3 ($final.A.incoming -ceq "$bDeathId/credited/60/200") "乙重入后甲到账记录不符 $($final._raw)"
   $pcEnd = Read-C3Contest PC
-  Assert-C3 ($pcEnd.hp -eq "80" -and $pcEnd.death -eq "nil" -and $pcEnd.ownVisual -eq "true") "客户端甲船状态异常 $($pcEnd._line)"
+  Assert-C3 ([double]$pcEnd.hp -eq 80 -and $pcEnd.death -eq "nil" -and $pcEnd.ownVisual -eq "true") "客户端甲船状态异常 $($pcEnd._line)"
   Save-C3Step "leave_settled" ([ordered]@{
     deathId = $bDeathId; aRevision = [int]$final.A.revision; bRevision = [int]$final.B.revision
     aBalance = [double]$final.A.balance; aXp = [double]$final.A.xp; bOutgoing = $final.B.outgoing
     bHistory = [int]$final.B.history; bRoute = $final.B.route; bVoyage = $rb.voyage; clientHp = [double]$pcEnd.hp
-  }) -Screenshot "c3_${script:C3Scenario}_settled.png" | Out-Null
+  }) -Screenshot | Out-Null
 }
 
 function Invoke-C3Join {
@@ -622,7 +632,7 @@ return "M1_C3_AREA chests=" .. chests .. " version=" .. area.version
   Save-C3Step "join_first_area" ([ordered]@{
     entry = $gate.playerEntry; claimedId = $gate.id; claimedAt = [double]$gate.at; batch = [int]$gate.batch
     areaChests = 0; claim = $null; respawnAt = [double]$gate.next
-  }) -Screenshot "c3_${script:C3Scenario}_first.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   Invoke-DuelCode server "return require('server.main').joinProbe.arm()" | Out-Null
   $approach = Read-ProbeFields (Invoke-DuelCode client "return require('client.main').joinProbe.approach()") "M1_JOIN"
@@ -647,7 +657,7 @@ return "M1_C3_AREA chests=" .. chests .. " version=" .. area.version
   Save-C3Step "join_salvo_entry" ([ordered]@{
     salvo = $clientSalvo.salvo; serverFraction = $sFrac; clientFraction = $cFrac; visualFraction = $visual
     flight = [int]$clientSalvo.flight; spawned = [int]$clientSalvo.spawned; flashes = 0
-  }) -Screenshot "c3_${script:C3Scenario}_salvo.png" | Out-Null
+  }) -Screenshot | Out-Null
 
   Start-Sleep -Milliseconds 1500
   foreach ($round in 1, 2) {
@@ -690,23 +700,14 @@ return table.concat({ "M1_C3_PULL", "spawned=" .. stats.spawnedProjectiles, "spl
   Assert-C3 ($clientStopped -match '(?:^|\s)hits=3(?:\s|$)' -and $clientStopped -match '(?:^|\s)remaining=false(?:\s|$)') `
     "客户端弹体命中或回收统计异常 $clientStopped"
   Invoke-DuelCode server "if require('server.main').joinProbe then require('server.main').joinProbe.stop() end return 'ok'" | Out-Null
-  # joinProbe.stop() 已解绑服务端监听，直接把观察船摆回岛前供刷新截图。
-  Invoke-DuelCode server @'
-local m = require("server.main")
-local rt = m.runtime
-local observer
-for _, p in pairs(rt.registry.sessionsByAccount) do if p.actorKind == "player" then observer = p end end
-local unit = assert(m.shipBody:get_ship_unit(observer.accountKey))
-unit:PivotTo(CFrame.LookAlong(Vector3.New(150, observer.shipPosition.y, 124), Vector3.New(0, 0, 1), Vector3.New(0, 1, 0)))
-return "placed"
-'@ | Out-Null
   Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 0 return 'north'" | Out-Null
 
   $waitBatchSec = [int][math]::Ceiling($nextExpected - [double]$gate.serverTime + 30)
   if ($waitBatchSec -lt 30) { $waitBatchSec = 30 }
   $batchTwo = Wait-Duel {
     $p = Read-C3Contest PC
-    if ($p.chest -and $p.chest.EndsWith(":chest:1:2")) { return $p }
+    if ($p.chest -and $p.chest.EndsWith(":chest:1:2") -and $p.chestModel -ceq $p.chest) { return $p }
+    if ($nextExpected - [double]$p.time -gt 5) { Start-Sleep -Seconds 4 }
   } "180 秒后客户端未出现第 2 批宝箱对象（预算 $waitBatchSec 秒）" $waitBatchSec
   Start-Sleep -Milliseconds 400
   $siteTwo = Invoke-DuelCode server @'
@@ -714,10 +715,11 @@ local m = require("server.main")
 local s = m.runtime.pickups.sites[1]
 local bot = m.runtime.registry.sessionsByAccount.bot_auto_1
 return table.concat({ "M1_C3_SITE", "batch=" .. s.batch, "active=" .. tostring(s.active),
-  "id=" .. tostring(s.id), "botVoyage=" .. tostring(bot and bot.voyageId) }, " ")
+  "id=" .. tostring(s.object.id), "activeFrom=" .. tostring(s.activeFrom), "botVoyage=" .. tostring(bot and bot.voyageId) }, " ")
 '@
   $siteF = Read-ProbeFields $siteTwo "M1_C3_SITE"
-  Assert-C3 ($siteF.batch -eq "2" -and $siteF.active -eq "true" -and $siteF.id.EndsWith(":chest:1:2")) "服务端第 2 批宝箱未激活 $siteTwo"
+  Assert-C3 ($siteF.batch -eq "2" -and $siteF.active -eq "true" -and $siteF.id -ceq $batchTwo.chest -and
+      [math]::Abs([double]$siteF.activeFrom - $nextExpected) -lt 0.01) "服务端第 2 批宝箱或刷新时间不符 $siteTwo"
 
   $profJoin = Read-C3Profiles ""
   Assert-C3Fields $profJoin.A @{ skills = "10"; history = 0; pending = "nil"; inCount = 0 } "中途加入 PC 持久化主档"
@@ -727,9 +729,10 @@ return table.concat({ "M1_C3_SITE", "batch=" .. s.batch, "active=" .. tostring(s
       [double]$pcNow.hp -eq [double]$clientNow.hp -and $pcNow.voyage -ceq $clientNow.voyage -and
       $pcNow.claim -eq "nil") "中途加入双端快照或主档余额不一致 pc=$($pcNow._line) client=$($clientNow | ConvertTo-Json -Compress)"
   Save-C3Step "join_batch_two" ([ordered]@{
-    firstId = $gate.id; secondId = $batchTwo.chest; batch = [int]$siteF.batch; claim = $null
+    firstId = $gate.id; secondId = $batchTwo.chest; model = $batchTwo.chestModel; batch = [int]$siteF.batch
+    activeFrom = [double]$siteF.activeFrom; elapsed = [double]$siteF.activeFrom - [double]$gate.at; claim = $pcNow.claim
     spawned = [int]$pullEnd.spawned; splashes = [int]$pullEnd.splashes; aBalance = [double]$profJoin.A.balance; botVoyage = $siteF.botVoyage
-  }) -Screenshot "c3_${script:C3Scenario}_batch2.png" | Out-Null
+  }) -Screenshot | Out-Null
 }
 
 function Invoke-C3Special {
@@ -737,22 +740,19 @@ function Invoke-C3Special {
   if ([string]::IsNullOrWhiteSpace($ScenarioName)) { $ScenarioName = $Scenario }
   $valid = @("Shop", "ShopBack", "Mutual", "Leave", "Join")
   if ($ScenarioName -notin $valid) { throw "未知 C3 专项 Scenario=$ScenarioName，支持 $($valid -join ',')" }
-  $script:C3Scenario = $ScenarioName
 
   $script:C3PlaySession = $report.play_session
-  $pre = Read-C3Preflight
-  $script:C3Entry = $pre.entry
-  $script:C3Voyage = $pre.voyage
   $report.c3.scenario = $ScenarioName
   $report.c3.passed = $false
-  $report.phase = "c3_${script:C3Scenario}"
+  $report.phase = "c3_$ScenarioName"
   Save-Report
 
   $serverContest = $ScenarioName -in @("Shop", "Mutual", "Leave")
   try {
-    $pre = Wait-Duel {
-      try { return Read-C3Preflight } catch { return $null }
-    } "等待玩家完成首船建造" 60
+    $pre = Read-C3Preflight
+    if ($pre.scope -cne $TestScope -or $pre.entry -cne $serverEntry -or $pre.voyage -cne $serverVoyage) {
+      throw "首船或隔离域不匹配 $($pre | ConvertTo-Json -Compress)"
+    }
     $script:C3Entry = $pre.entry
     $script:C3Voyage = $pre.voyage
     switch ($ScenarioName) {
@@ -768,4 +768,5 @@ function Invoke-C3Special {
     Stop-C3ContestProbes $serverContest
     Save-Report
   }
+  if ($report.c3.cleanupError) { throw $report.c3.cleanupError }
 }

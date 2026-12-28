@@ -1,5 +1,5 @@
 # M0 实机冒烟：经 editor-cli 在 SE 试玩中核对服务端权威状态、客户端同步与样品商店 UI、有效截图与零错误日志。
-# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-FirstSkill 10] [-Assets] [-Voyage|-Duel|-Contest] [-Growth] [-Hulls] [-KeepPlaying]
+# 用法（仓库根）：pwsh -File tools/e2e/m0_smoke.ps1 [-EditorInstance <pid|http-port|map-name>] [-FirstSkill 10] [-Assets] [-Voyage|-Duel|-Contest] [-Scenario <场景> -TestScope <隔离域>] [-Growth] [-Hulls] [-KeepPlaying]
 # -Assets 检查清单装配，可用 -ReopenDir 指定保存重开回执目录。-Voyage 会按正常航行规则增加测试进度。
 # 退出码：0 全部通过 / 1 有断言失败 / 3 外部工具或探针缺失。
 param(
@@ -15,6 +15,9 @@ param(
   [switch]$Voyage,
   [switch]$Duel,
   [switch]$Contest,
+  [ValidateSet("A", "B")][string]$PlayerSide = "A",
+  [string]$Scenario,
+  [string]$TestScope,
   [switch]$Growth,
   [switch]$Hulls,
   [switch]$KeepPlaying
@@ -27,6 +30,26 @@ if (-not (Test-Path -LiteralPath $CliPath -PathType Leaf)) {
   exit 3
 }
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Ending = "None"
+if ($Scenario) {
+  if ($KeepPlaying -or $Assets -or $Duel -or $Contest -or $Growth -or $Hulls -or $Voyage) {
+    throw "指定场景时由该场景独占一次完整试玩"
+  }
+  . (Join-Path $scriptDir "m1_cases.ps1")
+  $case = (Get-M1Cases)[$Scenario]
+  if (-not $case -or -not $TestScope) { throw "需要有效的 -Scenario 和 -TestScope" }
+  $Duel = $Scenario -eq "Duel"
+  $Growth = $Scenario -eq "Legacy"
+  $Voyage = $Scenario -eq "Voyage"
+  $Contest = [bool]$case.ending
+  if ($Contest) {
+    $PlayerSide = $case.side
+    $Ending = $case.ending
+  }
+  if ($case.skill) { $FirstSkill = $case.skill }
+  if ($case.settle) { $SettleSeconds = $case.settle }
+  if ($case.script) { . (Join-Path $scriptDir $case.script) }
+}
 $serverProbe = Join-Path $scriptDir "m0_server_probe.lua"
 $clientProbe = Join-Path $scriptDir "m0_client_probe.lua"
 $required = @($serverProbe, $clientProbe)
@@ -68,9 +91,9 @@ foreach ($probe in $required) {
   }
 }
 if ($Assets) { . (Join-Path $scriptDir "m0_assets.ps1") }
-if ($Voyage -or $Duel -or $Contest) { . (Join-Path $scriptDir "m0_voyage.ps1") }
-if ($Duel -or $Contest) { . (Join-Path $scriptDir "m1_duel.ps1") }
-if ($Contest) { . (Join-Path $scriptDir "m1_contest.ps1") }
+if ($Voyage -or $Duel -or $Contest -or $Scenario) { . (Join-Path $scriptDir "m0_voyage.ps1") }
+if ($Duel -or $Contest -or $Scenario) { . (Join-Path $scriptDir "m1_duel.ps1") }
+if ($Contest -or $Scenario) { . (Join-Path $scriptDir "m1_contest.ps1") }
 if ($Growth) { . (Join-Path $scriptDir "m1_growth.ps1") }
 if ($Hulls) { . (Join-Path $scriptDir "m2_hulls.ps1") }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -206,6 +229,7 @@ function Capture-ValidShot {
     $v = $null
     if ($res.Data -and $res.Data.validation) { $v = $res.Data.validation }
     if ($v -and $v.valid -eq $true -and $v.reason_code -eq "FRAME_VALID") {
+      if ($Scenario) { $report.captures[$FileName] = (Get-FileHash -LiteralPath $dest).Hash }
       return [pscustomobject]@{
         file        = $FileName
         path        = $dest
@@ -228,8 +252,9 @@ function Capture-ValidShot {
 $stInit = Get-EditorStatus
 if (-not $stInit.running) { Write-Error "编辑器实例未运行" -ErrorAction Continue; exit 3 }
 $preflight = [ordered]@{}
-$checkExit = $Duel -or $Contest -or $Growth -or $Hulls
-if ($Contest -and (Test-Path -LiteralPath (Join-Path $OutDir "summary.json"))) {
+$checkExit = $Duel -or $Contest -or $Growth -or $Hulls -or $Scenario
+if ($Scenario -and ($stInit.in_game_runtime -or $stInit.editor_state -ne "idle")) { throw "请从编辑态开始本场景" }
+if (($Contest -or $Scenario) -and (Test-Path -LiteralPath (Join-Path $OutDir "summary.json"))) {
   throw "目录中已有剧本检查点。先核对 summary.json 与原隔离档，再用新目录重建剧本。"
 }
 if ($Assets -or $Voyage -or $checkExit) {
@@ -269,13 +294,18 @@ $report = [ordered]@{
   all_passed        = $false
 }
 
+if ($Scenario) {
+  $report.c3 = [ordered]@{ scenario = $Scenario; passed = $false; screenshots = @(); steps = @() }
+  $report.captures = [ordered]@{}
+}
+
 $summaryPath = Join-Path (Resolve-Path -LiteralPath $OutDir).ProviderPath "summary.json"
 function Save-Report {
   $report.updated_at = [DateTimeOffset]::Now.ToString("o")
   # 每次完整写好再替换，长任务中断时仍能读取上一份检查点。
   $tempPath = "$summaryPath.$PID.tmp"
   try {
-    $report | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8NoBOM -LiteralPath $tempPath
+    $report | ConvertTo-Json -Depth 16 | Set-Content -Encoding utf8NoBOM -LiteralPath $tempPath
     [IO.File]::Move($tempPath, $summaryPath, $true)
   } finally {
     if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath }
@@ -301,6 +331,7 @@ try {
     Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
   }
 
+  if ($Scenario) { Confirm-M1Runtime }
   if ($Contest) { Confirm-ContestStart }
   Confirm-FirstSkill
   $serverRes = Invoke-Probe -Platform "server" -FilePath $serverProbe
@@ -348,6 +379,10 @@ try {
     Invoke-Hulls
   }
 
+  if ($smokeOk -and $Scenario) {
+    if ($case.invoke) { & $case.invoke } elseif (-not $Contest) { $report.c3.passed = $true }
+  }
+
   $session = $report.play_session
   $after = Get-EditorStatus
   $report.editor_state = $after.editor_state
@@ -377,12 +412,14 @@ try {
   Write-Host ("[M0] logs session={0} clientErrors={1} serverErrors={2}" -f $session, $clientErrors.Count, $serverErrors.Count)
   $report.all_passed = $smokeOk -and $clientErrors.Count -eq 0 -and $serverErrors.Count -eq 0
   if (($Duel -and -not $report.duel.passed) -or ($Contest -and -not $report.contest.passed) -or
+      ($Scenario -and -not $report.c3.passed) -or
       ($Growth -and -not $report.growth.passed) -or
       ($Hulls -and -not $report.hulls.passed) -or
       ($checkExit -and $traceSummary.errorCount -ne 0)) { $report.all_passed = $false }
 } catch {
   $report.all_passed = $false
   $report.error = [string]$_
+  $report.failed_at = $_.ScriptStackTrace
   Write-Warning $_
 } finally {
   if ($startedPlay -and -not $KeepPlaying) {
@@ -398,6 +435,9 @@ try {
         $idle = Wait-EditorState -Target "idle" -TimeoutSec $PlayTimeoutSec
         $report.editor_state = $idle.editor_state
         if ($checkExit) { Confirm-PlaytestExit $idle $stNow.log_file }
+        if ($Scenario) { Save-M1Log $stNow.log_file }
+      } elseif ($Scenario) {
+        throw "退出前会话已结束，无法确认本次完整日志"
       }
     } catch {
       $report.all_passed = $false

@@ -1,0 +1,158 @@
+# 每项独占一次试玩。沿用隔离档时显式指定前一场，重跑失败的写入场景要换域。
+function Get-M1Cases {
+  return [ordered]@{
+    Duel = @{}
+    Rejoin = @{
+      side = "A"; ending = "Rejoin"; script = "m1_counter.ps1"
+      steps = "watch release rejoin"
+    }
+    Handoff = @{
+      previous = "Rejoin"; script = "m1_counter.ps1"; invoke = "Confirm-C3Handoff"
+      steps = "handoff"
+    }
+    Before = @{
+      side = "A"; ending = "Before"; script = "m1_counter.ps1"
+      steps = "counter_start counter_1 counter_2 counter_3 frozen revived"
+    }
+    After = @{
+      side = "B"; ending = "After"; script = "m1_counter.ps1"
+      steps = "watch release rejoin counter_start counter_1 counter_2 counter_3 counter_4 frozen " +
+        "revived"
+    }
+    Shop = @{
+      script = "m1_special.ps1"; invoke = "Invoke-C3Special"
+      steps = "shop_dead shop_replay_paused shop_revived"
+    }
+    ShopBack = @{
+      previous = "Shop"; script = "m1_special.ps1"; invoke = "Invoke-C3Special"
+      steps = "shop_back_checkout"
+    }
+    Mutual = @{
+      script = "m1_special.ps1"; invoke = "Invoke-C3Special"
+      steps = "mutual_ready mutual_sunk mutual_breakpoints mutual_revived mutual_replay"
+    }
+    Leave = @{
+      script = "m1_special.ps1"; invoke = "Invoke-C3Special"
+      steps = "leave_ready leave_cleanup leave_settled"
+    }
+    Join = @{
+      settle = 12; script = "m1_special.ps1"; invoke = "Invoke-C3Special"
+      steps = "join_first_area join_salvo_entry join_batch_two"
+    }
+    Skill1 = @{
+      skill = 1; second = 2; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready ram_hit kill_1 kill_2 choice_2 learned_2 torpedo_skill2"
+    }
+    Skill6 = @{
+      skill = 1; second = 6; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready kill_1 kill_2 choice_6 learned_6 torpedo_skill6 torpedo_reloaded_6"
+    }
+    Skill10 = @{
+      skill = 10; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready repair_skill10"
+    }
+    Skill11 = @{
+      skill = 10; second = 11; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready kill_1 kill_2 choice_11 learned_11 repair_skill11"
+    }
+    Skill15 = @{
+      skill = 10; second = 15; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready kill_1 kill_2 choice_15 learned_15 repair_skill15"
+    }
+    Skill19 = @{
+      skill = 1; second = 19; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready kill_1 kill_2 choice_19 learned_19 cannon_skill19 cannon_reloaded_19 " +
+        "chest_skill19_xp1_row9 chest_skill19_xp2_row9 xp_level2_two_quarters"
+    }
+    Skill23 = @{
+      skill = 23; second = 24; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready reinforcement_23 kill_1 kill_2 choice_24 learned_24 reinforcement_24"
+    }
+    Rewards = @{
+      script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
+      steps = "ready start chest_row2 chest_row3 chest_row4 chest_row5 chest_row6 chest_row7 " +
+        "chest_row8 chest_row9 chest_row10 chests_done bottle_row11 bottle_row12 bottle_row15 " +
+        "bottle_row16_storm bottle_row14 bottle_row13 bottle_row17 bottle_row18_seal " +
+        "rewards_final"
+    }
+    Aim = @{
+      script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
+      steps = "preflight fresh_domain unowned_rejected permanent_unlock toggle_off_preserved " +
+        "auto_torpedo_40m manual_auto_same_step next_auto_cannon diamond_100_replay"
+    }
+    AimBack = @{
+      previous = "Aim"; script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
+      steps = "preflight back_restored reconcile_pending reconcile_released back_toggle_on " +
+        "reentry_ledger_replay"
+    }
+    Gems = @{
+      script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
+      steps = "preflight gems_fresh_domain gems_limit_and_replay"
+    }
+    Legacy = @{}
+    Voyage = @{}
+    VoyageBack = @{ previous = "Voyage" }
+    Default = @{}
+  }
+}
+
+function Confirm-M1Runtime {
+  $report.mode = "SE Studio PC"
+  $report.runtime = [ordered]@{}
+  foreach ($side in "server", "client") {
+    $source = @"
+local m = require('$side.main')
+local b = m.runtime.banner
+local scope = m.profileBridge and m.profileBridge.isolation.testScope or '-'
+return string.format("M1_RUN side=%s build=%s protocol=%s run=%s scope=%s", b.side, b.buildTag,
+  b.protocolVersion, b.runId, scope)
+"@
+    $banner = Read-ProbeFields (Invoke-DuelCode $side $source) "M1_RUN"
+    if ($banner.side -cne $side -or -not $banner.run -or -not $banner.build -or -not $banner.protocol) {
+      throw "$side 缺运行编号、构建或协议"
+    }
+    $report.runtime[$side] = $banner
+  }
+  $server = $report.runtime.server
+  $client = $report.runtime.client
+  if ($server.scope -cne $TestScope -or $server.build -cne $client.build -or $server.protocol -ne $client.protocol) {
+    throw "隔离域应为 $TestScope，双端实测 $($report.runtime | ConvertTo-Json -Compress)"
+  }
+  Save-Report
+}
+
+function Save-C3Step([string]$Name, $Data, [switch]$Screenshot) {
+  $report.phase = "c3_$Name"
+  $state = Get-EditorStatus
+  if (-not $state.in_game_runtime -or $state.play_session -cne $report.play_session -or $state.map_id -cne $report.map_id) {
+    throw "$Name 会话或地图已切换，当前会话 $($state.play_session)"
+  }
+  $step = [ordered]@{ name = $Name; session = $report.play_session; data = $Data }
+  $report.c3.steps += $step
+  Save-Report
+  if ($Screenshot) {
+    $shot = Capture-ValidShot "c3_$Name.png"
+    if (-not $shot.valid) { throw "$Name 截图无效" }
+    $step.screenshot = $shot.file
+    $report.c3.screenshots += $shot.file
+    Save-Report
+  }
+  Write-Host "[M1-C] $Scenario $Name"
+}
+
+function Save-M1Log([string]$LogPath) {
+  $session = $report.play_session
+  $log = (Invoke-CliJson @("log", "latest", "--play-session", $session, "--log-path", $LogPath)).Data
+  if ($log.freshness.status -cne "FRESH_COMPLETE" -or $log.playSession -cne $session -or $log.truncated) {
+    throw "会话 $session 的双端日志不完整"
+  }
+  $log.rawText | Set-Content -LiteralPath (Join-Path $OutDir "play.log") -Encoding utf8NoBOM
+  foreach ($side in "server", "client") {
+    $banner = $report.runtime[$side]
+    $tag = "build=$($banner.build) proto=$($banner.protocol) side=$side "
+    $lines = @($log.rawText -split "\r?\n" | Where-Object { $_.Contains($tag) })
+    if ($lines.Count -ne 1 -or -not $lines[0].Contains("run=$($banner.run)")) {
+      throw "$side 启动日志与游戏运行编号不一致 $lines"
+    }
+  }
+}

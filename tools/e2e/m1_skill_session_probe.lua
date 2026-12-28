@@ -246,116 +246,60 @@ local function read(side)
   return table.concat(fields, " ")
 end
 
-local originalSubmit = runtime.submit_weapon_intent
-local originalUpdate = runtime.update_combat_state
+local registry = require("server.rules.session_registry")
+local originalFinish = registry.finish_intent
 local originalRng = main.progression.ledger.rng
-local receipts, hpChanges, installedRng = {}, {}, nil
-local seq = 0
+local receipts, installedRng = {}, nil
 
-local function copiedScalar(value)
-  if type(value) == "number" or type(value) == "string" or type(value) == "boolean" then return value end
-  return nil
-end
-
-runtime.submit_weapon_intent = function(self, sender, payload, now, options)
-  local result = originalSubmit(self, sender, payload, now, options)
-  if type(sender) == "table" and sender.accountKey == playerKey and type(result) == "table"
-    and type(result.message) == "table" then
-    local message = result.message
-    local kind = message.action or message.weapon
-    if kind then
-      seq = seq + 1
-      local shot = result.shot or (message.salvo and runtime.areaState.shotsBySalvo[message.salvo.id] or nil)
-      local item = {
-        seq = seq, kind = tostring(kind), action = tostring(result.action or "unknown"),
-        accepted = message.accepted == true, reason = message.reason or "nil",
-        cooldownDelta = type(message.cooldownUntil) == "number" and now and (message.cooldownUntil - now) or nil,
-        salvo = message.salvo and message.salvo.id or "nil",
-        sprintDelta = type(message.sprintUntil) == "number" and now and (message.sprintUntil - now) or nil,
-        ammoId = copiedScalar(message.ammoId),
-      }
-      if type(shot) == "table" and shot.salvo then
-        item.speed = shot.speed
-        item.duration = shot.salvo.duration
-        item.firedAt = shot.salvo.firedAt
-        item.readyDelta = shot.readyAt and shot.salvo.firedAt and (shot.readyAt - shot.salvo.firedAt) or nil
-        item.damage = shot.damage
-      end
-      receipts[#receipts + 1] = item
-    end
-  end
-  return result
-end
-
-runtime.update_combat_state = function(self, current, value, defer, ...)
-  local beforeHp = current.combat and current.combat.hp
-  local result = originalUpdate(self, current, value, defer, ...)
-  if result and current.accountKey == playerKey and beforeHp ~= current.combat.hp then
-    hpChanges[#hpChanges + 1] = {
-      at = world:GetServerTime(), before = beforeHp, after = current.combat.hp,
+-- 损管在物理步和伤害一起结算，炮雷在随后结算。两条路径都在这里生成本人回执。
+local function observe_finish(state, sender, payload, decision, options)
+  local result = originalFinish(state, sender, payload, decision, options)
+  if sender.accountKey == playerKey and result.message then
+    local message, shot = result.message, result.shot
+    local salvo = message.salvo
+    local firedAt = salvo and salvo.firedAt or world:GetServerTime()
+    receipts[#receipts + 1] = {
+      seq = #receipts + 1, kind = message.action or message.weapon, accepted = message.accepted,
+      reason = message.reason or "nil", salvo = salvo and salvo.id or "nil",
+      cooldownDelta = message.cooldownUntil and (message.cooldownUntil - firedAt),
+      readyDelta = shot and (shot.readyAt - firedAt),
+      speed = shot and shot.speed, duration = salvo and salvo.duration, hp = decision.hp,
     }
   end
   return result
 end
+registry.finish_intent = observe_finish
 
-function probe.read(side)
-  return read(side)
-end
+probe.read = read
 
 function probe.receipts(kind)
   local lines = { "C3_RECEIPT" }
   for _, item in ipairs(receipts) do
-    if not kind or item.kind == kind then
-      lines[#lines + 1] = table.concat({
-        "C3_RECEIPT", "seq=" .. tostring(item.seq), "kind=" .. item.kind, "action=" .. item.action,
-        "accepted=" .. tostring(item.accepted), "reason=" .. item.reason,
-        "cooldownDelta=" .. tostring(item.cooldownDelta or "nil"),
-        "readyDelta=" .. tostring(item.readyDelta or "nil"), "salvo=" .. item.salvo,
-        "speed=" .. tostring(item.speed or "nil"), "duration=" .. tostring(item.duration or "nil"),
-        "firedAt=" .. tostring(item.firedAt or "nil"), "damage=" .. tostring(item.damage or "nil"),
-        "sprintDelta=" .. tostring(item.sprintDelta or "nil"), "ammoId=" .. tostring(item.ammoId or "nil"),
-      }, " ")
+    if item.kind == kind then
+      local fields = { "C3_RECEIPT" }
+      for _, key in ipairs({ "seq", "kind", "accepted", "reason", "salvo", "cooldownDelta", "readyDelta",
+          "speed", "duration", "hp" }) do
+        fields[#fields + 1] = key .. "=" .. tostring(item[key])
+      end
+      lines[#lines + 1] = table.concat(fields, " ")
     end
   end
   return table.concat(lines, "\n")
 end
 
-function probe.hpChanges()
-  local lines = { "C3_HP" }
-  for _, item in ipairs(hpChanges) do
-    lines[#lines + 1] = string.format("C3_HP at=%.6f before=%s after=%s", item.at, tostring(item.before), tostring(item.after))
-  end
-  return table.concat(lines, "\n")
-end
-
--- 候选只影响自然升级后的发牌；选中技能仍必须由客户端可点按卡槽发出。抽数由 common.m2.growth 明示。
--- 正式 M1 默认抽数 {2,3,6} 只在首选 10 时得到表中的 {2,6,19}；专项选择其余技能须按真实 deal 的换位顺序给数。
 local DRAWS_BY_PAIR = {
   ["1:2"] = { 5, 5, 5 }, ["1:6"] = { 2, 3, 6 }, ["1:19"] = { 1, 2, 4 },
-  ["10:11"] = { 4, 4, 4 }, ["10:15"] = { 5, 5, 5 }, ["10:19"] = { 2, 3, 6 },
+  ["10:11"] = { 4, 4, 4 }, ["10:15"] = { 5, 5, 5 },
   ["23:24"] = { 6, 6, 6 },
 }
 
 function probe.prepare(firstSkill, targetSkill)
   assert(actor("A").voyageId and not actor("A").combat.death, "PC 当前不可操作")
-  local draws, chosenRng
-  if targetSkill then
-    draws = assert(DRAWS_BY_PAIR[tostring(firstSkill) .. ":" .. tostring(targetSkill)],
-      "未登记的首选与目标技能 " .. tostring(firstSkill) .. "," .. tostring(targetSkill))
-    chosenRng = function(index, last) return math.min(draws[index] or index, last) end
-    local offered = growth.deal({
-      level = 2, xpQuarters = 0, skills = { firstSkill }, choices = {},
-    }, chosenRng)
-    local found = false
-    for _, id in ipairs(offered) do if id == targetSkill then found = true end end
-    assert(found, "候选未包含目标 " .. tostring(targetSkill) .. "，实际 " .. table.concat(offered, ","))
-  else
-    chosenRng = function(index, last) return math.min(({ 2, 3, 6 })[index] or index, last) end
-  end
-  installedRng = chosenRng
-  main.progression.ledger.rng = chosenRng
-  return "C3_PREPARE first=" .. tostring(firstSkill) .. " target=" .. tostring(targetSkill)
-    .. " draws=" .. (draws and table.concat(draws, ",") or "2,3,6")
+  local key = tostring(firstSkill) .. ":" .. tostring(targetSkill)
+  local draws = assert(DRAWS_BY_PAIR[key], "未登记的首选与目标技能 " .. key)
+  installedRng = function(index, last) return math.min(draws[index], last) end
+  main.progression.ledger.rng = installedRng
+  return "C3_PREPARE first=" .. firstSkill .. " target=" .. targetSkill .. " draws=" .. table.concat(draws, ",")
 end
 
 function probe.place(side, x, z, heading)
@@ -387,16 +331,12 @@ function probe.stock_bottles(count)
 end
 
 function probe.stop()
-  if runtime.submit_weapon_intent == probe.submit then runtime.submit_weapon_intent = originalSubmit end
-  if runtime.update_combat_state == probe.update then runtime.update_combat_state = originalUpdate end
+  if registry.finish_intent == observe_finish then registry.finish_intent = originalFinish end
   if main.progression.ledger.rng == installedRng then main.progression.ledger.rng = originalRng end
   installedRng = nil
   if main.c3SkillProbe == probe then main.c3SkillProbe = nil end
   return "C3_SERVER_STOP stopped=true"
 end
 
--- 保存包装函数引用，退出时只摘除本探针安装的那一层。
-probe.submit = runtime.submit_weapon_intent
-probe.update = runtime.update_combat_state
 main.c3SkillProbe = probe
 return read("A")

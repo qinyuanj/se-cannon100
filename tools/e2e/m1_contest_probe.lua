@@ -7,13 +7,11 @@ if main.contestProbe then return main.contestProbe.read() end
 
 local world = game:GetService("World")
 local runtime = main.runtime
-local probe = {}
+local probe = { pc_side = "A", bot_side = "B" }
 local botId = "contest"
 local botKey = "bot_" .. botId
-probe.pc_side = "A"
-probe.bot_side = "B"
 
--- 默认身份映射保持 A=本地 PC、B=机器人；角色侧重绑只影响 role_session/role_read 与 verify 的角色标签。
+-- 旧探针的 A、B 指 PC 和机器人。争宝剧本按甲、乙读档，换边时只有角色映射改变。
 function probe.set_player_side(side)
   assert(side == "A" or side == "B", "playerSide 只能是 A 或 B")
   probe.pc_side = side
@@ -366,7 +364,20 @@ function probe.verify()
       local result = store:read_account_profile(current)
       local fields = { side, "pc=" .. tostring(current.accountKey ~= botKey) }
       if result.ok and result.record then
-        profile_fields(result.record, function(k, v) fields[#fields + 1] = k .. "=" .. tostring(v) end)
+        local profile = result.record
+        local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
+        profile_fields(profile, add)
+        add("schema", profile.schemaVersion)
+        add("ammo", profile.equipment.ammoId)
+        add("choices", #profile.growth.choices)
+        add("autoOwned", profile.entitlements.autoAimOwned)
+        add("autoEnabled", profile.entitlements.autoAimEnabled)
+        for i, death in ipairs(profile.deathHistory) do
+          add("death" .. i, table.concat({ death.deathId, death.settlementMode, death.newVoyageId }, "/"))
+        end
+        for i, credit in ipairs(profile.reconciliation.incomingKills) do
+          add("credit" .. i, record_status(credit))
+        end
       else
         fields[#fields + 1] = "failed=" .. tostring(result.reason)
       end

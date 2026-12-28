@@ -105,7 +105,12 @@ function Get-C3FireRows {
   $trace = Invoke-C3AutoCall server "trace(60)"
   $rows = @()
   foreach ($line in ($trace -split "`r?`n")) {
-    if ($line.StartsWith("M1_AUTO_AIM_FIRE ")) { $rows += (Read-ProbeFields $line "M1_AUTO_AIM_FIRE") }
+    if ($line -cmatch '^M1_AUTO_AIM_FIRE (auto|manual) ') {
+      $kind = $Matches[1]
+      $row = Read-ProbeFields $line "M1_AUTO_AIM_FIRE"
+      $row.kind = $kind
+      $rows += $row
+    }
   }
   return $rows
 }
@@ -124,15 +129,6 @@ function Get-C3WriteRows {
   return $rows
 }
 
-function Save-C3StepData([string]$Name, $Data, [string]$Screenshot = "") {
-  $report.phase = "c3_$($report.c3.scenario)_$Name"
-  if ($Screenshot) {
-    $null = Save-C3Step -Name $Name -Data $Data -Screenshot $Screenshot
-  } else {
-    $null = Save-C3Step -Name $Name -Data $Data
-  }
-}
-
 function Assert-C3ReadBack($Row, [string]$Diamond, [string]$Credited, [string]$Owned, [string]$Enabled, [string]$Label) {
   if ($Row.diamond -cne $Diamond -or $Row.credited -cne $Credited -or
       $Row.owned -cne $Owned -or $Row.enabled -cne $Enabled) {
@@ -140,57 +136,29 @@ function Assert-C3ReadBack($Row, [string]$Diamond, [string]$Credited, [string]$O
   }
 }
 
-function Invoke-C3CleanupStep($Flags, [bool]$Completed) {
-  $errors = @()
-  try {
-    $st = Get-EditorStatus
-    if ($st.in_game_runtime -eq $true -and $st.play_session -ceq $report.play_session) {
-      $sAutoSrv = if ($Flags.serverAuto) { "true" } else { "false" }
-      $sAutoCli = if ($Flags.clientAuto) { "true" } else { "false" }
-      $sContestSrv = if ($Flags.serverContest) { "true" } else { "false" }
-      $sContestCli = if ($Flags.clientContest) { "true" } else { "false" }
-      $sWeaponCli = if ($Flags.clientWeapon) { "true" } else { "false" }
-      Invoke-DuelCode client @"
-local m = require('client.main')
-if $sAutoCli and m.autoAimProbe then pcall(function() m.autoAimProbe.stop() end) end
-if $sContestCli and m.contestProbe then pcall(function() m.contestProbe.stop() end) end
-if $sWeaponCli and m.weaponProbe then pcall(function() m.weaponProbe.stop() end) end
-return 'client-stopped'
-"@ | Out-Null
-      Invoke-DuelCode server @"
-local m = require('server.main')
-local c = m.contestProbe
-if $sAutoSrv and m.autoAimProbe then pcall(function() m.autoAimProbe.stop() end) end
-if c and $sContestSrv and c.place then pcall(function() c.place('A', 181.5, 0, 270) end) end
-return 'server-prepared'
-"@ | Out-Null
-      if ($Flags.serverContest) {
-        $null = Wait-C3 -Label "清理乙机器人与租约" -Seconds 25 -Check {
-          param($ctx)
-          $line = Invoke-DuelCode server "local m=require('server.main') local p=m.contestProbe return p and p.stop() or 'cleaned'"
-          $ctx.last = $line
-          if ($line -ceq "cleaned" -or $line.Contains(" clean=true ")) { return $true }
-          return $null
-        }
-      }
-      $occupied = Wait-C3 -Label "泊位与船体释放" -Seconds 10 -Check {
-        param($ctx)
-        $line = Invoke-DuelCode server "local r=require('server.main').runtime return tostring(r.registry.occupiedCapacity) .. ':' .. tostring(#require('server.main').shipBody:list_ship_poses())"
-        $ctx.last = $line
-        if ($line -eq "1:1") { return $line }
-        return $null
-      }
-      $report.c3["cleanup"] = $occupied
-    } else {
-      $report.c3["cleanup"] = "session_not_running"
-    }
-  } catch {
-    $errors += [string]$_
-  }
-  if ($errors.Count -gt 0) {
-    $report.c3["cleanupError"] = ($errors -join "; ")
-    if ($Completed) { throw ($errors -join "; ") }
-  }
+function Stop-C3Samples {
+  Invoke-DuelCode client @'
+local m = require("client.main")
+for _, name in ipairs({ "autoAimProbe", "contestProbe", "weaponProbe" }) do
+  if m[name] then m[name].stop() end
+end
+return "stopped"
+'@ | Out-Null
+  Invoke-DuelCode server @'
+local m = require("server.main")
+if m.autoAimProbe then m.autoAimProbe.stop() end
+return "stopped"
+'@ | Out-Null
+  $report.c3.cleanup = Wait-Duel {
+    $line = Invoke-DuelCode server @'
+local m = require("server.main")
+if m.contestProbe then m.contestProbe.stop() end
+if not m.contestProbe and m.runtime.registry.occupiedCapacity == 1 and #m.shipBody:list_ship_poses() == 1
+  and not m.profileStore:get_active_lease("bot_contest") then return "clean" end
+return "waiting"
+'@
+    if ($line -eq "clean") { return $line }
+  } "回收样品机器人、船体和租约" 25
 }
 
 function Invoke-C3ScenarioAim([string]$ScopeName) {
@@ -208,7 +176,7 @@ function Invoke-C3ScenarioAim([string]$ScopeName) {
   if ($c0.canToggle -cne "false" -or $c0.buttonDisabled -cne "true" -or $c0.buyDisabled -cne "true") {
     throw "未持有自瞄按钮门禁不符：canToggle=$($c0.canToggle) buttonDisabled=$($c0.buttonDisabled) buyDisabled=$($c0.buyDisabled)"
   }
-  Save-C3StepData "fresh_domain" ([ordered]@{
+  Save-C3Step "fresh_domain" ([ordered]@{
     scope = $ScopeName; entry = $serverEntry; voyage = $serverVoyage
     diamond = $db0.diamond; credited = $db0.credited; statusLabel = $c0.statusLabel
   })
@@ -235,17 +203,33 @@ m.runtime:send_message(proto.build_auto_aim_toggle_request({
 }))
 return 'sent'
 '@ | Out-Null
-  Start-Sleep -Milliseconds 700
+  $audit = Wait-C3 -Label "服务端拒绝未持有者开启自瞄" -Check {
+    param($ctx)
+    $record = Invoke-DuelCode server @'
+local ledger = require("server.main").entitlementLedger
+for _, item in ipairs(ledger:get_audit_log()) do
+  if item.opId == "c3_unowned_direct_1" then
+    return "M1_TOGGLE entry=" .. item.entryId .. " result=" .. item.grantOutcome .. " seq=" .. item.seq
+  end
+end
+return "pending"
+'@
+    $ctx.last = $record
+    if ($record -ne "pending") { return Read-ProbeFields $record M1_TOGGLE }
+  }
+  if ($audit.entry -cne $serverEntry -or $audit.result -cne "rejected_not_owned") {
+    throw "未持有自瞄的账本回执异常 $($audit | ConvertTo-Json -Compress)"
+  }
   $sUnowned = Read-C3AutoServer
   $leaseUnowned = Read-C3Lease
   if ($sUnowned.owned -cne "false" -or $sUnowned.enabled -cne "false" -or $leaseUnowned.enabled -cne "false") {
     throw "未持有另发开启未被服务端拒绝：server.enabled=$($sUnowned.enabled) lease.enabled=$($leaseUnowned.enabled)"
   }
-  Save-C3StepData "unowned_rejected" ([ordered]@{
+  Save-C3Step "unowned_rejected" ([ordered]@{
     action = $cUnowned.lastToggleAction; reason = $cUnowned.lastToggleReason
-    toggleCalls = [int]$cUnowned.toggleCalls; directOp = "c3_unowned_direct_1"
+    toggleCalls = [int]$cUnowned.toggleCalls; directOp = "c3_unowned_direct_1"; audit = $audit
     serverEnabled = $sUnowned.enabled; leaseEnabled = $leaseUnowned.enabled
-  }) -Screenshot "c3_$($report.c3.scenario)_unowned.png"
+  }) -Screenshot
 
   $unlock = Invoke-C3Async "inject_auto_aim()" "inject_auto_aim"
   if ($unlock.ok -cne "true" -or $unlock.outcome -cne "granted" -or $unlock.basis -cne "has_commodity_permanent" -or
@@ -265,10 +249,10 @@ return 'sent'
   if ($cOwned.statusLabel -cne "已拥有" -or $cOwned.labelText -cne "自瞄:_已拥有") {
     throw "自瞄解锁后界面文案不符：$($cOwned.statusLabel) $($cOwned.labelText)"
   }
-  Save-C3StepData "permanent_unlock" ([ordered]@{
+  Save-C3Step "permanent_unlock" ([ordered]@{
     outcome = $unlock.outcome; basis = $unlock.basis; autoCredited = [int]$unlock.autoCredited
     diamondUnchanged = [int]$unlock.diamondBal; labelText = $cOwned.labelText
-  }) -Screenshot "c3_$($report.c3.scenario)_unlocked.png"
+  }) -Screenshot
 
   $off1 = Invoke-C3ToggleSwitch $false "首次关闭自瞄"
   $dbOff1 = Invoke-C3Async "read_back()" "read_back"
@@ -281,7 +265,7 @@ return 'sent'
   if ($leaseRecheck.enabled -cne "false" -or $leaseRecheck.owned -cne "true" -or $leaseRecheck.autoCredited -cne "1") {
     throw "重查后租约偏好或份数异常：enabled=$($leaseRecheck.enabled) autoCredited=$($leaseRecheck.autoCredited)"
   }
-  Save-C3StepData "toggle_off_preserved" ([ordered]@{
+  Save-C3Step "toggle_off_preserved" ([ordered]@{
     dbEnabled = $dbOff1.enabled; regrantOutcome = $recheck.outcome; leaseEnabled = $leaseRecheck.enabled
     toggleOp = $off1.client.lastToggleOp
   })
@@ -308,11 +292,11 @@ return 'sent'
   if ($cannonAuto.Count -ne 0 -or [double]$d40.bot.hp -ne 400) {
     throw "40 米自瞄武器选择或伤害异常：botHp=$($d40.bot.hp) autoCannonRows=$($cannonAuto.Count)"
   }
-  Save-C3StepData "auto_torpedo_40m" ([ordered]@{
+  Save-C3Step "auto_torpedo_40m" ([ordered]@{
     botHp = $d40.bot.hp; torpedoAutoAccepted = $d40.torp.Count; cannonAutoRows = $cannonAuto.Count
     cannonRange = [double]$sD40.cannonRange; torpedoRange = [double]$sD40.torpedoRange
     salvo = $d40.torp[0].salvo
-  }) -Screenshot "c3_$($report.c3.scenario)_d40.png"
+  }) -Screenshot
 
   Invoke-DuelCode server "local c=require('server.main').contestProbe c.place('B',181.5,0,270) return c.place('A',120,60,270)" | Out-Null
   $null = Wait-C3 -Label "两件武器装填归零" -Seconds 16 -Check {
@@ -340,7 +324,11 @@ return 'sent'
     $mc = $rows | Where-Object { $_.kind -eq "manual" -and $_.weapon -eq "cannon" } | Select-Object -First 1
     $at = $rows | Where-Object { $_.kind -eq "auto" -and $_.weapon -eq "torpedo" } | Select-Object -First 1
     $ctx.last = "manualCannon=$($null -ne $mc) autoTorp=$($null -ne $at) rows=$($rows.Count)"
-    if ($mc -and $at) { return @{ mc = $mc; at = $at } }
+    if ($mc -and $at) {
+      $cannons = @($rows | Where-Object { $_.now -ceq $mc.now -and $_.weapon -eq "cannon" })
+      if ($cannons.Count -ne 1) { throw "同一步火炮应只受理手动一次，实测 $($cannons.Count)" }
+      return @{ mc = $mc; at = $at; cannonCount = $cannons.Count }
+    }
     return $null
   }
   $mst = Read-ProbeFields (Invoke-C3AutoCall server "manual_status()") "M1_AUTO_AIM_MANUAL"
@@ -363,10 +351,11 @@ return 'sent'
     if ([double]$c.snapCannonCd -gt $nowServer -and [double]$c.snapTorpedoCd -gt $nowServer) { return $c }
     return $null
   }
-  Save-C3StepData "manual_auto_same_step" ([ordered]@{
+  Save-C3Step "manual_auto_same_step" ([ordered]@{
     now = $sameStep.mc.now; placedAt = $mst.placedAt; manualOp = $sameStep.mc.op; autoOp = $sameStep.at.op
     manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo; botHp = $bHit.hp
-  }) -Screenshot "c3_$($report.c3.scenario)_manual_auto.png"
+    cannonCount = $sameStep.cannonCount; cannonCd = $cCd.snapCannonCd; torpedoCd = $cCd.snapTorpedoCd
+  }) -Screenshot
 
   $nextCannon = Wait-C3 -Label "下一轮自动火炮受理" -Seconds 10 -Check {
     param($ctx)
@@ -381,7 +370,7 @@ return 'sent'
   $nextGap = [double]$nextCannon.now - [double]$sameStep.mc.now
   Invoke-DuelCode server "return require('server.main').contestProbe.place('B',181.5,0,270)" | Out-Null
   if ($nextGap -lt 5.5 -or $nextGap -gt 8.0) { throw "下一轮自动火炮间隔偏离装填周期：gap=$nextGap" }
-  Save-C3StepData "next_auto_cannon" ([ordered]@{ intervalSec = [math]::Round($nextGap, 3); op = $nextCannon.op; salvo = $nextCannon.salvo })
+  Save-C3Step "next_auto_cannon" ([ordered]@{ intervalSec = [math]::Round($nextGap, 3); op = $nextCannon.op; salvo = $nextCannon.salvo })
 
   $null = Invoke-C3ToggleSwitch $false "钻石序列前关闭自瞄"
   $writesBefore = @(Get-C3WriteRows).Count
@@ -420,11 +409,11 @@ return 'sent'
       $spendLines[0].status -cne "committed" -or $spendLines[1].status -cne "replay" -or $autoLines.Count -ne 0) {
     throw "钻石写入流水笔数或重放状态异常：credits=$($creditLines.Count) spends=$($spendLines | ForEach-Object { $_.status }) autoWrites=$($autoLines.Count)"
   }
-  Save-C3StepData "diamond_100_replay" ([ordered]@{
+  Save-C3Step "diamond_100_replay" ([ordered]@{
     credited = [int]$leaseD.credited; autoCredited = [int]$leaseD.autoCredited
     diamond = [int]$leaseD.diamond; spendFirst = $spendLines[0].status; spendSecond = $spendLines[1].status
     uiDiamond = [int]$cD.uiDiamond; diamondStatus = $cD.diamondStatus
-  }) -Screenshot "c3_$($report.c3.scenario)_diamond100.png"
+  }) -Screenshot
 }
 
 function Invoke-C3ScenarioAimBack([string]$ScopeName) {
@@ -444,10 +433,10 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
         $c.diamondCredited -eq "2" -and $c.recovery -eq "ready") { return $c }
     return $null
   }
-  Save-C3StepData "back_restored" ([ordered]@{
+  Save-C3Step "back_restored" ([ordered]@{
     scope = $ScopeName; entry = $serverEntry; diamond = [int]$leaseInit.diamond; credited = [int]$leaseInit.credited
     autoCredited = [int]$leaseInit.autoCredited; owned = $true; enabled = $false; statusLabel = $cInit.statusLabel
-  }) -Screenshot "c3_$($report.c3.scenario)_restored.png"
+  }) -Screenshot
 
   $null = Invoke-C3AutoCall client "hold_shop_sync()"
   $cHeldPre = Read-C3AutoClient
@@ -462,9 +451,9 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
     return $null
   }
   if ($cPending.labelText -cne "自瞄:_核对中") { throw "核对中文案不符：$($cPending.labelText)" }
-  Save-C3StepData "reconcile_pending" ([ordered]@{
+  Save-C3Step "reconcile_pending" ([ordered]@{
     reconciling = $true; heldCount = [int]$cPending.heldCount; statusLabel = $cPending.statusLabel; labelText = $cPending.labelText
-  }) -Screenshot "c3_$($report.c3.scenario)_pending.png"
+  }) -Screenshot
 
   $rel = Read-ProbeFields (Invoke-C3AutoCall client "release_shop_sync()") "M1_AUTO_AIM_RELEASE"
   if ([int]$rel.replayed -lt 1) { throw "放行暂存商店同步包数异常：$($rel | ConvertTo-Json -Compress)" }
@@ -477,7 +466,7 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   }
   $dbRel = Invoke-C3Async "read_back()" "read_back"
   Assert-C3ReadBack $dbRel "100" "2" "true" "false" "核对放行后 DB"
-  Save-C3StepData "reconcile_released" ([ordered]@{
+  Save-C3Step "reconcile_released" ([ordered]@{
     replayed = [int]$rel.replayed; statusLabel = $cReleased.statusLabel; labelText = $cReleased.labelText
     diamond = [int]$dbRel.diamond; credited = [int]$dbRel.credited
   })
@@ -487,9 +476,9 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   if ($on.client.lastToggleOp -notlike "$($w.run):*") {
     throw "重进开关操作号未使用新客户端运行号：op=$($on.client.lastToggleOp) run=$($w.run)"
   }
-  Save-C3StepData "back_toggle_on" ([ordered]@{
+  Save-C3Step "back_toggle_on" ([ordered]@{
     enabled = $true; op = $on.client.lastToggleOp; run = $w.run
-  }) -Screenshot "c3_$($report.c3.scenario)_on.png"
+  }) -Screenshot
   $null = Invoke-C3ToggleSwitch $false "重进后正式关闭"
 
   $spReplay = Invoke-C3Async 'spend_diamonds(100,"c1_spend_1")' "spend_diamonds"
@@ -506,10 +495,10 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   if ($writeLines.Count -ne 1 -or $writeLines[0].status -cne "replay") {
     throw "重进扣款写入流水未记 replay：$($writeLines.raw -join ' | ')"
   }
-  Save-C3StepData "reentry_ledger_replay" ([ordered]@{
+  Save-C3Step "reentry_ledger_replay" ([ordered]@{
     spendReplay = $spReplay.replay; cumulativeDelta = [int]$dReplay.delta
     diamond = [int]$dbFinal.diamond; credited = [int]$dbFinal.credited; enabled = $dbFinal.enabled
-  }) -Screenshot "c3_$($report.c3.scenario)_final.png"
+  }) -Screenshot
 }
 
 function Invoke-C3ScenarioGems([string]$ScopeName) {
@@ -524,7 +513,7 @@ function Invoke-C3ScenarioGems([string]$ScopeName) {
     if ($c.uiDiamond -eq "0" -and $c.diamondCredited -eq "0" -and $c.recovery -eq "ready") { return $c }
     return $null
   }
-  Save-C3StepData "gems_fresh_domain" ([ordered]@{
+  Save-C3Step "gems_fresh_domain" ([ordered]@{
     scope = $ScopeName; entry = $serverEntry; diamond = [int]$lease0.diamond
     credited = [int]$lease0.credited; owned = $false; autoCredited = [int]$lease0.autoCredited
   })
@@ -562,41 +551,21 @@ function Invoke-C3ScenarioGems([string]$ScopeName) {
     if ($c.uiDiamond -eq "0" -and $c.diamondCredited -eq "5" -and $c.diamondStatus -eq "已达限购") { return $c }
     return $null
   }
-  Save-C3StepData "gems_limit_and_replay" ([ordered]@{
+  Save-C3Step "gems_limit_and_replay" ([ordered]@{
     seq = $seq.seq; sixth = $seq.sixth; replay = $seq.replay; spend = $seq.spend
     committedCredits = $cumCommitted.Count; blockedSixth = $cumBlocked.Count
     diamond = [int]$dbEnd.diamond; credited = [int]$dbEnd.credited; autoOwned = $false
     diamondLabelText = $cEnd.diamondLabelText
-  }) -Screenshot "c3_$($report.c3.scenario)_limit.png"
+  }) -Screenshot
 }
 
 function Invoke-C3Samples {
-  $scenarioName = [string]$report.c3.scenario
-  if (-not $scenarioName) { $scenarioName = [string]$Scenario }
-  if ($scenarioName -cnotin @("Aim", "AimBack", "Gems")) { throw "未知 C3 场景 Scenario=$scenarioName" }
-
-  $flags = @{ serverAuto = $false; clientAuto = $false; serverContest = $false; clientContest = $false; clientWeapon = $false }
-  $completed = $false
+  $scenarioName = $Scenario
   try {
-    $st = Get-EditorStatus
-    if ($st.in_game_runtime -ne $true -or $st.editor_state -ne "playing" -or $st.play_session -ne $report.play_session) {
-      throw "试玩会话与报告不一致：inGame=$($st.in_game_runtime) state=$($st.editor_state) session=$($st.play_session) report=$($report.play_session)"
-    }
-    if (-not $serverEntry -or -not $serverVoyage) { throw "首包入场或航次编号为空：$serverEntry / $serverVoyage" }
-
-    # 已有旧版或残留探针先还原再注入，保证接口与钩子归属本局。
-    Invoke-DuelCode server "local m=require('server.main') if m.autoAimProbe then m.autoAimProbe.stop() end return 'ok'" | Out-Null
-    Invoke-DuelCode client "local m=require('client.main') if m.autoAimProbe then m.autoAimProbe.stop() end return 'ok'" | Out-Null
-
-    $flags.clientWeapon = -not ((Invoke-DuelCode client "return tostring(require('client.main').weaponProbe ~= nil)") -eq "true")
-    $flags.clientContest = -not ((Invoke-DuelCode client "return tostring(require('client.main').contestProbe ~= nil)") -eq "true")
-    $flags.serverContest = -not ((Invoke-DuelCode server "return tostring(require('server.main').contestProbe ~= nil)") -eq "true")
-    $flags.serverAuto = $true; $flags.clientAuto = $true
-
     $srvContestLine = Read-DuelProbe server m1_contest_probe
     $srvContestInit = Read-ProbeFields $srvContestLine "M1_CONTEST"
     $scopeName = [string]$srvContestInit.scope
-    if ($scopeName -notmatch '^m1_contest_%w+$') { throw "非 m1_contest_ 隔离域：$scopeName" }
+    if ($scopeName -notmatch '^m1_contest_[a-z0-9]+$') { throw "非 m1_contest_ 隔离域：$scopeName" }
     Read-DuelProbe client m1_contest_probe | Out-Null
     $w0 = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) "M1_A3"
     if ($w0.entry -cne $serverEntry -or $w0.voyage -cne $serverVoyage) {
@@ -635,7 +604,7 @@ function Invoke-C3Samples {
       "diamond_100 正式编号绑定后需核实 ConsumptionMode.AMOUNT 的 CommodityNum 实际扣减、平台侧永久限购 5 次与 purchaseLimitType 跨局累计口径（当前 catalog 绑定 raw=$($diamondParts[0]) commodity=$($diamondParts[2])）。"
       "auto_aim 正式编号绑定后需核实永久限购 1 次的平台侧重复购买拦截、消费方式与跨局携入（当前 catalog 绑定 raw=$($autoParts[0]) commodity=$($autoParts[2])）。"
     )
-    Save-C3StepData "preflight" ([ordered]@{
+    Save-C3Step "preflight" ([ordered]@{
       scenario = $scenarioName; scope = $scopeName; session = $report.play_session
       entry = $serverEntry; voyage = $serverVoyage; account = $scope.account
       catalogEnv = $cat.env; autoCatalog = $cat.auto; diamondCatalog = $cat.diamond
@@ -654,12 +623,15 @@ function Invoke-C3Samples {
       "AimBack" { $null = Invoke-C3ScenarioAimBack $scopeName }
       "Gems" { $null = Invoke-C3ScenarioGems $scopeName }
     }
-    $completed = $true
+    $report.c3.passed = $true
   } finally {
-    Invoke-C3CleanupStep $flags $completed
-    try { Save-Report } catch { }
+    $status = Get-EditorStatus
+    if ($status.in_game_runtime -and $status.play_session -ceq $report.play_session) {
+      try { Stop-C3Samples } catch {
+        $report.c3.cleanupError = [string]$_
+        if ($report.c3.passed) { throw }
+      }
+    }
+    Save-Report
   }
-  if (-not $completed) { throw "C3 $scenarioName 未完成" }
-  $report.c3["passed"] = $true
-  Save-Report
 }

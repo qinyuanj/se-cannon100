@@ -1,15 +1,8 @@
 # m0_smoke.ps1 -Contest。每个隔离域仅从两份初始主档开始。
-function Get-ContestPlayerSide {
-  if ($report.contest -and $report.contest.playerSide) { return [string]$report.contest.playerSide }
-  if ($PlayerSide -eq "B") { return "B" } else { return "A" }
-}
-
 function Confirm-ContestStart {
   $report.phase = "contest_preflight"
-  if ($PlayerSide -notin @("A", "B")) { throw "PlayerSide 只能是 A 或 B，当前 $PlayerSide" }
-  $playerSide = $PlayerSide
-  $botSide = if ($playerSide -eq "A") { "B" } else { "A" }
-  $report.contest = [ordered]@{ steps = @(); passed = $false; playerSide = $playerSide; botSide = $botSide }
+  $botSide = if ($PlayerSide -eq "A") { "B" } else { "A" }
+  $report.contest = [ordered]@{ steps = @(); passed = $false; playerSide = $PlayerSide; botSide = $botSide }
   Save-Report
   $initial = Wait-Duel {
     $line = Invoke-DuelCode server @'
@@ -22,6 +15,7 @@ for _, actor in pairs(m.runtime.registry.sessionsByAccount) do
     assert(actor.voyageId and not actor.combat.death and #g.skills == 0 and g.balance == 0
       and g.level == 1 and g.experience == 0, "该隔离档已有进度，请先核对原回执并另选新域")
     return "M1_START scope=" .. scope .. " run=" .. m.runtime.banner.runId .. " entry=" .. actor.entryId
+      .. " crossGap=" .. require("server.rules.duel_bot").DISTANCE_METERS
   end
 end
 return "waiting"
@@ -38,10 +32,9 @@ function Read-Contest([string]$Side) {
   $line = Invoke-DuelCode $who "return require('$who.main').contestProbe.$call"
   $state = Read-ProbeFields $line M1_CONTEST
   $run = if ($who -eq "client") { $buttons.run } else { $report.contest.initial.run }
-  $pcSide = Get-ContestPlayerSide
-  $entry = if ($Side -eq "PC" -or $Side -eq $pcSide) { $serverEntry } else { $report.contest.botEntry }
+  $entry = if ($Side -eq "PC" -or $Side -eq $PlayerSide) { $serverEntry } else { $report.contest.botEntry }
   if ($state.run -cne $run -or ($entry -and $state.entry -cne $entry)) { throw "运行或入场已切换 $line" }
-  if ($state.pcSide -and $state.pcSide -ne $pcSide) { throw "探针身份映射与 PlayerSide 不符 $line" }
+  if ($state.pcSide -and $state.pcSide -ne $PlayerSide) { throw "探针身份映射与 PlayerSide 不符 $line" }
   return $state
 }
 
@@ -66,8 +59,13 @@ function Wait-Contest([string]$Side, $Expected, [int]$Seconds = 12) {
 }
 
 function Move-Contest([string]$Leg, [string[]]$Sides) {
+  $target = ""
+  if ($Leg -in "cross", "close", "return") {
+    $a = Read-Contest A
+    $target = ", $($a.x), $($a.z), $($report.contest.initial.crossGap)"
+  }
   foreach ($side in $Sides) {
-    Invoke-DuelCode $side "return require('$side.main').contestProbe.story.sail('$Leg')" | Out-Null
+    Invoke-DuelCode $side "return require('$side.main').contestProbe.story.sail('$Leg'$target)" | Out-Null
   }
   foreach ($side in $Sides) {
     Wait-Duel {
@@ -82,7 +80,7 @@ function Move-Contest([string]$Leg, [string[]]$Sides) {
 function Save-ContestStep([string]$Name, $ExpectedA, $ExpectedB, [string]$Resume) {
   $a = Wait-Contest A $ExpectedA
   $b = Wait-Contest B $ExpectedB
-  $pcRole = if ((Get-ContestPlayerSide) -eq "A") { $a } else { $b }
+  $pcRole = if ($PlayerSide -eq "A") { $a } else { $b }
   $pc = Wait-Contest PC @{
     hp = [int]$pcRole.hp; maxHp = [int]$pcRole.maxHp; wallet = $pcRole.wallet; ammo = $pcRole.ammo
     chosen = $pcRole.chosen; progress = [int]$pcRole.progress; streak = $pcRole.streak; bounty = $pcRole.bounty
@@ -104,8 +102,8 @@ function Save-ContestStep([string]$Name, $ExpectedA, $ExpectedB, [string]$Resume
 }
 
 function Buy-ContestAmmo {
-  if ((Get-ContestPlayerSide) -ne "A") {
-    # PC 扮演乙（角色 A 为机器人甲）时，由机器人甲经正式购买、装配与重交意图完成第 4 步。
+  if ($PlayerSide -ne "A") {
+
     $cannonBefore = $report.contest.steps[-1].A.cannon
     Invoke-DuelCode server "return require('server.main').contestProbe.bot_action('purchase_ammo')" | Out-Null
     Wait-Contest A @{ balance = 200; wallet = 200 } | Out-Null
@@ -147,7 +145,7 @@ function Invoke-ContestKill([int]$Count) {
   if ($target.shield -ne "nil" -and [double]$target.time -lt [double]$target.shield) {
     throw "护盾尚未到期"
   }
-  if ((Get-ContestPlayerSide) -eq "A") {
+  if ($PlayerSide -eq "A") {
     Send-WeaponTouch cannon
     Send-WeaponTouch torpedo
     Wait-Contest B @{ hp = 160 } | Out-Null
@@ -157,7 +155,7 @@ function Invoke-ContestKill([int]$Count) {
     } "等待实心弹装填" | Out-Null
     Send-WeaponTouch cannon
   } else {
-    # PC 扮演乙由机器人甲开炮击沉；两船保持第 5 步 close 后的 25 米正射几何。
+
     foreach ($weapon in "cannon", "torpedo") {
       $shot = Invoke-DuelCode server "return require('server.main').contestProbe.fire('$weapon')"
       if ($shot -notmatch ":salvo:") { throw "机器人甲$weapon 开炮失败 $shot" }
@@ -179,7 +177,7 @@ function Invoke-ContestKill([int]$Count) {
   $report.phase = "contest_death_$Count"
   Save-Report
   if ($Count -eq 2) {
-    if ((Get-ContestPlayerSide) -eq "A") {
+    if ($PlayerSide -eq "A") {
       Wait-Contest PC @{ choices = "2,6,19"; hp = 520 } | Out-Null
       $skills = Read-ProbeFields (Read-DuelProbe client m1_progression_probe) M1_PROGRESS
       if (-not $skills.skill19_px) { throw "缺少 19 号技能" }
@@ -221,8 +219,7 @@ function Confirm-ContestProfiles {
   }
   $summary = [ordered]@{
     scope = $report.contest.initial.scope; session = $report.play_session; server = $report.contest.initial.run
-    playerSide = (Get-ContestPlayerSide)
-    pcSide = (Get-ContestPlayerSide)
+    playerSide = $PlayerSide
     A = $a; B = $b; deathIds = @($report.contest.deaths | ForEach-Object { $_.B.death })
     checkpoint = $report.contest.steps[-1]
   }
@@ -232,7 +229,6 @@ function Confirm-ContestProfiles {
 
 function Invoke-Contest {
   $report.contest.deaths = @()
-  $playerSide = Get-ContestPlayerSide
   $report.phase = "contest_start"
   Save-Report
   try {
@@ -244,20 +240,16 @@ function Invoke-Contest {
     Read-DuelProbe client m1_shop_probe | Out-Null
     foreach ($side in "server", "client") {
       Read-DuelProbe $side m1_contest_probe | Out-Null
-      Invoke-DuelCode $side "require('$side.main').contestProbe.set_player_side('$playerSide') return 'bound'" | Out-Null
+      Invoke-DuelCode $side "require('$side.main').contestProbe.set_player_side('$PlayerSide') return 'bound'" | Out-Null
       Read-DuelProbe $side m1_story_probe | Out-Null
     }
     $initial = @{ chosen = "10"; level = 1; hp = 500; xp = 0; balance = 0; streak = 0; hull = "true" }
-    $botRole = if ($playerSide -eq "A") { "B" } else { "A" }
-    $bPlatform = if ($playerSide -eq "B") { "client" } else { "server" }
-    $aPlatform = if ($playerSide -eq "A") { "client" } else { "server" }
-    $bot = Wait-Contest $botRole $initial 25
+    $bPlatform = if ($PlayerSide -eq "B") { "client" } else { "server" }
+    $aPlatform = if ($PlayerSide -eq "A") { "client" } else { "server" }
+    $bot = Wait-Contest $report.contest.botSide $initial 25
     $report.contest.botEntry = $bot.entry
-    $report.contest.botRole = $botRole
-    $player = Wait-Contest $playerSide $initial
-    $aStart = Read-Contest A
-    $bStart = Read-Contest B
-    if ([math]::Abs([double]$aStart.x - [double]$bStart.x) -lt 5) { throw "同港泊位重叠" }
+    $player = Wait-Contest $PlayerSide $initial
+    if ([math]::Abs([double]$player.x - [double]$bot.x) -lt 5) { throw "同港泊位重叠" }
     Save-ContestStep "berths" $initial $initial "首选已写入。核对两个入场与航次编号后再出港。"
 
     $start = Read-ShipPose server
@@ -273,10 +265,10 @@ function Invoke-Contest {
     Save-ContestStep "bottle" @{ balance = 0 } @{ balance = 50; row = 11; status = "confirmed" } "按乙拾取批号核账，离开本局则用新域从首选重建。"
 
     Move-Contest island @($aPlatform, $bPlatform)
-    if ($playerSide -eq "A") {
+    if ($PlayerSide -eq "A") {
       Send-WeaponTouch cannon
     } else {
-      # PC 扮演乙时，甲（机器人）先开炮，PC 乙随后按正式火炮按钮开火，甲先领宝箱。
+
       $botVolley = Invoke-DuelCode server "return require('server.main').contestProbe.fire('cannon')"
       if ($botVolley -notmatch ":salvo:") { throw "机器人甲宝箱开炮失败 $botVolley" }
       Send-WeaponTouch cannon
@@ -302,7 +294,7 @@ function Invoke-Contest {
     Move-Contest cross $aPlatform
     Move-Contest cross $bPlatform
     $reply = $null
-    if ($playerSide -eq "A") {
+    if ($PlayerSide -eq "A") {
       $reply = Invoke-DuelCode server "return require('server.main').contestProbe.fire()"
       if ($reply -notmatch ":salvo:") { throw "乙开炮失败 $reply" }
     } else {

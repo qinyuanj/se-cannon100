@@ -1,0 +1,171 @@
+function Read-M1Json([string]$Path) {
+  return Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+}
+
+function Save-M1Json([string]$Path, $Data) {
+  $temporary = "$Path.$PID.tmp"
+  $Data | ConvertTo-Json -Depth 20 -WarningAction Stop | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM
+  [IO.File]::Move($temporary, $Path, $true)
+}
+
+function Confirm-M1Scope([string]$Name, $Row, $Summary) {
+  $previous = $cases[$Name].previous
+  if ($Name -eq "Default") {
+    if ($Row.scope -cne "m0_test" -or $Summary.server_probe -notmatch 'botEnabled=false ') {
+      throw "默认入口或机器人开关未恢复"
+    }
+    return
+  }
+  if ($Row.scope -cnotmatch '^m1_contest_[a-z0-9]+$') { throw "$Name 缺隔离域" }
+  if (-not $previous) { return }
+  $source = $suite.runs[$previous]
+  if (-not $source -or $source.scope -cne $Row.scope) { throw "$Name 须沿用 $previous 的隔离档" }
+  $before = Read-M1Json (Join-Path $OutDir $source.folder "summary.json")
+  $last = $Summary.c3.steps[-1].data
+  switch ($Name) {
+    "VoyageBack" {
+      $progress = $before.voyage.samples[-1].server.progress
+      if (-not $progress -or $Summary.server_probe -notmatch " progress=$progress " -or
+          $Summary.client_probe -notmatch " snapProgress=$progress ") { throw "重进进度应为 $progress" }
+    }
+    "ShopBack" {
+      if (-not $last.lastDeath -or $last.lastDeath -cne $before.c3.steps[-1].data.deathId) {
+        throw "重进后的买弹阵亡编号不符 $($last.lastDeath)"
+      }
+    }
+    "Handoff" {
+      if (-not $last.B.lastDeath -or $last.B.lastDeath -cne $before.contest.deaths[-1].B.death) {
+        throw "M2 续测档的乙阵亡编号不符 $($last.B.lastDeath)"
+      }
+    }
+  }
+}
+
+function Confirm-M1Story([string]$Name, $Summary, $Step7) {
+  $side = $cases[$Name].side
+  $story = $Summary.contest
+  if ($story.passed -ne $true -or $story.playerSide -cne $side -or $story.ending -cne $Name -or
+      $story.initial.run -cne $Summary.runtime.server.run -or $story.initial.scope -cne $Summary.runtime.server.scope -or
+      $Step7.session -cne $Summary.play_session -or $Step7.server -cne $story.initial.run -or
+      $Step7.scope -cne $story.initial.scope -or $Step7.playerSide -cne $side -or $Step7.deathIds.Count -ne 2 -or
+      $Step7.deathIds[0] -ceq $Step7.deathIds[1] -or $Step7.A.balance -ne "320" -or $Step7.B.balance -ne "50" -or
+      $Step7.A.skills -ne "10,19" -or $Step7.A.owned.Split(",") -notcontains "2" -or
+      $story.steps.Count -ne 7 -or $story.deaths.Count -ne 2 -or -not $story.purchase) {
+    throw "$Name 争宝回执、角色或第七步隔离档不符"
+  }
+  foreach ($step in $story.steps) {
+    if ($step.A.run -cne $Step7.server -or $step.B.run -cne $Step7.server -or
+        $step.PC.run -cne $Summary.runtime.client.run -or $step.PC.voyage -cne $step[$side].voyage -or
+        -not $Summary.captures[$step.screenshot]) { throw "$Name 第 $($step.step) 步双端或截图不符" }
+  }
+  $data = @{}
+  foreach ($step in $Summary.c3.steps) { $data[$step.name] = $step.data }
+  if ($Name -ne "Before") {
+    $entry = $data.rejoin
+    if (-not $data.release -or $entry.A.streak -ne "0" -or $entry.A.bounty -ne "70" -or
+        $entry.A.entry -ceq $Step7.checkpoint.A.entry -or $entry.B.voyage -cne $Step7.checkpoint.B.voyage -or
+        $entry.B.balance -ne "50" -or $entry.replay.reason -cne "stale_entry" -or $entry.old.oldText -ne "false") {
+      throw "$Name 第八步离场重进回执不符"
+    }
+  }
+  if ($Name -eq "Rejoin") { return }
+  $expected = if ($Name -eq "Before") { 105 } else { 70 }
+  $frozen, $alive = $data.frozen, $data.revived
+  if ($frozen.A.frozen -ne "$expected" -or $frozen.A.death -cne $alive.A.lastDeath -or
+      $alive.profiles.B.balance -ne [string](50 + $expected) -or [double]$alive.profiles.B.xp -ne 75 -or
+      $alive.A.balance -ne "320" -or $alive.A.skills -ne "10" -or $alive.A.removed -ne "19" -or
+      [double]$alive.A.reload -ne 6 -or [double]$alive.A.hp -ne 500 -or $alive.A.route -ne "normal") {
+    throw "$Name 反杀与复活实测不符 $($frozen.A.death)"
+  }
+}
+
+function Confirm-M1Steps([string]$Name, $Summary) {
+  $actual = @($Summary.c3.steps | ForEach-Object { $_.name })
+  $required = $cases[$Name].steps
+  if ($required -and ($actual -join " ") -cne $required) {
+    throw "$Name 步骤缺失或顺序不符，收到 $actual"
+  }
+  $shots = @()
+  foreach ($step in $Summary.c3.steps) {
+    if ($step.session -cne $Summary.play_session -or -not $step.data) {
+      throw "$Name 步骤 $($step.name) 缺回执或会话不符"
+    }
+    if ($step.screenshot) {
+      if ($step.screenshot -cne "c3_$($step.name).png" -or -not $Summary.captures[$step.screenshot]) {
+        throw "$Name 步骤 $($step.name) 缺截图"
+      }
+      $shots += $step.screenshot
+    }
+  }
+  if (($shots -join ",") -cne ($Summary.c3.screenshots -join ",")) { throw "$Name 步骤与截图索引不符" }
+  $expected = @("m0_smoke.png")
+  if ($Summary.first_skill.tapped) { $expected += "first_skill.png" }
+  if ($Name -eq "Duel") {
+    if ($Summary.duel.clientRun -cne $Summary.runtime.client.run -or
+        $Summary.duel.serverRun -cne $Summary.runtime.server.run) { throw "双船交火运行编号不符" }
+    $expected += @("harbor.png", "held.png", "aiming.png", "gate.png", "ready.png", "salvo.png",
+      "reload.png", "incoming.png", "torpedo.png", "damage.png", "sprint.png", "late.png", "cleanup.png")
+  }
+  if ($Name -eq "Voyage") { $expected += "voyage_checkpoint_0.png", "voyage_shore.png" }
+  foreach ($file in $expected) {
+    if (-not $Summary.captures[$file]) { throw "$Name 缺关键截图 $file" }
+  }
+}
+
+function Confirm-M1Run([string]$Name, $Row) {
+  $dir = Join-Path $OutDir $Row.folder
+  $summary = Read-M1Json (Join-Path $dir "summary.json")
+  $trace = Read-M1Json (Join-Path $dir "closed-trace.json")
+  $session = $summary.play_session
+  $run = $summary.runtime
+  if (-not $session -or $session -cne $Row.session -or $summary.map_id -cne $suite.map -or
+      $summary.git_head -cne $suite.head -or $summary.mode -cne "SE Studio PC" -or
+      $summary.c3.scenario -cne $Name -or $summary.phase -cne "complete" -or
+      $summary.error -or $summary.cleanup_error -or $summary.c3.cleanupError -or
+      $summary.entry_voyage_match -ne $true -or $summary.all_passed -ne $true -or $summary.c3.passed -ne $true -or
+      $summary.logs.play_session -cne $session -or $summary.started_play -ne $true -or $summary.editor_state -cne "idle" -or
+      $trace.playSession -cne $session -or $trace.freshness.playSession -cne $session -or
+      $trace.freshness.status -cne "FRESH_COMPLETE" -or $trace.summary.errorCount -ne 0 -or
+      $trace.summary.warningCount -ne 0 -or $summary.exitCheck.dirty -ne $false -or
+      $Row.deploy.editor_verified -ne $true -or $Row.deploy.map -cne $suite.map) {
+    throw "$Name 缺完整会话、通过断言或正常退出回执，阶段 $($summary.phase) $($summary.error)"
+  }
+  foreach ($check in $summary.preflight, $summary.exitCheck) {
+    if ($check.passed -ne $true -or $check.projectID -cne $suite.map -or $check.codeDiff.differs -ne 0 -or
+        $check.codeDiff.'only-on-map' -ne 0 -or $check.codeDiff.'only-local' -ne 0) { throw "$Name 地图或代码差异异常" }
+  }
+  $log = Get-Content -LiteralPath (Join-Path $dir "play.log") -Raw
+  foreach ($side in "server", "client") {
+    $banner = $run[$side]
+    if ($banner.run -cne $Row[$side] -or $banner.build -cne $suite.build -or $banner.protocol -ne $suite.protocol -or
+        -not $log.Contains("build=$($suite.build) proto=$($suite.protocol) side=$side ") -or
+        -not $log.Contains("run=$($banner.run)")) { throw "$Name 的 $side 运行编号、构建或日志不匹配" }
+  }
+  if ($Row.scope -cne $run.server.scope -or -not $log.Contains("scope=$($Row.scope) ")) { throw "$Name 隔离域不符" }
+  Confirm-M1Scope $Name $Row $summary
+  if ($cases[$Name].ending) { Confirm-M1Story $Name $summary (Read-M1Json (Join-Path $dir "step7.json")) }
+  if (($Name -eq "Duel" -and ($summary.duel.passed -ne $true -or -not $summary.duel.samples.cleanup)) -or
+      ($Name -eq "Legacy" -and ($summary.growth.passed -ne $true -or -not $summary.growth.M1_PROFILE_PROBE)) -or
+      ($Name -eq "Voyage" -and ($summary.voyage.passed -ne $true -or $summary.voyage.samples.Count -ne 20)) -or
+      ($cases[$Name].script -and (-not $summary.c3.steps.Count -or -not $summary.c3.screenshots.Count))) {
+    throw "$Name 缺场景检查点"
+  }
+  Confirm-M1Steps $Name $summary
+  if (($Row.screenshots -join ",") -cne ($summary.captures.Keys -join ",")) { throw "$Name 场景截图索引不符" }
+  if (-not $summary.captures["m0_smoke.png"] -or $summary.screenshot.reason_code -ne "FRAME_VALID") {
+    throw "$Name 首帧无效"
+  }
+  foreach ($file in $summary.captures.Keys) {
+    $path = Join-Path $dir $file
+    if ($file -cnotmatch '^[\w.-]+\.png$' -or (Get-FileHash -LiteralPath $path).Hash -cne $summary.captures[$file]) {
+      throw "$Name 截图缺失或内容变化 $file"
+    }
+  }
+  $files = @("summary.json", "closed-trace.json", "play.log")
+  if ($cases[$Name].ending) { $files += "step7.json" }
+  foreach ($file in $files) {
+    if ((Get-FileHash -LiteralPath (Join-Path $dir $file)).Hash -cne $Row.hashes[$file]) {
+      throw "$Name 回执内容变化 $file"
+    }
+  }
+}
