@@ -9,7 +9,7 @@ local datastore_fixture = require("tests.support.datastore_fixture")
 
 local scopeSeq = 0
 
-local function new_env()
+local function new_env(rng)
   scopeSeq = scopeSeq + 1
   local scope = "m1_kill_rules_scope_" .. scopeSeq
   local backend = datastore_fixture.new()
@@ -24,7 +24,7 @@ local function new_env()
     },
     leaseTtlSeconds = 300,
   })
-  local ledger = growth_ledger.new({ profileStore = store })
+  local ledger = growth_ledger.new({ profileStore = store, rng = rng })
   local function acquire(accountKey, entryId, seed)
     local acc = store:acquire_entry({
       accountKey = accountKey,
@@ -386,6 +386,38 @@ describe("#36 击沉规则与四步账本", function()
     end
   end)
 
+  it("击沉经验跨免惩罚和普通复活补发与及时到账一致", function()
+    for _, late in ipairs({ false, true }) do
+      local env = new_env(function(first) return first end)
+      env.acquire("alpha", "entry_alpha", function(draft)
+        draft.growth = { level = 2, xpQuarters = 400, skills = { 10, 19 }, choices = {} }
+        draft.reviveCounts.revive_safe = 1
+      end)
+      local params = clue_params()
+      assert.is_true(env.ledger:register_kill_clue(params, 1000).ok)
+      if not late then assert.is_true(env.ledger:credit_kill_reward(params, 1000).ok) end
+      local voyage = params.killerVoyageId
+      for i, route in ipairs({ "revive_safe", "normal" }) do
+        local at = 1000 + i * 30
+        assert.is_true(env.ledger:record_pending_death({
+          accountKey = "alpha", entryId = "entry_alpha", deathId = route,
+          hitOrder = 10 + i, voyageId = voyage, reviveAtSeconds = at,
+        }, at - 25).ok)
+        voyage = "ship_" .. i
+        assert.is_true(env.ledger:settle_revival({
+          accountKey = "alpha", entryId = "entry_alpha", deathId = route,
+          route = route, newVoyageId = voyage,
+        }, at).settled)
+      end
+      assert.is_true(env.ledger:credit_kill_reward(params, 1061).ok)
+      local saved = env.store:get_active_lease("alpha").profile
+      assert.are.same({ 2, 0, { 10 }, 60 }, {
+        saved.growth.level, saved.growth.xpQuarters, saved.growth.skills, saved.wallet.beriBalance,
+      })
+      assert.are.same({ 1, 2, 6 }, saved.growth.choices)
+    end
+  end)
+
   it("迟到击沉先补足二级升级再受罚，复活后赚到的经验与重放余额都保留", function()
     for _, route in ipairs({ "normal", "revive_now" }) do
       local env = new_env()
@@ -416,6 +448,74 @@ describe("#36 击沉规则与四步账本", function()
         assert.are.equal(3, #saved.growth.choices)
       end
     end
+  end)
+
+  local function upgrade_after_revival()
+    local env = new_env(function(first) return first end)
+    env.acquire("alpha", "entry_alpha", function(draft)
+      draft.growth = { level = 1, xpQuarters = 200, skills = { 10 }, choices = {} }
+    end)
+    local params = clue_params()
+    assert.is_true(env.ledger:register_kill_clue(params, 1000).ok)
+    assert.is_true(env.ledger:record_pending_death({
+      accountKey = "alpha", entryId = "entry_alpha", deathId = "lost",
+      hitOrder = 11, voyageId = params.killerVoyageId, reviveAtSeconds = 1016,
+    }, 1001).ok)
+    assert.is_true(env.ledger:settle_revival({
+      accountKey = "alpha", entryId = "entry_alpha", deathId = "lost",
+      route = "normal", newVoyageId = "new_ship",
+    }, 1016).settled)
+    assert.is_true(env.ledger:credit_reward({
+      accountKey = "alpha", entryId = "entry_alpha", businessId = "later",
+      eventType = "pickup", xpQuarters = 400, voyageId = "new_ship",
+    }, 1017).ok)
+    return env, params
+  end
+
+  it("迟到升级补扣阵亡时已学的损管，保留复活后学的撞击并补选", function()
+    local env, params = upgrade_after_revival()
+    assert.is_true(env.ledger:choose_skill({
+      accountKey = "alpha", entryId = "entry_alpha", businessId = "chosen", choiceNumber = 2, skillId = 1,
+    }, 1018).ok)
+    for at = 1019, 1020 do
+      assert.is_true(env.ledger:credit_kill_reward(params, at).ok)
+      local saved = env.store:read_account_profile({ accountKey = "alpha" }).record
+      assert.are.same({ level = 2, xpQuarters = 0, skills = { 1 }, choices = { 2, 6, 10 } }, saved.growth)
+      assert.are.equal(10, saved.deathHistory[1].removedSkill)
+    end
+  end)
+
+  it("补扣后原第二项未达首选等级时退回待选次数，仍可按顺序重学", function()
+    local env, params = upgrade_after_revival()
+    assert.is_true(env.ledger:choose_skill({
+      accountKey = "alpha", entryId = "entry_alpha", businessId = "chosen", choiceNumber = 2, skillId = 2,
+    }, 1018).ok)
+    local credit = env.ledger:credit_kill_reward(params, 1019)
+    assert.is_true(credit.ok, credit.reason)
+    assert.are.same({ level = 2, xpQuarters = 0, skills = {}, choices = { 1, 10, 23 } }, credit.profile.growth)
+    local picked = env.ledger:choose_skill({
+      accountKey = "alpha", entryId = "entry_alpha", businessId = "again", choiceNumber = 1, skillId = 10,
+    }, 1020)
+    assert.are.same({ 1, 2, 6 }, picked.profile.growth.choices)
+  end)
+
+  it("迟到惩罚只扣原先的损管，后一次降级后重学的同名技能保留", function()
+    local env, params = upgrade_after_revival()
+    assert.is_true(env.ledger:record_pending_death({
+      accountKey = "alpha", entryId = "entry_alpha", deathId = "again",
+      hitOrder = 12, voyageId = "new_ship", reviveAtSeconds = 1038,
+    }, 1018).ok)
+    assert.is_true(env.ledger:settle_revival({
+      accountKey = "alpha", entryId = "entry_alpha", deathId = "again",
+      route = "normal", newVoyageId = "third_ship",
+    }, 1038).settled)
+    assert.is_true(env.ledger:choose_skill({
+      accountKey = "alpha", entryId = "entry_alpha", businessId = "relearn", choiceNumber = 1, skillId = 10,
+    }, 1039).ok)
+    local saved = env.ledger:credit_kill_reward(params, 1040).profile
+    assert.are.same({ 10 }, saved.growth.skills)
+    assert.are.equal(10, saved.deathHistory[1].removedSkill)
+    assert.is_nil(saved.deathHistory[2].removedSkill)
   end)
 
   it("一级阵亡前迟到的升级不删除复活后才学习的技能", function()

@@ -149,8 +149,18 @@ function growth.valid_selection(value)
     if not legal_with_set(id, learned, level) then return false end
     learned[id] = true
   end
+  if #choices == 0 then return true end
+  if growth.pending_count(value) == 0 then return false end
+  local dealLevel = #skills + 1
+  local offered = {}
   for _, id in ipairs(choices) do
-    if not legal_with_set(id, learned, #skills + 1) then return false end
+    if offered[id] or not legal_with_set(id, learned, dealLevel) then return false end
+    offered[id] = true
+  end
+  for _, id in ipairs(growth.HULL_SKILL_IDS) do
+    if skillRows[id].mustOffer and not offered[id] and legal_with_set(id, learned, dealLevel) then
+      return false
+    end
   end
   return true
 end

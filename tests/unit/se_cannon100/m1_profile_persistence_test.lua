@@ -821,7 +821,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
         draft.growth = {
           level = 2,
           xpQuarters = 300,
-          skills = { 1, 10 },
+          skills = { 1 },
           choices = { 2, 6, 19 },
           m2TalentNote = "keep_growth_unknown",
         }
@@ -861,7 +861,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.equal(10, pending.hitOrder)
     assert.are.equal(2, pending.level)
     assert.are.equal(300, pending.xpQuarters)
-    assert.are.same({ 1, 10 }, pending.skills)
+    assert.are.same({ 1 }, pending.skills)
     assert.are.same({ 2, 6, 19 }, pending.choices)
     assert.are.equal(110, pending.frozenAtSeconds)
     assert.are.equal(130, pending.reviveAtSeconds)
@@ -1204,6 +1204,27 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
       { { 10 }, { 3 } }, { { 10, 20 }, {} }, { { 10 }, { 1, 2, 6, 19 } },
     }) do
       old.growth = { level = 2, xpQuarters = 600, skills = row[1], choices = row[2] }
+      backend:seed_raw(ds, scope, account, old)
+      local result = acquire(store, account, "next", "m2", 100)
+      assert.is_false(result.allowSpawn)
+      assert.are.equal("invalid_profile", result.reason)
+      assert.are.same(old, backend:peek_raw(ds, scope, account))
+    end
+  end)
+
+  it("接管前拒绝没有待选次数或漏掉本次必出舰体的候选，原档逐项保留", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "recovery")
+    local account = "u_bad_choices"
+    local old = acquire(store, account, "old", "m1", 0).profile
+    local ds, scope = old.isolation.dataStoreName, old.isolation.testScope
+    for _, value in ipairs({
+      { level = 2, xpQuarters = 600, skills = { 10, 19 }, choices = { 1, 2, 6 } },
+      { level = 2, xpQuarters = 600, skills = { 10, 19 }, choices = { 1, 2, 27 } },
+      { level = 3, xpQuarters = 0, skills = { 10, 19 }, choices = { 1, 2, 6 } },
+      { level = 7, xpQuarters = 200, skills = { 10, 19, 27, 20, 21, 22 }, choices = { 1, 2, 6 } },
+    }) do
+      old.growth = value
       backend:seed_raw(ds, scope, account, old)
       local result = acquire(store, account, "next", "m2", 100)
       assert.is_false(result.allowSpawn)
