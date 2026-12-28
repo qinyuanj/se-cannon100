@@ -211,9 +211,12 @@ function profile_store.compute_claim_transition(currentRecord, params)
   end
 
   local lease = draft.lease
+  local spawn = draft.revivalSpawn
+  if spawn and spawn.spawnedConfirmed and not lease.ownerId then spawn.voyageEnded = true end
   local progress = draft.growth
-  if not draft.pendingDeath and progress.level < growth.MAX_LEVEL
-    and progress.xpQuarters == growth.level_info(progress.level).xpToNext * 4 then
+  local full = progress.level < growth.MAX_LEVEL
+    and progress.xpQuarters == growth.level_info(progress.level).xpToNext * 4
+  if not draft.pendingDeath and (full or (growth.pending_count(progress) > 0 and #progress.choices == 0)) then
     draft.growth = growth.grant_xp(progress, 0, params.choiceRng).growth
   end
   settlement.begin_entry(draft, params.entryId)
@@ -460,6 +463,7 @@ function profile_store.compute_release_transition(currentRecord, params)
     }
   end
 
+  if draft.revivalSpawn and draft.revivalSpawn.spawnedConfirmed then draft.revivalSpawn.voyageEnded = true end
   draft.lease.ownerId = nil
   draft.lease.expiresAtSeconds = 0
   draft.lease.releasedAtSeconds = params.nowSeconds

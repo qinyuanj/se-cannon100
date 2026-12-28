@@ -295,7 +295,9 @@ local function handle_notice(bridge, runtime, player, session, rec, trigger)
   local lease = bridge.profileBridge.store:get_active_lease(accountKey)
   if not session or not lease or lease.entryId ~= session.entryId or lease.expiresAtSeconds <= bridge:_now() then
     bridge.profileBridge:_spawn(function()
-      bridge.profileBridge:notify_holder(accountKey, { businessId = rec.businessId })
+      bridge.profileBridge:notify_holder(accountKey, {
+        businessId = rec.businessId, trigger = trigger, isBringInto = rec.isBringInto,
+      })
     end)
   elseif rec.action == "trigger_reconcile" then
     bridge:_enqueue_reconcile(runtime, player, accountKey, session.entryId, rec.businessId, trigger, rec.isBringInto)
@@ -428,8 +430,9 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     local expectedEpoch = session.connectionEpoch
     local guard = store:create_async_guard(accountKey, entryId)
     store:enqueue_account_task(accountKey, entryId, payload.operationId, function()
-      if not store:verify_async_guard(guard, accountKey, entryId)
-        or not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
+      if not store:verify_async_guard(guard, accountKey, entryId) then return end
+      local shown = msgType == constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST and payload.action == "show_pack"
+      if not shown and not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
       local params = {
         accountKey = accountKey, entryId = entryId, nowSeconds = self:_now(),
         action = payload.action, businessId = payload.businessId, operationId = payload.operationId,
@@ -441,14 +444,14 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
       else
         res = self.ledger:shop_action(params)
       end
-      local validGuard = store:verify_async_guard(guard, accountKey, entryId)
-      local latestSession = active_connection(runtimeInstance, accountKey, entryId, expectedEpoch)
-      if validGuard and latestSession then
-        if res.ok and res.sessionProfileData then
-          publish_profile(runtimeInstance, latestSession, res.sessionProfileData)
-        end
-        self:push_shop_state(runtimeInstance, accountKey, entryId, latestSession.recoveryStatus, false)
+      if not store:verify_async_guard(guard, accountKey, entryId) then return end
+      local lease = store:get_active_lease(accountKey)
+      local current = session_registry.get_session(runtimeInstance.registry, accountKey)
+      if not current or current.entryId ~= entryId or lease.expiresAtSeconds <= self:_now() then return end
+      if res.ok and res.sessionProfileData then
+        publish_profile(runtimeInstance, current, profile_schema.to_session_profile_data(lease.profile))
       end
+      self:push_shop_state(runtimeInstance, accountKey, entryId, current.recoveryStatus, false)
     end)
     self.profileBridge:_pump_account_queue(accountKey)
     return true
@@ -470,10 +473,11 @@ function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
     safe_call(base.onShutdown, runtimeInstance)
   end
 
-  composed.onDeliveryNotice = function(runtimeInstance, lease, businessId)
+  composed.onDeliveryNotice = function(runtimeInstance, lease, businessId, trigger, isBringInto)
     local player = runtimeInstance.playersByAccount[lease.accountKey]
     if player and catalog.find_by_business_id(bridge.envCatalog, businessId) then
-      bridge:_enqueue_reconcile(runtimeInstance, player, lease.accountKey, lease.entryId, businessId, "CrossServer")
+      bridge:_enqueue_reconcile(runtimeInstance, player, lease.accountKey, lease.entryId, businessId,
+        trigger or "GoodsPurchaseCompleted", isBringInto)
     end
   end
 

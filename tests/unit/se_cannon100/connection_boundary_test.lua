@@ -620,6 +620,55 @@ describe("C2 服务器会话与连接边界", function()
     assert.are.equal(6800, bridge.store:get_active_lease("alpha").profile.wallet.diamondBalance)
   end)
 
+  it("礼包展示请求受理后立即离场，释放租约前记账，重进不再自动弹出", function()
+    local bus, bridge = start_shop_bus(true)
+    local session = bus:session()
+    assert.is_true(bus:item("ship_pack").offer)
+    bus.remote:FireServer(protocol.build_shop_action_request({
+      entryId = session.entryId, connectionEpoch = session.connectionEpoch,
+      action = "show_pack", businessId = "ship_pack", operationId = "shown",
+    }))
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local saved = bridge.store:read_account_profile(session).record
+    assert.is_nil(saved.lease.ownerId)
+    assert.is_true(saved.entitlements.packs.ship_pack and saved.entitlements.packs.ship_pack.shown)
+    bus.players.PlayerAdded:emit(bus.player)
+    bus:drain()
+    assert.is_false(bus:item("ship_pack").offer)
+  end)
+
+  it("购肤写入已提交、回包前接回原船，按新连接同步余额与装备", function()
+    local bus, bridge, goods, service, bindings = start_shop_bus(true)
+    goods:set_commodity_count("alpha", bindings.ship_pack.commodityId, 1)
+    service.GoodsPurchaseCompleted:emit(bindings.ship_pack.rawId, 1, bus.player)
+    bus:drain()
+    local before = bus:session()
+    assert.are.equal(6800, before.entitlements.diamondBalance)
+    local store = bridge.store
+    local apply = store.apply_account_mutation
+    function store:apply_account_mutation(params, now)
+      local result = apply(self, params, now)
+      if result.ok and result.profile.wallet.diamondBalance == 0 then
+        bus.player.LoseClient:emit()
+        bus.player.OnRelay:emit()
+      end
+      return result
+    end
+    bus.remote:FireServer(protocol.build_shop_action_request({
+      entryId = before.entryId, connectionEpoch = before.connectionEpoch,
+      action = "buy_skin", businessId = "skin_01", operationId = "pay",
+    }))
+    bus:drain()
+    bus.client:retry_sync()
+    local current = bus:session()
+    assert.are_not.equal(before.connectionEpoch, current.connectionEpoch)
+    assert.are.equal(before.voyageId, current.voyageId)
+    assert.is_true(bus:item("skin_01").equipped)
+    assert.are.equal(0, current.entitlements.diamondBalance)
+    assert.are.equal("skin_01", bus.client.syncState.currentSnapshot.combat.skin)
+  end)
+
   it("关服停收平台交付与商店新请求，已受理的皮肤入账后才释放", function()
     local bus, bridge, goods, service, bindings = start_shop_bus(true)
     local session = bus:session()
@@ -692,7 +741,16 @@ describe("C2 服务器会话与连接边界", function()
       old:drain()
       bus:drain()
     end
-    notify("skin_01")
+    for _, id in ipairs({ "skin_01", "ship_pack", "revive_safe", "diamond_100" }) do
+      notify(id)
+      assert.are.equal("待核对", bus:item(id).statusLabel, id)
+      assert.is_false(bus:item(id).canOpenPanel)
+    end
+    assert.is_false(bus:item("ship_pack").offer)
+    platform.CommodityObtain:emit(bindings.revive_now.commodityId, 1, old.player, false)
+    old:drain()
+    bus:drain()
+    assert.are.equal("待核对", bus:item("revive_now").statusLabel)
     assert.is_nil(bus:session().combat.skin)
     goods:set_commodity_count("alpha", bindings.skin_01.commodityId, 1)
     notify("skin_01")

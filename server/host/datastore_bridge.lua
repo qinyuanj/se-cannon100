@@ -195,7 +195,7 @@ local function subscribe(bridge, runtime)
         if not bridge.closing then runtime:retire_entry(notice.accountKey, lease.entryId) end
       end)
     elseif notice.businessId then
-      safe_call(runtime.hooks.onDeliveryNotice, runtime, lease, notice.businessId)
+      safe_call(runtime.hooks.onDeliveryNotice, runtime, lease, notice.businessId, notice.trigger, notice.isBringInto)
     end
   end
   local subscribed, connection = pcall(messages.SubscribeAsync, messages, ACCOUNT_TOPIC, receive)

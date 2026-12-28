@@ -1,4 +1,5 @@
 local profile_schema = require("server.rules.profile_schema")
+local settlement = require("server.rules.kill_settlement")
 local catalog = require("common.m0.catalog")
 local diamond_ledger = require("server.rules.diamond_ledger")
 local growth = require("common.m2.growth")
@@ -39,17 +40,18 @@ local PAUSE_FIELD_TO_REASON = {
 }
 
 -- 存档回读可能跨过整次复活。只用同一旧船的致死顺序判断迟到经验是否已随惩罚清零。
-function revival.xp_forfeited(profile, voyageId, hitOrder)
-  if not voyageId or not hitOrder then return false end
+function revival.penalty_index(profile, voyageId, hitOrder)
+  if not voyageId or not hitOrder then return nil end
   for index = #profile.deathHistory, 1, -1 do
     local death = profile.deathHistory[index]
     if death.previousVoyageId == voyageId then
       local route = death.settlementMode or death.route
-      return (route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW)
-        and death.hitOrder ~= nil and hitOrder < death.hitOrder
+      if (route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW)
+        and death.hitOrder ~= nil and hitOrder < death.hitOrder then return index end
+      break
     end
   end
-  return false
+  return nil
 end
 
 local function is_non_empty_string(value)
@@ -449,6 +451,7 @@ function revival.settle(ctx, params, nowSeconds)
         end
         draft.growth = deep_copy(plannedGrowth)
         draft.wallet.beriBalance = beriAfter
+        for _, reward in ipairs(orderedRewards) do settlement.pay_deferred_bounty(draft, reward) end
         draft.pendingDeath = nil
         draft.deathHistory[#draft.deathHistory + 1] = {
           deathId = params.deathId,
@@ -459,6 +462,10 @@ function revival.settle(ctx, params, nowSeconds)
           entryId = params.entryId,
           receiveSeq = receiveSeq or 0,
           hitOrder = currentPending.hitOrder,
+          beforePenalty = route ~= revival.ROUTE.REVIVE_SAFE and {
+            level = baseGrowth.level, xpQuarters = baseGrowth.xpQuarters,
+            retainedSkill = baseGrowth.level == 1 and baseGrowth.skills[1] or nil,
+          } or nil,
           previousVoyageId = currentPending.voyageId,
           newVoyageId = newVoyageId,
           settledAtSeconds = nowSeconds,

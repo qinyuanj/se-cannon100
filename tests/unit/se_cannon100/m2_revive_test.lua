@@ -635,7 +635,7 @@ describe("M2 三路复活规则与持久化边界", function()
     seed_profile(ledger2Store, "entry-2", {
       seedId = "2",
       accountKey = "u_revive_second",
-      growth = { level = 4, xpQuarters = 80, skills = { 10, 27, 19 }, choices = { 6, 23 } },
+      growth = { level = 4, xpQuarters = 80, skills = { 10, 1, 27, 19 }, choices = {} },
     })
     assert.is_true(ledger2:record_pending_death({
       accountKey = "u_revive_second", entryId = "entry-2", deathId = "death-order-2",
@@ -646,7 +646,7 @@ describe("M2 三路复活规则与持久化边界", function()
     }, 251)
     assert.is_true(r2.ok and r2.settled)
     assert.are.equal(19, r2.opResult.removedSkill)
-    assert.are.same({ 10, 27 }, r2.profile.growth.skills)
+    assert.are.same({ 10, 1, 27 }, r2.profile.growth.skills)
     assert.are.equal(3, r2.profile.growth.level)
 
     local storeM1 = open_store(backend, "writer-m1")

@@ -1336,6 +1336,17 @@ describe("阵亡后的同一入场", function()
     assert.are.equal(1, #bus:record().deathHistory)
   end)
 
+  it("崩溃后读回已确认的复活船，沿用原航次和首次出船的护盾期限", function()
+    local bus = start(function(profile)
+      profile.revivalSpawn = {
+        deathId = "lost", voyageId = "lost:next", settlementMode = "normal",
+        committedAtSeconds = 1, spawnedConfirmed = true, firstSpawnAtSeconds = 100, shieldUntilSeconds = 105,
+      }
+    end)
+    assert.are.equal("lost:next", bus:session().voyageId)
+    assert.are.equal(105, bus:session().combat.shieldUntil)
+  end)
+
   it("读回已结算待建船的主档只补建一次，后发请求沿用实际出船的护盾截止", function()
     local bus = start(function(profile)
       profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }

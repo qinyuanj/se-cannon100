@@ -143,6 +143,9 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     assert.are.equal(0, bravoProfile.growth.xpQuarters)
     assert.are.equal(1, #bravoProfile.pendingDeath.postDeathRewards)
     assert.are.equal(60, bravoProfile.pendingDeath.postDeathRewards[1].beri)
+    assert.are.equal(0, bravoProfile.statistics.entry.bountyEarned)
+    assert.are.equal(0, bravoProfile.statistics.history.bountyEarned)
+    assert.are.equal(0, bus:session("bravo").combat.bountyEarned)
     assert.is_true(bravoProfile.pendingDeath.hitOrder < alphaProfile.pendingDeath.hitOrder)
     assert.are.equal(bravoProfile.pendingDeath.hitOrder,
       alphaProfile.reconciliation.incomingKills[1].hitOrder)
@@ -165,6 +168,9 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     })
     assert.are.equal(1, #alphaProfile.deathHistory)
     assert.are.equal(1, #bravoProfile.deathHistory)
+    assert.are.equal(60, bravoProfile.statistics.entry.bountyEarned)
+    assert.are.equal(60, bravoProfile.statistics.history.bountyEarned)
+    assert.are.equal(60, bus:session("bravo").combat.bountyEarned)
     assert.are.equal(alphaDeath.id, alphaProfile.deathHistory[1].deathId)
     assert.are.equal(bravoDeath.id, bravoProfile.deathHistory[1].deathId)
   end)
@@ -195,7 +201,7 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     assert.are.equal(200, bus:profile("bravo").growth.xpQuarters)
   end)
 
-  it("失联接回只占原泊位，刚确认复活换服沿用原航次与护盾截止并拒绝旧输入", function()
+  it("失联接回只占原泊位，正式离场换服另起航次、沿用护盾截止并拒绝旧输入", function()
     local registry = require("server.rules.session_registry")
     local bus = start_mutual()
     local first = bus:session("alpha")
@@ -218,6 +224,11 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     revive_both(bus)
     local old = bus:session("alpha")
     local deadline = old.combat.shieldUntil
+    bus.player.LoseClient:emit()
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.equal(old.voyageId, bus:session("alpha").voyageId)
+    assert.are.equal(deadline, bus:session("alpha").combat.shieldUntil)
     local request = assert(combat.build_weapon_intent(old.entryId, old.voyageId, "late", {
       weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1,
     }, old.connectionEpoch))
@@ -226,8 +237,9 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     local nextBus = start_two(nil, bus, bus.now + 1)
     local snapshot = nextBus.client.syncState.currentSnapshot
     assert.are_not.equal(old.entryId, snapshot.entryId)
-    assert.are.same({ old.voyageId, deadline, 1, 0 }, {
-      snapshot.voyageId, snapshot.combat.shieldUntil,
+    assert.are_not.equal(old.voyageId, snapshot.voyageId)
+    assert.are.same({ deadline, 1, 0 }, {
+      snapshot.combat.shieldUntil,
       registry.get_occupied_capacity(nextBus.server.registry), snapshot.combat.streak,
     })
     nextBus.remote:FireServer(request)

@@ -34,7 +34,7 @@ local function credited(runtime, flow, lease)
   local fields = { bountyEarned = lease.profile.statistics.entry.bountyEarned }
   if not showing or showing.deathId == flow.deathId then
     fields.killReward = receipt(flow, "confirmed")
-    if revival.xp_forfeited(lease.profile, flow.killerVoyageId, flow.hitOrder) then
+    if revival.penalty_index(lease.profile, flow.killerVoyageId, flow.hitOrder) then
       fields.killReward.xpQuarters = 0
     end
   end
