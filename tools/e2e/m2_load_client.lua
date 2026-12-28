@@ -15,25 +15,26 @@ local world = game:GetService("World")
 local MAX_FRAMES = 131072
 -- 旧回执的 deltaTime 多次封顶 500 ms，跨界超过该间隔时保守标缺证。
 local MAX_BOUNDARY_GAP_SECONDS = 0.5
-local segments = {}
-local sampleCount = 0
+local trustedFrames = {}
+local clockError
 local connection = run.Heartbeat:Connect(function()
-  if sampleCount >= MAX_FRAMES then return end
+  if clockError then return end
   local at = world:GetServerTime()
-  local current = segments[#segments]
-  -- 回退只切分新的连续区段，后续心跳继续采样，每个区段内部非递减。
-  if current and at < current[#current] then
-    current = {}
-    segments[#segments + 1] = current
-  elseif not current then
-    current = {}
-    segments[1] = current
+  if #trustedFrames > 0 and at < trustedFrames[#trustedFrames] then
+    clockError = "clock_reversed"
+    return
   end
-  current[#current + 1] = at
-  sampleCount = sampleCount + 1
+  if #trustedFrames >= MAX_FRAMES then return end
+  trustedFrames[#trustedFrames + 1] = at
 end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
+local ERROR_PRIORITY = {
+  boundary_stall = 1,
+  uncovered = 2,
+  no_frames = 3,
+  clock_reversed = 4,
+}
 
 local function boundary_error(frames, index, at)
   if frames[index] == at then return end
@@ -50,21 +51,6 @@ local function last_sample_index_at_or_before(frames, at)
   return low
 end
 
--- 逆序匹配完整覆盖 (startAt, endAt] 的最近区段，优先解析回退后重叠的数值区间。
-local function nearest_segment_index(startAt, endAt)
-  for index = #segments, 1, -1 do
-    local frames = segments[index]
-    if frames[1] <= startAt and frames[#frames] >= endAt then return index end
-  end
-end
-
-local function nearest_segment_index_covering(at)
-  for index = #segments, 1, -1 do
-    local frames = segments[index]
-    if frames[1] <= at and frames[#frames] >= at then return index end
-  end
-end
-
 local function evaluate_window(frames, startAt, endAt)
   local before = last_sample_index_at_or_before(frames, startAt)
   local after = last_sample_index_at_or_before(frames, endAt)
@@ -74,35 +60,33 @@ local function evaluate_window(frames, startAt, endAt)
   return count, error
 end
 
--- 反转端点落在窗内或边界，或左右边界分属不同区段，均说明窗口跨过反转。
-local function reversal_touches_window(startAt, endAt)
-  for index = 2, #segments do
-    local previousLast = segments[index - 1][#segments[index - 1]]
-    local currentFirst = segments[index][1]
-    if currentFirst < previousLast
-      and (startAt <= previousLast and previousLast <= endAt
-        or startAt <= currentFirst and currentFirst <= endAt) then
-      return true
-    end
-  end
-  return false
+local function trusted_window(frames, startAt, endAt)
+  return #frames > 0 and frames[1] <= startAt and endAt <= frames[#frames]
+end
+
+local function trusted_count(frames, startAt, endAt)
+  local before = last_sample_index_at_or_before(frames, startAt)
+  local after = last_sample_index_at_or_before(frames, endAt)
+  return after - before
 end
 
 local function window_result(startAt, endAt)
-  local completeIndex = nearest_segment_index(startAt, endAt)
-  if completeIndex then return evaluate_window(segments[completeIndex], startAt, endAt) end
-  local startIndex = nearest_segment_index_covering(startAt)
-  local endIndex = nearest_segment_index_covering(endAt)
-  -- 缺证时仍从最近边界区段保留可诊断计数与时长，但不会发布 FPS。
-  local diagnostic = segments[endIndex or startIndex or #segments] or {}
-  local count, error = evaluate_window(diagnostic, startAt, endAt)
-  if startIndex and endIndex and startIndex ~= endIndex then return count, "clock_reversed" end
-  if reversal_touches_window(startAt, endAt) then return count, "clock_reversed" end
-  return count, error
+  if clockError and not trusted_window(trustedFrames, startAt, endAt) then
+    return trusted_count(trustedFrames, startAt, endAt), clockError
+  end
+  return evaluate_window(trustedFrames, startAt, endAt)
 end
 
--- 连续有效窗的内部切点允许跨帧，真实空档两侧须分别核对心跳覆盖。
-local function continuous_spans(bounds)
+local function merge_error(current, candidate)
+  if not candidate then return current end
+  if not current or ERROR_PRIORITY[candidate] > ERROR_PRIORITY[current] then
+    return candidate
+  end
+  return current
+end
+
+-- 服务端 span 逐一保留，相邻同 phase 也不能拼接，避免掩盖整窗缺帧。
+local function parse_spans(bounds)
   if type(bounds) ~= "string" or #bounds == 0 then return {} end
   local spans = {}
   for segment in bounds:gmatch("[^,]+") do
@@ -111,11 +95,7 @@ local function continuous_spans(bounds)
     local startAt, endAt = tonumber(first), tonumber(last)
     local previous = spans[#spans]
     if not startAt or not endAt or startAt >= endAt or previous and startAt < previous.endAt then return {} end
-    if previous and previous.phase == phase and previous.endAt == startAt then
-      previous.endAt = endAt
-    else
-      spans[#spans + 1] = { phase = phase, startAt = startAt, endAt = endAt }
-    end
+    spans[#spans + 1] = { phase = phase, startAt = startAt, endAt = endAt }
   end
   return spans
 end
@@ -123,14 +103,14 @@ end
 -- 由服务端给出已结束的 (start, end]，延迟读取也只统计窗内心跳。
 local function frame_report(bounds)
   local phases = {}
-  for _, span in ipairs(continuous_spans(bounds)) do
+  for _, span in ipairs(parse_spans(bounds)) do
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
     local state = phases[phase] or { count = 0, seconds = 0 }
     phases[phase] = state
     local count, error = window_result(startAt, endAt)
     state.count = state.count + count
     state.seconds = state.seconds + (endAt - startAt)
-    state.error = state.error or error
+    state.error = merge_error(state.error, error)
   end
   local fields = {}
   for _, phase in ipairs({ "sailing", "volley", "autoAim" }) do

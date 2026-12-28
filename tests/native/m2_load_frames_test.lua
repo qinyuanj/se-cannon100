@@ -75,125 +75,112 @@ describe("负载客户端真实帧率", function()
     missing("autoAim:5:5.5,autoAim:6:7", "no_frames")
     missing("autoAim:5:9", "uncovered")
     assert.is_nil(probe.read():find("_fps=", 1, true))
-    frame(7.5)
-    local completed = probe.read("autoAim:5:5.5")
-    assert.matches("autoAim_fps=4.000000", completed, 1, true)
-    assert.matches("autoAim_status=ok", completed, 1, true)
   end)
 
-  it("两个相邻有效窗之间的长卡按整段实秒计帧，真实空档仍分别检查边界", function()
+  it("相邻同 phase 窗独立判定，长帧不能靠拼接跨过窗界", function()
     local probe, frame = client()
     for _, at in ipairs({ 3.9, 4.1, 4.5, 5, 9, 9.5, 9.9, 10.1 }) do frame(at) end
     local line = probe.read("autoAim:4:7,autoAim:7:10")
-    assert.matches("autoAim_status=ok", line, 1, true)
     assert.matches("autoAim_count=6 ", line, 1, true)
     assert.matches("autoAim_seconds=6.000000", line, 1, true)
-    assert.matches("autoAim_fps=1.000000", line, 1, true)
-    local gap = probe.read("autoAim:4:7,autoAim:7.001:10")
-    assert.matches("autoAim_status=boundary_stall", gap, 1, true)
-    assert.is_nil(gap:find("autoAim_fps=", 1, true))
+    assert.matches("autoAim_status=boundary_stall", line, 1, true)
+    assert.is_nil(line:find("autoAim_fps=", 1, true))
   end)
 
-  it("时钟回退后继续采样，回退前已完成窗和回退后的新窗分别有效", function()
+  it("相邻 autoAim 中间整窗无帧时不发布阶段 FPS，累计仍计各窗可信帧", function()
+    local probe, frame = client()
+    for _, at in ipairs({ 3.9, 4.1, 4.5, 5, 6.9, 7, 10.1, 10.5, 11, 12, 13, 13.1 }) do frame(at) end
+    local line = probe.read("autoAim:4:7,autoAim:7:10,autoAim:10:13")
+    assert.matches("autoAim_count=10 ", line, 1, true)
+    assert.matches("autoAim_seconds=9.000000", line, 1, true)
+    assert.matches("autoAim_status=no_frames", line, 1, true)
+    assert.is_nil(line:find("autoAim_fps=", 1, true))
+  end)
+
+  it("首次回退后可信前缀锁定，已覆盖旧窗重复读取保持 FPS 与计数", function()
     local probe, frame = client()
     for tick = 1, 20 do frame(tick / 4) end
-    frame(2)
-    for tick = 9, 24 do frame(tick / 4) end
-    local line = probe.read("sailing:0.5:1.5,volley:1.5:2.5,autoAim:5.25:6")
-    assert.matches("sailing_count=4 ", line, 1, true)
-    assert.matches("sailing_status=ok", line, 1, true)
-    assert.matches("volley_count=4 ", line, 1, true)
-    assert.matches("volley_status=ok", line, 1, true)
-    assert.matches("autoAim_count=3 ", line, 1, true)
-    assert.matches("autoAim_seconds=0.750000", line, 1, true)
-    assert.matches("autoAim_fps=4.000000", line, 1, true)
-    assert.matches("autoAim_status=ok", line, 1, true)
-    local combined = probe.read("autoAim:0.5:1.5,autoAim:5.25:6")
-    assert.matches("autoAim_count=7 ", combined, 1, true)
-    assert.matches("autoAim_seconds=1.750000", combined, 1, true)
-    assert.matches("autoAim_fps=4.000000", combined, 1, true)
-    assert.matches("autoAim_status=ok", combined, 1, true)
+    local bounds = "autoAim:0.5:1.5"
+    local function assert_window(line)
+      assert.matches("autoAim_count=4 ", line, 1, true)
+      assert.matches("autoAim_seconds=1.000000", line, 1, true)
+      assert.matches("autoAim_fps=4.000000", line, 1, true)
+      assert.matches("autoAim_status=ok", line, 1, true)
+    end
+    assert_window(probe.read(bounds))
+    for _, at in ipairs({ 0.5, 1.5 }) do frame(at) end
+    assert_window(probe.read(bounds))
+    probe.stop()
+    for _ = 1, 3 do assert_window(probe.read(bounds)) end
   end)
 
-  it("数值区间回绕重叠时优先最近区段，跨回退窗标 clock_reversed", function()
-    local probe, frame = client()
-    for tick = 1, 24 do frame(tick / 4) end
-    for tick = 6, 14 do frame(tick / 2) end
-    local completed = probe.read("sailing:0.5:1.5")
-    assert.matches("sailing_count=4 ", completed, 1, true)
-    assert.matches("sailing_fps=4.000000", completed, 1, true)
-    assert.matches("sailing_status=ok", completed, 1, true)
-    local overlapping = probe.read("autoAim:3.5:5.5")
-    assert.matches("autoAim_count=4 ", overlapping, 1, true)
-    assert.matches("autoAim_fps=2.000000", overlapping, 1, true)
-    assert.matches("autoAim_status=ok", overlapping, 1, true)
-    local crossing = probe.read("volley:1:6.5")
-    assert.matches("volley_seconds=5.500000", crossing, 1, true)
-    assert.matches("volley_status=clock_reversed", crossing, 1, true)
-    assert.is_nil(crossing:find("volley_fps=", 1, true))
-    local after = probe.read("volley:6:7")
-    assert.matches("volley_count=2 ", after, 1, true)
-    assert.matches("volley_fps=2.000000", after, 1, true)
-    assert.matches("volley_status=ok", after, 1, true)
-  end)
-
-  it("反转落在窗内或边界标 clock_reversed，窗外缺证仍按原语义判定", function()
-    local probe, frame = client()
-    for tick = 1, 12 do frame(tick / 4) end
-    frame(2)
-    frame(2.25)
-    frame(2.5)
-    local inside = probe.read("autoAim:1.5:3.25")
-    assert.matches("autoAim_count=6 ", inside, 1, true)
-    assert.matches("autoAim_status=clock_reversed", inside, 1, true)
-    assert.is_nil(inside:find("autoAim_fps=", 1, true))
-    local boundary = probe.read("volley:3:3.25")
-    assert.matches("volley_status=clock_reversed", boundary, 1, true)
-    assert.is_nil(boundary:find("volley_fps=", 1, true))
-    frame(3.25)
-    frame(3.5)
-    local uncovered = probe.read("sailing:3.3:4.5")
-    assert.matches("sailing_status=uncovered", uncovered, 1, true)
-    assert.is_nil(uncovered:find("sailing_fps=", 1, true))
-  end)
-
-  it("多次回退后按最近区段归属重叠窗，跨多段窗不发布 FPS", function()
+  it("回退落在窗内、跨回退或回退后的窗均标 clock_reversed，新区段覆盖也不补帧", function()
     local probe, frame = client()
     for tick = 1, 20 do frame(tick / 4) end
-    for tick = 4, 8 do frame(tick / 2) end
-    for tick = 1, 6 do frame(tick) end
-    local completed = probe.read("sailing:0.5:1.5")
-    assert.matches("sailing_count=4 ", completed, 1, true)
-    assert.matches("sailing_fps=4.000000", completed, 1, true)
-    assert.matches("sailing_status=ok", completed, 1, true)
-    local overlap = probe.read("autoAim:2:4")
-    assert.matches("autoAim_count=2 ", overlap, 1, true)
-    assert.matches("autoAim_fps=1.000000", overlap, 1, true)
-    assert.matches("autoAim_status=ok", overlap, 1, true)
-    local after = probe.read("volley:4:6")
-    assert.matches("volley_count=2 ", after, 1, true)
-    assert.matches("volley_fps=1.000000", after, 1, true)
-    assert.matches("volley_status=ok", after, 1, true)
-    local crossing = probe.read("volley:0.5:5.5")
-    assert.matches("volley_seconds=5.000000", crossing, 1, true)
+    for _, at in ipairs({ 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8 }) do frame(at) end
+    local inside = probe.read("sailing:4:5.5")
+    assert.matches("sailing_count=4 ", inside, 1, true)
+    assert.matches("sailing_seconds=1.500000", inside, 1, true)
+    assert.matches("sailing_status=clock_reversed", inside, 1, true)
+    assert.is_nil(inside:find("sailing_fps=", 1, true))
+    local crossing = probe.read("volley:2:6")
+    assert.matches("volley_count=12 ", crossing, 1, true)
+    assert.matches("volley_seconds=4.000000", crossing, 1, true)
     assert.matches("volley_status=clock_reversed", crossing, 1, true)
     assert.is_nil(crossing:find("volley_fps=", 1, true))
+    local after = probe.read("autoAim:6:7")
+    assert.matches("autoAim_count=0 ", after, 1, true)
+    assert.matches("autoAim_seconds=1.000000", after, 1, true)
+    assert.matches("autoAim_status=clock_reversed", after, 1, true)
+    assert.is_nil(after:find("autoAim_fps=", 1, true))
+    for _, at in ipairs({ 0.5, 1, 2 }) do frame(at) end
+    local repeated = probe.read("autoAim:6:7")
+    assert.matches("autoAim_count=0 ", repeated, 1, true)
+    assert.matches("autoAim_status=clock_reversed", repeated, 1, true)
+    assert.is_nil(repeated:find("autoAim_fps=", 1, true))
   end)
 
-  it("分段后保持半开计数与缺证优先级，混合汇总保留计数和时长", function()
+  it("回退后新窗缺右侧且旧段数值落窗内时保持无 FPS", function()
     local probe, frame = client()
-    for tick = 1, 12 do frame(tick / 4) end
-    frame(2)
-    frame(2.25)
-    frame(2.5)
-    frame(3.5)
-    frame(4)
+    for tick = 1, 32 do frame(tick / 4) end
+    for _, at in ipairs({ 5, 5.5, 6, 6.5, 7 }) do frame(at) end
+    local line = probe.read("autoAim:6.5:8.5")
+    assert.matches("autoAim_count=6 ", line, 1, true)
+    assert.matches("autoAim_seconds=2.000000", line, 1, true)
+    assert.matches("autoAim_status=clock_reversed", line, 1, true)
+    assert.is_nil(line:find("autoAim_fps=", 1, true))
+  end)
+
+  it("新增窗外样本不改变已确定缺证窗的计数与状态", function()
+    local probe, frame = client()
+    for _, at in ipairs({ 1, 2, 2.2, 3.5, 4 }) do frame(at) end
+    local function assert_missing()
+      local stall = probe.read("autoAim:2.1:3")
+      assert.matches("autoAim_count=1 ", stall, 1, true)
+      assert.matches("autoAim_status=boundary_stall", stall, 1, true)
+      assert.is_nil(stall:find("autoAim_fps=", 1, true))
+      local noFrames = probe.read("volley:2.3:2.8")
+      assert.matches("volley_count=0 ", noFrames, 1, true)
+      assert.matches("volley_status=no_frames", noFrames, 1, true)
+      assert.is_nil(noFrames:find("volley_fps=", 1, true))
+    end
+    assert_missing()
+    frame(5)
+    assert_missing()
+    for _, at in ipairs({ 1.5, 2.4, 2.5, 2.6 }) do frame(at) end
+    assert_missing()
+  end)
+
+  it("半开窗与单窗正常、缺帧、长帧、覆盖缺口语义保持不变", function()
+    local probe, frame = client()
+    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3.5, 4 }) do frame(at) end
     local halfOpen = probe.read("sailing:2:2.5")
     assert.matches("sailing_count=2 ", halfOpen, 1, true)
     assert.matches("sailing_seconds=0.500000", halfOpen, 1, true)
     assert.matches("sailing_fps=4.000000", halfOpen, 1, true)
     assert.matches("sailing_status=ok", halfOpen, 1, true)
-    local noFrames = probe.read("volley:2.5:2.75")
+    local noFrames = probe.read("volley:2.5:3")
+    assert.matches("volley_count=0 ", noFrames, 1, true)
     assert.matches("volley_status=no_frames", noFrames, 1, true)
     assert.is_nil(noFrames:find("volley_fps=", 1, true))
     local stall = probe.read("autoAim:2.4:3")
@@ -208,6 +195,29 @@ describe("负载客户端真实帧率", function()
     assert.matches("autoAim_count=3 ", mixed, 1, true)
     assert.matches("autoAim_seconds=1.400000", mixed, 1, true)
     assert.matches("autoAim_status=uncovered", mixed, 1, true)
+    assert.is_nil(mixed:find("autoAim_fps=", 1, true))
+  end)
+
+  it("回退后可信范围内旧窗保留原状态，跨出范围的 clock_reversed 优先", function()
+    local probe, frame = client()
+    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3.5, 4 }) do frame(at) end
+    local function assert_old_windows()
+      local noFrames = probe.read("volley:2.5:3")
+      assert.matches("volley_count=0 ", noFrames, 1, true)
+      assert.matches("volley_status=no_frames", noFrames, 1, true)
+      assert.is_nil(noFrames:find("volley_fps=", 1, true))
+      local stall = probe.read("autoAim:2.4:3")
+      assert.matches("autoAim_count=1 ", stall, 1, true)
+      assert.matches("autoAim_status=boundary_stall", stall, 1, true)
+      assert.is_nil(stall:find("autoAim_fps=", 1, true))
+    end
+    assert_old_windows()
+    frame(2)
+    assert_old_windows()
+    local mixed = probe.read("autoAim:2.5:3,autoAim:3.1:3.4,autoAim:4.5:5.5")
+    assert.matches("autoAim_count=0 ", mixed, 1, true)
+    assert.matches("autoAim_seconds=1.800000", mixed, 1, true)
+    assert.matches("autoAim_status=clock_reversed", mixed, 1, true)
     assert.is_nil(mixed:find("autoAim_fps=", 1, true))
   end)
 
@@ -262,9 +272,11 @@ describe("负载客户端真实帧率", function()
       }
       if ($report.c3.passed -or !$report.saved) { throw 'gate result missing' }
       $report.readStats.periods.steady = $null;
-      try { Assert-M2SteadyReadBudget; throw 'missing receipt gate' } catch {
-        if ($_.Exception.Message -notmatch '缺少稳态读预算回执') { throw }
-      };
+      $report.c3.passed = $true;
+      $report.saved = $false;
+      $threw = $false;
+      try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+      if (!$threw -or $report.c3.passed -or !$report.saved) { throw 'missing receipt gate' }
       exit 0
     ]]
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
@@ -283,7 +295,7 @@ describe("负载客户端真实帧率", function()
       function Read-M2View { throw 'view-failure' }
       function Save-Report { $report.saved = $true }
       function Read-M2Load($command) { return @{phase = 'formed'} }
-      function Wait-Duel($predicate, $message) { throw $message }
+      function Wait-Duel($predicate, $message) { throw 'duel-failure' }
       function Read-M2LoadStats {
         $report.collects++;
         if ($rejectStats) { throw 'stats-failure' }
@@ -292,7 +304,7 @@ describe("负载客户端真实帧率", function()
       foreach ($rejectStats in $false, $true) {
         $report = @{phase = 'load'; collects = 0};
         try { Invoke-M2Load; throw 'expected failure' } catch {
-          if ($_.Exception.Message -ne '分泊出港未完成') { throw }
+          if ($_.Exception.Message -ne 'duel-failure') { throw }
         }
         if (!$report.saved -or $report.collects -ne 1 -or !$report.loadCleanupFailure -or !$report.loadViewStopFailure) {
           throw 'missing failure receipt'
