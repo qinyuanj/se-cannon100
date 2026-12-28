@@ -965,6 +965,8 @@ function combat_vfx.new(deps)
             if visual.wakeFx then wakeCount = wakeCount + 1 end
         end
         return {
+            idleCannon = idle.cannon.tail - idle.cannon.head + 1,
+            idleTorpedo = idle.torpedo.tail - idle.torpedo.head + 1,
             activeProjectileCount = (function()
                 local count = 0
                 for _ in pairs(projectiles) do

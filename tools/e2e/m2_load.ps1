@@ -7,6 +7,7 @@ function Invoke-M2Query([string]$Platform, [string]$Command) {
     } catch {
       if ("$_" -notmatch "EDITOR_MAIN_THREAD_BUSY|RPC_TIMEOUT|CONNECTION_ERROR" -or
           [DateTime]::UtcNow -ge $deadline) { throw }
+      $report.loadReadTimeouts++
       Write-Host "[M2] $Platform 读取超时 $($report.phase) $([DateTime]::UtcNow.ToString('o'))"
       Start-Sleep -Seconds 2
     }
@@ -44,9 +45,11 @@ function Save-M2Checkpoint([string]$Stage) {
 
 function Invoke-M2Load {
   $size = [int]$Scenario.Substring(4)
+  $stableSeconds = if ($FullTier) { 60 } else { 12 }
   $cannon, $torpedo = if ($FullTier) { 18, 2 } else { 3, 1 }
   $report.loadWindows = [ordered]@{}
   $report.loadStages = [ordered]@{}
+  $report.loadReadTimeouts = 0
   $report.manualReview = @{ steering = "pending"; impact = "pending" }
   Start-C3Helm
   Move-C3Ship A 123.5 64
@@ -117,7 +120,6 @@ function Invoke-M2Load {
     } "缺少双端一致的自瞄命中" 60
     Save-M2Checkpoint autoMatched
     Save-C3Step autoImpact $autoImpact
-    $stableSeconds = if ($FullTier) { 60 } else { 12 }
     $firing = Wait-Duel {
       $sample = Read-M2Load "firing()"
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
@@ -126,7 +128,13 @@ function Invoke-M2Load {
       Save-Report
       Start-Sleep -Seconds 1
     } "自瞄交火未完成" 180
-    $report.loadWindows.autoAim = Read-M1Metrics $metricsHandle -Split
+    $aimMetrics = Read-M1Metrics $metricsHandle -Split
+    $boundary = Read-M2Load
+    if ($report.loadReadTimeouts -or $firing.stopReason -or $boundary.phase -eq "stopped") {
+      $report.loadWindows.autoAimMixed = $aimMetrics
+    } else {
+      $report.loadWindows.autoAim = $aimMetrics
+    }
     $firing.view = Read-M2View
     Save-C3Step firing $firing
     if ([double]$firing.steadySeconds -le 0) { throw "没有有效自瞄交火窗口" }
@@ -152,18 +160,44 @@ function Invoke-M2Load {
     throw
   } finally {
     try {
+      if ($FullTier -and $report.loadFailure -and $report.loadStages.aimRequested) {
+        $report.interruptedFiring = Wait-Duel {
+          $sample = Read-M2Load "firing()"
+          if ($sample.stopReason -or [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
+          Start-Sleep -Seconds 1
+        } "等待服务端自主停火超时" 120
+        Save-Report
+      }
       $report.stopRequested = Read-M2Load "stop()"
       if (-not $started -and $report.stopRequested.phase -eq "idle") { throw "船队启动失败，无需等待清场" }
       $closed = Wait-Duel {
         $sample = Read-M2Load
         $view = Read-M2View
+        if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0") { $report.waitingPool = $view }
         if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
         Save-Report
         Start-Sleep -Milliseconds 500
       } "双端清场未完成" 90
-      $report.loadWindows.cleanup = Read-M1Metrics $metricsHandle -Split
+      $endMetrics = Read-M1Metrics $metricsHandle -Split
+      if ($report.loadWindows.autoAim -or $report.loadWindows.autoAimMixed) {
+        $report.loadWindows.cleanup = $endMetrics
+      } else {
+        $report.loadWindows.aimThroughCleanup = $endMetrics
+      }
       $closed.view = $report.loadView
       Save-C3Step cleared $closed
+      if ($report.loadFailure) {
+        $report.lateHits = [ordered]@{}
+        foreach ($field in "sample", "latest") {
+          $hit = $closed.view[$field]
+          if ($hit -and $hit -ne "none" -and $hit -cmatch '^[a-zA-Z0-9_:{}.-]+$') {
+            $checked = Read-M2Load "read('$hit')"
+            $report.lateHits[$field] = @{ matched = $checked.matched; autoMatched = $checked.autoMatched }
+          }
+        }
+        $report.load = $closed
+        Save-Report
+      }
     } finally {
       Read-M2View stop | Out-Null
     }
