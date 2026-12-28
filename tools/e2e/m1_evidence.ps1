@@ -66,6 +66,8 @@ function Confirm-M1Scope([string]$Name, $Row, $Summary) {
           $last.serverClean.oldUnit -ne "false" -or $last.serverClean.bodies -ne "2" -or
           $last.serverClean.occupied -ne "2" -or
           $last.replay.action -cne "reject" -or $last.replay.reason -cne "stale_entry" -or
+          $last.replay.controlReason -cne "stale_entry" -or $last.replay.authReason -cne "stale_entry" -or
+          $last.replay.controlSeq -cne $savedStep.data.inputPacket.seq -or
           $last.replay.op -cne $savedOld.op -or $last.replay.unchanged -ne "true" -or
           $last.replay.noReceipt -ne "true" -or
           $before.contest.steps[-1].A.operations.Split(",") -cnotcontains $last.replay.op) {
@@ -109,7 +111,13 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
     throw "$Name 第七步生命、成长、连杀或航次不符"
   }
   foreach ($i in 0, 1) {
-    $death = $story.deaths[$i].B.death
+    $record = $story.deaths[$i]
+    $death = $record.B.death
+    $wait = $record.revival
+    if ($wait.kind -cne "revival" -or $wait.death -cne $death -or $wait.paused -cne "false" -or
+        $wait.run -cne $Summary.runtime.server.run -or $wait.scope -cne $Summary.runtime.server.scope -or
+        [math]::Abs([double]$wait.deadline - [double]$record.at - 15) -gt 0.01 -or
+        [double]$record.spawned -lt [double]$record.B.reviveAt) { throw "$Name 乙复活时间与死亡记录不符" }
     if (-not $death -or $death -cne $Step7.deathIds[$i] -or
         $story.deaths[$i].A.incoming -cne "$death/credited/60/200") {
       throw "$Name 第 $($i + 1) 笔击沉回执不符"
@@ -164,6 +172,8 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
         $beforeStep.A.entry -cne $last.entry -or $beforeStep.A.voyage -cne $last.voyage -or
         $beforeStep.B.balance -ne "50" -or [double]$beforeStep.B.hp -ne 500 -or $beforeStep.B.hull -ne "true" -or
         $saved.old.entry -cne $last.entry -or $saved.old.voyage -cne $last.voyage -or
+        $saved.inputPacket.entry -cne $last.entry -or $saved.inputPacket.voyage -cne $last.voyage -or
+        [int64]$saved.inputPacket.seq -lt 1 -or [int64]$saved.inputPacket.seq -gt [int64]$saved.old.controlSeq -or
         $saved.old.weaponEntry -cne $last.entry -or $saved.old.weaponVoyage -cne $last.voyage -or
         $last.operations.Split(",") -cnotcontains $saved.old.op -or
         $Step7.checkpoint.A.operations.Split(",") -cnotcontains $saved.old.op -or
@@ -186,6 +196,8 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
   if (-not $frozen.A.death -or $frozen.B.incoming -cne "$($frozen.A.death)/credited/$expected/300" -or
       $alive.profiles.B.incoming -cne $frozen.B.incoming -or $alive.profiles.A.lastDeath -cne $frozen.A.death -or
       [math]::Abs([double]$frozen.A.reviveAt - [double]$frozen.at - 20) -gt 0.001 -or
+      $alive.revival.death -cne $frozen.A.death -or $alive.revival.paused -ne "false" -or
+      [math]::Abs([double]$alive.revival.deadline - [double]$frozen.A.reviveAt) -gt 0.01 -or
       [double]$alive.A.spawned -lt [double]$frozen.A.reviveAt -or $alive.A.level -ne "1" -or $alive.A.ammo -ne "2" -or
       $frozen.A.frozen -ne "$expected" -or $frozen.A.death -cne $alive.A.lastDeath -or
       $alive.profiles.B.balance -ne [string](50 + $expected) -or [double]$alive.profiles.B.xp -ne 75 -or
@@ -209,6 +221,29 @@ function Confirm-M1Steps([string]$Name, $Summary) {
   foreach ($step in $Summary.c3.steps) {
     if ($step.session -cne $Summary.play_session -or -not $step.data.Count) {
       throw "$Name 步骤 $($step.name) 缺回执或会话不符"
+    }
+    if ($step.name -eq "manual_auto_same_step") { Confirm-C3CombinedHits $step.data }
+    if ($step.name -in "kill_1", "kill_2", "shop_replay_paused", "revived") {
+      $wait = $step.data.revival
+      $death = if ($step.name -eq "revived") { $step.data.A.lastDeath } else { $step.data.deathId }
+      if (-not $death -or $wait.death -cne $death -or $wait.paused -ne [string]($step.name -eq "shop_replay_paused") -or
+          $wait.kind -cne "revival" -or $wait.run -cne $Summary.runtime.server.run -or
+          $wait.scope -cne $Summary.runtime.server.scope -or [double]$wait.skipped -lt 0 -or
+          [double]$wait.skipped -gt 20 -or [double]$wait.reached -lt [double]$wait.deadline - 1.01 -or
+          [double]$wait.reached -lt [double]$wait.started + [double]$wait.skipped - 0.01) {
+        throw "$Name 复活计时回执无效 $($step.name)"
+      }
+    }
+    if (($step.name -like "chest_*" -and [int]$step.data.batch -gt 1) -or $step.name -eq "join_batch_two") {
+      $wait = $step.data.refresh
+      if (-not $wait -or $wait.kind -cne "chest" -or $wait.run -cne $Summary.runtime.server.run -or
+          $wait.scope -cne $Summary.runtime.server.scope -or [int]$wait.batch + 1 -ne [int]$step.data.batch -or
+          [double]$wait.skipped -lt 0 -or [double]$wait.skipped -gt 180 -or
+          [double]$wait.reached -lt [double]$wait.started + [double]$wait.skipped - 0.01 -or
+          [math]::Abs([double]$wait.activeFrom - [double]$wait.claimedAt - 180) -gt 0.01 -or
+          [math]::Abs([double]$wait.deadline - [double]$wait.claimedAt - 180) -gt 0.01) {
+        throw "$Name 缺少 $($step.name) 的 180 秒等待与刷新回执"
+      }
     }
     if ($step.name -cin $requiredShots -and -not $step.screenshot) { throw "$Name 缺少 $($step.name) 截图" }
     if ($step.screenshot) {
@@ -255,6 +290,18 @@ function Confirm-M1Run([string]$Name, $Row) {
       $trace.summary.warningCount -ne 0 -or $summary.exitCheck.dirty -ne $false -or
       $Row.deploy.editor_verified -ne $true -or $Row.deploy.map -cne $suite.map) {
     throw "$Name 缺完整会话、通过断言或正常退出回执，阶段 $($summary.phase) $($summary.error)"
+  }
+  $metrics = $summary.metrics
+  if ($metrics.play_session -cne $session -or $metrics.run -cne $run.client.run -or
+      $metrics.scenario -cne $Name -or $metrics.clock -cne "Heartbeat" -or
+      $metrics.duration_clock -cne "World.GetServerTime" -or $metrics.duration_s -le 0 -or
+      $metrics.sample_count -le 0 -or $metrics.frame_time_s -le 0 -or
+      $metrics.avg_fps -le 0 -or $metrics.low1_fps -le 0 -or
+      $metrics.editor_pid -le 0 -or $metrics.private_start_bytes -le 0 -or $metrics.private_end_bytes -le 0 -or
+      -not $metrics.memory_scope -or -not $metrics.render_source -or
+      ($metrics.render_samples -gt 0 -and $metrics.render_fps_avg -le 0) -or
+      ($metrics.render_samples -eq 0 -and $metrics.missing_fields -notcontains "render_fps_avg")) {
+    throw "$Name 缺少本局帧、时长或编辑器内存样本"
   }
   foreach ($check in $summary.preflight, $summary.exitCheck) {
     if ($check.passed -ne $true -or $check.projectID -cne $suite.map -or $check.codeDiff.differs -ne 0 -or

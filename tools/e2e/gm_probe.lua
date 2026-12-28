@@ -39,7 +39,7 @@ local function status(session)
   if not lease then return "ERROR 等待主档就绪" end
   local profile = lease.profile
   local stats = shipStats.resolve(state)
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local fields = {
     "OK", "mode=debug", "scope=" .. scope, "speed=" .. speed, "hp=" .. state.hp .. "/" .. state.maxHp,
     "level=" .. stats.level, "hull=" .. stats.hullTier, "skills=" .. table.concat(state.growth.skills, ","),
@@ -63,7 +63,7 @@ end
 
 -- 仅在出现新截止时间或切换倍率时换算，避免每帧重复除以倍率。
 local function adjust(session, factor)
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local state = session.combat
   local changed = false
   for name, deadline in pairs(state.cooldowns) do
@@ -143,7 +143,7 @@ end
 local function deliver(session, row, id)
   if drop then return "ERROR 上一笔奖励仍在结算" end
   local pool = row <= 10 and "chest" or "bottle"
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   for roll = 1, 100 do
     local reward = rewards.resolve(pool, roll, session.combat.growth.level)
     if reward.row == row then
@@ -168,7 +168,7 @@ local function deliver(session, row, id)
 end
 
 local function observe_drop(session)
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   if not sea.bottles[drop.item] then release_bottle() end
   loot:retry(runtime, now)
   local receipt = session.combat.pickup

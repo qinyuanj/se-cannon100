@@ -234,7 +234,9 @@ function Invoke-C3KillBotForXp([int]$Ordinal) {
     if ($sample.level -eq "2" -and $sample.xpQuarters -eq "0" -and $Ordinal -eq 2) { return $sample }
     return $null
   } "第 $Ordinal 次击杀后 PC 经验门槛不符，实际死亡 $($dead.death)" 10
+  $revival = Skip-C3RevivalWait $dead.deathId
   Save-C3Step "kill_$Ordinal" ([ordered]@{
+    deathId = $dead.deathId; revival = $revival
     ordinal = $Ordinal; ammo = "霰弹"; hpBeforeShot = $hpBeforeShot; targetHp = $dead.hp
     xp = $a.xp; xpQuarters = $a.xpQuarters; totalXp = $a.totalXp; level = $a.level
     dbXpQuarters = $a.dbXpQuarters; wallet = $a.dbBalance; salvoDelta = $salvoDelta
@@ -481,12 +483,12 @@ function Invoke-C3RepairProbe([int]$Skill, [double]$ExpectedHeal, [double]$Expec
   return $data
 }
 
-function Wait-C3Notice([string]$Needle, [int]$Seconds = 7) {
+function Wait-C3Notice([string]$Needle, [string]$PickupId, [int]$Seconds = 7) {
   return Wait-C3Condition {
     $ui = Get-C3Client
-    if ($ui.notice -ceq "none" -or -not $ui.notice.Contains($Needle)) { return $null }
-    if ($ui.notice -notmatch '奖励已(到账|生效)：') { return $null }
-    return $ui
+    if ($ui.shownId -cne $PickupId -or -not $ui.shownText.Contains($Needle)) { return $null }
+    if ($ui.shownText -notmatch '奖励已(到账|生效)：') { return $null }
+    return @{ notice = $ui.shownText; id = $ui.shownId }
   } "客户端已确认奖励播报应包含 $Needle" $Seconds
 }
 
@@ -503,24 +505,16 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   Assert-C3 ($before.dead -eq "false") "宝箱 $Row 领取前 PC 应存活，实际 $($before.dead)"
   $batchBefore = [int]$before.chestBatch
   $oldChestId = $before.chestId
+  $refresh = $null
   if ($before.chestActive -eq "true") {
     Assert-C3 ($batchBefore -eq 1) "仅首轮宝箱可直接 active，实际 batch=$batchBefore"
   } elseif ($before.chestActive -eq "false") {
     Assert-C3 ([double]$before.chestRespawn -gt [double]$before.time) "未激活宝箱应有真实刷新截止 $before"
-    if ($null -ne $script:c3LastChestClaimAt) {
-      Assert-C3Close $before.chestRespawn ($script:c3LastChestClaimAt + 180) 0.05 "宝箱刷新间隔应为真实 180 秒"
-    }
-    $waitUntil = [DateTime]::UtcNow.AddSeconds(210)
-    do {
-      Start-Sleep -Seconds 2
-      $sample = Get-C3State "A"
-      if ($sample.chestActive -eq "true" -and [int]$sample.chestBatch -eq ($batchBefore + 1)) {
-        $before = $sample
-        break
-      }
-    } while ([DateTime]::UtcNow -lt $waitUntil)
-    Assert-C3 ($before.chestActive -eq "true" -and [int]$before.chestBatch -eq ($batchBefore + 1) -and
-        $before.chestId -ne $oldChestId) "宝箱第 $($batchBefore + 1) 批未按真实 180 秒刷新，旧 $oldChestId 现 $($before.chestId)"
+    $refresh = Skip-C3ChestWait $batchBefore $script:c3LastChestClaimAt
+    $before = Wait-C3State @{ chestActive = "true"; chestBatch = ($batchBefore + 1) } "A" 8
+    Assert-C3 ($before.chestId -ne $oldChestId) "新批次复用了旧宝箱 $oldChestId"
+    Assert-C3Close $before.chestActiveFrom ([double]$refresh.deadline) 0.01 "正式刷新时间应与到期回执对齐"
+    $refresh.activeFrom = [double]$before.chestActiveFrom
   } else {
     throw "C3 宝箱状态异常 active=$($before.chestActive)"
   }
@@ -594,24 +588,26 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
         -not (Test-C3ValueEqual $sample.xp ([string]($expectedXpQuarters / 4))) -or
         -not (Test-C3ValueEqual $sample.totalXp ([string]$expectedTotalXp)) -or
         -not (Test-C3ValueEqual $sample.dbTotalXp ([string]$expectedTotalXp))) { return $null }
-    if ($ui.notice -ceq "none" -or -not $ui.notice.Contains($Needle) -or
-        $ui.notice -notmatch '宝箱奖励已到账：') { return $null }
+    if ($ui.shownId -cne $hit.pickupId -or -not $ui.shownText.Contains($Needle) -or
+        $ui.shownText -notmatch '宝箱奖励已到账：') {
+      throw "本次拾取 $($hit.pickupId)，最近显示 $($ui.shownId) $($ui.shownText)"
+    }
     return @{ Server = $sample; Client = $ui }
-  } "宝箱 $Row 入账后主档、双端经验（本级与累计）一致，且客户端在确认播报有效期内取得 HUD" 5
+  } "宝箱 $Row 入账后主档、双端经验和本次播报一致" 10
   $ui = $settled.Client
-  Assert-C3 ((ConvertTo-C3Number $ui.noticeRemain) -gt 0.05) "宝箱 $Row 播报应仍在显示，剩余 $($ui.noticeRemain)"
-  Assert-C3 ((ConvertTo-C3Number $ui.hudCannonCd) -gt 0) "宝箱 $Row 播报有效期内 HUD 应显示火炮冷却，实际 $($ui.hudCannonCd)"
+  Assert-C3 ((ConvertTo-C3Number $ui.shownRemaining) -gt 0.05) "宝箱 $Row 播报采样时已过期，剩余 $($ui.shownRemaining)"
+  Assert-C3 ((ConvertTo-C3Number $ui.shownCooldown) -gt 0) "宝箱 $Row 播报时 HUD 应显示火炮冷却，实际 $($ui.shownCooldown)"
   Assert-C3 ($hit.pickupMoved -eq "nil") "宝箱不应携带迷航标志"
   $script:c3LastChestClaimAt = [double]$hit.pickupAt
   $stepName = if ($Tag) { "chest_${Tag}_row$Row" } else { "chest_row$Row" }
   Save-C3Step $stepName ([ordered]@{
-    row = $Row; roll = $Roll; pickup = $hit.pickupId; batch = $hit.chestBatch
+    row = $Row; roll = $Roll; pickup = $hit.pickupId; batch = $hit.chestBatch; refresh = $refresh
     confirmed = $hit.pickupStatus; wallet = $settled.Server.dbBalance; diamonds = $settled.Server.diamonds
     xpQuarters = $settled.Server.xpQuarters; xp = $settled.Server.xp; xpToNext = $settled.Server.xpToNext
     totalXp = $settled.Server.totalXp; dbTotalXp = $settled.Server.dbTotalXp
     pickupXpQuarters = $hit.pickupXpQuarters
-    notice = $ui.notice; noticeRemain = $ui.noticeRemain
-    hudCannonReady = $ready.Client.hudCannonCd; hudCannonCd = $ui.hudCannonCd
+    notice = $ui.shownText; noticeRemain = $ui.shownRemaining; shownId = $ui.shownId
+    hudCannonReady = $ready.Client.hudCannonCd; hudCannonCd = $ui.shownCooldown
     serverCannonRemain = $settled.Server.cannonRemain; salvoCooldown = $receipt.cooldownDelta
   })
   return $settled.Server
@@ -646,23 +642,23 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
   Move-C3Ship A 130 10
 
   $row11 = Invoke-C3BottlePickup "A" 25 11 20 -80
-  $ui11 = Wait-C3Notice "50_万贝里"
+  $ui11 = Wait-C3Notice "50_万贝里" $row11.pickupId
   Assert-C3 (Test-C3ValueEqual $row11.dbBalance "50") "漂流瓶11行后主档贝里应为50"
-  Save-C3Step "bottle_row11" ([ordered]@{ row = 11; roll = 25; wallet = $row11.dbBalance; notice = $ui11.notice })
+  Save-C3Step "bottle_row11" ([ordered]@{ row = 11; roll = 25; wallet = $row11.dbBalance; pickup = $ui11.id; notice = $ui11.notice })
   $row12 = Invoke-C3BottlePickup "A" 40 12 48 -80
-  $ui12 = Wait-C3Notice "100_万贝里"
+  $ui12 = Wait-C3Notice "100_万贝里" $row12.pickupId
   Assert-C3 (Test-C3ValueEqual $row12.dbBalance "150") "漂流瓶12行后主档贝里应为150"
-  Save-C3Step "bottle_row12" ([ordered]@{ row = 12; roll = 40; wallet = $row12.dbBalance; notice = $ui12.notice })
+  Save-C3Step "bottle_row12" ([ordered]@{ row = 12; roll = 40; wallet = $row12.dbBalance; pickup = $ui12.id; notice = $ui12.notice })
 
   $hurt = Invoke-C3TorpedoDamageA 300
   $hpBeforeBottleHeal = [double]$hurt.hp
   $heal = Invoke-C3BottlePickup "A" 70 15 76 -80
   $expectedHealHp = [math]::Min([double]$heal.maxHp, $hpBeforeBottleHeal + 0.2 * [double]$heal.maxHp)
   Assert-C3Close $heal.hp $expectedHealHp 0.001 "漂流瓶15行应回复最大生命的20%"
-  $ui15 = Wait-C3Notice "生命符（回复_20%）"
+  $ui15 = Wait-C3Notice "生命符（回复_20%）" $heal.pickupId
   Save-C3Step "bottle_row15" ([ordered]@{
     row = 15; roll = 70; hpBefore = $hpBeforeBottleHeal; hpAfter = $heal.hp; maxHp = $heal.maxHp
-    heal = (ConvertTo-C3Number $heal.hp) - $hpBeforeBottleHeal; notice = $ui15.notice
+    heal = (ConvertTo-C3Number $heal.hp) - $hpBeforeBottleHeal; pickup = $ui15.id; notice = $ui15.notice
   })
 
   Move-C3Ship A 76 -80
@@ -692,10 +688,10 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     if ((ConvertTo-C3Number $a.speedFactor) -le 0.5) { return $null }
     return $a
   } "漂流瓶14行加速符持续10秒并实际提高速度倍率" 4
-  $ui14 = Wait-C3Notice "加速符（10_秒）"
+  $ui14 = Wait-C3Notice "加速符（10_秒）" $boost.pickupId
   Save-C3Step "bottle_row14" ([ordered]@{
     row = 14; roll = 60; boostSeconds = (ConvertTo-C3Number $boosted.boostAt) - (ConvertTo-C3Number $boost.pickupAt)
-    speedBefore = $slowed.A.speedFactor; speedAfter = $boosted.speedFactor; notice = $ui14.notice
+    speedBefore = $slowed.A.speedFactor; speedAfter = $boosted.speedFactor; pickup = $ui14.id; notice = $ui14.notice
   })
 
   Move-C3Ship B 174 -92
@@ -709,7 +705,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
         $ui.hudShield -ne "true") { return $null }
     return @{ A = $a; UI = $ui }
   } "漂流瓶13行护盾持续10秒并在客户端生效" 4
-  $ui13 = Wait-C3Notice "无敌盾（10_秒）"
+  $ui13 = Wait-C3Notice "无敌盾（10_秒）" $shield.pickupId
   $aBeforeFire = Get-C3State "A"
   $hpBeforeShot = $aBeforeFire.hp
   $aimX = ([double]$aBeforeFire.x).ToString("F3", [Globalization.CultureInfo]::InvariantCulture)
@@ -728,7 +724,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
   Assert-C3 ((ConvertTo-C3Number $guarded.A.shieldRemain) -gt 0) "吸收炮弹时护盾尚未过期"
   Save-C3Step "bottle_row13" ([ordered]@{
     row = 13; roll = 50; shieldSeconds = (ConvertTo-C3Number $guarded.A.shieldAt) - (ConvertTo-C3Number $shield.pickupAt)
-    hp = $blocked.hp; botSalvo = $botSalvo; notice = $ui13.notice
+    hp = $blocked.hp; botSalvo = $botSalvo; pickup = $ui13.id; notice = $ui13.notice
   })
 
   $driftBefore = Get-C3State "A"
@@ -749,14 +745,17 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
         [math]::Abs((ConvertTo-C3Number $ui.z) - (ConvertTo-C3Number $a.z)) -gt 1) { return $null }
     return @{ A = $a; UI = $ui }
   } "漂流瓶17行迷航把甲实际移离原位且客户端同步服务端落点" 6
-  $ui17 = Wait-C3Notice "迷航_·_已安全转移"
+  $ui17 = Wait-C3Notice "迷航_·_已安全转移" $drifted.A.pickupId
   Assert-C3 ((ConvertTo-C3Number $drifted.A.x) -ne (ConvertTo-C3Number $driftBefore.x)) "迷航应改变实际坐标"
   Save-C3Step "bottle_row17" ([ordered]@{
     row = 17; roll = 81; moved = $drifted.A.pickupMoved
     from = "$($driftBefore.x),$($driftBefore.z)"; to = "$($drifted.A.x),$($drifted.A.z)"
-    client = "$($drifted.UI.x),$($drifted.UI.z)"; notice = $ui17.notice
+    client = "$($drifted.UI.x),$($drifted.UI.z)"; pickup = $ui17.id; notice = $ui17.notice
   })
 
+  $controls = @("cannon", "torpedo", "sprint")
+  $countsBefore = @{}
+  foreach ($control in $controls) { $countsBefore[$control] = @(Get-C3Receipts $control).Count }
   $seal = Invoke-C3BottlePickup "A" 100 18 216 -80
   $sealed = Wait-C3Condition {
     $a = Get-C3State "A"
@@ -767,34 +766,29 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
         (ConvertTo-C3Number $ui.hudSprintCd) -gt 0.05) { return $null }
     return @{ A = $a; UI = $ui }
   } "漂流瓶18行封印10秒且三类攻击控件初始可用" 4
-  $ui18 = Wait-C3Notice "封印（禁攻_10_秒）"
-  $denials = @()
-  $countsBefore = @{
-    cannon = @(Get-C3Receipts "cannon").Count; torpedo = @(Get-C3Receipts "torpedo").Count
-    sprint = @(Get-C3Receipts "sprint").Count
-  }
-  foreach ($control in @("cannon", "torpedo", "sprint")) {
-    $uiBefore = Get-C3Client
-    $feedbackBefore = [int]$uiBefore.feedbackCount
+  foreach ($control in $controls) {
     Send-C3Tap $script:c3Buttons["${control}_px"]
+  }
+  $ui18 = Wait-C3Notice "封印（禁攻_10_秒）" $seal.pickupId
+  $denied = Wait-C3Condition {
+    $ui = Get-C3Client
+    if ([int]$ui.sealedFeedback -eq [int]$sealed.UI.sealedFeedback + $controls.Count) { return $ui }
+  } "三次点按都应收到封印提示" 5
+  $denials = foreach ($control in $controls) {
     $deniedReceipt = Wait-C3NewReceipt $control $countsBefore[$control] 3
     Assert-C3 ($deniedReceipt.accepted -eq "false" -and $deniedReceipt.reason -eq "sealed" -and
+        [double]$deniedReceipt.sealRemaining -gt 0 -and
         $deniedReceipt.kind -eq $control -and $deniedReceipt.salvo -eq "nil") "封印中 $control 应由服务端拒绝且不出膛 $($deniedReceipt | ConvertTo-Json -Compress)"
-    $denied = Wait-C3Condition {
-      $ui = Get-C3Client
-      if ([int]$ui.feedbackCount -le $feedbackBefore -or $ui.lastReason -ne "sealed") { return $null }
-      return $ui
-    } "封印中点击 $control 应被拒绝为 sealed" 3
-    $denials += [ordered]@{ control = $control; reason = $denied.lastReason; toast = $denied.toast;
+    [ordered]@{ control = $control; reason = $denied.lastReason; sealRemaining = $deniedReceipt.sealRemaining;
       accepted = $deniedReceipt.accepted; serverReason = $deniedReceipt.reason; seq = $deniedReceipt.seq }
     Assert-C3 (@(Get-C3Receipts $control).Count -eq ($countsBefore[$control] + 1)) "封印中 $control 只应产生一条被拒回执，实际 $((Get-C3Receipts $control).Count)"
   }
   $afterSeal = Get-C3State "A"
-  Assert-C3 ((ConvertTo-C3Number $afterSeal.sealRemain) -gt 0) "封印不应在三次点按后提前结束"
   Assert-C3 ($afterSeal.hp -ceq $sealed.A.hp) "被封印的三种操作不应改变生命"
   Save-C3Step "bottle_row18_seal" ([ordered]@{
     row = 18; roll = 100; sealSeconds = (ConvertTo-C3Number $afterSeal.sealAt) - (ConvertTo-C3Number $seal.pickupAt)
-    denied = @($denials | ForEach-Object { "$($_.control):$($_.reason)" }) -join ","; notice = $ui18.notice
+    denied = @($denials | ForEach-Object { "$($_.control):$($_.reason)" }) -join ","; pickup = $ui18.id; notice = $ui18.notice
+    sealRemaining = @($denials.sealRemaining); feedbackCount = [int]$denied.sealedFeedback - [int]$sealed.UI.sealedFeedback
     receipts = @($denials | ForEach-Object { "$($_.control):$($_.accepted):$($_.serverReason):#$($_.seq)" }) -join ","
   })
 

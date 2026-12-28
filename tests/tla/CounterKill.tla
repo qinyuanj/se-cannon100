@@ -13,16 +13,16 @@
 \*
 \* 第 7 步起点：甲 2 级 0/150 XP、技能 {10,19}、实心弹 ammoId=2、320 万贝里、连杀 2（赏格 105），本局赏金 120；
 \* 第 8 步正式离场重进分支：连杀清零故赏格 70，甲保留 320 与装备。乙起始 50 万贝里，期望余额 155 / 120。
-\* 时间抽象：时钟只跳到重试到期、未暂停复活截止或截止前 1 秒里程碑（暂停期只跳重试时刻），不穷举每秒。
+\* 时间抽象：时钟只跳到重试到期、复活截止或截止前 1 秒，开店期间照常走到末秒，不穷举每秒。
 \* 模型范围：普通复活与四步账本主线，不含付费复活、乙也被击沉的互杀全链、真实 DataStore 网络层冲突次数。
 
-EXTENDS Integers, Sequences
+EXTENDS Integers, Sequences, LuaRules
 
 CONSTANTS T0, MaxNow, FaultLimit, OpenLimit
 
 Nil == [nilSentinel |-> TRUE]   \* record 哨兵，避免 TLC 对 record 与标量判等报错
 WriteFaults == {"ok", "noCommit", "noReply"}
-Max1(x) == IF x > 1 THEN x ELSE 1
+Hold(x) == IF x > HoldSeconds THEN x ELSE HoldSeconds
 
 \* 每次写入持久档的抽象：bizOk=FALSE 为领域拒绝（不写档）；ok=FALSE 对调用方均表现为失败并触发退避/重试
 ApplyWrite(prof, nextProf, bizOk, fault) ==
@@ -45,16 +45,16 @@ MutFreezeA(prof, bounty, reviveAt) ==
   ELSE [prof EXCEPT !.pend = FreezePend(bounty, reviveAt)]
 
 \* credit_kill_reward 防重复发奖核心守卫：clue.status = "credited"（此处 clue=2）再次进入为空操作
-MutCreditB(prof, bounty) ==
+MutCreditB(prof, reward) ==
   IF prof.clue # 1 THEN prof
-  ELSE [prof EXCEPT !.beri = @ + bounty, !.xpQ = @ + 300, !.clue = 2]
+  ELSE [prof EXCEPT !.beri = @ + reward.beri, !.xpQ = @ + reward.xpQ, !.clue = 2]
 
 \* set_pause：暂停不改 reviveAt 原值；恢复在清除暂停标记前按当时 max(1, reviveAt-now) 钳制剩余并顺延 reviveAt
 MutPause(prof, openShop, nowSec) ==
   LET p == prof.pend
   IN IF p.shop = openShop THEN prof
      ELSE IF openShop THEN [prof EXCEPT !.pend.shop = TRUE]
-     ELSE [prof EXCEPT !.pend.reviveAt = nowSec + Max1(p.reviveAt - nowSec), !.pend.shop = FALSE]
+     ELSE [prof EXCEPT !.pend.reviveAt = nowSec + Hold(p.reviveAt - nowSec), !.pend.shop = FALSE]
 
 \* revival.settle：mutator 内复核未暂停且到期；等级 2->1 并移除末位技能 19，写 spawn 待建船确认
 MutSettle(prof, nowSec) ==
@@ -68,6 +68,7 @@ MutSettle(prof, nowSec) ==
 VARIABLES now, rejoined, aAlive, killTime, aStore, bStore,
           flowStep, flowRetryAt, pauseQueue, pauseRetryAt, faultBudget, openBudget
 
+Reward == IF rejoined THEN RejoinReward ELSE PriorReward
 ExpectedBounty == IF rejoined THEN 70 ELSE 105
 ExpectedBeriB == IF rejoined THEN 120 ELSE 155
 
@@ -99,13 +100,13 @@ BravoLethalHit ==
 \* Lua 对 credit 写失败会先 verify_killer_credit 再决定跳步或重试；此处显式重放 credit 以直接压测账本防重兜底。
 FlowWrite(step, fault) ==
   IF step = 1 THEN
-    LET r == ApplyWrite(bStore, [bStore EXCEPT !.clue = 1, !.bounty = ExpectedBounty], TRUE, fault)
+    LET r == ApplyWrite(bStore, [bStore EXCEPT !.clue = 1, !.bounty = Reward.bounty], TRUE, fault)
     IN [a |-> aStore, b |-> r.prof, ok |-> r.ok, nextStep |-> 2]
   ELSE IF step = 2 THEN
-    LET r == ApplyWrite(aStore, MutConfirmA(aStore, ExpectedBounty, killTime + 20), TRUE, fault)
+    LET r == ApplyWrite(aStore, MutConfirmA(aStore, Reward.bounty, killTime + 20), TRUE, fault)
     IN [a |-> r.prof, b |-> bStore, ok |-> r.ok, nextStep |-> 3]
   ELSE IF step = 3 THEN
-    LET r == ApplyWrite(bStore, MutCreditB(bStore, ExpectedBounty), TRUE, fault)
+    LET r == ApplyWrite(bStore, MutCreditB(bStore, Reward), TRUE, fault)
     IN [a |-> aStore, b |-> r.prof, ok |-> r.ok, nextStep |-> 4]
   ELSE
     LET r == ApplyWrite(aStore, [aStore EXCEPT !.out = 2], TRUE, fault)
@@ -127,7 +128,7 @@ ConcurrentFreeze ==
   /\ killTime # 0 /\ ~aAlive /\ aStore.pend = Nil /\ aStore.settled = 0
   /\ \E fault \in WriteFaults:
        (fault = "ok" \/ faultBudget > 0)
-       /\ LET r == ApplyWrite(aStore, MutFreezeA(aStore, ExpectedBounty, killTime + 20), TRUE, fault)
+       /\ LET r == ApplyWrite(aStore, MutFreezeA(aStore, Reward.bounty, killTime + 20), TRUE, fault)
           IN /\ aStore' = r.prof
              /\ faultBudget' = IF fault = "ok" THEN faultBudget ELSE faultBudget - 1
              /\ UNCHANGED <<now, rejoined, aAlive, killTime, bStore, flowStep, flowRetryAt,
@@ -187,12 +188,12 @@ ConfirmSpawn ==
              /\ UNCHANGED <<now, rejoined, aAlive, killTime, bStore, flowStep, flowRetryAt,
                             pauseQueue, pauseRetryAt, openBudget>>
 
-\* 有限时间抽象：只跳到仍生效的重试时刻或未暂停复活截止（及前 1 秒），不穷举每秒
+\* 有限时间抽象：只跳到仍生效的重试时刻或复活截止（及前 1 秒），不穷举每秒
 AdvanceClock ==
   /\ killTime # 0
   /\ LET cands == (IF flowStep > 0 /\ flowRetryAt > now THEN {flowRetryAt} ELSE {})
                 \cup (IF pauseQueue /= <<>> /\ pauseRetryAt > now THEN {pauseRetryAt} ELSE {})
-                \cup (IF aStore.pend # Nil /\ ~aStore.pend.shop
+                \cup (IF aStore.pend # Nil
                       THEN (IF aStore.pend.reviveAt - 1 > now THEN {aStore.pend.reviveAt - 1} ELSE {})
                            \cup (IF aStore.pend.reviveAt > now THEN {aStore.pend.reviveAt} ELSE {})
                       ELSE {})
@@ -213,9 +214,6 @@ FullSettledOK ==
   /\ bStore.clue = 2 /\ bStore.beri = ExpectedBeriB /\ bStore.xpQ = 300 /\ bStore.xpQ \div 4 = 75
   /\ aStore.out = 2 /\ flowStep = 0 /\ pauseQueue = <<>>
 
-\* 临时见证不变量（正式 cfg 不启用）：取反后 TLC 反例即一条到达完整末态的最短具体回执路径
-ReachabilityWitnessInv == ~FullSettledOK
-
 \* 安全不变量（不作为任何动作守卫）
 WalletCreditInv ==   \* 乙仅获一次 75 XP（300 个 1/4 经验）与 155/120 赏格；甲始终保留 320 与实心弹
   /\ aStore.beri = 320 /\ aStore.ammo = 2
@@ -231,6 +229,7 @@ FreezeIdentityInv ==   \* 冻结赏格 105/70 与冻结快照不被并发冻结�
      ELSE TRUE
 
 RevivePenaltyInv ==   \* 只普通结算一次：2 级 {10,19} 掉回 1 级 {10}、0 经验，且不早于 20 秒截止、不在暂停中结算
+  /\ HoldSeconds = 1
   /\ IF aStore.settled = 0
      THEN /\ aStore.level = 2 /\ aStore.skills = <<10, 19>> /\ aStore.spawn = 0
      ELSE /\ aStore.level = 1 /\ aStore.skills = <<10>> /\ aStore.xpQ = 0 /\ aStore.pend = Nil

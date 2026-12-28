@@ -219,10 +219,16 @@ function Invoke-ContestKill([int]$Count) {
       }
     }
   }
+  if ($Scenario) {
+    $advance = Skip-C3RevivalWait $dead.death
+    if ([math]::Abs([double]$advance.deadline - [double]$dead.reviveAt) -gt 0.01) { throw "乙复活截止变化" }
+    $report.contest.deaths[-1].revival = $advance
+  }
   $restored = Wait-Contest B @{
     history = $Count; lastDeath = $dead.death; shieldDuration = 5
     hp = 500; balance = 50; hull = "true"; level = 1; death = "nil"
   } 25
+  $report.contest.deaths[-1].spawned = $restored.spawned
   if ($restored.voyage -eq $target.voyage -or $restored.route -ne "normal" -or
       [double]$restored.spawned -lt [double]$dead.reviveAt) {
     throw "普通复活的出船编号或时刻不符"

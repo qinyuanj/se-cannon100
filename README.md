@@ -69,7 +69,9 @@ lua tools/cli.lua deploy
 
 ```sh
 lua tools/cli.lua test                        # 缺省 fast
-lua tools/cli.lua test fast --compact         # 日常玩法开发
+lua tools/cli.lua test fast --compact         # 日常玩法开发和仓库边界检查
+pwsh -NoProfile -File tools/check_gameplay.ps1 -SelfTest # TLA+ 模型和两个门禁负例
+pwsh -NoProfile -File tools/check_mutations.ps1         # 三项定向变异
 lua tools/cli.lua test game --compact         # 完整玩法回归
 lua tools/cli.lua test tools --compact        # 工具与工程检查
 lua tools/cli.lua test full --compact
@@ -80,13 +82,15 @@ lua tools/cli.lua emmylua
 
 - **语法**：CI 对 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的 `.lua` 逐个运行 `luac -p`。
 - **lint**：`luacheck . --no-color --codes` 零告警；配置在 `.luacheckrc`。
-- **fast** 只跑 `tests/unit/se_cannon100/` 直属的轻量玩法用例。日常开发和 pre-commit 用此档。
+- **fast** 在日常开发和 pre-commit 时运行轻量玩法用例与 [仓库契约](tests/native/repo_contracts_test.lua)，检查跨层依赖、SE 裁剪库和 spoke 门面。
+- **TLA+** 用 Java 21 运行 [TLC](tools/check_gameplay.ps1)，首次自动下载并校验 `tla2tools.jar`。可用 `-Java` 指向本机 Java，或把 Java 加入 PATH。单跑加 `-Model ChestRace`、`-Model CounterKill` 或 `-Model EntryFence`。反例和日志在 `tmp/tlc/<运行号>/`，按[玩法验证表](docs/playtest.md#玩法形式化验证)复跑对应 PC 场景。
 - **game** 在 `fast` 基础上加跑 `tests/unit/se_cannon100/slow/` 的机器人模拟、720 组复活重放和状态枚举。
 - **tools** 单独跑 `tests/native/` 的 CLI、探针与工程检查，以及 `tests/native/slow/` 的传输和 Git 索引测试。
 - **full** 合并 `game` 和 `tools`，裸跑 `busted` 也使用此档。
 - `--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
 - **emmy**：`emmylua` 用 `emmylua_check` 0.25.1 扫描 `client/`、`common/`、`server/`（排除 tests 与 packages），超出 `tools/emmylua_baseline.txt` 基线的诊断即失败；`--update-baseline` 只在没有超额诊断时收窄基线。
-- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行：语法检查 → Luacheck → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
+- **定向变异** 在临时副本中分别破坏 `ship_control` 的重复输入与过期连接守卫、`profile_store` 的账本重放守卫。三条基线必须通过，变异后每条都要触发断言失败，杀除率门槛为 100%。工具错误、语法或运行错误单独报错。
+- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行语法检查 → Luacheck → TLA+ 与负例自测 → 定向变异 → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
 
 新增测试夹具或依赖外部资料时，用 `--tracked-only` 在临时目录中测试当前 Git 索引。先暂存需要验证的修改，工作区中尚未暂存的修改和被忽略的本地资料不参与该轮检查。

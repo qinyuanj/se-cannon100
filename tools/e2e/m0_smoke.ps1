@@ -37,6 +37,7 @@ if ($Scenario) {
     throw "指定场景时由该场景独占一次完整试玩"
   }
   . (Join-Path $scriptDir "m1_cases.ps1")
+  . (Join-Path $scriptDir "m1_metrics.ps1")
   . (Join-Path $scriptDir "m1_helm.ps1")
   $case = (Get-M1Cases)[$Scenario]
   if (-not $case -or -not $TestScope) { throw "需要有效的 -Scenario 和 -TestScope" }
@@ -334,7 +335,10 @@ try {
     Start-Sleep -Seconds ([Math]::Max(1, $SettleSeconds))
   }
 
-  if ($Scenario) { Confirm-M1Runtime }
+  if ($Scenario) {
+    Confirm-M1Runtime
+    $metricsHandle = Start-M1Metrics
+  }
   if ($Contest) { Confirm-ContestStart }
   Confirm-FirstSkill
   $serverRes = Invoke-Probe -Platform "server" -FilePath $serverProbe
@@ -390,6 +394,7 @@ try {
     }
   }
 
+  if ($Scenario) { $report.metrics = Read-M1Metrics $metricsHandle -Stop }
   $session = $report.play_session
   $after = Get-EditorStatus
   $report.editor_state = $after.editor_state
@@ -429,6 +434,9 @@ try {
   $report.failed_at = $_.ScriptStackTrace
   Write-Warning $_
 } finally {
+  if ($metricsHandle -and -not $report.metrics) {
+    try { $report.metrics = Read-M1Metrics $metricsHandle -Stop } catch { $report.metrics_error = [string]$_ }
+  }
   if ($startedPlay -and -not $KeepPlaying) {
     try {
       $stEnd = Get-EditorStatus

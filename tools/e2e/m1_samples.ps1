@@ -82,12 +82,13 @@ function Invoke-C3ToggleSwitch([bool]$Target, [string]$Label) {
   $callsBefore = [int]$cBefore.toggleCalls
   $pos = Read-C3AutoPositions
   Invoke-C3Tap $pos.toggle_px $Label
-  $pair = Wait-C3 -Label "$Label enabled=$want" -Check {
+  $pair = Wait-C3 -Seconds 25 -Label "$Label enabled=$want" -Check {
     param($ctx)
     $s = Read-C3AutoServer
     $c = Read-C3AutoClient
-    $ctx.last = "server.enabled=$($s.enabled) client.enabled=$($c.enabled) calls=$($c.toggleCalls) action=$($c.lastToggleAction) reason=$($c.lastToggleReason)"
-    if ($s.enabled -ceq $want -and $c.enabled -ceq $want -and [int]$c.toggleCalls -gt $callsBefore) {
+    $ctx.last = "server.enabled=$($s.enabled) client.enabled=$($c.enabled) calls=$($c.toggleCalls) action=$($c.lastToggleAction) op=$($c.lastToggleOp) received=$($s.toggleOp) status=$($s.toggleStatus)"
+    if ($s.enabled -ceq $want -and $c.enabled -ceq $want -and [int]$c.toggleCalls -gt $callsBefore -and
+        $s.toggleOp -ceq $c.lastToggleOp -and $s.toggleStatus -ceq "committed") {
       return @{ server = $s; client = $c }
     }
     return $null
@@ -136,7 +137,7 @@ function Assert-C3ReadBack($Row, [string]$Diamond, [string]$Credited, [string]$O
 function Stop-C3Samples {
   Invoke-DuelCode client @'
 local m = require("client.main")
-for _, name in ipairs({ "autoAimProbe", "contestProbe", "weaponProbe" }) do
+for _, name in ipairs({ "autoAimProbe", "contestProbe", "weaponProbe", "combatProbe" }) do
   if m[name] then m[name].stop() end
 end
 return "stopped"
@@ -341,18 +342,23 @@ return "pending"
         $g.cannon_ui -match '^\d+\.\d+,\d+\.\d+$') { return $g }
     return $null
   }
+  Read-DuelProbe client m1_combat_probe | Out-Null
   $enabled = Invoke-C3ToggleSwitch $true "港内启用自瞄"
   $departure = Invoke-C3AutoCall client ("fire_on_departure({0})" -f $w.cannon_ui)
   if ($departure -cne "departing") { throw "操船出港点炮失败 $departure" }
   $sameStep = Wait-C3 -Label "同帧手动炮与自动雷受理" -Seconds 10 -Check {
     param($ctx)
-    $rows = @(Get-C3FireRows | Where-Object { $_.stage -eq "manual" -and $_.acc -eq "true" })
+    $attempts = @(Get-C3FireRows | Where-Object { $_.stage -eq "manual" })
+    $rows = @($attempts | Where-Object { $_.acc -eq "true" })
     $mc = $rows | Where-Object { $_.kind -eq "manual" -and $_.weapon -eq "cannon" } | Select-Object -First 1
     $at = $rows | Where-Object { $_.kind -eq "auto" -and $_.weapon -eq "torpedo" } | Select-Object -First 1
     $ctx.last = "manualCannon=$($null -ne $mc) autoTorp=$($null -ne $at) rows=$($rows.Count)"
     $autoCannon = @($rows | Where-Object { $_.kind -eq "auto" -and $_.weapon -eq "cannon" })
     if ($autoCannon.Count -gt 0) {
-      throw "同一步自动火炮抢先在手动意图前受理：$($autoCannon[0].op)"
+      $tap = $attempts | Where-Object { $_.kind -eq "manual" -and $_.weapon -eq "cannon" } | Select-Object -First 1
+      $ctx.last = "自动炮 $($autoCannon[0].op) 于 $($autoCannon[0].now) 受理，未见手动炮"
+      if (-not $tap) { return $null }
+      throw "出港首轮火炮冲突，自动炮 $($autoCannon[0].now)，手动炮 $($tap.now) $($tap.op) $($tap.reason)"
     }
     if ($mc -and $at) {
       $cannons = @($rows | Where-Object { $_.now -ceq $mc.now -and $_.weapon -eq "cannon" })
@@ -380,9 +386,6 @@ return "pending"
     if ($b.salvos -eq "0" -and [double]$b.hp -lt [double]$bBefore.hp) { return $b }
     return $null
   }
-  if ([double]$bHit.hp -ne ([double]$bBefore.hp - 3 * 40 - 100)) {
-    throw "同帧手动霰弹与自动鱼雷合计伤害异常：hpBefore=$($bBefore.hp) botHp=$($bHit.hp)"
-  }
   $cCd = Wait-C3 -Label "快照带回双武器装填截止" -Check {
     param($ctx)
     $c = Read-C3AutoClient
@@ -391,16 +394,24 @@ return "pending"
     if ([double]$c.snapCannonCd -gt $nowServer -and [double]$c.snapTorpedoCd -gt $nowServer) { return $c }
     return $null
   }
-  Save-C3Step "manual_auto_same_step" ([ordered]@{
+  $frame = Invoke-DuelCode client "return require('client.main').combatProbe.read()"
+  $impacts = foreach ($line in $frame.Split("`n")) {
+    if ($line -notmatch '^salvo=\S+ index=') { continue }
+    $hit = Read-ProbeFields "HIT $line" HIT
+    if ($hit.salvo -cin $sameStep.mc.salvo, $sameStep.at.salvo) { $hit }
+  }
+  $pair = [ordered]@{
     now = $sameStep.mc.now; manualOp = $sameStep.mc.op; autoOp = $sameStep.at.op
     manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo
-    hpBefore = $bBefore.hp; botHp = $bHit.hp
+    hpBefore = $bBefore.hp; botHp = $bHit.hp; voyage = $bHit.voyage; impacts = @($impacts)
     cannonCount = $sameStep.cannonCount; cannonCd = $cCd.snapCannonCd; torpedoCd = $cCd.snapTorpedoCd
     centerDistance = [math]::Round($manualGap, 3); inHarborBefore = $w.inHarbor
     pairState = $cAfterPair.lastPair; toggleOp = $enabled.client.lastToggleOp
     inputMethod = "西北门向外推摇杆，同帧 ScreenGui:SimulateTap 点炮"
     manualButton = $w.cannon_ui
-  })
+  }
+  Confirm-C3CombinedHits $pair
+  Save-C3Step "manual_auto_same_step" $pair
 
   $nextCannon = Wait-C3 -Label "下一轮自动火炮受理" -Seconds 10 -Check {
     param($ctx)

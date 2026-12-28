@@ -8,9 +8,9 @@
 (*   命中只能被丢弃。                                                       *)
 (* - claim_chest 以命中时刻加 180 秒建立 respawnAt；到期事件才生成下一批。 *)
 (* - pickup_flow 与 profile_store 共用业务编号重试，processedOps 拒绝重放。 *)
-(* - GM 只把空等时钟快进到到期前一刻，不直接改站点；正式到期事件再刷新。  *)
+(* - GM 将空等折算为逻辑时间，原物理步在到期时发布下一批。  *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets, TLC
+EXTENDS Naturals, FiniteSets, LuaRules
 
 CONSTANTS Accounts, Batches, FirstOpen, RespawnSeconds
 
@@ -41,7 +41,7 @@ vars == <<
 WinnerFor(b, eligible) ==
   IF Cardinality(eligible) = 1
   THEN CHOOSE account \in eligible : TRUE
-  ELSE IF b % 2 = 1 THEN "A" ELSE "B"
+  ELSE TieWinners[b]
 
 ClaimOwner(b) == CHOOSE account \in claimants[b] : TRUE
 
@@ -128,7 +128,7 @@ ClaimEarliest(b) ==
     /\ claimants' = [claimants EXCEPT ![b] = claimants[b] \cup {winner}]
     /\ claimCount' = [claimCount EXCEPT ![b] = claimCount[b] + 1]
     /\ active' = FALSE
-    /\ respawnAt' = t + RespawnSeconds
+    /\ respawnAt' = t + ChestDelay
     /\ now' = IF now < t THEN t ELSE now
     /\ writeState' = [writeState EXCEPT ![b] = Pending]
     /\ UNCHANGED <<scenario, batch, openAt, opDone, credits, creditedTo,
@@ -141,7 +141,7 @@ DiscardStale(b) ==
     /\ PendingShooters(b) /= {}
     /\ (b /= batch \/ ~active)
     /\ hits' = ClearBatch(b)
-    /\ staleIgnored' = [staleIgnored EXCEPT ![b] = TRUE]
+    /\ staleIgnored' = [staleIgnored EXCEPT ![b] = IF b /= batch THEN RejectPrevious ELSE RejectRepeat]
     /\ now' = IF now < t THEN t ELSE now
     /\ UNCHANGED <<scenario, batch, active, openAt, respawnAt, claimAt,
                    claimants, claimCount, writeState, opDone, credits,
@@ -174,7 +174,7 @@ AdvanceToDeadline ==
   /\ respawnAt > 0
   /\ \A account \in Accounts : hits[1][account] = 0
   /\ IF scenario = "GmWait"
-     THEN (now = respawnAt - 1 /\ gmFastForwarded)
+     THEN (now = respawnAt /\ gmFastForwarded)
      ELSE now < respawnAt
   /\ now' = respawnAt
   /\ batch' = 2
@@ -185,16 +185,16 @@ AdvanceToDeadline ==
                  opDone, credits, creditedTo, staleUsed, staleIgnored,
                  retried, gmFastForwarded>>
 
-(* GM 不触碰 pickups.sites；只有奖励已确认且没有在途命中时才快进空等。      *)
+(* now 对应实机的双端逻辑时钟。先确认上批奖励并等在途弹结算。 *)
 GmFastForwardIdle ==
   /\ scenario = "GmWait"
   /\ batch = 1
   /\ ~active
   /\ respawnAt > 0
-  /\ now < respawnAt - 1
+  /\ now < respawnAt
   /\ \A account \in Accounts : hits[1][account] = 0
   /\ writeState[1] = Confirmed
-  /\ now' = respawnAt - 1
+  /\ now' = respawnAt
   /\ gmFastForwarded' = TRUE
   /\ UNCHANGED <<scenario, batch, active, openAt, respawnAt, hits, claimAt,
                  claimants, claimCount, writeState, opDone, credits,

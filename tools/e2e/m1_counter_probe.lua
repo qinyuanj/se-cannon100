@@ -22,6 +22,13 @@ if run:IsClient() then
     return "M1_WATCH voyage=" .. oldVoyage .. " own=" .. tostring(own) .. " bar=" .. bar
   end
 
+  function counter.record_input()
+    local input = assert(main.m1Helm.lastControl, "缺少本航次摇杆输入")
+    assert(input.voyageId == oldVoyage and not input.isStop and input.throttle > 0)
+    return string.format("M1_INPUT entry=%s voyage=%s epoch=%d seq=%d x=%.17g z=%.17g throttle=%.17g",
+      input.entryId, input.voyageId, input.connectionEpoch, input.inputSeq, input.dirX, input.dirZ, input.throttle)
+  end
+
   function counter.cleared(expectedOld)
     local target = expectedOld or oldVoyage
     local snapshot = runtime.syncState.currentSnapshot
@@ -143,25 +150,29 @@ function counter.restored()
   return "M1_RESTORED entry=" .. actor.entryId .. " voyage=" .. actor.voyageId
 end
 
+local function replay(actor, input, weapon)
+  local before = assert(main.shipBody:get_ship_pose(actor.accountKey))
+  local ctrlResult = main.shipBody:submit_input(actor, combat.copy(input))
+  local okAuth, authReason = session_registry.validate_action_authority(
+    registry, { accountKey = actor.accountKey }, input.entryId, input.voyageId
+  )
+  local weaponResult = runtime:submit_weapon_intent(actor, combat.copy(weapon))
+  local after = assert(main.shipBody:get_ship_pose(actor.accountKey))
+  local reason = weaponResult.reason or (weaponResult.message and weaponResult.message.reason)
+  return table.concat({
+    "M1_STALE", "op=" .. weapon.operationId, "action=" .. tostring(weaponResult.action),
+    "reason=" .. tostring(reason or "nil"), "controlReason=" .. tostring(ctrlResult.reason or "nil"),
+    "authReason=" .. tostring(authReason or (okAuth and "ok" or "nil")),
+    "controlSeq=" .. tostring(input.inputSeq), "seq=" .. tostring(after.lastInputSeq),
+    "moving=" .. tostring(after.isMoving), "unchanged=" .. tostring(pose_unchanged(before, after)),
+    "noReceipt=" .. tostring(actor.weaponReceipts[weapon.operationId] == nil),
+  }, " ")
+end
+
 function counter.replay_bot()
   local actor = assert(registry.sessionsByAccount[old.accountKey], "机器人甲尚未重进")
   assert(actor.entryId ~= old.entryId and actor.voyageId ~= old.voyageId)
-  local before = assert(main.shipBody:get_ship_pose(old.accountKey))
-  local ctrlResult = main.shipBody:submit_input(actor, combat.copy(controlPayload))
-  local okAuth, authReason = session_registry.validate_action_authority(
-    registry, { accountKey = actor.accountKey }, controlPayload.entryId, controlPayload.voyageId
-  )
-  local weaponResult = runtime:submit_weapon_intent(actor, combat.copy(weaponPayload))
-  local after = assert(main.shipBody:get_ship_pose(old.accountKey))
-  local reason = weaponResult.reason or (weaponResult.message and weaponResult.message.reason)
-  return table.concat({
-    "M1_STALE", "op=" .. weaponPayload.operationId, "action=" .. tostring(weaponResult.action),
-    "reason=" .. tostring(reason or "nil"), "controlReason=" .. tostring(ctrlResult.reason or "nil"),
-    "authReason=" .. tostring(authReason or (okAuth and "ok" or "nil")),
-    "controlSeq=" .. tostring(controlPayload.inputSeq), "seq=" .. tostring(after.lastInputSeq),
-    "moving=" .. tostring(after.isMoving), "unchanged=" .. tostring(pose_unchanged(before, after)),
-    "noReceipt=" .. tostring(actor.weaponReceipts[weaponPayload.operationId] == nil),
-  }, " ")
+  return replay(actor, controlPayload, weaponPayload)
 end
 
 function counter.server_clean(oldVoyageId, oldEntryId)
@@ -191,16 +202,11 @@ function counter.replay_recorded(spec)
   end
   local payload, buildReason = combat.build_weapon_intent(spec.entry, spec.voyage, spec.op, intent, spec.epoch)
   assert(payload, buildReason or "上一局真实武器包字段无法重建")
-  local before = assert(main.shipBody:get_ship_pose(actor.accountKey))
-  local result = runtime:submit_weapon_intent(actor, payload)
-  local after = assert(main.shipBody:get_ship_pose(actor.accountKey))
-  local reason = result.reason or (result.message and result.message.reason)
-  return table.concat({
-    "M1_STALE", "op=" .. spec.op, "action=" .. tostring(result.action),
-    "reason=" .. tostring(reason or "nil"), "seq=" .. tostring(after.lastInputSeq),
-    "moving=" .. tostring(after.isMoving), "unchanged=" .. tostring(pose_unchanged(before, after)),
-    "noReceipt=" .. tostring(actor.weaponReceipts[spec.op] == nil),
-  }, " ")
+  local input = require("common.m0.protocol").build_control_input({
+    entryId = spec.entry, voyageId = spec.voyage, connectionEpoch = spec.inputEpoch,
+    inputSeq = spec.inputSeq, dirX = spec.dirX, dirZ = spec.dirZ, throttle = spec.throttle,
+  })
+  return replay(actor, input, payload)
 end
 
 return "ready"

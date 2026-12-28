@@ -3,10 +3,7 @@ local slow = unit .. "/slow"
 local native = "tests/native"
 local transport = native .. "/slow"
 local contracts = native .. "/repo_contracts_test.lua"
-local full = {
-  ROOT = { native, transport, unit, slow, contracts },
-  ["exclude-pattern"] = "repo_contracts_test",
-}
+local full = { ROOT = { native, transport, unit, slow } }
 
 return {
   _all = {

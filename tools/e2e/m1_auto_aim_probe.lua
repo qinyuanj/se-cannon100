@@ -78,6 +78,7 @@ if sideServer then
     lastDbText = "none",
     asyncExecOk = true,
     originalSubmit = runtime.submit_weapon_intent,
+    toggleOp = "none", toggleStatus = "none",
     previousLogEnabled = runtime.autoAimLogEnabled,
   }
 
@@ -432,6 +433,7 @@ if sideServer then
     return table.concat({
       TAG .. "_SERVER ok=true",
       "stage=" .. clean(probe.stage),
+      "toggleOp=" .. probe.toggleOp, "toggleStatus=" .. probe.toggleStatus,
       "run=" .. clean(runtime.banner and runtime.banner.runId),
       "account=" .. clean(session.accountKey),
       "entry=" .. clean(session.entryId),
@@ -486,7 +488,27 @@ if sideServer then
     return result
   end
 
+  local handle, set_toggle = bridge.handle_client_message, ledger.set_auto_aim_enabled
+  local function observe_request(self, instance, sender, payload, ...)
+    if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST then
+      probe.toggleOp, probe.toggleStatus = payload.operationId, "received"
+      print(TAG .. "_TOGGLE received op=" .. probe.toggleOp .. " epoch=" .. tostring(payload.connectionEpoch))
+    end
+    return handle(self, instance, sender, payload, ...)
+  end
+
+  local function observe_toggle(self, params)
+    probe.toggleOp, probe.toggleStatus = params.opId, "writing"
+    local result = set_toggle(self, params)
+    probe.toggleStatus = result.ok and "committed" or clean(result.reason)
+    print(TAG .. "_TOGGLE " .. probe.toggleStatus .. " op=" .. params.opId .. " enabled=" .. tostring(result.autoAimEnabled))
+    return result
+  end
+  bridge.handle_client_message, ledger.set_auto_aim_enabled = observe_request, observe_toggle
+
   function probe.stop()
+    if ledger.set_auto_aim_enabled == observe_toggle then ledger.set_auto_aim_enabled = set_toggle end
+    if bridge.handle_client_message == observe_request then bridge.handle_client_message = handle end
     if runtime.submit_weapon_intent == wrapped_submit then
       runtime.submit_weapon_intent = probe.originalSubmit
     end

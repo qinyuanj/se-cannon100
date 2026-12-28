@@ -1,3 +1,5 @@
+. "$PSScriptRoot/gm_wait.ps1"
+
 function Get-M1Cases {
   return [ordered]@{
     Duel = @{}
@@ -174,4 +176,60 @@ function Save-M1Log([string]$LogPath) {
       throw "$side 启动日志与游戏运行编号不一致 $lines"
     }
   }
+}
+
+function Skip-C3Wait([string]$Kind) {
+  $wait = Read-ProbeFields (Invoke-GmWait $Kind) GM_WAIT
+  if ($wait.run -cne $report.runtime.server.run -or $wait.scope -cne $TestScope -or
+      $wait.kind -cne $Kind -or [double]$wait.skipped -lt 0 -or [double]$wait.offset -lt [double]$wait.skipped - 0.000001 -or
+      [double]$wait.reached -lt [double]$wait.started + [double]$wait.skipped - 0.01) {
+    throw "快进时钟与本局不符 $($wait | ConvertTo-Json -Compress)"
+  }
+  Write-Host "[M1] $Kind 双端跳过 $($wait.skipped) 秒"
+  return $wait
+}
+
+function Confirm-C3CombinedHits($Data) {
+  $hp = [double]$Data.hpBefore
+  $seen = @{}
+  $cannonHits = 0
+  foreach ($impact in $Data.impacts) {
+    $key = "$($impact.salvo)/$($impact.index)"
+    if ($seen[$key]) { throw "同帧射击重复结算 $key" }
+    $seen[$key] = $true
+    if ($impact.salvo -ceq $Data.manualSalvo -and $impact.index -in "1","2","3") {
+      if ($impact.target -ceq "nil" -and $impact.hp -ceq "nil" -and [double]$impact.radius -eq 0) { continue }
+      $cannonHits++
+      $hp -= 40
+    } elseif ($impact.salvo -ceq $Data.autoSalvo -and $impact.index -ceq "1") {
+      $hp -= 100
+    } else {
+      throw "同帧射击收到意外弹号 $key"
+    }
+    if ($impact.target -cne $Data.voyage -or [double]$impact.hp -ne $hp) {
+      throw "同帧射击 $key 应命中 $($Data.voyage) 并剩 $hp，实际 $($impact.target) 剩 $($impact.hp)"
+    }
+  }
+  if ($seen.Count -ne 4 -or $cannonHits -lt 1 -or $hp -ne [double]$Data.botHp) {
+    throw "火炮和鱼雷须各有命中，四发逐项结算应与实船生命一致 $($Data | ConvertTo-Json -Depth 4 -Compress)"
+  }
+}
+
+function Skip-C3ChestWait([int]$Batch, [double]$ClaimedAt) {
+  $wait = Skip-C3Wait chest
+  if ([int]$wait.batch -ne $Batch -or [math]::Abs([double]$wait.deadline - $ClaimedAt - 180) -gt 0.01 -or
+      [double]$wait.reached -lt [double]$wait.deadline - 0.01) {
+    throw "第 $Batch 批刷新截止或时钟不符"
+  }
+  $wait.claimedAt = $ClaimedAt
+  return $wait
+}
+
+function Skip-C3RevivalWait([string]$DeathId, [bool]$Paused = $false) {
+  $wait = Skip-C3Wait revival
+  if ($wait.death -cne $DeathId -or $wait.paused -ne [string]$Paused -or
+      [double]$wait.reached -lt [double]$wait.deadline - 1.01) {
+    throw "复活时钟或暂停状态不符 $DeathId"
+  }
+  return $wait
 }

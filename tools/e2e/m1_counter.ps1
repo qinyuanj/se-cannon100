@@ -51,15 +51,18 @@ function Invoke-C3SaveBeforeLeave {
     throw "离场前 PC 甲未绑定第七步航次 $($watch | ConvertTo-Json -Compress)"
   }
   Save-C3Step "before_leave" @{ watch = $watch; A = $a; B = $b }
+  $inputPacket = Wait-C3Counter client "record_input()" M1_INPUT
   $recorded = Wait-C3Counter server "record_old()" M1_OLD
-  if ($recorded.entry -cne $last.entry -or $recorded.voyage -cne $last.voyage -or
+  if ($inputPacket.entry -cne $last.entry -or $inputPacket.voyage -cne $last.voyage -or
+      [int64]$inputPacket.seq -gt [int64]$recorded.controlSeq -or $inputPacket.epoch -cne $recorded.lastEpoch -or
+      $recorded.entry -cne $last.entry -or $recorded.voyage -cne $last.voyage -or
       $recorded.weaponEntry -cne $last.entry -or $recorded.weaponVoyage -cne $last.voyage -or
       $recorded.controlSeq -notmatch '^\d+$' -or [int64]$recorded.controlSeq -lt 1 -or
       $a.operations.Split(",") -cnotcontains $recorded.op) {
     throw "第七步旧信息或真实包记录不符 $($recorded | ConvertTo-Json -Compress)"
   }
   $profiles = Read-ContestGrowth
-  Save-C3Step "saved" @{ old = $recorded; A = $a; B = $b; profiles = $profiles }
+  Save-C3Step "saved" @{ inputPacket = $inputPacket; old = $recorded; A = $a; B = $b; profiles = $profiles }
 }
 
 function Invoke-C3Rejoin {
@@ -142,6 +145,10 @@ function Invoke-C3Counter {
   $expected = if ($PlayerSide -eq "A") { @{ hp = 0; death = $dead.death } } else { @{ wallet = $balance; progress = 75 } }
   $pc = Wait-Contest PC $expected
   Save-C3Step "frozen" @{ A = $dead; B = $won; PC = $pc; at = $sunk.sunkAt }
+  $revival = Skip-C3RevivalWait $dead.death
+  if ([math]::Abs([double]$revival.deadline - [double]$dead.reviveAt) -gt 0.01) {
+    throw "反杀冻结与快进起点不一致"
+  }
   $alive = Wait-Contest A @{
     entry = $victim.entry; hp = 500; maxHp = 500; level = 1; xp = 0; goal = 100; skills = "10"
     balance = 320; ammo = 2; reload = 6; history = 1; lastDeath = $dead.death; removed = 19; death = "nil"
@@ -159,7 +166,7 @@ function Invoke-C3Counter {
     $pc = Wait-Contest PC @{ voyage = $alive.voyage; hp = 500; wallet = 320; chosen = "10"; reload = 6 }
   }
   $writes = Invoke-DuelCode server "return require('server.main').contestProbe.writes()"
-  Save-C3Step "revived" @{ A = $alive; B = $won; PC = $pc; profiles = $profiles; writes = $writes }
+  Save-C3Step "revived" @{ revival = $revival; A = $alive; B = $won; PC = $pc; profiles = $profiles; writes = $writes }
 }
 
 function Invoke-C3Ending {
@@ -193,6 +200,7 @@ function Confirm-C3Handoff {
     throw "Handoff 必须是同隔离域的全新会话与双端运行号"
   }
   $savedOld = $savedStep.data.old
+  $inputPacket = $savedStep.data.inputPacket
   $report.contest = [ordered]@{
     steps = @(); passed = $false; playerSide = "A"; botSide = "B"
     initial = @{ run = $report.runtime.server.run; scope = $report.runtime.server.scope }
@@ -231,6 +239,9 @@ function Confirm-C3Handoff {
       entry = [string]$savedOld.entry; voyage = [string]$savedOld.voyage; op = [string]$savedOld.op
       epoch = [int64]$savedOld.epoch; weapon = [string]$savedOld.weapon; aimMode = [string]$savedOld.aimMode
       hasTarget = ($savedOld.hasTarget -eq "true")
+      inputSeq = [int64]$inputPacket.seq; inputEpoch = [int64]$inputPacket.epoch
+      dirX = ConvertFrom-C3Double $inputPacket.x; dirZ = ConvertFrom-C3Double $inputPacket.z
+      throttle = ConvertFrom-C3Double $inputPacket.throttle
       dx = ConvertFrom-C3Double $savedOld.dx; dz = ConvertFrom-C3Double $savedOld.dz
       range = ConvertFrom-C3Double $savedOld.range
       tx = ConvertFrom-C3Double $savedOld.tx; ty = ConvertFrom-C3Double $savedOld.ty
@@ -239,8 +250,9 @@ function Confirm-C3Handoff {
     $specLua = ConvertTo-C3LuaLiteral $spec
     $stale = Wait-C3Counter server "replay_recorded($specLua)" M1_STALE
     if ($stale.action -ne "reject" -or $stale.reason -cne "stale_entry" -or $stale.unchanged -ne "true" -or
-        $stale.noReceipt -ne "true" -or $stale.op -cne $savedOld.op) {
-      throw "上一局真实武器操作重放未失效 $($stale | ConvertTo-Json -Compress)"
+        $stale.controlReason -cne "stale_entry" -or $stale.authReason -cne "stale_entry" -or
+        $stale.controlSeq -cne $inputPacket.seq -or $stale.noReceipt -ne "true" -or $stale.op -cne $savedOld.op) {
+      throw "上一局操舵或武器操作重放未失效 $($stale | ConvertTo-Json -Compress)"
     }
     $first = Read-ContestGrowth
     $second = Read-ContestGrowth

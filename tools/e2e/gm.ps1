@@ -1,4 +1,5 @@
 # pwsh -NoProfile -File tools/e2e/gm.ps1 Start -Setup 'Warp;Speed 10;Give 2;Beri 500'
+# pwsh -NoProfile -File tools/e2e/gm.ps1 Batch 'Ready;Build 10,19;Hp 300;Drop 15'
 # pwsh -NoProfile -File tools/e2e/gm.ps1 Stop
 
 param(
@@ -18,6 +19,7 @@ $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../..")).ProviderPa
 $probePath = Join-Path $PSScriptRoot "gm_probe.lua"
 . (Join-Path $PSScriptRoot "playtest_workspace.ps1")
 . (Join-Path $PSScriptRoot "m1_stage.ps1")
+. (Join-Path $PSScriptRoot "gm_wait.ps1")
 
 function Show-GmHelp {
   Write-Host @"
@@ -25,8 +27,11 @@ SE 单人 PC 调试局，独立存档。玩家路径验收请运行 m1_acceptanc
 pwsh -NoProfile -File tools/e2e/gm.ps1 <动作> [参数] [-EditorInstance <地图名|pid|端口>]
 
 Start  新建调试局。首选 -FirstSkill 1、10（默认）或 23，可加 -Setup 'Warp;Speed 10;Give 2;Beri 500'
+Batch  在当前调试局依次执行操作，如 Batch 'Ready;Build 10,19;Hp 300;Drop 15'
 Status 查看生命、舰级、技能、余额、装备、位置与剩余冷却
 Ready  立即完成当前冷却             Speed  冷却倍率 1..100，1 恢复正常
+NextChest  停船且场上无在途弹时，让已领取宝箱的刷新计时到期
+NextRevive  唯一阵亡船的倒计时快进至末秒，遵守原有暂停条件
 Give   发放装备编号 1..28            Beri   增加 1..1000000 万贝里
 Hp     设置当前生命 1 至上限         Drop   领取奖励表第 2..18 行
 Level  等级 1..32，按前置补齐技能     Build  按顺序指定整套技能，如 '10,19'
@@ -37,8 +42,8 @@ Stop   结束本次调试，核对日志并恢复默认部署
 
 $scriptDir = $PSScriptRoot
 $actionKey = if ($Action) { $Action.ToLowerInvariant() } else { "" }
-$setupActions = "status", "ready", "speed", "give", "beri", "hp", "drop", "level", "build", "warp"
-$validActions = $setupActions + @("start","stop")
+$setupActions = "status", "ready", "speed", "give", "beri", "hp", "drop", "level", "build", "warp", "nextchest", "nextrevive"
+$validActions = $setupActions + @("start","stop","batch")
 if ($Help -or $actionKey -in @("", "-h", "--help", "help")) {
   Show-GmHelp
   exit 0
@@ -55,6 +60,10 @@ if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
     [Console]::Error.WriteLine("无法识别的多余参数: $($ExtraArgs -join ' ')")
     exit 2
   }
+}
+if ($actionKey -eq "batch" -and [string]::IsNullOrWhiteSpace($Value)) {
+  [Console]::Error.WriteLine("Batch 需要操作列表，如 'Ready;Hp 300'")
+  exit 2
 }
 if ($Setup -ne "" -and $actionKey -ne "start") {
   [Console]::Error.WriteLine("-Setup 仅用于 Start")
@@ -92,6 +101,11 @@ function Invoke-GmAction([string]$Name, [string]$RawValue) {
   if ($Name -notin $setupActions -and $Name -ne "stop") { throw "未知调试动作 $Name" }
   $argument = $RawValue.Trim()
   switch ($Name) {
+    { $_ -in "nextchest", "nextrevive" } {
+      if ($argument) { throw "$Name 无需参数" }
+      $kind = if ($Name -eq "nextchest") { "chest" } else { "revival" }
+      return Invoke-GmWait $kind
+    }
     "build" {
       $list = $argument -replace '\s*,\s*', ','
       if ($list -cnotmatch '^[0-9]+(,[0-9]+){0,31}$') { throw "Build 需要用逗号分隔的技能编号" }
@@ -234,7 +248,11 @@ try {
     } else {
       $st = Get-GmStatus
       if (-not $st.in_game_runtime -or $st.play_session -cne $state.playSession) { throw "GM 会话已结束或切换" }
-      Write-Host (Invoke-GmAction $actionKey $Value)
+      if ($actionKey -eq "batch") {
+        Invoke-GmSetup $Value
+      } else {
+        Write-Host (Invoke-GmAction $actionKey $Value)
+      }
     }
   }
 } catch {

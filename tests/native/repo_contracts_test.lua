@@ -132,8 +132,7 @@ describe("仓库机械契约", function()
     assert.are.same({ "tests/native", unit, slow }, cfg.mutate.ROOT)
     assert.are.equal("m2_offline_enumeration_test", cfg.mutate["exclude-pattern"])
     for _, lane in ipairs({ "default", "full" }) do
-      assert.are.same({ "tests/native", "tests/native/slow", unit, slow, contracts }, cfg[lane].ROOT)
-      assert.are.equal("repo_contracts_test", cfg[lane]["exclude-pattern"])
+      assert.are.same({ "tests/native", "tests/native/slow", unit, slow }, cfg[lane].ROOT)
     end
     local emmy = assert(json.decode(read(".emmyrc.json")))
     assert.are.equal("Lua5.4", emmy.runtime.version)

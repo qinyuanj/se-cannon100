@@ -33,7 +33,8 @@ $OutDir = [IO.Path]::GetFullPath($OutDir, $repo)
 $indexPath = Join-Path $OutDir "index.json"
 
 function Get-M1SourceHash {
-  $sources = Get-ChildItem client,common,server,tools/e2e -Recurse -File -Include *.lua,*.ps1 |
+  $sources = Get-ChildItem client,common,server,tools/e2e,tests/tla,tools/check_gameplay.ps1,tools/check_mutations.ps1,
+    tests/unit/se_cannon100/slow/m1_random_replay_test.lua -Recurse -File -Include *.lua,*.ps1,*.tla,*.cfg |
     Sort-Object FullName
   $manifest = foreach ($file in $sources) {
     $relative = [IO.Path]::GetRelativePath($repo, $file.FullName).Replace('\', '/')
@@ -46,6 +47,8 @@ function Get-M1SourceHash {
 function Invoke-M1Gates {
   $checks = [ordered]@{
     fast = { lua tools/cli.lua test fast --compact }
+    tlc = { & "$PSScriptRoot/../check_gameplay.ps1" -SelfTest }
+    mutations = { & "$PSScriptRoot/../check_mutations.ps1" }
     full = { lua tools/cli.lua test full --compact }
     emmylua = { lua tools/cli.lua emmylua }
     lint = { luacheck . --no-color --codes --quiet }
@@ -137,8 +140,11 @@ function Confirm-M1Index {
       $suite.mode -cne "SE Studio PC" -or -not $suite.build -or -not $suite.protocol -or -not $suite.map) {
     throw "归档缺少候选构建、提交、源码摘要、模式或地图"
   }
+  foreach ($aspect in "pacing", "impact", "controls") {
+    if ($suite.manualReview[$aspect] -notin "pending", "approved", "changes_requested") { throw "缺少体验签收记录 $aspect" }
+  }
   if (($suite.plan -join ",") -cne ($plan -join ",")) { throw "验收清单不符" }
-  foreach ($key in "fast", "full", "emmylua", "lint", "syntax", "diff", "powershell") {
+  foreach ($key in "fast", "tlc", "mutations", "full", "emmylua", "lint", "syntax", "diff", "powershell") {
     $path = Join-Path $OutDir "$key.log"
     if (-not $Only -and (Get-FileHash -LiteralPath $path).Hash -cne $suite.gates[$key]) {
       throw "$key 门禁回执缺失或发生变化"
@@ -186,6 +192,7 @@ if ($Resume) {
   $protocol = & lua -e 'print(require("common.m0.constants").PROTOCOL_VERSION)'
   $suite = [ordered]@{
     head = $head; sourceHash = $sourceHash; build = $build; protocol = $protocol; map = $map; mode = "SE Studio PC"
+    manualReview = [ordered]@{ pacing = "pending"; impact = "pending"; controls = "pending" }
     plan = $plan; gates = [ordered]@{}; runs = [ordered]@{}; current = $null; passed = $false
   }
   Save-M1Json $indexPath $suite

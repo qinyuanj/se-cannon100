@@ -28,12 +28,24 @@ if not server then
   local world = game:GetService("World")
   local probe = {}
   local handle = {}
+  -- CLI 往返可能超过短提示的可见期，只记录客户端实际显示过的本次拾取文字。
+  local shownId, shownText, shownRemaining, shownCooldown
+  local watch = run.Heartbeat:Connect(function()
+    local notice, pickup = presenter.currentNotice, presenter.view.pickup
+    if notice and pickup and notice.key == pickup.key and notice.kind == "confirmed"
+      and presenter.noticeNode and presenter.noticeNode.Visible and presenter.noticeLabel
+      and presenter.noticeLabel.Text == notice.text and shownId ~= pickup.id then
+      shownId, shownText = pickup.id, notice.text
+      shownRemaining = remaining(notice.expiresAt, presenter:_now(runtime))
+      shownCooldown = hud:get_debug_snapshot().cannonCooldown
+    end
+  end)
 
   local function read()
     local snapshot = assert(runtime.syncState.currentSnapshot, "请等本次 PC 入场")
     local combat = snapshot.combat or {}
     local growth = combat.growth or {}
-    local now = world:GetServerTime()
+    local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
     local fields = { "C3_SKILL", "run=" .. tostring(runtime.banner.runId) }
     local function add(key, value) fields[#fields + 1] = key .. "=" .. compact(value == nil and "nil" or value) end
     add("entry", snapshot.entryId)
@@ -72,6 +84,11 @@ if not server then
     add("lastReason", view.lastReason)
     add("toast", view.toast and compact(view.toast) or "nil")
     add("feedbackCount", view.feedbackCount)
+    local sealedFeedback = 0
+    for _, feedback in ipairs(hud.feedbackLog) do
+      if feedback.reason == "sealed" then sealedFeedback = sealedFeedback + 1 end
+    end
+    add("sealedFeedback", sealedFeedback)
     add("requests", view.shipActionRequests)
     add("projectiles", view.vfx and view.vfx.activeProjectileCount)
     add("open", panel:is_open() == true)
@@ -96,12 +113,17 @@ if not server then
     add("choiceIds", #choiceIds > 0 and table.concat(choiceIds, ",") or "none")
     local notice = presenter and presenter:get_notice() or nil
     add("notice", notice and compact(notice.text) or "none")
+    add("shownId", shownId)
+    add("shownText", shownText)
+    add("shownRemaining", shownRemaining)
+    add("shownCooldown", shownCooldown)
     add("noticeRemain", notice and notice.remaining or 0)
     add("rainFx", presenter and presenter.rainUnit ~= nil or false)
     return table.concat(fields, " ")
   end
 
   function probe.stop()
+    watch:Disconnect()
     if main.c3SkillProbe == handle then main.c3SkillProbe = nil end
     return "C3_CLIENT_STOP stopped=true"
   end
@@ -146,7 +168,7 @@ local function read(side)
   local current = assert(runtime.registry.sessionsByAccount[key], "会话不存在 side=" .. tostring(side))
   local state = current.combat or {}
   local growthState = state.growth or {}
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local fields = { "C3_SKILL", "side=" .. side, "run=" .. tostring(runtime.banner.runId),
     "scope=" .. tostring(scope), "time=" .. string.format("%.6f", now) }
   local function add(name, value)
@@ -156,6 +178,7 @@ local function read(side)
   add("entry", current.entryId)
   add("voyage", current.voyageId)
   add("version", current.snapshotVersion)
+  add("deathId", state.death and state.death.id)
   add("dead", state.death ~= nil or (type(state.hp) == "number" and state.hp <= 0))
   add("hp", state.hp)
   add("maxHp", state.maxHp)
@@ -254,10 +277,12 @@ local function finish_intent_and_record_receipt(state, sender, payload, decision
   if sender.accountKey == playerKey and result.message then
     local message, shot = result.message, result.shot
     local salvo = message.salvo
-    local firedAt = salvo and salvo.firedAt or world:GetServerTime()
+    local firedAt = salvo and salvo.firedAt or (main.gmClock and main.gmClock.now() or world:GetServerTime())
+    local session = runtime.registry.sessionsByAccount[playerKey]
     receipts[#receipts + 1] = {
       seq = #receipts + 1, kind = message.action or message.weapon, accepted = message.accepted,
       reason = message.reason or "nil", salvo = salvo and salvo.id or "nil",
+      sealRemaining = remaining(session.combat.sealedUntil, firedAt),
       cooldownDelta = message.cooldownUntil and (message.cooldownUntil - firedAt),
       readyDelta = shot and (shot.readyAt - firedAt),
       speed = shot and shot.speed, duration = salvo and salvo.duration, hp = decision.hp,
@@ -275,7 +300,7 @@ function probe.receipts(kind)
     if item.kind == kind then
       local fields = { "C3_RECEIPT" }
       for _, key in ipairs({ "seq", "kind", "accepted", "reason", "salvo", "cooldownDelta", "readyDelta",
-          "speed", "duration", "hp" }) do
+          "speed", "duration", "hp", "sealRemaining" }) do
         fields[#fields + 1] = key .. "=" .. tostring(item[key])
       end
       lines[#lines + 1] = table.concat(fields, " ")

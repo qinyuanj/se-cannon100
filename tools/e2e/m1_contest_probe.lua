@@ -87,7 +87,7 @@ local function state_fields(current, add)
   add("death", death and death.id)
   add("reviveAt", death and death.reviveAt)
   add("paused", death and death.paused)
-  add("remaining", death and math.max(death.paused and 1 or 0, death.reviveAt - world:GetServerTime()))
+  add("remaining", death and math.max(death.paused and 1 or 0, death.reviveAt - (main.gmClock and main.gmClock.now() or world:GetServerTime())))
   add("shield", state.shieldUntil)
   add("boost", state.boostUntil)
   add("sprint", state.sprintUntil)
@@ -115,7 +115,7 @@ end
 local function read_snapshot(current, roleLabel)
   local fields = { "M1_CONTEST", "run=" .. runtime.banner.runId }
   local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
-  add("time", world:GetServerTime())
+  add("time", (main.gmClock and main.gmClock.now() or world:GetServerTime()))
   if roleLabel then add("role", roleLabel) end
   add("pcSide", probe.pc_side)
   add("botSide", probe.bot_side)
@@ -164,7 +164,7 @@ local function read_snapshot(current, roleLabel)
       local effects = runtime.effectsByAccount[current.accountKey]
       if effects then
         add("speed", require("server.rules.continuous_effects").speed_multiplier(
-          effects, current.combat, world:GetServerTime()))
+          effects, current.combat, (main.gmClock and main.gmClock.now() or world:GetServerTime())))
         add("reviveShield", effects.shieldReviveUntil)
         add("bottleShield", effects.shieldBottleUntil)
       end
@@ -526,7 +526,7 @@ function probe.release_berths(failFirst)
       if current.accountKey ~= accountKey then return spawnHook(instance, current, player) end
       runtime.hooks.onSessionSpawned = spawnHook
       spawnHook = nil
-      probe.failedSpawn = world:GetServerTime()
+      probe.failedSpawn = (main.gmClock and main.gmClock.now() or world:GetServerTime())
       return false
     end
   end
@@ -551,7 +551,7 @@ function probe.watch_switch()
         probe.ammoSwitch = string.format(
           "M1_SWITCH id=%s ammo=%s damage=%s count=%d current=%d hp=%s fired=%.6f switched=%.6f ready=%.6f",
           id, salvo.ammo, tostring(shot.damage), #salvo.inFlight, pc.combat.ammoId, tostring(target.combat.hp),
-          salvo.firedAt, world:GetServerTime(), pc.combat.cooldowns.cannon)
+          salvo.firedAt, (main.gmClock and main.gmClock.now() or world:GetServerTime()), pc.combat.cooldowns.cannon)
       end
     end
   end)

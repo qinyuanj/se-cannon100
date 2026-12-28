@@ -421,6 +421,7 @@ function Invoke-C3Shop {
     if ($s.open -eq "true" -and $s.dead -eq "true" -and $s.balance -eq "150" -and $s.pendingBuy -eq "none") { return $s }
   } "阵亡商店未打开或初始余额非 150" 15
   $paused = Wait-C3Contest A @{ paused = "true"; death = $deathId } "开店暂停阵亡倒计时" 12
+  $revival = Skip-C3RevivalWait $deathId $true
   $lastSec = Wait-C3Contest A @{ paused = "true"; remaining = 1; balance = 150 } "倒计时停在最后 1 秒" 25
   Assert-C3 ([double]$lastSec.remaining -eq 1) "暂停后剩余时间不为 1 秒：$($lastSec.remaining)"
 
@@ -454,6 +455,7 @@ function Invoke-C3Shop {
         [double]$c.remaining -le 1.001) { return @{ shop = $s; a = $c } }
   } "切弹后商店未停在最后 1 秒" 12
   Save-C3Step "shop_replay_paused" ([ordered]@{
+    deathId = $deathId; revival = $revival
     buyOp = $buyOp; replayOp = $replayOp; revision = [int]$profReplay.A.revision
     balance = 50; remaining = [double]$switched.a.remaining; paused = $switched.a.paused; ammo = 2; owned = $switched.shop.owned
   })
@@ -938,13 +940,11 @@ return table.concat({ "M1_C3_PULL", "spawned=" .. stats.spawnedProjectiles, "spl
   Invoke-DuelCode server "if require('server.main').joinProbe then require('server.main').joinProbe.stop() end return 'ok'" | Out-Null
   Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 0 return 'north'" | Out-Null
 
-  $waitBatchSec = [int][math]::Ceiling($nextExpected - [double]$gate.serverTime + 30)
-  if ($waitBatchSec -lt 30) { $waitBatchSec = 30 }
+  $refresh = Skip-C3ChestWait ([int]$gate.batch) ([double]$gate.at)
   $batchTwo = Wait-Duel {
     $p = Read-C3Contest PC
     if ($p.chest -and $p.chest.EndsWith(":chest:1:2") -and $p.chestModel -ceq $p.chest) { return $p }
-    if ($nextExpected - [double]$p.time -gt 5) { Start-Sleep -Seconds 4 }
-  } "180 秒后客户端未出现第 2 批宝箱对象（预算 $waitBatchSec 秒）" $waitBatchSec
+  } "正式刷新后客户端未出现第 2 批宝箱对象" 10
   Start-Sleep -Milliseconds 400
   $siteTwo = Invoke-DuelCode server @'
 local m = require("server.main")
@@ -964,7 +964,9 @@ return table.concat({ "M1_C3_SITE", "batch=" .. s.batch, "active=" .. tostring(s
   Assert-C3 ([double]$pcNow.wallet -eq [double]$clientNow.wallet -and [double]$pcNow.wallet -eq [double]$profJoin.A.balance -and
       [double]$pcNow.hp -eq [double]$clientNow.hp -and $pcNow.voyage -ceq $clientNow.voyage -and
       $pcNow.claim -eq "nil") "中途加入双端快照或主档余额不一致 pc=$($pcNow._line) client=$($clientNow | ConvertTo-Json -Compress)"
+  $refresh.activeFrom = [double]$siteF.activeFrom
   Save-C3Step "join_batch_two" ([ordered]@{
+    refresh = $refresh
     firstId = $gate.id; secondId = $batchTwo.chest; model = $batchTwo.chestModel; batch = [int]$siteF.batch
     activeFrom = [double]$siteF.activeFrom; elapsed = [double]$siteF.activeFrom - [double]$gate.at; claim = $pcNow.claim
     spawned = [int]$pullEnd.spawned; splashes = [int]$pullEnd.splashes; aBalance = [double]$profJoin.A.balance; botVoyage = $siteF.botVoyage

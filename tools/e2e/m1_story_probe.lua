@@ -106,7 +106,7 @@ if server then
   end
   function story.shots() return table.concat(trace, "\n") end
   local connection = run.PreSimulation:Connect(function()
-    if replyAt and world:GetServerTime() >= replyAt then
+    if replyAt and (main.gmClock and main.gmClock.now() or world:GetServerTime()) >= replyAt then
       replyAt = nil
       if not contest.fire():find(":salvo:", 1, true) then helm.error = "reply_rejected" end
     end
