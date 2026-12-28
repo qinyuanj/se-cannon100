@@ -226,6 +226,15 @@ describe("样板负载 PC 探针", function()
     assert.matches("phase=firing", firing)
     assert.matches("enabled=8 ", firing)
     assert.matches("peakInFlight=160 ", firing)
+    local bounds = firing:match(" frameBounds=(%S+)")
+    assert.is_string(bounds)
+    assert.equal(closed.frameBounds, bounds)
+    assert.matches("^sailing:[%d.]+:[%d.]+,volley:[%d.]+:[%d.]+,autoAim:", bounds)
+    local seconds = 0
+    for first, last in bounds:gmatch("autoAim:([%d.]+):([%d.]+)") do
+      seconds = seconds + (tonumber(last) - tonumber(first))
+    end
+    assert.near(closed.steadySeconds, seconds, 0.000001)
     assert.equal(0, closed.botLeases)
     assert.equal(0, closed.inFlight)
   end)
@@ -235,6 +244,7 @@ describe("样板负载 PC 探针", function()
     assert.equal("volley_timeout", closed.stopReason)
     assert.equal(0, closed.autoCannon)
     assert.equal(0, closed.steadySeconds)
+    assert.matches("^sailing:[%d.]+:[%d.]+$", closed.frameBounds)
   end)
 
   it("满阶隔离新档让实连船与七艘机器人都以七阶出港并在同刻实发", function()

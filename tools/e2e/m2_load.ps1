@@ -27,11 +27,39 @@ function Read-M2Load([string]$Command = "read()") {
   return $sample
 }
 
-function Read-M2View([string]$Method = "read") {
-  $code = "return require('client.main').loadView.$Method()"
+function Get-M2FrameWindows($Sample, $View) {
+  $windows = [ordered]@{ clock = "Heartbeat"; duration_clock = "World.GetServerTime" }
+  foreach ($phase in "sailing", "volley", "autoAim") {
+    $window = [ordered]@{ status = "missing_bounds"; sample_count = $null; duration_s = $null; real_fps = $null }
+    $windows[$phase] = $window
+    if ($Sample.frameBounds -cnotmatch "(^|,)${phase}:") { continue }
+    $window.status = "missing_receipt"
+    if (!$View -or !$View["${phase}_status"] -or $null -eq $View["${phase}_count"] -or
+        $null -eq $View["${phase}_seconds"]) { continue }
+    $window.sample_count = [int]$View["${phase}_count"]
+    $window.duration_s = [double]$View["${phase}_seconds"]
+    if ($View["${phase}_status"] -eq "ok") {
+      if ($window.sample_count -le 0 -or $window.duration_s -le 0 -or !$View["${phase}_fps"]) { continue }
+      $window.real_fps = [double]$View["${phase}_fps"]
+    }
+    $window.status = $View["${phase}_status"]
+  }
+  return $windows
+}
+
+function Read-M2View([string]$Method = "read", $Sample) {
+  $argument = ""
+  if ($Sample.frameBounds -and $Sample.frameBounds -ne "none") {
+    if ($Sample.frameBounds -cnotmatch '\A(?:[a-zA-Z]+:[0-9.eE+-]+:[0-9.eE+-]+,?)+\z') {
+      throw "负载采样边界格式异常"
+    }
+    $argument = "'$($Sample.frameBounds)'"
+  }
+  $code = "return require('client.main').loadView.$Method($argument)"
   $line = if ($Method -eq "read") { Invoke-M2Query client $code } else { Invoke-DuelCode client $code }
   $view = Read-ProbeFields $line M2_VIEW
   if ($view.run -cne $report.runtime.client.run) { throw "客户端运行号不匹配 $line" }
+  if ($Sample) { $report.loadFrameWindows = Get-M2FrameWindows $Sample $view }
   $report.loadView = $view
   return $view
 }
@@ -48,6 +76,8 @@ function Invoke-M2Load {
   $stableSeconds = if ($FullTier) { 60 } else { 12 }
   $cannon, $torpedo = if ($FullTier) { 18, 2 } else { 3, 1 }
   $report.loadWindows = [ordered]@{}
+  $report.loadFrameWindows = Get-M2FrameWindows
+  $firing = $null
   $report.loadStages = [ordered]@{}
   $report.loadReadTimeouts = 0
   $report.manualReview = @{ steering = "pending"; impact = "pending" }
@@ -96,14 +126,14 @@ function Invoke-M2Load {
     } "首轮弹道未结算" 60 | Out-Null
     $report.loadWindows.volley = Read-M1Metrics $metricsHandle -Split
     Save-M2Checkpoint volleyResolved
-    Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))" | Out-Null
+    $aim = Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))"
     Save-M2Checkpoint aimRequested
     if ($FullTier) {
       Move-C3Ship A 120 67
       Save-M2Checkpoint steeringComplete
     }
     $impact = Wait-Duel {
-      $view = Read-M2View
+      $view = Read-M2View -Sample $aim
       if ([int]$view.damageTexts -gt 0 -and $view.sample -ne "none") { return $view }
     } "客户端缺少有效受击与飘字" 60
     Save-M2Checkpoint impactReceived
@@ -135,7 +165,7 @@ function Invoke-M2Load {
     } else {
       $report.loadWindows.autoAim = $aimMetrics
     }
-    $firing.view = Read-M2View
+    $firing.view = Read-M2View -Sample $firing
     Save-C3Step firing $firing
     if ([double]$firing.steadySeconds -le 0) { throw "没有有效自瞄交火窗口" }
     $rate = [double]$firing.steadyWrites * 60 / [double]$firing.steadySeconds
@@ -169,10 +199,11 @@ function Invoke-M2Load {
         Save-Report
       }
       $report.stopRequested = Read-M2Load "stop()"
+      $frameSample = $firing ?? $report.interruptedFiring ?? $report.stopRequested
       if (-not $started -and $report.stopRequested.phase -eq "idle") { throw "船队启动失败，无需等待清场" }
       $closed = Wait-Duel {
         $sample = Read-M2Load
-        $view = Read-M2View
+        $view = Read-M2View -Sample $frameSample
         if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0") { $report.waitingPool = $view }
         if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
         Save-Report

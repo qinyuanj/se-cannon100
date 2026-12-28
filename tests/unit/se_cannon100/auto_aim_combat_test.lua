@@ -31,6 +31,26 @@ local function set_entitlements(bus, accountKey, entitlements)
   session_registry.update_progress_and_entitlements(bus.server.registry, accountKey, 0, entitlements)
 end
 
+local function selectable_session(accountKey, x, z, entitled)
+  return {
+    accountKey = accountKey,
+    entryId = "entry-" .. accountKey,
+    voyageId = "voyage-" .. accountKey,
+    state = constants.SESSION_STATE.ACTIVE,
+    entitlements = entitled and { autoAimOwned = true, autoAimEnabled = true } or nil,
+    shipPosition = pos(x, z),
+    shipHeadingDeg = 0,
+    combat = {
+      hp = 500,
+      maxHp = 500,
+      hullTier = 1,
+      skin = "skin_01",
+      cooldowns = {},
+      growth = { skills = {}, choices = {} },
+    },
+  }
+end
+
 local function receipts_for(bus, accountKey)
   local internal = bus.server.registry.sessionsByAccount[accountKey]
   local list = {}
@@ -153,6 +173,85 @@ describe("永久自瞄索敌与 PostSimulation 发射", function()
     local second = session_registry.get_session(bus.server.registry, "target_z")
     assert.are.equal("target_a", auto_aim_rule.select_target(state, shooter, "torpedo", bus.now, { first, second }).accountKey)
     assert.are.equal("target_a", auto_aim_rule.select_target(state, shooter, "torpedo", bus.now, { second, first }).accountKey)
+  end)
+
+  it("帧内候选索引与全量候选选出同一目标，仍按距离与 accountKey 稳定平局", function()
+    local bus = make_bus()
+    local sessions = { selectable_session("alpha", -200, -200, true) }
+    for index = 1, 99 do
+      local accountKey = string.format("target-%03d", index)
+      local x = index == 1 and -180 or (-280 + (index % 10) * 52)
+      local z = index == 1 and -200 or (-240 + (index // 10) * 48)
+      sessions[#sessions + 1] = selectable_session(accountKey, x, z)
+    end
+    local state = { scene = scene }
+    local shooter = sessions[1]
+    local index = auto_aim_rule.build_index(sessions)
+    for _, weapon in ipairs(auto_aim_rule.WEAPONS) do
+      local direct = auto_aim_rule.select_target(state, shooter, weapon, bus.now, sessions)
+      local indexed = auto_aim_rule.select_target(state, shooter, weapon, bus.now, sessions, nil, index)
+      assert.is_not_nil(direct)
+      assert.are.equal(direct.accountKey, indexed.accountKey)
+    end
+  end)
+
+  it("空间索引让射手只读取粗筛范围内的候选位置，不逐帧触碰全场舰船", function()
+    local bus = make_bus()
+    local sessions = { selectable_session("alpha", -200, -200, true) }
+    for index = 1, 99 do
+      local accountKey = string.format("target-%03d", index)
+      local x = index == 1 and -180 or (-280 + (index % 10) * 52)
+      local z = index == 1 and -200 or (-240 + (index // 10) * 48)
+      sessions[#sessions + 1] = selectable_session(accountKey, x, z)
+    end
+    local state = { scene = scene }
+    local shooter = sessions[1]
+    local index = auto_aim_rule.build_index(sessions)
+    local damageable, accesses = {}, 0
+    for _, candidate in ipairs(sessions) do
+      damageable[candidate] = true
+      if candidate ~= shooter then
+        local position = candidate.shipPosition
+        candidate.shipPosition = setmetatable({}, {
+          __index = function(_, key)
+            accesses = accesses + 1
+            return position[key]
+          end,
+        })
+      end
+    end
+    local direct = auto_aim_rule.select_target(state, shooter, "cannon", bus.now, sessions, damageable)
+    local directAccesses = accesses
+    accesses = 0
+    local indexed = auto_aim_rule.select_target(state, shooter, "cannon", bus.now, sessions, damageable, index)
+    assert.are.equal(direct.accountKey, indexed.accountKey)
+    -- 粗筛读取 99 艘候选各 x/z，命中预览再读取选中目标一次 x/z。
+    assert.are.equal(200, directAccesses)
+    assert.is_true(accesses > 0 and accesses < directAccesses)
+  end)
+
+  it("自瞄运行阶段每步只建一次候选索引，并把索引交给两件武器的索敌", function()
+    local bus = make_bus()
+    bus.server:update_ship_pose("alpha", pos(-100, -50), 0)
+    bus.server:register_bot({ accountKey = "target" })
+    bus.server:update_ship_pose("target", pos(-80, -50), 0)
+    set_entitlements(bus, "alpha", ENTITLED)
+    local originalBuild, originalSelect = auto_aim_rule.build_index, auto_aim_rule.select_target
+    local builds, indexedCalls = 0, 0
+    auto_aim_rule.build_index = function(...)
+      builds = builds + 1
+      return originalBuild(...)
+    end
+    auto_aim_rule.select_target = function(state, session, weapon, now, sessions, damageable, index)
+      if index then indexedCalls = indexedCalls + 1 end
+      return originalSelect(state, session, weapon, now, sessions, damageable, index)
+    end
+    local ok, err = pcall(function() bus:post(0) end)
+    auto_aim_rule.build_index, auto_aim_rule.select_target = originalBuild, originalSelect
+    if not ok then error(err) end
+    assert.are.equal(1, builds)
+    assert.are.equal(2, indexedCalls)
+    assert.is_true(#receipts_for(bus, "alpha") > 0)
   end)
 
   it("船心近但炮口超程的目标被跳过，选择炮口可达目标；仅有炮口超程目标时不提交不刷日志", function()

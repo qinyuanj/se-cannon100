@@ -113,6 +113,7 @@ function battle.new(options)
     sequence = 0,
     previous = {},
     lastTime = nil,
+    layouts = {},
     effects = { byAccount = {} },
     ramContacts = {},
   }
@@ -441,8 +442,7 @@ local function runtime_pose(ship, ratio)
   return original_pose(ship, ratio)
 end
 
-local function schedule_harbor_repair(frame, ship, since, out)
-  local enter, leave = geometry.harbor_interval(frame.scene.harbor, ship.from.position, ship.to.position)
+local function schedule_harbor_repair(frame, ship, enter, leave, since, out)
   if not enter then
     return nil
   end
@@ -511,7 +511,9 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
   return {
     pose = pose,
     leftHarbor = enter == 0 and leave < 1,
-    repairSince = schedule_harbor_repair(frame, ship, previous and previous.repairSince, harborRepairs),
+    repairSince = schedule_harbor_repair(
+      frame, ship, enter, leave, previous and previous.repairSince, harborRepairs
+    ),
   }
 end
 
@@ -1052,6 +1054,7 @@ function battle.advance(state, sessions, field, now, repairs)
     effectHeap = {},
     ticks = {},
     rams = {},
+    layouts = {},
   }
   local boundaryEvents, harborRepairs, ramEvents, actionEvents = {}, {}, {}, {}
   local history = {}
@@ -1107,12 +1110,14 @@ function battle.advance(state, sessions, field, now, repairs)
 
   local shotHeap = {}
   frame.grid = ship_grid.new(frame.ships)
-  local function refresh_shots()
+  local function refresh_shots(removedChest)
     shotHeap = {}
     frame.paths = {}
     for _, shotState in ipairs(shotStates) do
       if not shotState.resolved then
-        shotState.event = projectile.trace(frame, shotState.shot, shotState.index, shotState.ignoreChests)
+        if not removedChest or (shotState.event and shotState.event.target == removedChest) then
+          shotState.event = projectile.trace(frame, shotState.shot, shotState.index, shotState.ignoreChests)
+        end
         if shotState.event then
           heap_push(shotHeap, shotState, shot_state_less)
         end
@@ -1304,7 +1309,7 @@ function battle.advance(state, sessions, field, now, repairs)
         end
       end
     end
-    refresh_shots()
+    refresh_shots(target)
   end
 
   local function resolve_bottle_pickup(chosen, eventOrder)
@@ -1589,7 +1594,7 @@ function battle.advance(state, sessions, field, now, repairs)
       frame.changes[#frame.changes + 1] = ship.session
     end
   end
-  state.lastTime, state.previous = now, history
+  state.lastTime, state.previous, state.layouts = now, history, frame.layouts
   return frame
 end
 

@@ -103,11 +103,26 @@ local function destroy_unit_safely(unit)
   end
 end
 
-function ship_presentation.find_authoritative_ship(world, voyageId)
+-- 已绑定船体仍在同一世界层级内时直接复用，避免每个心跳递归查找全部后代。
+local function still_in_world(unit, world, targetName)
+  if not unit or unit.Name ~= targetName then
+    return false
+  end
+  if type(unit.IsDescendantOf) == "function" then
+    local ok, inside = pcall(unit.IsDescendantOf, unit, world)
+    return ok and inside == true
+  end
+  return unit.Parent ~= nil
+end
+
+function ship_presentation.find_authoritative_ship(world, voyageId, boundUnit)
   if not world or type(voyageId) ~= "string" or #voyageId == 0 then
     return nil
   end
   local targetName = constants.SHIP_UNIT_NAME_PREFIX .. voyageId
+  if still_in_world(boundUnit, world, targetName) then
+    return boundUnit
+  end
   if world.FindFirstChild then
     return world:FindFirstChild(targetName, true)
   end
@@ -212,10 +227,16 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
     end,
     -- ModelUnit 无 ModelBindParent。父子层级管理销毁，移动时单独更新模型枢轴。
     follow = function(handle, shipPivot)
-      if handle.shipPivot ~= shipPivot then
-        handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
-        handle.shipPivot = shipPivot
+      local previous = handle.shipPivot
+      if previous == shipPivot then
+        return
       end
+      if previous and type(shipPivot.FuzzyEq) == "function" and shipPivot:FuzzyEq(previous, 0) then
+        handle.shipPivot = shipPivot
+        return
+      end
+      handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
+      handle.shipPivot = shipPivot
     end,
     detach = function(handle, shipRootUnit)
       if not handle then

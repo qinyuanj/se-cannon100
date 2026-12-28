@@ -677,6 +677,165 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.equal(0, scans)
   end)
 
+  it("远船实体按缓存复用，销毁后换绑，离场清引用并重新查找", function()
+    local s = make_scene()
+    local lookups = 0
+    local originalFind = s.world.FindFirstChild
+    function s.world:FindFirstChild(name, recursive)
+      lookups = lookups + 1
+      return originalFind(self, name, recursive)
+    end
+    local area = {}
+    local hulls = {}
+    for index = 1, 99 do
+      local id = string.format("far-%03d", index)
+      local hull = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(index, 0, index), ModelVisible = true,
+      })
+      hull.Parent = s.worldRoot
+      hulls[id] = hull
+      area[id] = { kind = "ship", id = id, position = vec(index, 0, index), hp = 300, maxHp = 500 }
+    end
+    s.hooks.onAreaChanged(s.runtime, area, nil)
+    assert.are.equal(99, lookups)
+    for _ = 1, 5 do s.tick(0.1) end
+    s.hooks.onAreaChanged(s.runtime, area, nil, true, true)
+    s.tick(0.1)
+    assert.are.equal(99, lookups)
+
+    local target = hulls["far-007"]
+    target:PivotTo(ship_fixture.cframe(107, 0, 207, 0))
+    s.tick(0.1)
+    local visual = s.combatHud.vfx.shipVisuals["far-007"]
+    assert.are.equal(target, visual.hull)
+    assert.is_near(107, visual.barNode.Position.x, 1e-6)
+    assert.is_near(207, visual.barNode.Position.z, 1e-6)
+
+    target:Destroy()
+    s.tick(0.1)
+    assert.are.equal(100, lookups)
+    local replacement = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "far-007", Position = vec(207, 0, 307), ModelVisible = true,
+    })
+    replacement.Parent = s.worldRoot
+    s.tick(0.1)
+    assert.are.equal(101, lookups)
+    visual = s.combatHud.vfx.shipVisuals["far-007"]
+    assert.are.equal(replacement, visual.hull)
+    assert.is_false(replacement.ModelVisible)
+    assert.is_near(207, visual.barNode.Position.x, 1e-6)
+    assert.is_near(307, visual.barNode.Position.z, 1e-6)
+
+    area["far-007"] = nil
+    s.hooks.onAreaChanged(s.runtime, area, nil, true, true)
+    assert.is_nil(s.combatHud.vfx.shipVisuals["far-007"])
+    assert.is_true(replacement.ModelVisible)
+    area["far-007"] = { kind = "ship", id = "far-007", position = vec(207, 0, 307), hp = 300, maxHp = 500 }
+    s.hooks.onAreaChanged(s.runtime, area, nil, true, true)
+    assert.are.equal(102, lookups)
+    assert.are.equal(replacement, s.combatHud.vfx.shipVisuals["far-007"].hull)
+
+    s.combatHud.vfx:clear_presentation()
+    assert.is_nil(s.combatHud.vfx.shipIndex)
+    assert.is_nil(s.combatHud.vfx.shipVisuals["far-007"])
+    assert.is_true(replacement.ModelVisible)
+  end)
+
+  it("血条按差值写入，hp 原地归零与复活重建不残留旧缓存", function()
+    local s = make_scene()
+    local remoteHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    remoteHull.Parent = s.worldRoot
+    local remote = {
+      kind = "ship", id = "v2", position = vec(1, 0, 1), hp = 350, maxHp = 500, shieldUntil = 104,
+    }
+    local area = { v2 = remote }
+    s.hooks.onAreaChanged(s.runtime, area, nil)
+    s.tick(0.1)
+    local barNode = assert(s.combatHud.vfx.shipVisuals.v2.barNode)
+    local hpBar = barNode:FindFirstChild("bar_生命")
+    local hpLabel = barNode:FindFirstChild("label_生命")
+    local shieldLabel = barNode:FindFirstChild("label_护盾")
+
+    local writes = {}
+    local function track(node, tag, keys)
+      local mt = getmetatable(node)
+      local methods = mt.__index
+      writes[tag] = {}
+      local shadow = {}
+      for _, key in ipairs(keys) do rawset(node, key, nil) end
+      setmetatable(node, {
+        __index = function(target, key)
+          if shadow[key] ~= nil then return shadow[key] end
+          local value = rawget(target, key)
+          if value ~= nil then return value end
+          return methods[key]
+        end,
+        __newindex = function(_, key, value)
+          local bucket = writes[tag]
+          bucket[key] = (bucket[key] or 0) + 1
+          shadow[key] = value
+        end,
+      })
+    end
+    track(barNode, "bar", { "Position" })
+    track(hpBar, "hpBar", { "Percent" })
+    track(hpLabel, "hpLabel", { "Text" })
+    track(shieldLabel, "shield", { "Visible", "Text" })
+
+    s.tick(0.1)
+    assert.are.equal(nil, writes.bar.Position)
+    assert.are.equal(nil, writes.hpBar.Percent)
+    assert.are.equal(nil, writes.hpLabel.Text)
+    assert.are.equal(nil, writes.shield.Visible)
+    assert.are.equal(nil, writes.shield.Text)
+
+    remoteHull:PivotTo(ship_fixture.cframe(70, 0, 55, 0))
+    s.tick(0.1)
+    assert.are.equal(1, writes.bar.Position)
+    assert.are.equal(nil, writes.hpBar.Percent)
+    assert.are.equal(nil, writes.hpLabel.Text)
+
+    writes.bar.Position = nil
+    remote.hp = 250
+    s.tick(0.1)
+    assert.are.equal(1, writes.hpBar.Percent)
+    assert.are.equal(1, writes.hpLabel.Text)
+    assert.are.equal("250 / 500", hpLabel.Text)
+    assert.are.equal(nil, writes.bar.Position)
+    assert.are.equal(nil, writes.shield.Visible)
+
+    writes.hpBar.Percent, writes.hpLabel.Text, writes.shield.Text = nil, nil, nil
+    s.state.serverNow = 101.2
+    s.tick(0.1)
+    assert.are.equal(1, writes.shield.Text)
+    assert.are.equal("护盾 3s", shieldLabel.Text)
+    assert.are.equal(nil, writes.shield.Visible)
+    assert.are.equal(nil, writes.hpBar.Percent)
+
+    writes.shield.Text = nil
+    s.state.serverNow = 104.2
+    s.tick(0.1)
+    assert.are.equal(1, writes.shield.Visible)
+    assert.is_false(shieldLabel.Visible)
+    assert.are.equal(nil, writes.shield.Text)
+
+    remote.hp = 0
+    s.tick(0.1)
+    assert.is_nil(s.combatHud.vfx.shipVisuals.v2)
+    assert.is_true(remoteHull.ModelVisible)
+    assert.is_true(barNode._destroyed)
+
+    remote.hp = 300
+    s.tick(0.1)
+    local rebuilt = s.combatHud.vfx.shipVisuals.v2
+    assert.are_not.equal(barNode, rebuilt.barNode)
+    assert.are.equal(60, rebuilt.barNode:FindFirstChild("bar_生命").Percent)
+    assert.are.equal("300 / 500", rebuilt.barNode:FindFirstChild("label_生命").Text)
+    assert.is_false(rebuilt.barNode:FindFirstChild("label_护盾").Visible)
+  end)
+
   it("区域包与心跳同刻刷新时保留本帧船尾迹，下一帧停船收回", function()
     local s = make_scene()
     s.hull:PivotTo(ship_fixture.cframe(51, 0, 50, 0))

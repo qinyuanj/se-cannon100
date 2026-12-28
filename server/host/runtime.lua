@@ -356,10 +356,12 @@ function runtime.start(hooks)
     if #log > AUTO_AIM_LOG_LIMIT then table.remove(log, 1) end
   end
 
-  local function try_auto_fire(session, weapon, candidates, now, damageable)
+  local function try_auto_fire(session, weapon, candidates, now, damageable, candidateIndex)
     local retries = retryBySession[session]
     if retries and retries[weapon] and now < retries[weapon] then return false end
-    local target = auto_aim_rule.select_target(fighting, session, weapon, now, candidates, damageable)
+    local target = auto_aim_rule.select_target(
+      fighting, session, weapon, now, candidates, damageable, candidateIndex
+    )
     if not target then return false end
 
     autoOperationSeq = autoOperationSeq + 1
@@ -405,13 +407,15 @@ function runtime.start(hooks)
     for _, session in pairs(registry.sessionsByAccount) do
       candidates[#candidates + 1] = session
     end
+    local candidateIndex = auto_aim_rule.build_index(candidates)
     local queued = false
     local damageable = {}
     for _, session in ipairs(shooters) do
       local manual = manualWeapons[session.accountKey]
       local fired = false
       for _, weapon in ipairs(auto_aim_rule.WEAPONS) do
-        if not (manual and manual[weapon]) and try_auto_fire(session, weapon, candidates, now, damageable) then
+        if not (manual and manual[weapon])
+          and try_auto_fire(session, weapon, candidates, now, damageable, candidateIndex) then
           fired = true
         end
       end
