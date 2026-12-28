@@ -39,6 +39,10 @@ migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS = 1.6
 migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER = 1.5
 migrated_manifest.TEN_KILL_LINEAR_SCALE = migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER ^ (1 / 3)
 
+function migrated_manifest.ten_kill_scaled(streak)
+  return (streak or 0) >= 10
+end
+
 local function copy_vec3(vec, defaultY)
   if type(vec) ~= "table" then
     return { x = 0, y = defaultY or 0, z = 0 }

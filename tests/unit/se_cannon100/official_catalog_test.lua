@@ -75,6 +75,17 @@ local function cross_check_local_source(csvIndex)
 end
 
 describe("common.assets.official_catalog", function()
+  it("技能图标按业务键取本图已登记图片，临时资源与异类 URI 回退", function()
+    local key = "icon_skill_28"
+    local image = "custom://exampleImage28"
+    assert.are.equal(image, official_catalog.icon_uri(key, { [key] = image }))
+    for _, invalid in ipairs({ "custmp://example", "official://mesh/1", "custom://", "icons/28.png" }) do
+      assert.are.equal("official://image/12007", official_catalog.icon_uri(key, { [key] = invalid }))
+    end
+    assert.are.equal("official://image/14116", official_catalog.icon_uri("icon_skill_30"))
+    assert.are.equal("official://image/14118", official_catalog.icon_uri("icon_skill_10"))
+  end)
+
   it("默认官方表现选配清单通过严格校验且返回独立深拷贝", function()
     local cat1 = official_catalog.get_catalog()
     local ok, errCode, detail = official_catalog.validate_catalog(cat1)

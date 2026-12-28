@@ -317,12 +317,13 @@ function combat_view.project_aim(pose, aim, combat, serverNow, seaY, profile)
         equipment = combat.equipment,
         ammoId = selectedAmmo,
         skinKey = combat.skin,
+        streak = combat.streak,
     }
     local ship = ship_stats.resolve(statsProfile)
     local fullPose = {
         position = { x = p.x, y = p.y, z = p.z },
         headingDeg = headingDeg,
-        scale = pose.scale or 1,
+        scale = pose.scale,
         voyageId = pose.voyageId or combat.voyageId or "preview",
         accountKey = pose.accountKey,
         entryId = pose.entryId,

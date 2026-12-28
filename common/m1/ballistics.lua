@@ -1,13 +1,12 @@
 local manifest = require("common.assets.migrated_manifest")
-local ship_stats = require("common.m1.ship_stats")
+local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
 
 local ballistics = {}
 
--- Lv1 右舷前后炮端面实测 z 为 0.548、-0.546 米。两舷按平均炮距对称布置，中炮对齐美术挂点。
-local GUN_SPACING = 0.547
--- 层距、鱼雷深度和管距为联调初值，单位米。
-local DECK_SPACING = 0.5
+-- 两舷按平均炮距对称布置，中炮对齐美术挂点。鱼雷深度和管距为联调初值，单位米。
+local GUN_SPACING = ship_stats.GUN_SPACING
+local DECK_SPACING = ship_stats.DECK_SPACING
 local TORPEDO_DEPTH = 0.5
 local TUBE_SPACING = 1
 local EPSILON = 1e-9
@@ -46,7 +45,7 @@ function ballistics.project(ship, pose, intent, firedAt, salvoId)
   local pos = pose.position
   local yaw = math.rad(pose.headingDeg)
   local forwardX, forwardZ = math.sin(yaw), math.cos(yaw)
-  local scale = pose.scale or 1
+  local scale = pose.scale or ship.scale or 1
   local dx, dz, distance = forwardX, forwardZ, shot.range
   if intent.target then
     dx, dz = intent.target.x - pos.x, intent.target.z - pos.z

@@ -361,6 +361,29 @@ local function find_entry(interactables, name)
 end
 
 describe("M1 选卡 EUI 面板与宿主接线", function()
+  it("同手换肤刷新下一档生命，补选只剩一张时禁用旧格", function()
+    local scene = make_scene()
+    local first = make_snapshot()
+    first.combat.skin = "skin_02"
+    scene.hooks.onSnapshotApplied(scene.runtime, first)
+    local text = scene.screen:FindFirstChild("m1_skill_description_3", true)
+    assert.matches("最大生命 660", text.Text, 1, true)
+    scene.hooks.onSnapshotApplied(scene.runtime, make_snapshot({ snapshotVersion = 2 }))
+    assert.matches("最大生命 550", text.Text, 1, true)
+    local last = make_snapshot({ snapshotVersion = 3, growth = {
+      level = 24, experience = 0, choices = { 10 },
+      skills = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 },
+    } })
+    scene.hooks.onSnapshotApplied(scene.runtime, last)
+    for index = 2, 3 do
+      local button = scene.screen:FindFirstChild("m1_skill_choice_" .. index, true)
+      assert.is_false(button.Visible)
+      assert.is_true(button.Disabled)
+      button.OnClicked:Fire()
+    end
+    assert.are.equal(0, #scene.state.shipActions)
+  end)
+
   it("首选全屏展示三项候选并公开可点按位置，锁港、拦截操作且只发约定字段", function()
     local scene = make_scene()
     local panel = scene.panel

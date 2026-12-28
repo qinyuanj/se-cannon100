@@ -56,6 +56,21 @@ local function apply(state, snapshot, now)
 end
 
 describe("M1 选卡视图与请求门控", function()
+  it("满级补选显示实装生命和下一阶单舷炮位、鱼雷管数", function()
+    local snapshot = make_snapshot({ growth = {
+      level = 32, experience = 0,
+      skills = { 10, 19, 27, 20, 21, 28, 22, 23, 29, 24, 25 },
+      choices = { 1, 26, 30 },
+    } })
+    snapshot.combat.skin = "skin_09"
+    local view = apply(skill_view.new(), snapshot)
+    assert.are.equal("满级", view.experienceLabel)
+    assert.are.equal(21, view.pendingCount)
+    assert.matches("最大生命 5700", view.choices[2].description, 1, true)
+    assert.matches("单舷 10 炮 · 2 管鱼雷", view.choices[3].description, 1, true)
+    assert.matches("伤害 2052", view.choices[1].description, 1, true)
+  end)
+
   it("首选以主档快照展示等级经验三项候选，即使 controllable=false 仍可提交", function()
     local state = skill_view.new()
     local view = apply(state, make_snapshot({ controllable = false }), 100)

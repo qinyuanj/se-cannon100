@@ -17,8 +17,7 @@ function Methods:find_flow(deathId)
 end
 
 local function publish(runtime, flow, fields)
-  local msg = registry.update_kill_state(runtime.registry, flow.killerAccountKey, flow.killerEntryId, fields)
-  if msg then runtime:send_message(flow.killerAccountKey, msg) end
+  runtime:update_kill_state(flow.killerAccountKey, flow.killerEntryId, fields)
 end
 
 local function receipt(flow, status)

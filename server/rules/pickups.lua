@@ -362,10 +362,11 @@ function pickups.grant_heal(combat, percent, maxHp)
 end
 
 -- state.driftCandidates 非 nil 时只验证给定备选顺序，空表即无可用落点。
-function pickups.drift_destination(state, others)
+function pickups.drift_destination(state, others, reach)
+  reach = reach or pickup_sea.HULL_RADIUS
   local seaY = is_finite(state.obstacles.sea.y) and state.obstacles.sea.y or 0
   local function accept(candidate)
-    return pickup_sea.valid_drift_position(state.obstacles, candidate, others)
+    return pickup_sea.valid_drift_position(state.obstacles, candidate, others, reach)
   end
   if state.driftCandidates ~= nil then
     assert(type(state.driftCandidates) == "table", "driftCandidates must be a list")
@@ -376,7 +377,7 @@ function pickups.drift_destination(state, others)
     end
     return nil
   end
-  local inset = pickup_sea.HULL_RADIUS + pickup_sea.SHIP_BUFFER / 2
+  local inset = reach + pickup_sea.SHIP_BUFFER / 2
   return pickup_sea.search(state.obstacles, state.random, inset, accept)
 end
 

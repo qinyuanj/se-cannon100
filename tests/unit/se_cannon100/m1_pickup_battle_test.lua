@@ -731,6 +731,21 @@ describe("M1 拾取战斗层：瓶子生命周期、扫掠与六种效果", func
     assert.are.equal(350, rammer.combat.hp)
   end)
 
+  it("迷航落点按双方实际受击盒留出十杀船余量", function()
+    local state, field = fresh()
+    local first = make_session("alpha", 40, 0, 270)
+    local second = make_session("beta", 25, 0, 90)
+    first.combat.streak, second.combat.streak = 10, 11
+    local sessions = { first, second }
+    step(state, sessions, field, 0)
+    step(state, sessions, field, 5)
+    move_bottle(only_bottle(state), 40, 0)
+    pickups.set_roll(state.pickups, "bottle", 81)
+    state.pickups.driftCandidates = { { x = 17.7, z = 0 }, { x = 17, z = 0 } }
+    local frame = step(state, sessions, field, 6)
+    assert.are.same({ x = 17, y = 0, z = 0 }, frame.pickups[1].destination)
+  end)
+
   it("迷航跳过中间瓶与舰船、安全落点瞬移，无解留原地", function()
     local state, field = fresh()
     local teleporter = make_session("alpha", 200, 100, 270, { skills = { 1 } })

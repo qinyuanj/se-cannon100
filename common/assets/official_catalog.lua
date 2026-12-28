@@ -1358,6 +1358,15 @@ function official_catalog.get_catalog()
   }
 end
 
+-- imageAliases 只接受本图 CustomAsset 的 image 分类，不能从 custom:// 自身推断资源类型。
+function official_catalog.icon_uri(key, imageAliases)
+  local entry = ENTRIES_BY_KEY[key]
+  if not entry or entry.assetType ~= T.IMAGE then return nil end
+  local image = imageAliases and imageAliases[key]
+  if type(image) == "string" and image:match("^custom://[%w_-]+$") then return image end
+  return entry.assetUri or entry.temporaryFallbackUri
+end
+
 function official_catalog.get_entry(key)
   if not is_non_empty_string(key) then
     return nil

@@ -54,6 +54,20 @@ local function bot_fire(bus, weapon, id)
 end
 
 describe("M1 服务端实弹", function()
+  it("十杀扩大水下受击边界和发射阵列，十一杀保持倍率", function()
+    for _, streak in ipairs({ 9, 10, 11 }) do
+      local bus = start()
+      local id = target(bus, 1.8, 25)
+      change(bus, "target", { streak = streak })
+      change(bus, "alpha", { streak = streak })
+      local shot = fire(bus, tap("torpedo"))
+      bus:step(shot.salvo.duration)
+      assert.are.equal(streak == 9 and 500 or 400, bus.client.syncState.area.objects[id].hp)
+      assert.is_near(streak == 9 and 1 or 1.5, shot.salvo.scale ^ 3, 1e-6)
+      assert.is_near(-0.5 * shot.salvo.scale, shot.salvo.origin.y, 1e-6)
+    end
+  end)
+
   it("港外按船头发射三炮，重复请求不重发，三弹分别扣血并从区域清除", function()
     local bus = start()
     bus.server:update_ship_pose("alpha", pos(0, 0), 0)

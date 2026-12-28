@@ -78,6 +78,45 @@ local function start(seed, config)
 end
 
 describe("主档与战斗的双端入口", function()
+  it("七阶各四种装配延续在航战舰，生命皮肤保留比例与状态期限", function()
+    local resolver = require("client.rules.ship_appearance_resolver")
+    local bus = start(function(profile)
+      profile.growth = {
+        level = 32, xpQuarters = 0, choices = { 10, 27 },
+        skills = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 20, 21, 22, 23, 24, 25, 26 },
+      }
+    end)
+    local session = bus:session()
+    session.combat.hp = 2700
+    session.combat.cooldowns.cannon = 12
+    session.combat.sprintUntil = 9
+    bus.server:update_combat_state(session, session.combat)
+    local profile = combat.copy(bus:record())
+    local function equip(skin, tier, hp)
+      profile.equipment.skinKey = skin
+      bus.server:apply_profile(bus:session(), profile)
+      bus:step(0)
+      local snapshot = bus.client.syncState.currentSnapshot
+      local state = snapshot.combat
+      assert.are.same({ session.voyageId, tier, hp, hp * 2, 12, 9 }, {
+        snapshot.voyageId, state.hullTier, state.hp, state.maxHp, state.cooldowns.cannon, state.sprintUntil,
+      })
+      local base = "ship_lv" .. tier
+      local plan = resolver.resolve({ shipKey = state.skin or base, fallbackShipKey = base })
+      assert.are.equal(skin or base, plan.resolvedKey)
+      assert.is_truthy(plan.presetUri)
+    end
+    for tier = 1, 7 do
+      if tier > 1 then
+        profile.growth = assert(require("common.m2.growth").choose(profile.growth, tier + 25).growth)
+      end
+      equip(nil, tier, 2700)
+      for _, key in ipairs({ "skin_01", "skin_07", "skin_10" }) do equip(key, tier, 2700) end
+    end
+    equip("skin_09", 7, 2850)
+    equip(nil, 7, 2700)
+  end)
+
   it("首选锁舵，漏掉首选快照时用同一次选择恢复驾驶", function()
     local bus, receipts = start()
     local client = bus.client
@@ -224,6 +263,62 @@ describe("拾取回执与个人主档", function()
       session = session, time = bus.now, reward = assert(reward),
     })
   end
+
+  it("满级争宝后从第十八手补到三十二手，拒绝隐藏项并逐阶核对双端炮雷", function()
+    local growth = require("common.m2.growth")
+    local skill_view = require("client.rules.skill_view")
+    local stats = require("common.m2.ship_stats")
+    local bus, receipts, service = start(function(profile)
+      profile.growth = {
+        level = 32, xpQuarters = 0, choices = { 10, 27 },
+        skills = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 20, 21, 22, 23, 24, 25, 26 },
+      }
+    end)
+    service.ledger.rng = function(low) return low end
+    local flow = require("server.host.pickup_flow").new(service)
+    collect(flow, bus, "chest", 1, 100)
+    collect(flow, bus, "chest", 2, 1)
+    bus:drain()
+    local voyage = bus:session().voyageId
+    local panel = skill_view.new()
+    local function choose(number, skillId)
+      assert(bus.client:send_ship_action({ action = "choose_skill", choiceNumber = number, skillId = skillId }))
+      bus:step(0)
+      bus:drain()
+      return receipts[#receipts]
+    end
+    assert.are.equal("hidden_choice", choose(18, 11).reason)
+    local cannons = { 3, 4, 8, 10, 10, 12, 18 }
+    for number = 18, 32 do
+      local snapshot = bus.client.syncState.currentSnapshot
+      skill_view.apply_snapshot(panel, snapshot, bus.now)
+      local view = skill_view.project(panel, bus.now)
+      assert.are.equal(33 - number, view.pendingCount)
+      assert.are.equal(300, view.balance)
+      local tier = math.min(7, number - 17)
+      local ship = stats.resolve(snapshot.combat)
+      assert.are.same({ voyage, tier, cannons[tier], tier >= 5 and 2 or 1 },
+        { snapshot.voyageId, ship.hullTier, ship.cannonCount, ship.torpedoCount })
+      if number < 24 then
+        assert.are.equal(2, #view.choices)
+        local nextTier = tier + 1
+        local preview = string.format("单舷 %d 炮 · %d 管鱼雷", cannons[nextTier], nextTier >= 5 and 2 or 1)
+        assert.matches(preview, view.choices[2].description, 1, true)
+        assert.is_true(choose(number, number + 9).accepted)
+      else
+        if number == 24 then
+          assert.are.equal(1, #view.choices)
+          assert.are.equal(10, view.choices[1].skillId)
+          assert.are.equal("hidden_choice", choose(number, 15).reason)
+        end
+        assert.is_true(choose(number, view.choices[1].skillId).accepted)
+      end
+      assert.are.equal(math.min(7, tier + 1), bus:session().combat.hullTier)
+    end
+    assert.are.equal(30250 * 4, growth.cumulative_xp_quarters(bus:record().growth))
+    assert.are.equal(32, #bus:record().growth.skills)
+    assert.are.equal(0, bus.client.syncState.currentSnapshot.combat.growth.pendingChoices)
+  end)
 
   local function level_two(profile)
     profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }

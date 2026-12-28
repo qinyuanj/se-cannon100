@@ -29,6 +29,16 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 探针回收后仅余甲船。`play stop` 后三次会话的 `log trace` 均为 `FRESH_COMPLETE`，零错误、零警告。恢复试玩前宿主源码，`editor_verified=true`，`code diff` 三类差异均为零，地图空闲且 `dirty=false`。
 
+## M2-A2 升阶与十杀缩放短测（#55）
+
+2026-12-28，SE Studio PC 隔离档，实连 1 人与本地机器人 1 艘。沿用下文 `-Hulls` 的 28 组外观、56 个尺寸状态记录。本轮用争宝探针准备技能、连杀和射位，回执在本机 `tmp/m2-a2-t55/box/`。
+
+- `cards.png`、`nine-server.json`、`ten-client.json`、`ten-server.json`。12 级点选 30，从四阶升至五阶，卡片显示单舷 10 炮、2 管鱼雷。九杀后齐射击沉对手，同航次 01 号皮肤根节点倍率变为 1.144714，甲板高度从 1.2 升至 1.37366 米。服务端碰撞盒从 3.2 × 1.9 × 6.694 放大至 3.663085 × 2.174957 × 7.662717 米。创建船体时指定方块碰撞网格，枢轴上移半高，三轴半长回读与预期一致。
+- `gates.json`、`sailed.json`、`outside-server.json`。东港四门的中线与左右各偏 2.861786 米的射线均畅通，礁石对照命中。十杀船实际驶出一道门。
+- `hpSkin-server.json`、`normalSkin-server.json`、`grazed-server.json`、`sunk-client.json`。09 号换回 01 号，生命从 1215/2430 变为 1080/2160，阶数和碰撞尺寸保持。侧偏 1.8 米射击后余 980 生命。沉没后远船十杀倍率为 1.144714。
+
+停探针和试玩后，`closed-trace.json` 为 `FRESH_COMPLETE`，零错误、零警告。恢复原宿主源码后，`verified.json` 三类差异为零，`after.json` 显示地图干净。待集成验证连续升阶、换肤与过门长测、十杀复活后的双端尺寸复原，以及技能 28～32 正式图片发布并同步后的显示。本轮技能 30 使用官方回退图。
+
 ## M2 初始舰四档负载（#61）
 
 2026-12-28 在 SE Studio PC 一岛一港运行 `cf383e4`。每档实连 1 人，其余为本地机器人。复制三端到临时目录，用 [Set-M1Stage](../tools/e2e/m1_stage.ps1) 指定独立 `m1_contest_load<随机小写字母数字>` 域、关闭 Join，核对绑定、源码差异及零删除部署计划。临时入口仅在 Studio 使用本局隔离快照，默认入口关闭机器人。部署后逐档执行，结束恢复默认入口并复核地图。

@@ -1,12 +1,10 @@
 local ballistics = require("common.m1.ballistics")
 local geometry = require("server.rules.combat_geometry")
-local hullSize = require("common.m0.constants").SHIP_HULL_SIZE
 local projectile = {}
 
 local SHOT_RADIUS = 0.1
 local MAX_SEGMENT = 0.25
 local CHEST_SIZE = { x = 1, y = 1, z = 1 }
-local HULL_REACH = math.sqrt(hullSize.x ^ 2 + hullSize.z ^ 2) / 2 + SHOT_RADIUS
 local TIME_EPSILON = 1e-9
 
 function projectile.valid_target(scene, point)
@@ -24,6 +22,7 @@ local function original_pose(ship, ratio)
 end
 
 local function ship_contact(ship, a, b, startRatio, endRatio)
+  local hullSize = ship.hull.size
   local driftRatio = ship.driftRatio
   if ship.driftPose and driftRatio then
     if endRatio <= driftRatio + TIME_EPSILON then
@@ -83,9 +82,10 @@ local function first_contact(frame, salvo, a, b, startRatio, endRatio, startTime
     end
   end
   for _, ship in ipairs(frame.ships) do
-    if ship.session.voyageId ~= salvo.voyageId and ship.minX <= math.max(a.x, b.x) + HULL_REACH
-      and ship.maxX >= math.min(a.x, b.x) - HULL_REACH and ship.minZ <= math.max(a.z, b.z) + HULL_REACH
-      and ship.maxZ >= math.min(a.z, b.z) - HULL_REACH then
+    local reach = ship.hull.reach + SHOT_RADIUS
+    if ship.session.voyageId ~= salvo.voyageId and ship.minX <= math.max(a.x, b.x) + reach
+      and ship.maxX >= math.min(a.x, b.x) - reach and ship.minZ <= math.max(a.z, b.z) + reach
+      and ship.maxZ >= math.min(a.z, b.z) - reach then
       local contact, afterDrift = ship_contact(ship, a, b, startRatio, endRatio)
       if contact then
         local contactRatio = startRatio + (endRatio - startRatio) * contact

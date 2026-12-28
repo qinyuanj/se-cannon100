@@ -225,13 +225,35 @@ function runtime.start(hooks)
     return result
   end
 
+  local function publish_ship_update(accountKey, message)
+    local id = message.voyageId
+    if not id then return end
+    local previous = field.objects[id]
+    if area.publish_ship(field, id, message.shipPosition, message.combat) then
+      local current = field.objects[id]
+      if not previous or previous.hullTier ~= current.hullTier or previous.skin ~= current.skin
+        or previous.tenKillScaled ~= current.tenKillScaled then
+        safe_call(activeHooks.onShipAppearanceChanged, instance, accountKey, id, message.combat)
+      end
+    end
+  end
+
+  function instance:update_kill_state(accountKey, entryId, fields)
+    local message = session_registry.update_kill_state(self.registry, accountKey, entryId, fields)
+    if not message then return end
+    if fields.streak and not combat.is_sunk(message.combat) then
+      publish_ship_update(accountKey, message)
+    end
+    self:send_message(accountKey, message)
+  end
+
   function instance:apply_profile(session, profile)
     local message, diamondsChanged, newSpeed = session_registry.apply_profile(
       self.registry, session.accountKey, session.entryId, profile
     )
     if not message then return end
     if newSpeed then safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed) end
-    if message.voyageId then area.publish_ship(field, message.voyageId, message.shipPosition, message.combat) end
+    publish_ship_update(session.accountKey, message)
     queue_personal(session.accountKey, message)
     if diamondsChanged and self.playersByAccount[session.accountKey] then
       safe_call(activeHooks.onDiamondBalanceChanged, self, session)

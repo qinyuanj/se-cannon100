@@ -80,12 +80,13 @@ end
 local function follow_remote_ship(visual, hull, pivot, object)
     local baseKey = "ship_lv" .. tostring(object.hullTier or 1)
     local key = object.skin or baseKey
-    if visual.hull ~= hull or visual.appearanceKey ~= key then
+    if visual.hull ~= hull or visual.appearanceKey ~= key or visual.tenKillScaled ~= object.tenKillScaled then
         detach_ship(visual)
         local adapter = ship_presentation.create_manifest_appearance_adapter({
-            shipKey = key, fallbackShipKey = baseKey,
+            shipKey = key, fallbackShipKey = baseKey, tenKillScaled = object.tenKillScaled,
         })
         visual.hull, visual.adapter, visual.appearanceKey = hull, adapter, key
+        visual.tenKillScaled = object.tenKillScaled
         visual.handle = adapter.attach(hull, { voyageId = visual.voyageId })
     elseif visual.handle and visual.adapter.follow then
         visual.adapter.follow(visual.handle, pivot)

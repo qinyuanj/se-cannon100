@@ -1,14 +1,16 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
 local constants = require("common.m0.constants")
+local harbor_geometry = require("common.m1.harbor_geometry")
 local migrated_manifest = require("common.assets.migrated_manifest")
-local ship_stats = require("common.m1.ship_stats")
+local ship_stats = require("common.m2.ship_stats")
 local host_utils = require("server.host.host_utils")
 local ship_control = require("server.rules.ship_control")
 
 local ship_body = {}
 
-local HULL_SIZE = constants.SHIP_HULL_SIZE
 local SHORE_CAST_SKIN_METERS = 0.08
+local EXPANSION_SWEEPS = 8
+local HULL_BOX_MESH = "official://mesh/59268"
 local DIRECTION_EPSILON = constants.SHIP_DIRECTION_EPSILON
 
 local function build_ship_cframe(position, headingDeg)
@@ -74,14 +76,24 @@ function ship_body.create(options)
     return host_utils.server_now(world, manager.simClockSeconds)
   end
 
-  local function create_hull_unit(session)
+  local function deck_offset(tier, skin, streak)
+    local baseKey = "ship_lv" .. tier
+    local appearance = migrated_manifest.resolve_ship_appearance(skin or baseKey, {
+      fallbackShipKey = baseKey, tenKillScaled = migrated_manifest.ten_kill_scaled(streak),
+    })
+    return appearance.calibration.deckOffset
+  end
+
+  local function create_hull_unit(session, size)
     if not world then
       return nil
     end
     -- BasePart.Size 为渲染层派生只读属性（无模型时为 nil），简化船体显式使用 Scale 与可选 RenderMeshId。
     local unitProps = {
       Name = constants.SHIP_UNIT_NAME_PREFIX .. tostring(session.voyageId),
-      Scale = Vector3.New(HULL_SIZE.x, HULL_SIZE.y, HULL_SIZE.z),
+      -- SE 默认碰撞是按 x 缩放的球。显式指定方块才按三轴缩放，底面枢轴上移半高对齐船心。
+      PhysicsMeshId = HULL_BOX_MESH,
+      Scale = Vector3.New(size.x, size.y, size.z),
       BodyType = Enums.BodyType.Kinematic,
       CanCollide = true,
       CanQuery = true,
@@ -94,6 +106,7 @@ function ship_body.create(options)
     local unit = world:CreateUnit("WorldUnit", unitProps)
     if unit then
       manager.unitsByAccount[session.accountKey] = unit
+      unit.PivotOffset = CFrame.New(0, size.y / 2, 0)
       if unit.SetNetworkOwner then
         unit:SetNetworkOwner(nil)
       end
@@ -102,6 +115,13 @@ function ship_body.create(options)
       end
     end
     return unit
+  end
+
+  local function shore_params()
+    local params = RaycastParams.New()
+    params.FilterType = Enums.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = collect_exclude_units(manager.unitsByAccount, playersService)
+    return params
   end
 
   local function resolve_world_shore(shipView, startPos, candidatePos)
@@ -115,9 +135,7 @@ function ship_body.create(options)
       return candidatePos, false
     end
 
-    local params = RaycastParams.New()
-    params.FilterType = Enums.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = collect_exclude_units(manager.unitsByAccount, playersService)
+    local params = shore_params()
 
     local origin = Vector3.New(startPos.x, startPos.y, startPos.z)
     local radius = shipView.radius or constants.SHIP_COLLISION_RADIUS
@@ -172,6 +190,39 @@ function ship_body.create(options)
     end
   end
 
+  local function clear_shore_for_expansion(ship, radius, runtimeInstance)
+    if radius <= ship.radius or not physicsService or not physicsService.Spherecast then return end
+    -- 已重叠的球扫可能漏报，先用旧半径求岸面，再沿法向补足新半径。
+    local params = shore_params()
+    local start = ship.position
+    local origin = Vector3.New(start.x, start.y, start.z)
+    local distance = (radius - ship.radius + SHORE_CAST_SKIN_METERS) / math.cos(math.pi / EXPANSION_SWEEPS)
+    local x, z = start.x, start.z
+    for index = 1, EXPANSION_SWEEPS do
+      local angle = index * 2 * math.pi / EXPANSION_SWEEPS
+      local direction = Vector3.New(math.sin(angle) * distance, 0, math.cos(angle) * distance)
+      local hit = physicsService:Spherecast(origin, ship.radius, direction, params)
+      if hit then
+        local n, point = hit.Normal, hit.Position
+        local horizontal = n.x * n.x + n.z * n.z
+        local gap = (point.x - x) * n.x + (point.y - start.y) * n.y + (point.z - z) * n.z
+        if horizontal > DIRECTION_EPSILON and gap < radius + SHORE_CAST_SKIN_METERS then
+          local retreat = (radius + SHORE_CAST_SKIN_METERS - gap) / horizontal
+          x, z = x - retreat * n.x, z - retreat * n.z
+        end
+      end
+    end
+    if x == start.x and z == start.z then return end
+    local destination = resolve_world_shore(ship, start, { x = x, y = start.y, z = z })
+    local harbor = runtimeInstance and runtimeInstance.registry.harbor
+    if harbor and harbor_geometry.in_harbor(harbor, start) ~= harbor_geometry.in_harbor(harbor, destination) then
+      return
+    end
+    ship.position = destination
+    apply_pose_to_unit(ship, runtimeInstance)
+    if runtimeInstance then runtimeInstance:update_ship_pose(ship.accountKey, destination, ship.headingDeg) end
+  end
+
   function manager:spawn_for_session(session)
     if not session or not session.voyageId then
       return nil
@@ -182,17 +233,17 @@ function ship_body.create(options)
       self.unitsByAccount[session.accountKey] = nil
     end
 
-    local ok, unit = pcall(create_hull_unit, session)
+    local stats = ship_stats.resolve(session.combat)
+    local streak = session.combat and session.combat.streak
+    local hull = ship_stats.hull(stats.hullTier, streak)
+    local ok, unit = pcall(create_hull_unit, session, hull.size)
     if not ok or not unit then
       destroy_unit_safely(self.unitsByAccount[session.accountKey])
       self.unitsByAccount[session.accountKey] = nil
       print(string.format("[se-cannon100] 建船失败 voyage=%s reason=%s", session.voyageId, tostring(unit)))
       return nil
     end
-    local stats = ship_stats.resolve(session.combat)
-    local baseKey = "ship_lv" .. stats.hullTier
-    local appearance = migrated_manifest.resolve_ship_appearance(stats.skinKey or baseKey, { fallbackShipKey = baseKey })
-    self.deckOffsets[session.accountKey] = appearance.calibration.deckOffset
+    self.deckOffsets[session.accountKey] = deck_offset(stats.hullTier, stats.skinKey, streak)
     local reg = ship_control.register_ship(self.controller, {
       accountKey = session.accountKey,
       entryId = session.entryId,
@@ -200,6 +251,7 @@ function ship_body.create(options)
       position = session.shipPosition,
       headingDeg = session.shipHeadingDeg,
       baseSpeed = opts.baseSpeed or stats.speed,
+      radius = self.controller.shipRadius * hull.scale,
     }, read_server_time())
 
     self.lastAppliedHeading[session.accountKey] = reg.ship.headingDeg
@@ -336,6 +388,28 @@ function ship_body.create(options)
         place_on_deck(player, unit:GetPivot(), manager.deckOffsets[session.accountKey])
       end
       return true
+    end,
+    onShipAppearanceChanged = function(runtimeInstance, accountKey, voyageId, combat)
+      local ship = manager.controller.shipsByAccount[accountKey]
+      if not ship or ship.voyageId ~= voyageId then return end
+      local unit = manager.unitsByAccount[accountKey]
+      local tier = combat.hullTier or 1
+      local hull = ship_stats.hull(tier, combat.streak)
+      local radius = manager.controller.shipRadius * hull.scale
+      clear_shore_for_expansion(ship, radius, runtimeInstance)
+      local size, current = hull.size, unit.Scale
+      if math.abs(current.x - size.x) > DIRECTION_EPSILON or math.abs(current.y - size.y) > DIRECTION_EPSILON
+        or math.abs(current.z - size.z) > DIRECTION_EPSILON then
+        local pivot = unit:GetPivot()
+        unit.Scale = Vector3.New(size.x, size.y, size.z)
+        unit.PivotOffset = CFrame.New(0, size.y / 2, 0)
+        unit:PivotTo(pivot)
+      end
+      ship.radius = radius
+      local deck = deck_offset(tier, combat.skin, combat.streak)
+      manager.deckOffsets[accountKey] = deck
+      local players = runtimeInstance and runtimeInstance.playersByAccount
+      place_on_deck(players and players[accountKey], unit:GetPivot(), deck)
     end,
     onShipSpeedChanged = function(_, session, speed)
       local ship = manager.controller.shipsByAccount[session.accountKey]

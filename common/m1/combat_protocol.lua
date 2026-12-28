@@ -352,7 +352,9 @@ function combat.valid_object(obj)
   if obj.kind == "ship" then
     return only_fields(obj, {
       kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
+      tenKillScaled = true,
     })
+      and (obj.tenKillScaled == nil or type(obj.tenKillScaled) == "boolean")
       and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })

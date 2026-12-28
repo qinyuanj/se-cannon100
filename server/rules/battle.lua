@@ -1,7 +1,6 @@
-local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
 local combat_protocol = require("common.m1.combat_protocol")
-local ship_stats = require("common.m1.ship_stats")
+local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
 local geometry = require("server.rules.combat_geometry")
 local area = require("server.rules.area_sync")
@@ -12,7 +11,6 @@ local pickups = require("server.rules.pickups")
 
 local battle = {}
 local sprint = ship_stats.resolve({}).sprint
-local HULL_SIZE = constants.SHIP_HULL_SIZE
 local BOTTLE_RADIUS = pickups.BOTTLE_RADIUS
 
 local TIME_EPSILON = 1e-9
@@ -473,6 +471,7 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
   local ship = {
     index = #frame.ships + 1,
     session = session,
+    hull = ship_stats.hull(session.combat.hullTier, session.combat.streak),
     from = from,
     to = pose,
     initialHp = session.combat.hp,
@@ -545,16 +544,16 @@ end
 local function swept_bottle_ratio(ship, position, radius)
   local driftRatio = ship.driftRatio
   if not ship.driftPose or not driftRatio then
-    return geometry.hull_contact(position, position, ship.from, ship.to, HULL_SIZE, radius)
+    return geometry.hull_contact(position, position, ship.from, ship.to, ship.hull.size, radius)
   end
   if driftRatio > TIME_EPSILON then
     local atDrift = original_pose(ship, driftRatio)
-    local first = geometry.hull_contact(position, position, ship.from, atDrift, HULL_SIZE, radius)
+    local first = geometry.hull_contact(position, position, ship.from, atDrift, ship.hull.size, radius)
     if first then
       return first * driftRatio
     end
   end
-  if geometry.hull_distance_squared(position, ship.driftPose, HULL_SIZE)
+  if geometry.hull_distance_squared(position, ship.driftPose, ship.hull.size)
       <= radius * radius + TIME_EPSILON then
     return driftRatio
   end
@@ -570,7 +569,7 @@ local function bottle_contact_time(frame, ship, object, notBefore)
   if notBefore and contactTime < notBefore - TIME_EPSILON then
     local spawnRatio = frame_ratio(frame, notBefore)
     local pose = runtime_pose(ship, spawnRatio)
-    if geometry.hull_distance_squared(object.position, pose, HULL_SIZE)
+    if geometry.hull_distance_squared(object.position, pose, ship.hull.size)
       <= BOTTLE_RADIUS * BOTTLE_RADIUS + TIME_EPSILON then
       return notBefore, spawnRatio
     end
@@ -634,7 +633,9 @@ local function ram_contact_between(firstShip, secondShip)
       else
         secondStart, secondEnd = original_pose(secondShip, fromRatio), original_pose(secondShip, toRatio)
       end
-      local localRatio = ram_rules.first_contact_ratio(firstStart, firstEnd, secondStart, secondEnd)
+      local localRatio = ram_rules.first_contact_ratio(
+        firstStart, firstEnd, secondStart, secondEnd, firstShip.hull.radius + secondShip.hull.radius
+      )
       if localRatio then
         local ratio = fromRatio + (toRatio - fromRatio) * localRatio
         return ratio,
@@ -655,7 +656,7 @@ local function schedule_ram_pair(state, frame, heap, ramProcessed, first, second
     or combat_protocol.is_sunk(second.session.combat) then
     return
   end
-  local clearSquared = ram_rules.CLEAR_RADIUS ^ 2
+  local clearSquared = ram_rules.clear_distance_squared(first.hull.radius, second.hull.radius)
   local startDistance = ram_rules.pose_distance_squared(first.from, second.from)
   local latch = state.ramContacts[key]
   if latch and startDistance > clearSquared then
@@ -764,7 +765,7 @@ local function projectile_damage(frame, event, ship, eventOrder)
     return nil
   end
   if ship ~= event.target
-    and geometry.hull_distance_squared(event.position, pose, HULL_SIZE) > shot.radius ^ 2 then
+    and geometry.hull_distance_squared(event.position, pose, ship.hull.size) > shot.radius ^ 2 then
     return nil
   end
 
@@ -1362,10 +1363,10 @@ function battle.advance(state, sessions, field, now, repairs)
       for _, otherShip in ipairs(frame.ships) do
         if otherShip ~= ship and not combat_protocol.is_sunk(otherShip.session.combat) then
           local pose = runtime_pose(otherShip, winner.ratio)
-          others[#others + 1] = { x = pose.position.x, z = pose.position.z }
+          others[#others + 1] = { x = pose.position.x, z = pose.position.z, reach = otherShip.hull.reach }
         end
       end
-      local destination = pickups.drift_destination(state.pickups, others)
+      local destination = pickups.drift_destination(state.pickups, others, ship.hull.reach)
       if destination then
         pickupEvent.destination = destination
         apply_drift(ship, winner.ratio, destination)
@@ -1551,12 +1552,12 @@ function battle.advance(state, sessions, field, now, repairs)
       liveVoyages[ship.session.voyageId] = ship
     end
   end
-  local clearSquared = ram_rules.CLEAR_RADIUS ^ 2
   for key, latch in pairs(state.ramContacts) do
     local first = liveVoyages[latch.firstVoyage]
     local second = liveVoyages[latch.secondVoyage]
     if not first or not second
-      or ram_rules.pose_distance_squared(runtime_pose(first, 1), runtime_pose(second, 1)) > clearSquared then
+      or ram_rules.pose_distance_squared(runtime_pose(first, 1), runtime_pose(second, 1))
+        > ram_rules.clear_distance_squared(first.hull.radius, second.hull.radius) then
       state.ramContacts[key] = nil
     end
   end

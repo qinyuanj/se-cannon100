@@ -63,6 +63,26 @@ local function settle_both(bus)
 end
 
 describe("#36 击沉四步协调器", function()
+  it("满级第十杀同步扩大航次外观，待选不丢且仍可领赏", function()
+    local bus = start_two(function(draft)
+      draft.growth = { level = 32, xpQuarters = 0, skills = { 10 }, choices = { 1, 2, 6 } }
+    end)
+    local alpha = bus:session()
+    registry.update_kill_state(bus.server.registry, "alpha", alpha.entryId, { streak = 9 }, bus.now)
+    shoot_sink(bus, "alpha", "bravo", "tenth")
+    bus:drain()
+    local snapshot = bus.client.syncState.currentSnapshot
+    assert.are.equal(alpha.voyageId, snapshot.voyageId)
+    assert.are.equal(10, snapshot.combat.streak)
+    assert.is_true(bus.client.syncState.area.objects[alpha.voyageId].tenKillScaled)
+    assert.are.same({ 32, 0, 31, 1300 }, {
+      snapshot.combat.growth.level, snapshot.combat.growth.experience, snapshot.combat.growth.pendingChoices,
+      snapshot.combat.growth.balance,
+    })
+    assert.are.equal(1100, snapshot.combat.bountyEarned)
+    assert.are.same({ 1, 2, 6 }, bus:profile().growth.choices)
+  end)
+
   it("两次击沉四步到账：50 经验/60 贝里、累计赏金 120、升 2 级与赏格 105，回执确认且防重", function()
     local bus = start_two()
     local deathId1 = shoot_sink(bus, "alpha", "bravo", "first")

@@ -1,4 +1,5 @@
 local constants = require("common.m0.constants")
+local manifest = require("common.assets.migrated_manifest")
 local combat = require("common.m1.combat_protocol")
 local ballistics = require("common.m1.ballistics")
 local area = {}
@@ -31,19 +32,22 @@ local function same_public_ship(previous, current)
   return previous ~= nil and previous.kind == "ship"
     and previous.hp == current.hp and previous.hullTier == current.hullTier
     and previous.skin == current.skin and previous.maxHp == current.maxHp
+    and previous.tenKillScaled == current.tenKillScaled
     and previous.shieldUntil == current.shieldUntil
 end
 
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
 function area.publish_ship(field, voyageId, position, state)
-  if same_public_ship(field.objects[voyageId], state) then
+  local public = {
+    kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
+    maxHp = state.maxHp, shieldUntil = state.shieldUntil,
+    tenKillScaled = manifest.ten_kill_scaled(state.streak) or nil,
+  }
+  if same_public_ship(field.objects[voyageId], public) then
     area.move_ship(field, voyageId, position)
     return false
   end
-  return area.publish(field, {
-    kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
-    maxHp = state.maxHp, shieldUntil = state.shieldUntil,
-  })
+  return area.publish(field, public)
 end
 
 function area.remove(field, id)

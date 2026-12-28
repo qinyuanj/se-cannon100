@@ -13,6 +13,10 @@ ram.CLEAR_RADIUS = CONTACT_RADIUS + CLEAR_MARGIN
 ram.HALF_CONE_DEGREES = HALF_CONE_DEGREES
 ram.STUN_SECONDS = 0.6
 
+function ram.clear_distance_squared(firstRadius, secondRadius)
+  return (firstRadius + secondRadius + CLEAR_MARGIN) ^ 2
+end
+
 local function clamp(value)
   return math.max(0, math.min(1, value))
 end
