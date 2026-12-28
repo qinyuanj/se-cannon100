@@ -16,7 +16,7 @@ function Confirm-M1Scope([string]$Name, $Row, $Summary) {
     }
     return
   }
-  if ($Row.scope -cnotmatch '^m1_contest_[a-z0-9]+$') { throw "$Name 缺隔离域" }
+  if ($Row.scope -cnotmatch '^m1_contest_[0-9a-f]{12}$') { throw "$Name 需要独立验收域" }
   if (-not $previous) { return }
   $source = $suite.runs[$previous]
   if (-not $source -or $source.scope -cne $Row.scope) { throw "$Name 须沿用 $previous 的隔离档" }
@@ -134,6 +134,9 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
 }
 
 function Confirm-M1Steps([string]$Name, $Summary) {
+  if ($Name -in "Shop","Mutual","Leave","Aim","Join","Rewards" -or $Name -like "Skill*") {
+    if (-not $Summary.c3.sailing.Count) { throw "$Name 缺少实际操船记录" }
+  }
   $actual = @($Summary.c3.steps | ForEach-Object { $_.name })
   $required = $cases[$Name].steps
   if ($required -and ($actual -join " ") -cne $required) {

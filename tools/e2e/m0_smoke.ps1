@@ -36,8 +36,10 @@ if ($Scenario) {
     throw "指定场景时由该场景独占一次完整试玩"
   }
   . (Join-Path $scriptDir "m1_cases.ps1")
+  . (Join-Path $scriptDir "m1_helm.ps1")
   $case = (Get-M1Cases)[$Scenario]
   if (-not $case -or -not $TestScope) { throw "需要有效的 -Scenario 和 -TestScope" }
+  if ($TestScope -like "m1_contest_gm*") { throw "GM 调试局不能用于 M1 验收" }
   $Duel = $Scenario -eq "Duel"
   $Growth = $Scenario -eq "Legacy"
   $Voyage = $Scenario -eq "Voyage"
@@ -65,7 +67,7 @@ if ($Voyage -or $Duel -or $Contest) {
 if ($Contest) {
   if ($Voyage -or $Duel -or $FirstSkill -ne 10) { throw "七步剧本需要独立新航次和首选 10" }
   foreach ($file in "m1_contest.ps1", "m1_duel.ps1", "m1_contest_probe.lua", "m1_story_probe.lua",
-      "m1_weapon_probe.lua", "m1_shop_probe.lua", "m1_combat_probe.lua", "m1_progression_probe.lua") {
+      "m1_helm_probe.lua", "m1_weapon_probe.lua", "m1_shop_probe.lua", "m1_combat_probe.lua", "m1_progression_probe.lua") {
     $required += Join-Path $scriptDir $file
   }
 }
@@ -380,7 +382,11 @@ try {
   }
 
   if ($smokeOk -and $Scenario) {
-    if ($case.invoke) { & $case.invoke } elseif (-not $Contest) { $report.c3.passed = $true }
+    if ($case.invoke) {
+      try { & $case.invoke } finally { Stop-C3Helm }
+    } elseif (-not $Contest) {
+      $report.c3.passed = $true
+    }
   }
 
   $session = $report.play_session
