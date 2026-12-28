@@ -418,7 +418,7 @@ local function validate_death_history(history)
 end
 
 function profile_schema.is_revive_business_id(value)
-  return value == "revive_now" or value == "revive_safe"
+  return catalog.REVIVE_COUNT_FIELDS[value] ~= nil
 end
 
 local function validate_revive_counts(value)

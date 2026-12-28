@@ -232,14 +232,18 @@ local function apply_credit_in_draft(draft, item, creditParams)
   end
 
   local grantUnits = math.min(requestedUnits, remainingQuota)
+  local available = profile_schema.is_revive_business_id(businessId) and (draft.reviveCounts[businessId] or 0)
+  if available and grantUnits > profile_schema.MAX_SAFE_INTEGER - math.max(available, totalCredited) then
+    return { applied = false, reason = "count_overflow" }
+  end
   local grantDiamonds = grantUnits * diamondPerUnit
   local nextTotal = totalCredited + grantUnits
   local nextVersionCount = versionCredited + grantUnits
 
   draft.wallet.diamondBalance = draft.wallet.diamondBalance + grantDiamonds
   draft.wallet.beriBalance = draft.wallet.beriBalance + grantUnits * (item.beriPerUnit or 0)
-  if profile_schema.is_revive_business_id(businessId) then
-    draft.reviveCounts[businessId] = (draft.reviveCounts[businessId] or 0) + grantUnits
+  if available then
+    draft.reviveCounts[businessId] = available + grantUnits
   end
   draft.entitlements.creditedCounts[make_version_count_key(businessId, versionKey)] = nextVersionCount
   draft.entitlements.creditedCounts[businessId] = nextTotal
@@ -303,6 +307,39 @@ function LedgerMethods:create_reconcile_handler()
   end
 end
 
+local function already_delivered(draft, businessId, deliveryId)
+  local evidence = draft.entitlements.deliveryEvidence[businessId]
+  if evidence and evidence.deliveries and evidence.deliveries[deliveryId] then return true end
+  if not profile_schema.is_revive_business_id(businessId) then return false end
+  -- 旧版复活次数只在操作回执中保留逐笔凭据。
+  local old = draft.processedOps["revive_credit:delivery:" .. deliveryId]
+  return old and old.result and old.result.businessId == businessId and old.result.deliveryId == deliveryId
+end
+
+function diamond_ledger.apply_unique_delivery(draft, item, delivery, sourceKey, nowSeconds)
+  if already_delivered(draft, item.businessId, delivery.deliveryId) then
+    return { applied = false, reason = "duplicate_delivery_noop" }
+  end
+  local basis = diamond_ledger.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
+  local versionKey = delivery.commodityVersion or resolve_commodity_version(item, delivery)
+  sourceKey = sourceKey or resolve_source_key(item, delivery, versionKey)
+  local locked = get_locked_source_basis(draft, item.businessId, sourceKey)
+  if locked and locked ~= basis then return { applied = false, reason = "basis_conflict_rejected" } end
+  local result = apply_credit_in_draft(draft, item, {
+    versionKey = versionKey, sourceKey = sourceKey, basis = basis,
+    units = delivery.units, nowSeconds = nowSeconds,
+  })
+  if result.applied then
+    local evidence = draft.entitlements.deliveryEvidence[item.businessId]
+    evidence.deliveries[delivery.deliveryId] = {
+      deliveryId = delivery.deliveryId, basis = basis, sourceKey = sourceKey,
+      commodityVersion = versionKey, units = result.deltaUnits, diamonds = result.deltaDiamonds,
+      creditedAtSeconds = nowSeconds,
+    }
+  end
+  return result
+end
+
 local function reconcile_unique_deliveries(ctx, params)
   local profile = ctx.profile
   local platformQuery = ctx.platformQuery
@@ -338,50 +375,30 @@ local function reconcile_unique_deliveries(ctx, params)
         return false, "basis_conflict_rejected"
       end
 
-      local ev = ensure_evidence(draft, ctx.item.businessId)
       local totalDeltaUnits = 0
       local totalDeltaDiamonds = 0
       local appliedIds = {}
       local clipped = false
-      local anyNew = false
 
       for index = 1, #deliveries do
         local dlv = deliveries[index]
-        if ev.deliveries[dlv.deliveryId] == nil then
-          anyNew = true
-          local creditRes = apply_credit_in_draft(draft, ctx.item, {
-            versionKey = dlv.commodityVersion,
-            sourceKey = params.sourceKey,
-            basis = basis,
-            units = dlv.units,
-            nowSeconds = params.nowSeconds,
-          })
+        local creditRes = diamond_ledger.apply_unique_delivery(draft, ctx.item, dlv, params.sourceKey, params.nowSeconds)
+        if creditRes.reason ~= "duplicate_delivery_noop" then
           if not creditRes.applied then
-            if totalDeltaUnits == 0 then
+            if totalDeltaUnits == 0 or creditRes.reason == "count_overflow" then
               return false, creditRes.reason
             end
             clipped = true
             break
           end
-          if creditRes.clippedByPermanentLimit then
-            clipped = true
-          end
-          ev.deliveries[dlv.deliveryId] = {
-            deliveryId = dlv.deliveryId,
-            basis = basis,
-            sourceKey = params.sourceKey,
-            commodityVersion = dlv.commodityVersion,
-            units = creditRes.deltaUnits,
-            diamonds = creditRes.deltaDiamonds,
-            creditedAtSeconds = params.nowSeconds,
-          }
+          if creditRes.clippedByPermanentLimit then clipped = true end
           totalDeltaUnits = totalDeltaUnits + creditRes.deltaUnits
           totalDeltaDiamonds = totalDeltaDiamonds + creditRes.deltaDiamonds
           appliedIds[#appliedIds + 1] = dlv.deliveryId
         end
       end
 
-      if not anyNew or totalDeltaUnits == 0 then
+      if totalDeltaUnits == 0 then
         return false, "duplicate_delivery_noop"
       end
 
@@ -401,7 +418,7 @@ local function reconcile_unique_deliveries(ctx, params)
       profile = profile,
       deliveryBasis = basis,
       isAbortOk = function(detail)
-        return detail ~= "basis_conflict_rejected"
+        return detail ~= "basis_conflict_rejected" and detail ~= "count_overflow"
       end,
     })
   end
@@ -738,7 +755,7 @@ function LedgerMethods:reconcile(ctx)
       profile = profile,
       deliveryBasis = basis,
       isAbortOk = function(detail)
-        return detail ~= "basis_conflict_rejected"
+        return detail ~= "basis_conflict_rejected" and detail ~= "count_overflow"
       end,
     })
   end
@@ -922,8 +939,7 @@ function LedgerMethods:settle_pending_verification(params)
       local basis = diamond_ledger.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
       local lockedBasis = get_locked_source_basis(draft, id, pending.sourceKey)
       if lockedBasis and lockedBasis ~= basis then return false, "basis_conflict_rejected" end
-      local ev = ensure_evidence(draft, id)
-      if ev.deliveries[credential.credentialId] ~= nil then
+      if already_delivered(draft, id, credential.credentialId) then
         return false, "duplicate_delivery_noop"
       end
 
@@ -942,6 +958,7 @@ function LedgerMethods:settle_pending_verification(params)
         return false, creditRes.reason
       end
 
+      local ev = draft.entitlements.deliveryEvidence[id]
       ev.deliveries[credential.credentialId] = {
         deliveryId = credential.credentialId,
         basis = credential.credentialType,

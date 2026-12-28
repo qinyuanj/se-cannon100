@@ -1257,6 +1257,33 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     assert.is_false(result.ok)
     assert.are.equal("basis_conflict_rejected", result.reason)
   end)
+  it("复活交付从商城与成长入口交错重放，同一凭据只加一次", function()
+    local _, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local growth = require("server.rules.growth_ledger").new({ profileStore = store })
+    local function credit(id)
+      local result = growth:credit_revive_count({
+        accountKey = "account_a", entryId = "e1", businessId = "revive_safe", deliveryId = id,
+      }, 11)
+      assert.is_true(result.ok)
+      return result.creditedUnits
+    end
+    local function reconcile()
+      local result = ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = "revive_safe", nowSeconds = 11,
+        platformQuery = { ok = true, isSimulated = true, deliveries = { { deliveryId = "a" }, { deliveryId = "b" } } },
+      })
+      assert.is_true(result.ok)
+      return result.profile.reviveCounts.revive_safe
+    end
+    assert.are.equal(1, credit("a"))
+    assert.are.equal(2, reconcile())
+    assert.are.equal(0, credit("b"))
+    assert.are.equal(1, credit("c"))
+    assert.are.equal(0, credit("b"))
+    assert.are.equal(3, reconcile())
+  end)
+
   it("M2 商城达标旧档核对后补弹，展示、购买和发放分开持久化", function()
     for _, quarters in ipairs({ 299, 300, 301 }) do
       local backend, store, _, goods, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })

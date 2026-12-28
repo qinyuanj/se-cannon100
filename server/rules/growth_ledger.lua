@@ -522,7 +522,7 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
 end
 
 local function freeze_death(draft, params, nowSeconds)
-  local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
+  local delaySeconds = params.reviveDelaySeconds or growth.revive_delay_seconds(draft.growth.level)
   local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
   draft.pendingDeath = {
     deathId = params.deathId,

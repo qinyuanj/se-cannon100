@@ -12,6 +12,7 @@ local PanelMethods = {}
 PanelMethods.__index = PanelMethods
 
 local PANEL_LEFT_X = 32
+local OPEN_TIMEOUT_SECONDS = constants.SYNC_RETRY_INTERVAL_SECONDS * (constants.SYNC_MAX_RETRY_COUNT + 1)
 local PANEL_TOP_MARGIN = 196
 local PANEL_WIDTH = 560
 local PANEL_HEIGHT = 210
@@ -416,13 +417,19 @@ function PanelMethods:send_shop_action(action, id)
   if message then runtime:send_message(message) end
 end
 
+local function cancel_open_request(state)
+  if state.activePanel and state.activePanel.opening then shop_view.handle_panel_cancelled(state) end
+end
+
 function PanelMethods:open_market(tab)
+  cancel_open_request(self.viewState)
   self.ammoShopState.open = false
   self.market.tab, self.market.page = tab, 1
   self:render()
 end
 
 function PanelMethods:close_market()
+  cancel_open_request(self.viewState)
   self.market.tab = nil
   self:render()
 end
@@ -486,7 +493,22 @@ end
 function PanelMethods:_sync_ammo_from_snapshot()
   local snapshot = self:_current_snapshot()
   if snapshot then
+    local previousDeath = self.ammoShopState.deathId
     local applied = ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
+    local death = snapshot.combat and snapshot.combat.death
+    if death and (death.id ~= previousDeath or applied.reentered or self.shopEpoch ~= snapshot.connectionEpoch) then
+      self.ammoShopState.deathShopNotified = false
+      if death.paused then self.ammoShopState.deathShopNotified = nil end
+      self.shopOperation = nil
+    end
+    self.shopEpoch = snapshot.connectionEpoch
+    local active = self.viewState.activePanel
+    if active and active.opening and death then
+      local count = catalog.REVIVE_COUNT_FIELDS[active.businessId]
+      if death.settling or (count and (death[count] or 0) > 0) then
+        shop_view.handle_panel_cancelled(self.viewState)
+      end
+    end
     if applied.reentered and self.ammoShopState.open then
       self.ammoShopState.open = false
     end
@@ -518,20 +540,17 @@ end
 
 function PanelMethods:_sync_death_shop_notice()
   local active = self.viewState.activePanel
-  if active and active.expiresAt and self:_get_clock() >= active.expiresAt then
+  local state = self.ammoShopState
+  if active and ((active.expiresAt and self:_get_clock() >= active.expiresAt)
+    or (active.deathId and active.deathId ~= state.deathId)) then
     shop_view.handle_panel_cancelled(self.viewState, active.businessId)
   end
-  local state = self.ammoShopState
   local shouldNotify = state.dead and (state.open or self:is_market_open() or self:is_purchase_panel_open())
-  if shouldNotify and not state.deathShopNotified then
-    local sent = self:_send_ammo_ship_action({ action = "shop", open = true })
+  if shouldNotify ~= state.deathShopNotified then
+    local sent, msg = self:_send_ammo_ship_action({ action = "shop", open = shouldNotify })
     if sent then
-      state.deathShopNotified = true
-    end
-  elseif not shouldNotify and state.deathShopNotified then
-    local sent = self:_send_ammo_ship_action({ action = "shop", open = false })
-    if sent then
-      state.deathShopNotified = false
+      state.deathShopNotified = shouldNotify
+      self.shopOperation = msg.operationId
     end
   end
 end
@@ -665,8 +684,13 @@ function PanelMethods:notify_panel_cancelled(businessId)
 end
 
 function PanelMethods:request_open_purchase_panel(businessId)
-  local res = shop_view.request_open_panel(self.viewState, businessId)
-  if res.action == "send_open_panel_request" and self.runtimeInstance and self.runtimeInstance.send_message then
+  if self:is_purchase_panel_open() or not self.runtimeInstance or not self.runtimeInstance.send_message then
+    return { action = "blocked" }
+  end
+  local res = shop_view.request_open_panel(self.viewState, businessId, self.runtimeInstance.syncState)
+  if res.action == "send_open_panel_request" then
+    self.viewState.activePanel.expiresAt = self:_get_clock() + OPEN_TIMEOUT_SECONDS
+    self:_sync_death_shop_notice()
     self.runtimeInstance:send_message(res.message)
   end
   self:render()
@@ -699,6 +723,7 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
   end
 
   if payload.type == constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
+    self:_sync_death_shop_notice()
     local action = shop_view.handle_open_panel_result(self.viewState, payload)
     if action.action == "show_purchase_panel" then
       safe_call(self.interruptInput)
@@ -815,6 +840,11 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
 
   composed.onWeaponTimeout = function(runtimeInstance, operationId)
     panel.runtimeInstance = runtimeInstance
+    if operationId == panel.shopOperation then
+      panel.shopOperation = nil
+      panel.ammoShopState.deathShopNotified = nil
+      panel:_sync_death_shop_notice()
+    end
     if ammo_shop_rules.handle_timeout(panel.ammoShopState, operationId, panel:_get_clock()) then
       panel:_render_ammo_shop()
     end

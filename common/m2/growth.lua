@@ -4,6 +4,13 @@ local growth = {
   HULL_SKILL_IDS = { 27, 28, 29, 30, 31, 32 },
 }
 
+local REVIVE_BASE_SECONDS = 10
+local REVIVE_SECONDS_PER_LEVEL = 5
+
+function growth.revive_delay_seconds(level)
+  return REVIVE_BASE_SECONDS + REVIVE_SECONDS_PER_LEVEL * level
+end
+
 local levelStartXp = {
   0, 100, 250, 450, 700, 1000, 1350, 1750,
   2200, 2700, 3250, 3850, 4500, 5200, 5950, 6750,

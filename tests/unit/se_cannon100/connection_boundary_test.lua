@@ -79,13 +79,13 @@ local function start_progression_bus(seed)
   return bus
 end
 
-local function sink_alpha_while_offline(bus)
+local function sink_alpha(bus, online)
   local target = bus.server:register_bot({ accountKey = "target" }).session
   bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
   bus.server:update_ship_pose("target", { x = 0, y = 0.5, z = 25 }, 180)
   bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
   bus:step(0)
-  bus.server:lose_client(bus.player)
+  if not online then bus.server:lose_client(bus.player) end
   local botShot = assert(combat.build_weapon_intent(target.entryId, target.voyageId, "sink-offline", {
     weapon = "cannon", aimMode = "tap", direction = { x = 0, z = -1 }, rangeFraction = 1,
   }, target.connectionEpoch))
@@ -95,7 +95,7 @@ local function sink_alpha_while_offline(bus)
   return bus:session()
 end
 
-local function start_shop_bus()
+local function start_shop_bus(withCombat)
   local bus
   local tasks = {}
   local backendFixture = datastore_fixture.new()
@@ -141,7 +141,9 @@ local function start_shop_bus()
     catalogBindings = bindings,
   })
   local serverHooks = commodity_bridge.compose_runtime_hooks(
-    cBridge, datastore_bridge.create_runtime_hooks(bridge)
+    cBridge, datastore_bridge.create_runtime_hooks(bridge, withCombat and {
+      combat = { scene = scene, sweep = function() end }, progression = progression.new(bridge),
+    })
   )
   local shop = shop_view.new()
   bus = fixture.start(serverHooks, {
@@ -162,7 +164,7 @@ local function start_shop_bus()
   bus:drain()
   bus:drain()
   bus.client:retry_sync()
-  return bus, bridge, cFixture, commodityService, bindings
+  return bus, bridge, cFixture, commodityService, bindings, cBridge
 end
 
 describe("C2 服务器会话与连接边界", function()
@@ -362,7 +364,7 @@ describe("C2 服务器会话与连接边界", function()
     assert.are.equal(voyageBefore, bus:session().voyageId)
 
     -- 失联期间被敌方真实齐射击沉（再次 lose_client 幂等忽略）。
-    local sunk = sink_alpha_while_offline(bus)
+    local sunk = sink_alpha(bus, false)
     assert.are.equal(constants.SESSION_STATE.DISCONNECTED, sunk.state)
     assert.is_not_nil(sunk.combat.death)
     assert.are.equal(0, sunk.combat.hp)
@@ -395,7 +397,7 @@ describe("C2 服务器会话与连接边界", function()
     local bus = start_progression_bus(function(profile)
       profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
     end)
-    local sunk = sink_alpha_while_offline(bus)
+    local sunk = sink_alpha(bus, false)
     assert.are.equal(constants.SESSION_STATE.DISCONNECTED, sunk.state)
     assert.is_not_nil(sunk.combat.death)
 
@@ -639,6 +641,55 @@ describe("C2 服务器会话与连接边界", function()
     service.HasCommodity = original
     send(protocol.build_shop_reconcile_request)
     assert.is_true(bus:item("skin_03").canOpenPanel)
+  end)
+
+  it("阵亡开窗按本次编号核价，通知只待核对，凭据到账后主动使用且拒绝旧窗", function()
+    local bus, bridge, _, service, bindings, commerce = start_shop_bus(true)
+    local session = sink_alpha(bus, true)
+    local death = assert(session.combat.death)
+    local function open(id)
+      bus.remote:FireServer(protocol.build_shop_open_panel_request({
+        entryId = session.entryId, connectionEpoch = session.connectionEpoch,
+        businessId = "revive_safe", operationId = "open", deathId = id,
+      }))
+      local reply = bus.received[#bus.received]
+      assert.are.equal(constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT, reply.type)
+      assert.are.equal("open", reply.operationId)
+      assert.are.equal(id, reply.deathId)
+      return reply.allowed
+    end
+    assert.is_false(open("previous"))
+    assert.is_true(open(death.id))
+    service.GoodsPurchaseCompleted:emit(bindings.revive_safe.rawId, 9, bus.player)
+    bus:drain()
+    assert.are.equal("待核对", bus:item("revive_safe").statusLabel)
+    assert.are.equal(0, bus.client.syncState.currentSnapshot.combat.death.reviveSafe)
+    local function record() return bridge.store:get_active_lease("alpha").profile end
+    local verification = record().entitlements.pendingVerifications[1]
+    local proof = {
+      accountKey = "alpha", entryId = session.entryId, businessId = "revive_safe",
+      verificationId = verification.verificationId, nowSeconds = bus.now,
+      credential = { credentialType = "platform_confirmation", credentialId = "isolated-safe" },
+    }
+    local function refresh()
+      assert.is_true(commerce.diamondLedger:settle_pending_verification(proof).ok)
+      bus.remote:FireServer(protocol.build_shop_reconcile_request({
+        entryId = session.entryId, connectionEpoch = session.connectionEpoch, businessId = "revive_safe",
+      }))
+      bus:drain()
+    end
+    refresh()
+    assert.are.equal(1, bus.client.syncState.currentSnapshot.combat.death.reviveSafe)
+    assert.are.equal(0, #record().deathHistory)
+    assert.is_false(open(death.id))
+    assert.is_truthy(bus.client:send_ship_action({ action = "revive", route = "revive_safe" }))
+    bus:step(0)
+    bus:drain()
+    bus:drain()
+    refresh()
+    assert.are.equal("revive_safe", record().deathHistory[1].settlementMode)
+    assert.are.equal(0, record().reviveCounts.revive_safe)
+    assert.is_false(open(death.id))
   end)
 
   it("M2 商城永久礼包在通知先到时显示待核对，持有确认后只到账一次", function()

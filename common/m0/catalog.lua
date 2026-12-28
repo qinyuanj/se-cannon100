@@ -7,6 +7,7 @@ catalog.BUSINESS_IDS = {
 }
 
 catalog.ORDERED_BUSINESS_IDS = {}
+catalog.REVIVE_COUNT_FIELDS = { revive_now = "reviveNow", revive_safe = "reviveSafe" }
 
 -- 数值与 EggyAPI Enums.CurrencyType / Enums.ConsumptionMode / Enums.GoodsStatus 对齐，纯规则层不直接引用引擎全局。
 catalog.CURRENCY_TYPES = {

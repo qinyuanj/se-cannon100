@@ -871,6 +871,14 @@ function LedgerMethods:validate_open_panel(params)
   local queryFailed = self:_is_query_failed(params.accountKey, params.businessId)
   local pendingReconcile = self:is_account_pending_reconcile(params.accountKey)
   local pendingVerifications = count_pending_verifications_for(profile, params.businessId)
+  local death = profile and profile.pendingDeath
+  local revive = profile_schema.is_revive_business_id(params.businessId)
+  if (params.deathId or (revive and death)) and (not death or death.deathId ~= params.deathId) then
+    return { allowed = false, reason = "stale_death" }
+  end
+  if revive and death and (profile.reviveCounts[params.businessId] or 0) > 0 then
+    return { allowed = false, reason = "revive_count_available" }
+  end
 
   local check = catalog_validator.validate_open_panel({
     envCatalog = self.envCatalog,

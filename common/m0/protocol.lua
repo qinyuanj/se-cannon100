@@ -301,10 +301,17 @@ function protocol.validate_control_input(payload, authorityAccountKey, authority
   return true, nil
 end
 
+local function valid_panel_context(payload)
+  return (payload.operationId == nil or (is_non_empty_string(payload.operationId) and #payload.operationId <= 160))
+    and (payload.deathId == nil or (is_non_empty_string(payload.deathId) and payload.operationId ~= nil))
+end
+
 function protocol.build_shop_open_panel_request(fields)
   assert(type(fields) == "table", "fields must be a table")
   return {
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST,
+    operationId = fields.operationId,
+    deathId = fields.deathId,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     connectionEpoch = fields.connectionEpoch or 1,
@@ -316,7 +323,7 @@ function protocol.validate_shop_open_panel_request(payload, authorityAccountKey,
   if type(payload) ~= "table" then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST then
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST or not valid_panel_context(payload) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
@@ -337,6 +344,8 @@ function protocol.build_shop_open_panel_result(fields)
   assert(type(fields) == "table", "fields must be a table")
   return {
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT,
+    operationId = fields.operationId,
+    deathId = fields.deathId,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     connectionEpoch = fields.connectionEpoch,
@@ -354,7 +363,7 @@ function protocol.validate_shop_open_panel_result(payload)
   if type(payload) ~= "table" then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT or not valid_panel_context(payload) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if payload.protocolVersion ~= constants.PROTOCOL_VERSION then

@@ -328,7 +328,7 @@ function shop_view.get_all_item_views(state)
   return list
 end
 
-function shop_view.request_open_panel(state, businessId)
+function shop_view.request_open_panel(state, businessId, sync)
   if not catalog.is_valid_business_id(businessId) then
     return { action = "blocked", reason = constants.REJECT_REASON.INVALID_PAYLOAD }
   end
@@ -344,10 +344,20 @@ function shop_view.request_open_panel(state, businessId)
       reason = reason,
     }
   end
+  local operationId, deathId
+  if sync then
+    local death = sync.currentSnapshot and sync.currentSnapshot.combat.death
+    deathId = death and death.id
+    operationId = sync_client.next_operation_id(sync)
+    state.activePanel = {
+      businessId = businessId, operationId = operationId, deathId = deathId, opening = true,
+    }
+  end
   return {
     action = "send_open_panel_request",
     businessId = businessId,
     message = protocol.build_shop_open_panel_request({
+      operationId = operationId, deathId = deathId,
       entryId = state.entryId,
       connectionEpoch = state.connectionEpoch,
       businessId = businessId,
@@ -370,6 +380,13 @@ function shop_view.handle_open_panel_result(state, payload)
     and payload.connectionEpoch ~= state.connectionEpoch then
     return { action = "ignored_stale_connection" }
   end
+  local pending = state.activePanel
+  if payload.operationId or catalog.REVIVE_COUNT_FIELDS[payload.businessId] or (pending and pending.opening) then
+    if not pending or not pending.opening or pending.operationId ~= payload.operationId
+      or pending.businessId ~= payload.businessId or pending.deathId ~= payload.deathId then
+      return { action = "ignored_stale_panel" }
+    end
+  end
   if payload.connectionEpoch ~= nil then state.hasExplicitShopEpoch = true end
   if not payload.allowed then
     state.lastBlockReason = payload.reason
@@ -382,6 +399,7 @@ function shop_view.handle_open_panel_result(state, payload)
   end
   state.activePanel = {
     businessId = payload.businessId,
+    deathId = payload.deathId,
     rawId = payload.rawId,
     showTimeSeconds = payload.showTimeSeconds,
   }

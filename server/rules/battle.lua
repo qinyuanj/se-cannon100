@@ -1,5 +1,6 @@
 local ballistics = require("common.m1.ballistics")
 local combat_protocol = require("common.m1.combat_protocol")
+local growth = require("common.m2.growth")
 local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
 local geometry = require("server.rules.combat_geometry")
@@ -704,7 +705,7 @@ local function sink_ship(frame, ship, time, attribution, eventOrder)
   combat.hp = 0
   local level = combat.growth and combat.growth.level or 1
   local deathId = session.voyageId .. ":death"
-  combat.death = { id = deathId, reviveAt = time + 10 + 5 * level }
+  combat.death = { id = deathId, reviveAt = time + growth.revive_delay_seconds(level) }
   continuous_effects.clear_all(ship.effects)
   ship.nextEffect = nil
   local record = {

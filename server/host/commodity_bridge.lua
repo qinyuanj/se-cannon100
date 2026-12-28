@@ -6,6 +6,7 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
+local profile_schema = require("server.rules.profile_schema")
 local catalog_validator = require("server.rules.catalog_validator")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
 local diamond_ledger = require("server.rules.diamond_ledger")
@@ -267,9 +268,14 @@ function BridgeMethods:_enqueue_reconcile(
     local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
     if validGuard and currentSession and currentSession.entryId == entryId
       and (expectedConnectionEpoch == nil or currentSession.connectionEpoch == expectedConnectionEpoch) then
-      if result and result.sessionProfileData then
-        publish_profile(runtimeInstance, currentSession, result.sessionProfileData)
+      local profile = result and result.sessionProfileData
+      local countField = catalog.REVIVE_COUNT_FIELDS[businessId]
+      local death = currentSession.combat and currentSession.combat.death
+      if countField and death and result and result.ok and result.profile
+        and death[countField] ~= result.profile.reviveCounts[businessId] then
+        profile = profile_schema.to_session_profile_data(result.profile)
       end
+      if profile then publish_profile(runtimeInstance, currentSession, profile) end
       self:push_shop_state(runtimeInstance, accountKey, entryId, currentSession.recoveryStatus, false)
     end
   end)
@@ -380,6 +386,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     local check = self.ledger:validate_open_panel({
       accountKey = accountKey,
       entryId = session.entryId,
+      deathId = payload.deathId,
       businessId = payload.businessId,
       runtimeGoods = runtimeGoods,
       recovering = session.recoveryStatus ~= constants.RECOVERY_STATUS.READY,
@@ -388,6 +395,8 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     runtimeInstance:send_message(accountKey, protocol.build_shop_open_panel_result({
       entryId = session.entryId,
       connectionEpoch = session.connectionEpoch,
+      operationId = payload.operationId,
+      deathId = payload.deathId,
       businessId = payload.businessId,
       allowed = check.allowed == true,
       rawId = check.rawId,

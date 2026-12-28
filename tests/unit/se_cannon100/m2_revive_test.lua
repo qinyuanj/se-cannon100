@@ -558,6 +558,13 @@ describe("M2 三路复活规则与持久化边界", function()
     assert.is_false(ledger:credit_revive_count({
       accountKey = "u_revive", entryId = "entry-1", businessId = "revive_now",
     }, 153).ok)
+    local unverified = ledger:credit_revive_count({
+      accountKey = "u_revive", entryId = "entry-1", businessId = "revive_safe",
+      operationId = "client-op", requestId = "client-request",
+    }, 153)
+    assert.is_false(unverified.ok)
+    assert.are.equal("delivery_id_required", unverified.reason)
+    assert.are.equal(0, unverified.profile.reviveCounts.revive_safe)
 
     local d2Freeze = ledger:record_pending_death({
       accountKey = "u_revive", entryId = "entry-1", deathId = "death-d2", voyageId = "reg-d1-ship",
@@ -593,6 +600,14 @@ describe("M2 三路复活规则与持久化边界", function()
     local creditAfterUse = ledger:credit_revive_count(creditParams, 163)
     assert.is_true(creditAfterUse.ok and creditAfterUse.idempotentReplay)
     assert.are.equal(0, creditAfterUse.profile.reviveCounts.revive_now)
+    assert.are.equal(0, creditAfterUse.reviveCounts.revive_now)
+    local overflow = ledger:credit_revive_count({
+      accountKey = "u_revive", entryId = "entry-1", businessId = "revive_now",
+      deliveryId = "overflow", units = profile_schema.MAX_SAFE_INTEGER,
+    }, 164)
+    assert.is_false(overflow.ok)
+    assert.are.equal("count_overflow", overflow.reason)
+    assert.are.equal(0, overflow.profile.reviveCounts.revive_now)
   end)
 
   it("首次成长与技能回退：1 级只清经验保技能，按学习顺序回退最后学会项，M1 上限 2 与 8 级兼容", function()

@@ -1,4 +1,6 @@
 local profile_schema = require("server.rules.profile_schema")
+local catalog = require("common.m0.catalog")
+local diamond_ledger = require("server.rules.diamond_ledger")
 local growth = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
@@ -781,16 +783,14 @@ function revival.credit_count(ctx, params, nowSeconds)
   if deliveryId ~= nil and not is_non_empty_string(deliveryId) then
     return fail_without_write(store, params.accountKey, "invalid_delivery_id", { businessId = businessId })
   end
-  local localOpId = params.operationId or params.requestId
-  if deliveryId == nil and not is_non_empty_string(localOpId) then
+  if deliveryId == nil then
     return fail_without_write(store, params.accountKey, "delivery_id_required", { businessId = businessId })
   end
   if params.deathId ~= nil and not is_non_empty_string(params.deathId) then
     return fail_without_write(store, params.accountKey, "invalid_death_id", { businessId = businessId })
   end
 
-  local opId = deliveryId and (revival.EVENT_TYPE.CREDIT .. ":delivery:" .. deliveryId)
-    or profile_schema.make_event_op_id(revival.EVENT_TYPE.CREDIT, localOpId)
+  local opId = revival.EVENT_TYPE.CREDIT .. ":" .. businessId .. ":delivery:" .. deliveryId
   local lease, leaseReason = check_lease_entry(store, params.accountKey, params.entryId)
   if not lease then
     return fail_without_write(store, params.accountKey, leaseReason)
@@ -802,21 +802,10 @@ function revival.credit_count(ctx, params, nowSeconds)
     opId = opId,
     opType = revival.EVENT_TYPE.CREDIT,
     mutator = function(draft)
-      if not draft.reviveCounts then draft.reviveCounts = profile_schema.default_revive_counts() end
-      local currentAvailable = draft.reviveCounts[businessId] or 0
-      local newAvailable = currentAvailable + units
-      if newAvailable > profile_schema.MAX_SAFE_INTEGER then
-        return false, "count_overflow"
-      end
-      draft.reviveCounts[businessId] = newAvailable
-      local credited = draft.entitlements.creditedCounts
-      local totalCredited = (tonumber(credited[businessId]) or 0) + units
-      credited[businessId] = totalCredited
-      draft.entitlements.deliveryEvidence[businessId] = {
-        deliveryId = deliveryId,
-        units = units,
-        updatedAtSeconds = nowSeconds,
-      }
+      local credit = diamond_ledger.apply_unique_delivery(draft, catalog.get_default_item(businessId), {
+        deliveryId = deliveryId, units = units,
+      }, nil, nowSeconds)
+      if not credit.applied then return false, credit.reason end
       local pending = draft.pendingDeath
       local pendingDeathId = (type(pending) == "table") and pending.deathId or nil
       local lateForDeath = params.deathId ~= nil and pendingDeathId ~= params.deathId
@@ -824,8 +813,8 @@ function revival.credit_count(ctx, params, nowSeconds)
         businessId = businessId,
         route = businessId,
         creditedUnits = units,
-        availableCount = newAvailable,
-        totalCredited = totalCredited,
+        availableCount = draft.reviveCounts[businessId],
+        totalCredited = credit.totalCredited,
         reviveCounts = deep_copy(draft.reviveCounts),
         deliveryId = deliveryId,
         targetDeathId = params.deathId,
@@ -840,11 +829,14 @@ function revival.credit_count(ctx, params, nowSeconds)
   }, nowSeconds)
 
   local result = normalize_store_mutation(store, params.accountKey, rawResult)
+  if result.reason == "duplicate_delivery_noop" then
+    result.ok, result.idempotentReplay, result.reason = true, true, nil
+  end
   if result.ok then
     local opResult = result.opResult or {}
     result.creditedUnits = result.idempotentReplay and 0 or (opResult.creditedUnits or 0)
     result.businessId = businessId
-    result.reviveCounts = deep_copy(opResult.reviveCounts or (result.profile and result.profile.reviveCounts))
+    result.reviveCounts = deep_copy(result.profile.reviveCounts)
     result.notice = opResult.notice
     result.noticeCode = opResult.noticeCode
     result.lateForDeath = opResult.lateForDeath == true
