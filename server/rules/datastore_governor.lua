@@ -97,19 +97,14 @@ function governor.new(config)
 end
 
 function Methods:_admission_limit(priority)
-  local limit
   if self.recovering then
     if is_high_priority(priority) then
-      limit = self.recoveryLimit
-    else
-      limit = math.max(1, self.recoveryLimit - self.reservedHighPrioritySlots)
+      return math.min(self.maxInFlight, self.recoveryLimit + self.reservedHighPrioritySlots)
     end
-  elseif is_high_priority(priority) then
-    limit = self.maxInFlight
-  else
-    limit = math.max(1, self.maxInFlight - self.reservedHighPrioritySlots)
+    return math.max(1, self.recoveryLimit - self.reservedHighPrioritySlots)
   end
-  return limit
+  if is_high_priority(priority) then return self.maxInFlight end
+  return math.max(1, self.maxInFlight - self.reservedHighPrioritySlots)
 end
 
 function Methods:_deny(reason, nowSeconds, kind, priority, queued, retryAfterSeconds)
@@ -157,7 +152,8 @@ function Methods:acquire(options)
       self.cooldownUntilSeconds - nowSeconds
     )
   end
-  if self.recovering and self.probePending and self.inFlight > 0 then
+  if self.recovering and self.probePending and self.inFlight > 0
+    and not is_high_priority(priority) then
     return self:_deny("probe_in_progress", nowSeconds, kind, priority, true, QUEUE_RETRY_AFTER_SECONDS)
   end
   local limit = self:_admission_limit(priority)
@@ -166,14 +162,13 @@ function Methods:acquire(options)
   end
 
   self.ticketSeq = self.ticketSeq + 1
-  local probe = self.recovering and self.probePending
+  local probe = self.recovering and self.probePending and self.inFlight == 0
   local ticket = {
     id = self.ticketSeq,
     kind = kind,
     priority = priority,
     probe = probe,
     generation = self.throttleGeneration,
-    dispatchedAtSeconds = nowSeconds,
   }
   self.activeTickets[ticket.id] = ticket
   self.inFlight = self.inFlight + 1
@@ -309,14 +304,6 @@ end
 function Methods:retry_after(nowSeconds)
   local now = resolve_now(self, nowSeconds)
   return math.max(0, self.cooldownUntilSeconds - now)
-end
-
-function Methods:retry_at(nowSeconds)
-  local now = resolve_now(self, nowSeconds)
-  if now < self.cooldownUntilSeconds then
-    return self.cooldownUntilSeconds
-  end
-  return nil
 end
 
 function Methods:snapshot(nowSeconds)

@@ -1,0 +1,636 @@
+local constants = require("common.core.constants")
+local datastore_fixture = require("tests.support.datastore_fixture")
+local datastore_governor = require("server.rules.datastore_governor")
+local profile_schema = require("server.rules.profile_schema")
+local profile_store = require("server.rules.profile_store")
+
+local function isolation()
+  return {
+    mapId = "m0_test_map",
+    environment = "studio_test",
+    dataStoreName = "se_cannon100_governor_test",
+    testScope = "governor_scope",
+    testAccountAlias = "test_alpha",
+  }
+end
+
+local function account(accountKey, entryId)
+  return {
+    accountKey = accountKey,
+    entryId = entryId or ("entry-" .. accountKey),
+    ownerId = "owner-" .. accountKey,
+    actorKind = constants.ACTOR_KINDS.PLAYER,
+  }
+end
+
+local function progress(delta)
+  return function(draft)
+    draft.testProgress = draft.testProgress + (delta or 1)
+    return true, { testProgress = draft.testProgress }
+  end
+end
+
+local function mutation(store, target, opId, now)
+  return store:apply_account_mutation({
+    accountKey = target.accountKey,
+    entryId = target.entryId,
+    opId = opId,
+    opType = "test_progress",
+    mutator = progress(),
+  }, now)
+end
+
+local function release_params(target, opId)
+  return {
+    accountKey = target.accountKey,
+    entryId = target.entryId,
+    ownerId = target.ownerId,
+    expectedEpoch = 1,
+    requestId = opId,
+    opId = opId,
+    opType = "leave_save",
+  }
+end
+
+local function new_bridge(backend, clock, options)
+  local opts = type(options) == "table" and options or {}
+  local services = {
+    World = { GetServerTime = function() return clock.now end },
+    RunService = { IsStudio = function() return false end },
+    Task = {
+      Spawn = function(_, fn) fn() end,
+      Wait = function(_, seconds) clock.now = clock.now + seconds end,
+    },
+  }
+  local env = setmetatable({
+    game = { GetService = function(_, name) return services[name] end },
+    print = function() end,
+  }, { __index = _G })
+  local module = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
+  return module.new({
+    storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "bridge"),
+    testScope = "governor_scope",
+    dataStoreName = "se_cannon100_governor_test",
+    environment = "server_test",
+    leaseTtlSeconds = 45,
+    shutdownWaitTimeoutSeconds = opts.shutdownWaitTimeoutSeconds,
+  })
+end
+
+describe("DataStore 共享准入回归", function()
+  it("A 冷却边界只由单次准入决定，到期探测完成后释放票据", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "boundary"),
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error",
+      code = 311,
+      message = "read throttled",
+      retryAfterSeconds = 7,
+    })
+    local throttled = mutation(store, alpha, "throttle", now)
+    assert.is_true(throttled.throttled)
+    assert.are.equal(107, throttled.retryAtSeconds)
+
+    now = 106.99
+    local calls = #backend.calls
+    local beforeBoundary = mutation(store, alpha, "before-boundary", now)
+    assert.is_true(beforeBoundary.notDispatched)
+    assert.is_true(math.abs(beforeBoundary.retryAfterSeconds - 0.01) < 1e-9)
+    assert.are.equal(calls, #backend.calls)
+
+    now = 107
+    local atBoundary = mutation(store, alpha, "at-boundary", now)
+    assert.is_true(atBoundary.ok)
+    assert.are.equal(calls + 1, #backend.calls)
+    local snapshot = store.governor:snapshot(now)
+    assert.are.equal(0, snapshot.inFlight)
+    assert.is_false(snapshot.probePending)
+    assert.is_false(snapshot.coolingDown)
+  end)
+
+  it("B 写明已提交或未提交的丢回包，回读被普通并发槽拒绝后下一次先回读再决定", function()
+    for _, committed in ipairs({ true, false }) do
+      local backend = datastore_fixture.new()
+      local now = 100
+      local storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "mutation-readback")
+      local store
+      store = profile_store.new({
+        storage = storage,
+        isolation = isolation(),
+        nowClock = function() return now end,
+        leaseTtlSeconds = 45,
+      })
+      local alpha = account("alpha")
+      assert.is_true(store:acquire_entry(alpha, now).ok)
+      local update = storage.update
+      local arm, held = false, {}
+      storage.update = function(key, transform)
+        if arm and key == alpha.accountKey then
+          arm = false
+          held[#held + 1] = assert(store.governor:acquire({
+            kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = now,
+          }))
+          held[#held + 1] = assert(store.governor:acquire({
+            kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = now,
+          }))
+          held[#held + 1] = assert(store.governor:acquire({
+            kind = "update", priority = datastore_governor.PRIORITY.RENEWAL, nowSeconds = now,
+          }))
+        end
+        return update(key, transform)
+      end
+      local opId = committed and "lost-committed" or "lost-uncommitted"
+      backend:queue_update_fault("alpha", {
+        kind = committed and "unknown_after_commit" or "unknown_not_committed",
+        message = "reply_lost",
+      })
+      arm = true
+      local first = mutation(store, alpha, opId, now)
+      assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+      assert.is_true(first.transformRan)
+      assert.is_true(first.readbackRequired)
+      assert.is_true(first.readbackDeferred)
+      assert.is_false(first.notDispatched == true)
+      assert.is_true(first.sharedRetryAfterSeconds > 0)
+      local callsAfterFirst = #backend.calls
+
+      local blocked = mutation(store, alpha, opId, now + first.sharedRetryAfterSeconds - 0.0001)
+      assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, blocked.status)
+      assert.is_true(blocked.notDispatched)
+      assert.is_true(blocked.queued)
+      assert.are.equal(opId, blocked.opId)
+      assert.is_true(blocked.readbackRequired)
+      assert.is_true(blocked.readbackDeferred)
+      assert.is_true(blocked.retryAfterSeconds > 0)
+      assert.are.equal(callsAfterFirst, #backend.calls, "准入拒绝不得跳过回读直接再次写入")
+
+      for _, ticket in ipairs(held) do store.governor:complete(ticket, { ok = true, nowSeconds = now }) end
+      now = now + first.sharedRetryAfterSeconds
+      local callsBeforeResume = #backend.calls
+      local resumed = mutation(store, alpha, opId, now)
+      assert.are.equal(profile_schema.COMMIT_STATUS.COMMITTED, resumed.status)
+      assert.is_true(resumed.ok)
+      assert.are.equal(opId, resumed.opId)
+      assert.are.equal(1, resumed.profile.testProgress)
+      assert.are.equal(callsBeforeResume + (committed and 1 or 2), #backend.calls)
+      assert.are.equal("get", backend.calls[callsBeforeResume + 1].op)
+      assert.is_false(backend.calls[callsBeforeResume + 1].useCache)
+      assert.is_true(backend.calls[callsBeforeResume + 1].withKeyInfo)
+      if committed then
+        assert.is_true(resumed.recoveredFromUnknown)
+        assert.is_false(backend.calls[#backend.calls].op == "update")
+      else
+        assert.is_true(resumed.retriedAfterReconcile)
+        assert.are.equal("update", backend.calls[#backend.calls].op)
+        assert.are.equal("committed", backend.calls[#backend.calls].outcome)
+      end
+    end
+  end)
+
+  it("B 入场建档丢回包且回读被并发槽拒绝，下一次先读回自有租约而不重复写", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "claim-readback")
+    local store
+    store = profile_store.new({
+      storage = storage,
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    local update = storage.update
+    local arm, held = false, {}
+    storage.update = function(key, transform)
+      if arm and key == alpha.accountKey then
+        arm = false
+        held[#held + 1] = assert(store.governor:acquire({
+          kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = now,
+        }))
+        held[#held + 1] = assert(store.governor:acquire({
+          kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = now,
+        }))
+        held[#held + 1] = assert(store.governor:acquire({
+          kind = "update", priority = datastore_governor.PRIORITY.RENEWAL, nowSeconds = now,
+        }))
+      end
+      return update(key, transform)
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "claim_reply_lost" })
+    arm = true
+    local first = store:acquire_entry(alpha, now)
+    assert.is_false(first.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+    assert.is_true(first.readbackRequired)
+    assert.is_true(first.readbackDeferred)
+    assert.is_true(first.sharedRetryAfterSeconds > 0)
+    local callsAfterFirst = #backend.calls
+
+    local blocked = store:acquire_entry(alpha, now + first.sharedRetryAfterSeconds - 0.0001)
+    assert.is_false(blocked.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, blocked.status)
+    assert.is_true(blocked.notDispatched)
+    assert.is_true(blocked.readbackRequired)
+    assert.is_true(blocked.readbackDeferred)
+    assert.is_true(blocked.retryAfterSeconds > 0)
+    assert.are.equal(callsAfterFirst, #backend.calls)
+
+    for _, ticket in ipairs(held) do store.governor:complete(ticket, { ok = true, nowSeconds = now }) end
+    now = now + first.sharedRetryAfterSeconds
+    local callsBeforeResume = #backend.calls
+    local resumed = store:acquire_entry(alpha, now)
+    assert.is_true(resumed.ok)
+    assert.is_true(resumed.recoveredFromUnknown)
+    assert.are.equal(1, resumed.epoch)
+    assert.are.equal(callsBeforeResume + 1, #backend.calls)
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+    assert.is_false(backend.calls[#backend.calls].useCache)
+  end)
+
+  it("D 未确认续租的最晚到期先于共享冷却，到期立即清除旧租约", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-expiry"),
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    backend:queue_get_fault("alpha", { code = 311, message = "311 NormalReadSpaceThrottle", retryAfterSeconds = 90 })
+    now = 140
+    local uncertain = store:renew_lease("alpha", alpha.entryId, now)
+    assert.is_false(uncertain.ok)
+    assert.is_true(uncertain.leaseUnconfirmed)
+    assert.is_not_nil(store:get_active_lease("alpha"))
+    local calls = #backend.calls
+    now = 145
+    local atLocalExpiry = store:renew_lease("alpha", alpha.entryId, now)
+    assert.is_false(atLocalExpiry.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, atLocalExpiry.status)
+    assert.is_true(atLocalExpiry.leaseUnconfirmed)
+    assert.is_not_nil(store:get_active_lease("alpha"))
+    assert.are.equal(calls, #backend.calls)
+    now = 186
+    local expired = store:renew_lease("alpha", alpha.entryId, now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, expired.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, expired.reason)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.are.equal(calls, #backend.calls, "最晚到期后即使仍在冷却也必须先失权且零派发")
+  end)
+
+  it("E 最终补写丢回包且回读遇 311 后新服接管，旧服保留未决而不覆盖新主档", function()
+    for _, committed in ipairs({ true, false }) do
+      local backend = datastore_fixture.new()
+      local now = 100
+      local old = profile_store.new({
+        storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "old-server"),
+        isolation = isolation(),
+        nowClock = function() return now end,
+        leaseTtlSeconds = 30,
+      })
+      local alpha = account("alpha", "old-entry")
+      assert.is_true(old:acquire_entry(alpha, now).ok)
+      local oldUpdatesBeforeSave = 0
+      for _, call in ipairs(backend.calls) do
+        if call.op == "update" and call.writerTag == "old-server" then oldUpdatesBeforeSave = oldUpdatesBeforeSave + 1 end
+      end
+      local task = old:register_leave_save_task({
+        accountKey = alpha.accountKey,
+        entryId = alpha.entryId,
+        actorKind = alpha.actorKind,
+        opId = "final-save",
+        opType = "leave_save",
+        finalMutator = progress(),
+      }, now)
+      local newer
+      backend:queue_update_fault("alpha", {
+        kind = committed and "unknown_after_commit" or "unknown_not_committed",
+        message = "final_reply_lost",
+      })
+      backend:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 5 })
+      now = 105
+      local result = old:run_leave_save_task(task.taskKey, now, nil, function()
+        newer = profile_store.new({
+          storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "new-server"),
+          isolation = isolation(),
+          nowClock = function() return now end,
+          leaseTtlSeconds = 30,
+        })
+        now = 136
+        local acquired = newer:acquire_entry({
+          accountKey = "alpha", entryId = "new-entry", ownerId = "new-owner",
+          actorKind = constants.ACTOR_KINDS.PLAYER,
+        }, now)
+        assert.is_true(acquired.ok)
+        assert.are.equal(2, acquired.epoch)
+        return now
+      end, { deadlineSeconds = 200 })
+
+      assert.is_not_nil(newer)
+      assert.is_false(result.ok)
+      assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, result.status)
+      assert.are.equal("leave_write_unconfirmed", result.reason)
+      assert.is_true(result.unconfirmed)
+      assert.are.equal("final-save", result.opId)
+      assert.is_true(result.notDispatched)
+      local unresolved = old:list_unresolved_saves()
+      assert.are.equal(1, #unresolved)
+      assert.are.equal("final-save", unresolved[1].opId)
+      assert.are.equal("leave_write_unconfirmed", unresolved[1].reason)
+      local oldUpdates = 0
+      for _, call in ipairs(backend.calls) do
+        if call.op == "update" and call.writerTag == "old-server" then oldUpdates = oldUpdates + 1 end
+      end
+      assert.are.equal(oldUpdatesBeforeSave + 1, oldUpdates, "新服接管后旧写不得再次派发")
+      local cold = newer:read_account_profile({ accountKey = "alpha", nowSeconds = now })
+      assert.is_true(cold.ok)
+      assert.are.equal("new-owner", cold.record.lease.ownerId)
+      assert.are.equal(2, cold.record.lease.epoch)
+      assert.are.equal(committed, cold.record.processedOps["final-save"] ~= nil)
+      assert.are.equal(committed and 1 or 0, cold.record.testProgress)
+    end
+  end)
+
+  it("E 释放回读与无本地租约回执查询都遵守截止，截止后不派发 Get 也不报成功", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "deadline")
+    local store = profile_store.new({
+      storage = storage,
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local update = storage.update
+    storage.update = function(...)
+      local ok, value, keyInfo = pcall(update, ...)
+      if not ok then
+        now = 107
+        error(value, 0)
+      end
+      return value, keyInfo
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "reply_lost" })
+    local calls = #backend.calls
+    local timedOut = store:release_entry({
+      accountKey = alpha.accountKey, entryId = alpha.entryId, ownerId = alpha.ownerId,
+      expectedEpoch = 1, requestId = "deadline-release", opId = "deadline-save",
+      finalMutator = progress(),
+    }, 100, { deadlineSeconds = 106 })
+    assert.is_false(timedOut.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, timedOut.status)
+    assert.is_true(timedOut.readbackDeferred)
+    assert.are.equal("update", backend.calls[#backend.calls].op)
+    for index = calls + 1, #backend.calls do
+      assert.are_not.equal("get", backend.calls[index].op, "截止后不得再派发释放回读")
+    end
+
+    local backend2 = datastore_fixture.new()
+    local clock2 = 100
+    local store2 = profile_store.new({
+      storage = backend2:open_handle("se_cannon100_governor_test", "governor_scope", "receipt"),
+      isolation = isolation(),
+      nowClock = function() return clock2 end,
+      leaseTtlSeconds = 45,
+    })
+    assert.is_true(store2:acquire_entry(alpha, clock2).ok)
+    local params = release_params(alpha, "receipt-release")
+    assert.is_true(store2:release_entry(params, 101).ok)
+    local calls2 = #backend2.calls
+    clock2 = 200
+    local afterDeadline = store2:release_entry(params, 200, { deadlineSeconds = 199 })
+    assert.is_false(afterDeadline.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, afterDeadline.status)
+    assert.is_true(afterDeadline.notDispatched)
+    assert.is_true(afterDeadline.timedOut)
+    assert.are.equal(calls2, #backend2.calls, "无本地租约的回执查询也必须在截止后停发")
+  end)
+
+  it("F 结构化错误码在消息不含数字时也识别读限流、写限流及既有码，retry-after 不截断", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "structured"),
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+    })
+    backend:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 72 })
+    local readResult = store:read_account_profile({ accountKey = "alpha", nowSeconds = now })
+    assert.is_false(readResult.ok)
+    assert.is_true(readResult.throttled)
+    assert.is_false(readResult.notDispatched == true)
+    assert.is_true(math.abs(readResult.retryAfterSeconds - 72) < 1e-9)
+    local calls = #backend.calls
+    now = 171.999
+    local readBlocked = store:read_account_profile({ accountKey = "alpha", nowSeconds = now })
+    assert.is_true(readBlocked.notDispatched)
+    assert.is_true(readBlocked.throttled)
+    assert.are.equal(calls, #backend.calls)
+
+    local updateBackend = datastore_fixture.new()
+    local updateNow = 100
+    local updateStore = profile_store.new({
+      storage = updateBackend:open_handle("se_cannon100_governor_test", "governor_scope", "structured-write"),
+      isolation = isolation(),
+      nowClock = function() return updateNow end,
+      leaseTtlSeconds = 45,
+    })
+    local beta = account("beta")
+    assert.is_true(updateStore:acquire_entry(beta, updateNow).ok)
+    updateNow = 105
+    updateBackend:queue_update_fault("beta", {
+      kind = "before_transform_error", code = 312, message = "rejected", retryAfterSeconds = 72,
+    })
+    local updateResult = mutation(updateStore, beta, "structured-write", updateNow)
+    assert.is_true(updateResult.throttled)
+    assert.is_true(updateResult.writeThrottled)
+    assert.is_true(math.abs(updateResult.retryAfterSeconds - 72) < 1e-9)
+    local updateCalls = #updateBackend.calls
+    updateNow = 176.999
+    local updateBlocked = mutation(updateStore, beta, "structured-write-blocked", updateNow)
+    assert.is_true(updateBlocked.notDispatched)
+    assert.is_true(updateBlocked.throttled)
+    assert.are.equal(updateCalls, #updateBackend.calls)
+
+    local structuredBackend = datastore_fixture.new()
+    local serviceStore = profile_store.new({
+      storage = structuredBackend:open_handle("se_cannon100_governor_test", "governor_scope", "structured-service"),
+      isolation = isolation(),
+      nowClock = function() return 100 end,
+      leaseTtlSeconds = 45,
+    })
+    local gamma = account("gamma")
+    assert.is_true(serviceStore:acquire_entry(gamma, 100).ok)
+    structuredBackend:queue_update_fault("gamma", {
+      kind = "before_transform_error", code = 413, message = "rejected",
+    })
+    local serviceResult = mutation(serviceStore, gamma, "service-code", 101)
+    assert.are.equal("service_not_ready", serviceResult.errorKind)
+    assert.are.equal(413, serviceResult.errorCode)
+  end)
+
+  it("C 三类离场补写入口透传共享回执，冷却 3.4s 且截止 3.6s 时最终补写仍落盘", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 100 }
+    local bridge = new_bridge(backend, clock, { shutdownWaitTimeoutSeconds = 3.6 })
+    local store = bridge.store
+    local alpha = account("alpha", "entry-alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    local seeded = store:apply_account_mutation({
+      accountKey = alpha.accountKey, entryId = alpha.entryId, opId = "seed-revival", opType = "test_progress",
+      mutator = function(draft)
+        draft.revivalSpawn = {
+          deathId = "death-1", voyageId = "voyage-1", settlementMode = "safe",
+          spawnedConfirmed = false, committedAtSeconds = clock.now,
+        }
+        return true
+      end,
+    }, clock.now)
+    assert.is_true(seeded.ok)
+    local lease = store:get_active_lease("alpha")
+    local sharedFailure = {
+      ok = false,
+      reason = "update_not_dispatched",
+      notDispatched = true,
+      queued = true,
+      retryAfterSeconds = 0.1,
+      sharedRetryAfterSeconds = 3.4,
+      retryAtSeconds = clock.now + 3.4,
+    }
+    local fakeLedger = {
+      credit_reward = function() return sharedFailure end,
+      register_kill_clue = function() return sharedFailure end,
+      confirm_revival_spawn = function() return sharedFailure end,
+    }
+    local progression = { bridge = bridge, ledger = fakeLedger }
+    local session = { accountKey = alpha.accountKey, entryId = alpha.entryId }
+
+    local pickupFlow = require("server.host.pickup_flow").new(progression)
+    pickupFlow.pending["bottle:1"] = {
+      eventType = "pickup", businessId = "bottle:1", accountKey = alpha.accountKey,
+      entryId = alpha.entryId, hitOrder = 1, beri = 50,
+    }
+    local pickupReceipt = pickupFlow:prepare_leave(session)(clock.now)
+    local killFlow = require("server.host.kill_coordinator").new(progression)
+    killFlow.flows["death-1"] = {
+      deathId = "death-1", killerAccountKey = alpha.accountKey, killerEntryId = alpha.entryId,
+      killerEpoch = lease.epoch, hitOrder = 2, registered = false, receiptOnly = false,
+    }
+    local killReceipt = killFlow:prepare_leave(session, killFlow.flows["death-1"])(clock.now)
+    local revivalFlow = require("server.host.revival_flow").new(progression)
+    revivalFlow.entries[alpha.entryId] = { spawn = { voyageId = "voyage-1" }, confirmAt = 0 }
+    local revivalReceipt = revivalFlow:prepare_leave(session)(clock.now)
+    for _, receipt in ipairs({ pickupReceipt, killReceipt, revivalReceipt }) do
+      assert.is_table(receipt)
+      assert.is_true(receipt.notDispatched)
+      assert.is_true(receipt.queued)
+      assert.are.equal(0.1, receipt.retryAfterSeconds)
+      assert.are.equal(3.4, receipt.sharedRetryAfterSeconds)
+      assert.are.equal(clock.now + 3.4, receipt.retryAtSeconds)
+    end
+    assert.are.equal(profile_schema.make_event_op_id("pickup", "bottle:1"), pickupReceipt.opId)
+    assert.are.equal("death-1", killReceipt.opId)
+    assert.are.equal("voyage-1", revivalReceipt.opId)
+
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 3.4,
+    })
+    local pre = mutation(store, alpha, "pre-cooldown", clock.now)
+    assert.is_true(pre.throttled)
+    local attempts, settled = {}, nil
+    local sharedDeadline = clock.now + 3.4
+    bridge:schedule_leave_save({
+      accountKey = alpha.accountKey, entryId = alpha.entryId, actorKind = alpha.actorKind,
+      beforeRelease = function(now)
+        attempts[#attempts + 1] = now
+        if now < sharedDeadline then
+          return profile_store.failure_receipt("final-save", {
+            reason = "update_not_dispatched", notDispatched = true, queued = true,
+            retryAfterSeconds = 0.1, sharedRetryAfterSeconds = sharedDeadline - now,
+            retryAtSeconds = sharedDeadline,
+          })
+        end
+        local result = store:apply_account_mutation({
+          accountKey = alpha.accountKey, entryId = alpha.entryId,
+          opId = "final-save", opType = "leave_save", mutator = progress(5),
+        }, now)
+        if not result.ok then return profile_store.failure_receipt("final-save", result) end
+      end,
+    }, function(result) settled = result end)
+    assert.are.equal(2, #attempts)
+    assert.are.equal(100, attempts[1])
+    assert.are.equal(103.4, attempts[2])
+    assert.is_true(clock.now <= 103.6)
+    assert.is_true(settled.ok)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
+    local saved = store:read_account_profile({ accountKey = "alpha", nowSeconds = clock.now }).record
+    assert.are.equal(5, saved.testProgress)
+    assert.is_nil(saved.lease.ownerId)
+  end)
+
+  it("G 普通读先占恢复探测时高优先级补写与释放仍获保留容量，普通业务不得抢占", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 100 }
+    local bridge = new_bridge(backend, clock)
+    local store = bridge.store
+    local alpha = account("alpha", "entry-alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 3.4,
+    })
+    assert.is_true(mutation(store, alpha, "pre-cooldown", clock.now).throttled)
+    clock.now = 103.4
+    local storage = store.storage
+    local originalGet = storage.get
+    local armed = true
+    local blocked, leaveWrite, releaseOutcome
+    storage.get = function(key, options)
+      if armed and key == alpha.accountKey then
+        armed = false
+        local snapshot = store.governor:snapshot(clock.now)
+        assert.are.equal(1, snapshot.inFlight)
+        assert.is_true(snapshot.probePending)
+        blocked = mutation(store, alpha, "ordinary-during-probe", clock.now)
+        assert.is_true(blocked.notDispatched)
+        assert.are.equal("probe_in_progress", blocked.admissionReason)
+        assert.is_true(blocked.queued)
+        assert.are.equal(1, store.governor:snapshot(clock.now).inFlight, "普通业务不得抢占探测名额")
+        leaveWrite = store:with_leave_write(alpha.accountKey, function()
+          return mutation(store, alpha, "leave-priority", clock.now)
+        end)
+        assert.is_true(leaveWrite.ok)
+        releaseOutcome = store:release_entry(
+          release_params(alpha, "release-during-probe"), clock.now, { deadlineSeconds = clock.now + 0.2 }
+        )
+      end
+      return originalGet(key, options)
+    end
+    local probeRead = store:read_account_profile({ accountKey = alpha.accountKey, nowSeconds = clock.now })
+    storage.get = originalGet
+    assert.is_true(probeRead.ok)
+    assert.is_true(probeRead.record.testProgress >= 1)
+    assert.is_true(releaseOutcome.ok, "高优先级释放应在截止内完成")
+    assert.is_true(clock.now <= 103.6)
+    assert.is_nil(store:get_active_lease("alpha"))
+    local snapshot = store.governor:snapshot(clock.now)
+    assert.are.equal(0, snapshot.inFlight)
+    assert.is_false(snapshot.probePending)
+    assert.are.equal(2, snapshot.recoveryLimit)
+    assert.is_true(snapshot.admission.deniedProbeInProgress >= 1)
+  end)
+end)

@@ -191,7 +191,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(0, stages.settlement.explicitReads)
   end)
 
-  it("交错的账号请求和异常退出不串阶段，拒绝写槽与匿名写各按实际重试计数", function()
+  it("交错的账号请求和异常退出不串阶段，派发后失败的释放与匿名写各按实际重试计数", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadcoroutines"
     local bus = fixture.start_bus({ scope = scope })
@@ -231,27 +231,29 @@ describe("样板负载 PC 探针", function()
     assert.is_false(unnamed().ok)
     assert.is_true(unnamed().ok)
     local task = store:register_leave_save_task(beta, bus.now)
-    local reject = true
+    datastore:queue_update_fault("beta", {
+      kind = "before_transform_error", message = "412 DataStoreServiceNotReady",
+    })
+    local retries = 0
     assert.is_true(store:run_leave_save_task(task.taskKey, bus.now, nil, function()
-      reject = false
+      retries = retries + 1
       return bus.now
-    end, {
-      writeGate = { acquire = function() return not reject end, release = function() end },
-    }).ok)
+    end).ok)
+    assert.are.equal(1, retries)
     local stages = bridge.loadStageMetrics.byStage
     assert.are.equal(2, stages.forming.updateReads)
     assert.are.equal(0, stages.settlement.updateReads)
     assert.are.equal(1, stages.settlement.explicitReads)
     assert.are.equal(2, stages.departure.updateReads)
     assert.are.equal(0, stages.departure.retries)
-    assert.are.equal(1, stages.release.updateReads)
+    assert.are.equal(2, stages.release.updateReads)
     assert.are.equal(1, stages.release.retries)
     assert.are.equal(1, bridge.loadStats.releaseRetries)
     assert.is_nil(bridge.loadStats.settlementTotalReads)
     local metrics = bridge.readLoadStats()
     assert.are.equal(100, metrics.budget.limit)
     assert.are.equal(60, metrics.budget.windowSeconds)
-    assert.are.equal(8, metrics.rolling60sPeakReads)
+    assert.are.equal(9, metrics.rolling60sPeakReads)
   end)
 
   it("冷启动读峰值超额独立留档，稳态滚动窗单独判定 100 次边界", function()

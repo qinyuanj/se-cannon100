@@ -12,7 +12,6 @@ BridgeMethods.__index = BridgeMethods
 
 local ACCOUNT_TOPIC = "se_cannon100_account"
 local SHUTDOWN_POLL_INTERVAL_SECONDS = 0.1
-local MAX_CONCURRENT_RELEASES = 4
 local INITIAL_RELEASE_BACKOFF_SECONDS = 0.25
 local MAX_RELEASE_BACKOFF_SECONDS = 4
 local MAX_SETTLEMENT_RETRY_SECONDS = 4
@@ -113,8 +112,6 @@ function datastore_bridge.new(config)
     store = nil,
     inFlightRecoveryEntries = {},
     inFlightSaveTasks = {},
-    releasingCount = 0,
-    releaseWriteGate = nil,
     outstandingTasks = 0,
     saveCompletionListeners = {},
     accountQueuePumping = {},
@@ -123,14 +120,6 @@ function datastore_bridge.new(config)
     leaveWriteDeadlines = {},
   }
   setmetatable(bridge, BridgeMethods)
-  bridge.releaseWriteGate = {
-    acquire = function(deadlineSeconds)
-      return bridge:_acquire_release_write_slot(deadlineSeconds)
-    end,
-    release = function()
-      bridge:_release_release_write_slot()
-    end,
-  }
   bridge.store = profile_store.new({
     storage = storageHandle,
     isolation = isolation,
@@ -142,7 +131,6 @@ function datastore_bridge.new(config)
     leaseWaitRetrySeconds = cfg.leaseWaitRetrySeconds,
     maxConflictRetries = cfg.maxConflictRetries,
     shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
-    releaseWriteGate = bridge.releaseWriteGate,
     getWriteDeadline = function(accountKey)
       return bridge:_effective_write_deadline(bridge.leaveWriteDeadlines[accountKey])
     end,
@@ -157,11 +145,11 @@ function BridgeMethods:_now()
   return server_now(self.world)
 end
 
-function BridgeMethods:_settlement_retry_at(key, attempt, minimumDelay)
-  -- 共享准入器给出的绝对截止剩余时间优先：不再按调用者本地尝试次数二次放大。
-  if type(minimumDelay) == "number" and minimumDelay == minimumDelay
-    and minimumDelay > 0 and minimumDelay ~= math.huge then
-    return self:_now() + minimumDelay
+function BridgeMethods:_settlement_retry_at(key, attempt, sharedRetryAfterSeconds)
+  -- 只有带共享截止语义的回执才按绝对等待；普通提前错峰建议继续按 attempt 退避。
+  if type(sharedRetryAfterSeconds) == "number" and sharedRetryAfterSeconds == sharedRetryAfterSeconds
+    and sharedRetryAfterSeconds > 0 and sharedRetryAfterSeconds ~= math.huge then
+    return self:_now() + sharedRetryAfterSeconds
   end
   local base = math.min(MAX_SETTLEMENT_RETRY_SECONDS, constants.SYNC_RETRY_INTERVAL_SECONDS * 2 ^ (attempt - 1))
   return self:_now() + profile_store.staggered_retry_delay(key, base)
@@ -194,25 +182,6 @@ end
 
 function BridgeMethods:_effective_write_deadline(deadline)
   return math.min(deadline or math.huge, self.closeDeadline or math.huge)
-end
-
-function BridgeMethods:_acquire_release_write_slot(deadlineSeconds)
-  local now = self:_write_now()
-  while true do
-    local remaining = self:_effective_write_deadline(deadlineSeconds) - now
-    if remaining <= 0 then return false end
-    if self.releasingCount < MAX_CONCURRENT_RELEASES then
-      self.releasingCount = self.releasingCount + 1
-      return true
-    end
-    local interval = math.min(SHUTDOWN_POLL_INTERVAL_SECONDS, remaining)
-    if not self:_wait(interval) then return false end
-    now = math.max(self:_write_now(), now + interval)
-  end
-end
-
-function BridgeMethods:_release_release_write_slot()
-  self.releasingCount = math.max(0, self.releasingCount - 1)
 end
 
 function BridgeMethods:_pump_account_queue(accountKey)
@@ -307,7 +276,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
         self:notify_holder(accountKey, { ownerId = notifiedOwner, epoch = result.holderEpoch })
       end
       remaining = math.min(remaining, deadline - self:_now())
-      local delay = result.retryAfterSeconds or self.store.leaseWaitRetrySeconds
+      local delay = result.sharedRetryAfterSeconds or result.retryAfterSeconds or self.store.leaseWaitRetrySeconds
       if delay <= 0 then delay = profile_schema.DEFAULT_LEASE_WAIT_RETRY_SECONDS end
       if remaining <= delay then break end
       if not self:_wait(delay) then break end
@@ -454,12 +423,27 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
   local function time_left()
     return bridge:_effective_write_deadline(taskInfo.deadline) - bridge:_write_now()
   end
+  local function shared_wait(outcome)
+    if type(outcome) ~= "table" then return 0 end
+    local shared = outcome.sharedRetryAfterSeconds
+    if type(shared) == "number" and shared == shared and shared > 0 and shared ~= math.huge then
+      return shared
+    end
+    local suggested = outcome.retryAfterSeconds
+    if type(suggested) == "number" and suggested == suggested and suggested > 0
+      and suggested ~= math.huge then
+      return suggested
+    end
+    return 0
+  end
   local remaining = time_left()
   local failure, renewing
   while remaining > 0 do
     if not renewing then
       local tryWrite = bridge.tryLeaveSave or pcall
-      local ok, failed = tryWrite(beforeRelease, bridge:_now())
+      local ok, failed = bridge.store:with_leave_write(writer.accountKey, function()
+        return tryWrite(beforeRelease, bridge:_now())
+      end)
       if not ok then return { reason = tostring(failed) } end
       bridge.store:set_pending_leave_write(taskInfo.taskKey, failed and failed.opId)
       if not failed then return end
@@ -468,19 +452,18 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
       if not renewing and (profile_store.is_lease_lost_reason(failed.reason)
         or failed.reason == "killer_lease_changed") then return failed end
     end
-    local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
-    if type(failure) == "table" and type(failure.retryAfterSeconds) == "number"
-      and failure.retryAfterSeconds > 0 then
-      interval = failure.retryAfterSeconds
-    end
+    local interval = shared_wait(failure)
+    if interval <= 0 then interval = constants.SYNC_RETRY_INTERVAL_SECONDS end
     if renewing then
       local renewed = bridge.store:renew_lease(writer.accountKey, writer.entryId, bridge:_now())
       if renewed.status == profile_schema.COMMIT_STATUS.CANCELLED then
         return { opId = failure.opId, reason = renewed.reason }
       end
       renewing = not renewed.ok
-      interval = renewed.retryAfterSeconds or 0
-      if renewing and interval <= 0 then interval = constants.SYNC_RETRY_INTERVAL_SECONDS end
+      if renewing then
+        interval = shared_wait(renewed)
+        if interval <= 0 then interval = constants.SYNC_RETRY_INTERVAL_SECONDS end
+      end
     end
     remaining = math.min(remaining, time_left())
     if remaining + 1e-9 < interval then return failure end
@@ -503,8 +486,16 @@ local function release_with_retry(self, taskInfo, failure)
   local backoff = INITIAL_RELEASE_BACKOFF_SECONDS
   local function retry(outcome)
     remaining = math.min(remaining, time_left())
-    local suggested = type(outcome) == "table" and type(outcome.retryAfterSeconds) == "number"
-      and outcome.retryAfterSeconds > 0 and outcome.retryAfterSeconds or 0
+    local suggested = 0
+    if type(outcome) == "table" then
+      local shared = outcome.sharedRetryAfterSeconds
+      if type(shared) == "number" and shared == shared and shared > 0 and shared ~= math.huge then
+        suggested = shared
+      elseif type(outcome.retryAfterSeconds) == "number" and outcome.retryAfterSeconds == outcome.retryAfterSeconds
+        and outcome.retryAfterSeconds > 0 and outcome.retryAfterSeconds ~= math.huge then
+        suggested = outcome.retryAfterSeconds
+      end
+    end
     local delay = math.max(backoff, suggested)
     local admissionOnly = type(outcome) == "table" and outcome.notDispatched == true
     local delaySeconds = remaining > delay and delay or 0
@@ -520,7 +511,6 @@ local function release_with_retry(self, taskInfo, failure)
     if remaining > 0 then return now end
   end
   return self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure, retry, {
-    writeGate = self.releaseWriteGate,
     deadlineSeconds = taskInfo.deadline,
   })
 end

@@ -2,6 +2,7 @@ local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
 local settlement = require("server.rules.kill_settlement")
+local profile_store = require("server.rules.profile_store")
 
 local kill_coordinator = {}
 local Methods = {}
@@ -51,7 +52,7 @@ local function cancel(self, runtime, flow)
   publish(runtime, flow, fields)
 end
 
-local function retry(self, flow, operation, minimumDelay)
+local function retry(self, flow, operation, sharedRetryAfterSeconds)
   flow.retryAttempts = (flow.retryAttempts or 0) + 1
   local key = table.concat({
     tostring(flow.killerAccountKey or ""),
@@ -60,7 +61,7 @@ local function retry(self, flow, operation, minimumDelay)
     "kill",
     tostring(operation or "retry"),
   }, ":")
-  flow.retryAt = self.bridge:_settlement_retry_at(key, flow.retryAttempts, minimumDelay)
+  flow.retryAt = self.bridge:_settlement_retry_at(key, flow.retryAttempts, sharedRetryAfterSeconds)
 end
 
 local function read(self, flow, accountKey, actorKind, complete)
@@ -70,7 +71,7 @@ local function read(self, flow, accountKey, actorKind, complete)
       accountKey = accountKey, actorKind = actorKind, stage = "settlement", requestId = flow.deathId,
     })
     flow.busy = false
-    if not result.ok then return retry(self, flow, "read:" .. tostring(accountKey), result.retryAfterSeconds) end
+    if not result.ok then return retry(self, flow, "read:" .. tostring(accountKey), result.sharedRetryAfterSeconds) end
     complete(result)
   end)
 end
@@ -110,13 +111,13 @@ local function write(self, runtime, flow, lease, method, complete)
       local operation = "write:" .. tostring(method)
       local latest = self.bridge.store:get_confirmed_lease(lease.accountKey, self.bridge:_now())
       if not latest or latest.entryId ~= lease.entryId then
-        return retry(self, flow, operation, result.retryAfterSeconds)
+        return retry(self, flow, operation, result.sharedRetryAfterSeconds)
       end
       local record = latest.profile
       local saved = method == "credit_kill_reward" and settlement.verify_killer_credit(
         record, flow.deathId, flow.killerAccountKey
       ) or method == "confirm_kill_death" and settlement.verify_victim_confirmation(record, flow)
-      if not saved then return retry(self, flow, operation, result.retryAfterSeconds) end
+      if not saved then return retry(self, flow, operation, result.sharedRetryAfterSeconds) end
       profile = schema.to_session_profile_data(record)
     end
     flow.retryAt = nil
@@ -289,7 +290,7 @@ local function ensure_clue(self, flow, now)
   if not clue then
     local ledger = self.progression.ledger
     local result = ledger:register_kill_clue(write_params(flow, lease), now)
-    if not result.ok then return { opId = flow.deathId, reason = result.reason } end
+    if not result.ok then return profile_store.failure_receipt(flow.deathId, result) end
   elseif clue.status == settlement.INCOMING.CANCELLED or not settlement.same_incident(clue, flow) then
     return { opId = flow.deathId, reason = "kill_clue_mismatch" }
   end
@@ -320,7 +321,7 @@ function Methods:prepare_leave(session, death)
     if not death or death.cancelled or settlement.verify_victim_confirmation(lease.profile, death) then return end
     local ledger = self.progression.ledger
     local result = ledger:confirm_kill_death(write_params(death, lease), now)
-    if not result.ok then return { opId = death.deathId, reason = result.reason } end
+    if not result.ok then return profile_store.failure_receipt(death.deathId, result) end
   end, prerequisite
 end
 
