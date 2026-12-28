@@ -67,11 +67,11 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
     assert.are.equal(1, view.selectedAmmoId)
 
     local expected = {
-      { slotIndex = 1, ammoId = 2, name = "实心弹", owned = false, selected = false, fallback = false },
-      { slotIndex = 2, ammoId = 1, name = "霰弹", owned = true, selected = true, fallback = false },
-      { slotIndex = 3, ammoId = 3, name = "链弹", owned = false, selected = false, fallback = true },
-      { slotIndex = 4, ammoId = 4, name = "爆破弹", owned = false, selected = false, fallback = false },
-      { slotIndex = 5, ammoId = 5, name = "燃烧弹", owned = false, selected = false, fallback = false },
+      { slotIndex = 1, ammoId = 2, name = "实心弹", owned = false, selected = false, iconUri = "official://image/14155" },
+      { slotIndex = 2, ammoId = 1, name = "霰弹", owned = true, selected = true, iconUri = "official://image/14159" },
+      { slotIndex = 3, ammoId = 3, name = "链弹", owned = false, selected = false, iconUri = "custom://0h956eH2XvysX804N" },
+      { slotIndex = 4, ammoId = 4, name = "爆破弹", owned = false, selected = false, iconUri = "official://image/14185" },
+      { slotIndex = 5, ammoId = 5, name = "燃烧弹", owned = false, selected = false, iconUri = "official://image/14181" },
     }
     for index = 1, 5 do
       local slot = view.slots[index]
@@ -82,8 +82,8 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
       assert.are.equal(exp.owned, slot.owned)
       assert.are.equal(exp.selected, slot.selected)
       assert.are.equal(not exp.owned, slot.locked)
-      assert.are.equal(exp.fallback, slot.isFallbackIcon)
-      assert.is_truthy(type(slot.iconUri) == "string" and slot.iconUri:match("^official://image/%d+$"))
+      assert.is_false(slot.isFallbackIcon)
+      assert.are.equal(exp.iconUri, slot.iconUri)
     end
 
     -- 已解锁燃烧弹并切换到第 5 格时，选中第 5 格；若请求未解锁弹种则回退到第 2 格霰弹

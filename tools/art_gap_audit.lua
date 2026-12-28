@@ -262,7 +262,7 @@ local function resolve_gap_file(previewDir, entry)
   return iconRel, nil, nil
 end
 
---- 对 official_catalog 全部 32 项缺口执行文件存在性、PNG 分辨率、透明通道、体积与 1:1 映射盘点。
+--- 盘点缺口文件及其 PNG 规格和一一映射。可通过 opts.catalog 传入同一版本的清单快照。
 ---@param opts table
 ---@return table
 function M.audit(opts)
@@ -275,7 +275,11 @@ function M.audit(opts)
   local minBytes = opts.minBytes or M.MIN_FILE_BYTES
   local maxBytes = opts.maxBytes or M.MAX_FILE_BYTES
 
-  local gaps = official_catalog.list_gaps()
+  local catalog = opts.catalog or {
+    version = official_catalog.CATALOG_VERSION,
+    gaps = official_catalog.list_gaps(),
+  }
+  local gaps = catalog.gaps
   local expectedIconNames = {}
   local expectedShopPaths = {}
   local items = {}
@@ -402,7 +406,7 @@ function M.audit(opts)
 
   return {
     schemaVersion = M.SCHEMA_VERSION,
-    catalogVersion = official_catalog.CATALOG_VERSION,
+    catalogVersion = catalog.version,
     ok = (summary.failedTotal == 0 and summary.unexpectedIconCount == 0),
     summary = summary,
     items = items,
@@ -691,7 +695,7 @@ local function usage_text()
     "选项：",
     "  --preview-dir <目录>   预览素材根目录（默认 <repo_root>/tmp/asset-previews）",
     "  --receipt <路径>       将机器回执 JSON 写入指定文件",
-    "  --html <路径>          将 32 项单页审图板 HTML 写入指定文件",
+    "  --html <路径>          将单页审图板 HTML 写入指定文件",
     "  --json                 向 stdout 输出完整回执 JSON",
     "  --quiet                静默模式（不向 stdout 输出摘要）",
     "  --help, -h             显示帮助信息",
@@ -702,8 +706,9 @@ end
 
 --- 独立脚本入口（由直接运行或测试调用）。
 ---@param args table
+---@param catalog? {version: string, gaps: table[]}
 ---@return integer
-function M.main(args)
+function M.main(args, catalog)
   local previewDir = detect_repo_root() .. "/tmp/asset-previews"
   local receiptPath = nil
   local htmlPath = nil
@@ -764,7 +769,7 @@ function M.main(args)
     end
   end
 
-  local receipt = M.audit({ previewDir = previewDir })
+  local receipt = M.audit({ previewDir = previewDir, catalog = catalog })
   if receiptPath then
     M.write_receipt_json(receiptPath, receipt)
   end
