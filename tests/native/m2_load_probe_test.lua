@@ -71,6 +71,119 @@ describe("样板负载 PC 探针", function()
     assert.equal(0, stats.writing)
   end)
 
+  it("持久档分阶段统计显式读、更新内读、回读、重试与 311，并给出固定窗和滚动 60 秒峰值", function()
+    local datastore = require("tests.support.datastore_fixture")
+    local constants = require("common.core.constants")
+    local scope = "m1_contest_loadmetrics"
+    local bus = fixture.start_bus({ scope = scope })
+    local backendFixture = datastore.new()
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = backendFixture:open_handle("m2_load_stage_metrics", scope, "world"),
+    })
+    local prepare = dofile("tools/e2e/m2_load_stage.lua")
+    prepare(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local stats = bridge.loadStats
+    local actorKind = constants.ACTOR_KINDS.PLAYER
+    local function request(accountKey, entryId)
+      return { accountKey = accountKey, actorKind = actorKind, entryId = entryId, ownerId = "owner-" .. accountKey }
+    end
+    local function mutate(key, entryId, opType, opId, mutator)
+      return store:apply_account_mutation({
+        accountKey = key,
+        entryId = entryId,
+        opType = opType,
+        opId = opId,
+        mutator = mutator or function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { applied = true }
+        end,
+      }, bus.now)
+    end
+
+    bus.now = 55
+    local alphaRequest, betaRequest = request("metric_a", "entry-a"), request("metric_b", "entry-b")
+    assert.is_true(store:acquire_entry(alphaRequest, bus.now).ok)
+    assert.is_true(store:acquire_entry(betaRequest, bus.now).ok)
+    bus.now = 56
+    assert.is_true(mutate("metric_a", "entry-a", "choose_skill").ok)
+    bus.now = 57
+    assert.is_true(mutate("metric_a", "entry-a", "auto_aim_permanent_unlock").ok)
+    bus.now = 58
+    assert.is_true(store:record_test_progress({
+      accountKey = "metric_a", entryId = "entry-a", opId = "progress-1", delta = 1,
+    }, bus.now).ok)
+
+    bus.now = 59
+    local acquiredAlpha = store:get_active_lease("metric_a")
+    local storageKey = acquiredAlpha.storageKey
+    backendFixture:queue_update_fault(storageKey, {
+      kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+    })
+    local throttled = mutate("metric_a", "entry-a", "kill_credit", "kill-1")
+    assert.is_false(throttled.ok)
+    assert.is_true(throttled.throttled)
+    assert.equal(0, stats.settlementReadbacks)
+    bus.now = 65
+    assert.is_true(mutate("metric_a", "entry-a", "kill_credit", "kill-1").ok)
+
+    bus.now = 66
+    backendFixture:queue_update_fault(storageKey, { kind = "unknown_not_committed" })
+    local reconciled = mutate("metric_a", "entry-a", "kill_credit", "kill-2")
+    assert.is_true(reconciled.ok)
+    assert.is_true(reconciled.retriedAfterReconcile)
+    bus.now = 67
+    assert.is_true(mutate("metric_a", "entry-a", "revive_settle").ok)
+    bus.now = 68
+    local saveTask = store:register_leave_save_task({
+      accountKey = "metric_a", entryId = "entry-a", actorKind = actorKind,
+      opId = "final-save", finalMutator = function() return true, { saved = true } end,
+    }, bus.now)
+    assert.is_true(store:run_leave_save_task(saveTask.taskKey, bus.now).ok)
+    bus.now = 69
+    assert.is_true(store:release_entry(betaRequest, bus.now).ok)
+
+    assert.equal(12, stats.writes)
+    assert.equal(10, stats.returned)
+    assert.equal(2, stats.created)
+    assert.equal(0, stats.empty)
+    assert.equal(2, stats.writeErrors)
+    assert.equal("datastore_timeout_unknown", stats.lastError)
+    assert.equal(2, stats.releaseAttempts)
+    assert.equal(0, stats.releaseRetries)
+    assert.equal(0, stats.releaseFailures)
+    assert.equal(0, stats.writing)
+
+    assert.equal(2, stats.explicitReads)
+    assert.equal(12, stats.updateReads)
+    assert.equal(1, stats.readbacks)
+    assert.equal(15, stats.readBudget)
+    assert.equal(1, stats.throttle311)
+    assert.equal(2, stats.retries)
+    assert.equal(8, stats.fixed60sPeakReads)
+    assert.equal(15, stats.rolling60sPeakReads)
+
+    assert.equal(2, stats.formingExplicitReads)
+    assert.equal(2, stats.formingUpdateReads)
+    assert.equal(4, stats.formingTotalReads)
+    assert.equal(1, stats.firstChoiceUpdateReads)
+    assert.equal(1, stats.autoAimUpdateReads)
+    assert.equal(1, stats.departureUpdateReads)
+    assert.equal(4, stats.settlementUpdateReads)
+    assert.equal(1, stats.settlementReadbacks)
+    assert.equal(2, stats.settlementRetries)
+    assert.equal(1, stats.settlementThrottle311)
+    assert.equal(5, stats.settlementTotalReads)
+    assert.equal(1, stats.revivalUpdateReads)
+    assert.equal(1, stats.leaveSaveUpdateReads)
+    assert.equal(1, stats.releaseUpdateReads)
+
+    assert.equal(15, bridge.loadStageMetrics.rolling60sPeakReads)
+    assert.equal(8, bridge.loadStageMetrics.fixed60sPeakReads)
+    assert.equal(5, bridge.loadStageMetrics.byStage.settlement.totalReads)
+  end)
+
   local function exercise(full, returnToBattle, disconnected)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
@@ -258,6 +371,10 @@ describe("样板负载 PC 探针", function()
     assert.equal(8, fired.aimWrites)
     assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds < 20)
     assert.is_true(fired.steadyWrites > 0)
+    assert.equal(fired.writes, fired.updateReads)
+    assert.is_true(fired.explicitReads >= 0 and fired.readbacks >= 0 and fired.retries >= 0)
+    assert.is_true(fired.rolling60sPeakReads >= fired.fixed60sPeakReads)
+    assert.is_not_nil(fired.formingUpdateReads)
     assert.equal(fired.steadyWrites, closed.steadyWrites)
     assert.equal(fired.battleSteps, closed.battleSteps)
     assert.equal(7, closed.releaseAttempts)

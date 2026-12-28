@@ -81,7 +81,6 @@ end
 
 local function throttle_renewal(bus, bridge, storage)
   storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
-  storage:queue_get_fault("alpha", { message = "311" })
   bus.now = bus.now + 10
   bus.run.PreSimulation:emit(10)
   bus:drain()
@@ -92,6 +91,51 @@ local function throttle_renewal(bus, bridge, storage)
 end
 
 describe("主档与战斗的双端入口", function()
+  it("关服释放按现成编排器分批错峰启动，全部租约在硬上限内回收且未决归零", function()
+    local bus, _, _, bridge, tasks = start(nil, { deferredRecovery = true })
+    bus:drain()
+    assert.is_not_nil(bridge.store:get_active_lease("alpha"))
+    for index = 1, 24 do
+      local acquired = bridge.store:acquire_entry({
+        accountKey = string.format("bot_%02d", index),
+        actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+        entryId = "entry-" .. index,
+        ownerId = "owner-" .. index,
+      }, bus.now)
+      assert.is_true(acquired.ok)
+    end
+    local originalSchedule = bridge.schedule_leave_save
+    local dispatchLog = {}
+    function bridge:schedule_leave_save(cleanup, onComplete)
+      dispatchLog[#dispatchLog + 1] = { accountKey = cleanup.accountKey, at = self:_now() }
+      return originalSchedule(self, cleanup, onComplete)
+    end
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      if tasks[1] then table.remove(tasks, 1)() end
+    end
+    local started = bus.now
+    bus.shutdown("test")
+
+    assert.equal(25, #dispatchLog)
+    local batches = {}
+    for _, item in ipairs(dispatchLog) do
+      local bucket = string.format("%.1f", item.at)
+      batches[bucket] = (batches[bucket] or 0) + 1
+    end
+    assert.equal(10, batches[string.format("%.1f", started)])
+    assert.equal(10, batches[string.format("%.1f", started + 0.5)])
+    assert.equal(5, batches[string.format("%.1f", started + 1.0)])
+    assert.is_true(bus.now <= started + bridge.store.shutdownWaitTimeoutSeconds + 0.001)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    for index = 1, 24 do
+      assert.is_nil(bridge.store:get_active_lease(string.format("bot_%02d", index)))
+    end
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
   it("计划重启与直接关服均停收新入场和购买，已排队选卡先落盘再释放", function()
     for _, scheduled in ipairs({ true, false }) do
       local bus, _, _, bridge, tasks = start(function(profile) profile.wallet.beriBalance = 150 end)
@@ -181,19 +225,57 @@ describe("主档与战斗的双端入口", function()
     local before = #storage.calls
     for _ = 1, 3 do
       storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
-      storage:queue_get_fault("alpha", { message = "311" })
     end
     for now = 26, 34 do
       bus.now = now
       bus.run.PreSimulation:emit(1)
       bus:drain()
     end
-    assert.are.equal(7, #storage.calls - before)
-    assert.are.equal(64, bus:record().lease.expiresAtSeconds)
+    -- 变换前 311 不再触发任何回读；只有 3 次失败重试与 1 次成功续租共 4 次写。
+    assert.are.equal(4, #storage.calls - before)
+    assert.are.equal(63, bus:record().lease.expiresAtSeconds)
     bus.now = 44
     bus.run.PreSimulation:emit(10)
     bus:drain()
     assert.are.equal(74, bridge.store:read_account_profile(bus:session()).record.lease.expiresAtSeconds)
+  end)
+
+  it("写后丢回包的续租在本地到期遇读冷却时保留会话，冷却结束回读恢复后再续期", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true, leaseTtlSeconds = 30 })
+    bus:drain()
+    bus.now = 15
+    storage:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    storage:queue_get_fault("alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    bus.run.PreSimulation:emit(10)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.is_not_nil(bridge.store:get_active_lease("alpha").ownerId)
+
+    bus.now = 35
+    storage:queue_get_fault("alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    assert.is_false(bridge.store:read_account_profile({
+      accountKey = "alpha", nowSeconds = bus.now,
+    }).ok)
+    bus.run.PreSimulation:emit(1)
+    bus:drain()
+    assert.is_not_nil(bus:session(), "未确认续租在冷却期不得按本地旧到期回收会话")
+    assert.are.equal(35, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+
+    bus.now = 44
+    bus.run.PreSimulation:emit(9)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(74, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+    bus.now = 45
+    bus.run.PreSimulation:emit(1)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(74, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+    bus.now = 55
+    bus.run.PreSimulation:emit(10)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(85, bridge.store:get_active_lease("alpha").expiresAtSeconds)
   end)
 
   it("业务排队期间被接管，旧写被拒后回收原船，不再接受旧连接", function()
@@ -630,6 +712,34 @@ describe("拾取回执与个人主档", function()
     })
   end
 
+  it("拾取失败按账号与业务编号确定性错峰重试，不固定对齐整秒", function()
+    local bus, _, service, bridge = start()
+    local flow = require("server.host.pickup_flow").new(service)
+    local store = bridge.store
+    local originalApply = store.apply_account_mutation
+    function store:apply_account_mutation(params, now)
+      if params.opType == "pickup" then
+        return { ok = false, reason = "retry_busy" }
+      end
+      return originalApply(self, params, now)
+    end
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local first = assert(flow.pending["bottle:1"])
+    local firstDelay = first.retryAt - bus.now
+    assert.is_true(firstDelay >= 0.5 and firstDelay < 1)
+    flow.pending["bottle:1"] = nil
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local replay = assert(flow.pending["bottle:1"])
+    assert.are.equal(firstDelay, replay.retryAt - bus.now, "同一操作重试相位必须确定一致")
+    flow.pending["bottle:1"] = nil
+    collect(flow, bus, "bottle", 2, 1)
+    bus:drain()
+    local other = assert(flow.pending["bottle:2"])
+    assert.are_not.equal(firstDelay, other.retryAt - bus.now, "不同业务编号不得齐射到同一时刻")
+  end)
+
   it("满级争宝后从第十八手补到三十二手，拒绝隐藏项并逐阶核对双端炮雷", function()
     local growth = require("common.domain.growth")
     local skill_view = require("client.rules.skill_view")
@@ -835,7 +945,14 @@ describe("拾取回执与个人主档", function()
         if closing then bus:close() else bus.now = bus.now + 2 end
       end
       bus:drain()
-      assert.are.equal(before, #storage.calls)
+      if closing then
+        -- 关服已到硬上限并定稿，不再越界发起网络写；未决与本地清理仍需完整记录。
+        assert.are.equal(before, #storage.calls)
+      else
+        -- 普通离场补写超时仍有明确失败回包，必须再补发一次远端释放写。
+        assert.are.equal(before + 1, #storage.calls)
+        assert.is_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+      end
       local unresolved = store:list_unresolved_saves()
       assert.are.equal(1, #unresolved)
       assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
@@ -1656,5 +1773,27 @@ describe("宿主恢复、重连与离线暂停", function()
     assert.are.equal(1, #bus:record().deathHistory)
     assert.are.equal(2, registry.get_occupied_capacity(bus.server.registry))
     assert.is_true(bus:record().revivalSpawn.spawnedConfirmed)
+  end)
+
+  it("离线暂停写失败按账号与阵亡编号确定性错峰重试，不固定对齐整秒", function()
+    local bus, _, _, _, _, backendFixture = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    sink(bus)
+    local session = bus:session()
+    local entry = assert(bus.server.hooks.progression.revival.entries[session.entryId])
+    local deathId = entry.deathId
+    backendFixture:queue_update_fault("alpha", {
+      kind = "before_transform_error",
+      message = "service_unavailable",
+    })
+    bus.player.LoseClient:emit()
+    bus:drain()
+    assert.is_true(entry.pauseRetryAt > 0)
+    local firstDelay = entry.pauseRetryAt - bus.now
+    assert.is_true(firstDelay >= 0.5 and firstDelay < 1)
+    local key = "alpha:" .. tostring(deathId) .. ":revive:pause"
+    local expected = require("server.rules.profile_store").staggered_retry_delay(key, 1)
+    assert.are.equal(expected, firstDelay, "同一阵亡与操作的退避延迟必须确定可复现")
   end)
 end)

@@ -394,6 +394,106 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.equal(2, persisted.lease.epoch)
   end)
 
+  it("他人未过期租约的 acquire 只读预检，不发取消型 UpdateAsync 且等待间隔有上限", function()
+    local backend = datastore_fixture.new()
+    local ownerA = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 60,
+    })
+    local ownerB = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-b"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 60,
+      leaseWaitRetrySeconds = 1,
+    })
+    assert.is_true(ownerA:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+
+    local callsBefore = #backend.calls
+    local waiting = ownerB:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-b:entry:1", ownerId = "owner-b", testAccountAlias = "test_alpha",
+    }, 120)
+    assert.is_false(waiting.ok)
+    assert.are.equal("waiting_lease", waiting.state)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_HELD_BY_OTHER, waiting.reason)
+    assert.are.equal("owner-a", waiting.holderOwnerId)
+    assert.are.equal(160, waiting.expiresAtSeconds)
+    assert.are.equal(0, waiting.attempts)
+    assert.is_false(waiting.transformRan)
+    assert.is_true(waiting.retryAfterSeconds > 0 and waiting.retryAfterSeconds <= 5)
+    assert.are.equal(callsBefore + 1, #backend.calls, "只允许一次显式只读预检")
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+    assert.is_false(backend.calls[#backend.calls].useCache)
+
+    local raw = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha")
+    assert.are.equal("owner-a", raw.lease.ownerId)
+    assert.are.equal(1, raw.lease.epoch)
+  end)
+
+  it("acquire 结果未知回读严格核对 ownerId、entryId、expiresAt 与当前时间，绝不恢复过期或旧编号租约", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    -- 模拟恢复进程重建 store 后尚未持有本地租约，但远端残留同一写入者的旧编号。
+    local retryStore = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a-retry"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+
+    backend:queue_update_fault("u_alpha", { kind = "unknown_not_committed", message = "before_commit" })
+    now = 120
+    local oldEntry = retryStore:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:2", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 120)
+    assert.is_false(oldEntry.ok)
+    assert.are.equal("recovering", oldEntry.state)
+    assert.is_false(oldEntry.allowSpawn)
+    assert.is_nil(retryStore:get_active_lease("u_alpha"), "回读旧编号时不得建立本地租约")
+    local raw = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha")
+    assert.are.equal("srv-a:entry:1", raw.lease.entryId)
+    assert.are.equal(130, raw.lease.expiresAtSeconds)
+
+    now = 135
+    backend:queue_update_fault("u_alpha", { kind = "unknown_not_committed", message = "before_commit_expired" })
+    local expired = retryStore:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 135)
+    assert.is_false(expired.ok)
+    assert.are.equal("recovering", expired.state)
+    assert.is_false(expired.allowSpawn)
+    assert.is_nil(retryStore:get_active_lease("u_alpha"), "过期租约不得被恢复为可出船状态")
+    assert.are.equal(130, backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").lease.expiresAtSeconds)
+
+    now = 136
+    local retried = retryStore:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:2", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 136)
+    assert.is_true(retried.ok)
+    local active = retryStore:get_active_lease("u_alpha")
+    assert.are.equal("srv-a:entry:2", active.entryId)
+    assert.are.equal("srv-a:entry:2", active.profile.lease.entryId)
+    assert.are.equal("srv-a:entry:2",
+      backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").lease.entryId)
+  end)
+
   it("同操作编号重放返回原结果不重复增加，新操作编号累计为 2，跨次重进保留且乙测试档保持 0 #ledger_idempotent_replay", function()
     local backend = datastore_fixture.new()
     local store1 = profile_store.new({
@@ -557,6 +657,423 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.is_false(notReadyRes.ok)
     assert.are.equal("update_error_unknown", notReadyRes.reason)
     assert.are.equal(1, notReadyRes.attempts)
+  end)
+
+  it("311 等变换前失败明确标记限流且零额外回读，共享读冷却到期后恢复", function()
+    local operations = {
+      {
+        name = "acquire",
+        invoke = function(store)
+          return store:acquire_entry({
+            accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+            entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+          }, 100)
+        end,
+      },
+      {
+        name = "renew",
+        invoke = function(store)
+          return store:renew_lease("u_alpha", "srv-a:entry:1", 110)
+        end,
+      },
+      {
+        name = "mutate",
+        invoke = function(store)
+          return store:apply_account_mutation({
+            accountKey = "u_alpha", entryId = "srv-a:entry:1", opId = "throttle-op",
+            mutator = function(draft)
+              draft.testProgress = draft.testProgress + 1
+              return true, { testProgress = draft.testProgress }
+            end,
+          }, 110)
+        end,
+      },
+      {
+        name = "release",
+        invoke = function(store)
+          return store:release_entry({ accountKey = "u_alpha", entryId = "srv-a:entry:1" }, 110)
+        end,
+      },
+    }
+
+    for _, operation in ipairs(operations) do
+      local backend = datastore_fixture.new()
+      local now = 100
+      local store = profile_store.new({
+        storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+        isolation = base_isolation("test_alpha"),
+        nowClock = function() return now end,
+        leaseTtlSeconds = 30,
+      })
+      local storageKey = "u_alpha"
+      if operation.name ~= "acquire" then
+        assert.is_true(store:acquire_entry({
+          accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+          entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+        }, 100).ok)
+        now = 110
+      end
+      backend:queue_update_fault(storageKey, {
+        kind = "before_transform_error",
+        message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+      })
+      if operation.name == "acquire" then
+        now = 110
+      end
+      local callsBefore = #backend.calls
+      local result = operation.invoke(store)
+      local calls = {}
+      for index = callsBefore + 1, #backend.calls do calls[#calls + 1] = backend.calls[index] end
+
+      assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, result.status, operation.name)
+      assert.are.equal("update_error_unknown", result.reason, operation.name)
+      assert.is_false(result.transformRan, operation.name)
+      assert.is_true(result.throttled, operation.name)
+      assert.is_true(result.retryAfterSeconds > 0, operation.name)
+      assert.is_true(#calls >= 1, operation.name)
+      assert.are.equal("update", calls[#calls].op, operation.name)
+      assert.are.equal("error", calls[#calls].outcome, operation.name)
+      local getsAfterUpdate = 0
+      for _, call in ipairs(calls) do
+        if call.op == "get" then getsAfterUpdate = getsAfterUpdate + 1 end
+      end
+      if operation.name == "acquire" then
+        assert.are.equal(1, getsAfterUpdate, "acquire 仅保留建档前读，不追加 311 回读")
+        assert.are.equal("get", calls[1].op)
+        assert.are.equal("update", calls[2].op)
+      else
+        assert.are.equal(0, getsAfterUpdate, operation.name .. " 在变换未执行时不得回读")
+      end
+
+      local readsBeforeCooldown = #backend.calls
+      local duringCooldown = store:read_account_profile({ accountKey = "u_alpha" })
+      assert.is_false(duringCooldown.ok, operation.name)
+      assert.are.equal("read_failed", duringCooldown.reason, operation.name)
+      assert.is_true(duringCooldown.throttled, operation.name)
+      assert.is_true(duringCooldown.retryAfterSeconds > 0, operation.name)
+      assert.are.equal(readsBeforeCooldown, #backend.calls, "共享读冷却期内不得探测 GetAsync")
+
+      now = 120
+      local afterCooldown = store:read_account_profile({ accountKey = "u_alpha" })
+      assert.is_true(afterCooldown.ok, operation.name)
+      assert.are.equal(readsBeforeCooldown + 1, #backend.calls, operation.name)
+    end
+
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    backend:queue_update_fault("u_alpha", {
+      kind = "before_transform_error",
+      message = "505 version_not_supported",
+    })
+    local callsBefore = #backend.calls
+    local nonConflict = store:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1", opId = "bad-version",
+      mutator = function() return true, {} end,
+    }, 110)
+    assert.is_false(nonConflict.transformRan)
+    assert.is_false(nonConflict.conflictExhausted == true)
+    assert.are.equal(callsBefore + 1, #backend.calls)
+  end)
+
+  it("冲突重试与回读重试每轮读取 nowClock，跨过到期时刻的旧写者立即被拒绝", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+
+    backend:queue_update_fault("u_alpha", {
+      kind = "version_conflict",
+      onConflictMutate = function() now = 131 end,
+    })
+    local renewed = store:renew_lease("u_alpha", "srv-a:entry:1", 100)
+    assert.is_false(renewed.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, renewed.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, renewed.reason)
+    local persisted = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha")
+    assert.are.equal(130, persisted.lease.expiresAtSeconds)
+    assert.is_nil(store:get_active_lease("u_alpha"))
+
+    local readbackClock = 200
+    local handle = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-b")
+    local rawGet = handle.get
+    local advanceOnRead = false
+    handle.get = function(storageKey, options)
+      local record, keyInfo = rawGet(storageKey, options)
+      if advanceOnRead then
+        now = 231
+        advanceOnRead = false
+      end
+      return record, keyInfo
+    end
+    local storeB = profile_store.new({
+      storage = handle,
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    now = readbackClock
+    assert.is_true(storeB:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-b:entry:1", ownerId = "owner-b", testAccountAlias = "test_alpha",
+    }, readbackClock).ok)
+    backend:queue_update_fault("u_alpha", { kind = "unknown_not_committed", message = "before_commit" })
+    advanceOnRead = true
+    local staleMutation = storeB:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-b:entry:1", opId = "late-after-readback",
+      mutator = function(draft)
+        draft.testProgress = draft.testProgress + 1
+        return true, { testProgress = draft.testProgress }
+      end,
+    }, 200)
+    assert.is_false(staleMutation.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, staleMutation.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, staleMutation.reason)
+    assert.are.equal(0, backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").testProgress)
+  end)
+
+  it("未确认续租在本地旧到期后先回读远端延长，绝不提前判死；明确未进变换才到期回收", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    backend:queue_update_fault("u_alpha", {
+      kind = "unknown_after_commit", message = "renew_reply_lost",
+    })
+    backend:queue_get_fault("u_alpha", { message = "readback_temporarily_unavailable" })
+    now = 110
+    local uncertain = store:renew_lease("u_alpha", "srv-a:entry:1", 110)
+    assert.is_false(uncertain.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, uncertain.status)
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+    local blocked = store:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1", opId = "blocked-while-unconfirmed",
+      mutator = function() return true, {} end,
+    }, 111)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED, blocked.reason)
+
+    now = 131
+    local recovered = store:renew_lease("u_alpha", "srv-a:entry:1", 110)
+    assert.is_true(recovered.ok)
+    assert.is_true(recovered.recoveredFromUnknown)
+    assert.are.equal(140, recovered.expiresAtSeconds)
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+
+    local backend2 = datastore_fixture.new()
+    local now2 = 100
+    local store2 = profile_store.new({
+      storage = backend2:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a2"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now2 end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store2:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a2:entry:1", ownerId = "owner-a2", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    backend2:queue_update_fault("u_alpha", {
+      kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+    })
+    now2 = 110
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN,
+      store2:renew_lease("u_alpha", "srv-a2:entry:1", 110).status)
+    now2 = 131
+    local expired = store2:renew_lease("u_alpha", "srv-a2:entry:1", 131)
+    assert.is_false(expired.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, expired.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, expired.reason)
+    assert.is_nil(store2:get_active_lease("u_alpha"))
+  end)
+
+  it("未确认续租在本地到期时遇共享读冷却先退避，不误判失权，冷却后再回读恢复", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    backend:queue_update_fault("u_alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    backend:queue_get_fault("u_alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    now = 125
+    local uncertain = store:renew_lease("u_alpha", "srv-a:entry:1", 125)
+    assert.is_false(uncertain.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, uncertain.status)
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+
+    -- 本地旧到期之后读额度仍紧张：共享冷却期内不发网络读，续租保持待确认而不是直接判死。
+    now = 132
+    backend:queue_get_fault("u_alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    assert.is_false(store:read_account_profile({ accountKey = "u_alpha", nowSeconds = 132 }).ok)
+    local callsBefore = #backend.calls
+    local deferred = store:renew_lease("u_alpha", "srv-a:entry:1", 132)
+    assert.is_false(deferred.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, deferred.status)
+    assert.is_true(deferred.throttled)
+    assert.is_true(deferred.leaseUnconfirmed)
+    assert.is_true((deferred.retryAfterSeconds or 0) > 0, "未确认续租不可返回零退避而触发立即回收")
+    assert.equal(callsBefore, #backend.calls, "共享读冷却期间不得再发回读")
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+
+    now = 145
+    local recovered = store:renew_lease("u_alpha", "srv-a:entry:1", 145)
+    assert.is_true(recovered.ok)
+    assert.is_true(recovered.recoveredFromUnknown)
+    assert.are.equal(155, recovered.expiresAtSeconds)
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+  end)
+
+  it("未确认续租再次遇到变换前311仍保留待确认标记，冷却后按远端到期恢复", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    backend:queue_update_fault("u_alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    backend:queue_get_fault("u_alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    now = 115
+    local uncertain = store:renew_lease("u_alpha", "srv-a:entry:1", 115)
+    assert.is_false(uncertain.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, uncertain.status)
+    assert.is_true(uncertain.leaseUnconfirmed)
+    assert.are.equal(130, store:get_active_lease("u_alpha").expiresAtSeconds)
+
+    -- 上一轮写后丢回包已经确认进入变换，本轮即便在变换前再次遇 311 也不能把待确认降级。
+    now = 118
+    backend:queue_update_fault("u_alpha", {
+      kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+    })
+    local retried = store:renew_lease("u_alpha", "srv-a:entry:1", 118)
+    assert.is_false(retried.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, retried.status)
+    assert.is_true(retried.leaseUnconfirmed)
+    assert.is_not_nil(store:get_active_lease("u_alpha"))
+
+    now = 132
+    local recovered = store:renew_lease("u_alpha", "srv-a:entry:1", 132)
+    assert.is_true(recovered.ok)
+    assert.is_true(recovered.recoveredFromUnknown)
+    assert.are.equal(145, recovered.expiresAtSeconds)
+    assert.are.equal(145, store:get_active_lease("u_alpha").expiresAtSeconds)
+  end)
+
+  it("32 档正常续租按确定性秒位错峰，311 首轮重试分散在多个秒桶", function()
+    local backend = datastore_fixture.new()
+    local now = 0
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 30,
+      leaseRenewIntervalSeconds = 10,
+    })
+    local accounts = {}
+    for index = 1, 32 do
+      local accountKey = string.format("fleet%02d", index)
+      local entryId = "entry-" .. index
+      accounts[index] = { accountKey = accountKey, entryId = entryId }
+      assert.is_true(store:acquire_entry({
+        accountKey = accountKey, actorKind = constants.ACTOR_KINDS.PLAYER,
+        entryId = entryId, ownerId = "owner-" .. index, testAccountAlias = accountKey,
+      }, 0).ok)
+    end
+
+    local bySecond, perSecond = {}, {}
+    for second = 10, 40 do
+      now = second
+      store:tick_renewals(second, function(accountKey, _entryId, renew)
+        local result = renew(second)
+        if result and result.ok then
+          bySecond[accountKey] = bySecond[accountKey] or {}
+          bySecond[accountKey][#bySecond[accountKey] + 1] = second
+          perSecond[second] = (perSecond[second] or 0) + 1
+        end
+      end)
+    end
+    local maxPerSecond, occupiedSeconds = 0, 0
+    for second = 10, 19 do
+      local count = perSecond[second] or 0
+      maxPerSecond = math.max(maxPerSecond, count)
+      if count > 0 then occupiedSeconds = occupiedSeconds + 1 end
+    end
+    assert.is_true(occupiedSeconds >= 8)
+    assert.is_true(maxPerSecond <= 6)
+    for _, account in ipairs(accounts) do
+      local renewals = bySecond[account.accountKey]
+      assert.is_true(#renewals >= 3)
+      for index = 2, #renewals do
+        assert.are.equal(10, renewals[index] - renewals[index - 1])
+      end
+    end
+
+    local backend2 = datastore_fixture.new()
+    local store2 = profile_store.new({
+      storage = backend2:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a2"),
+      isolation = base_isolation("test_alpha"),
+      nowClock = function() return 10 end,
+      leaseTtlSeconds = 30,
+      leaseRenewIntervalSeconds = 10,
+    })
+    local buckets, bucketSet = {}, {}
+    for index = 1, 32 do
+      local accountKey = string.format("fleet%02d", index)
+      local entryId = "entry-" .. index
+      assert.is_true(store2:acquire_entry({
+        accountKey = accountKey, actorKind = constants.ACTOR_KINDS.PLAYER,
+        entryId = entryId, ownerId = "owner-" .. index, testAccountAlias = accountKey,
+      }, 0).ok)
+    end
+    for index = 1, 32 do
+      local accountKey = string.format("fleet%02d", index)
+      local entryId = "entry-" .. index
+      backend2:queue_update_fault(accountKey, {
+        kind = "before_transform_error",
+        message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+      })
+      local result = store2:renew_lease(accountKey, entryId, 10)
+      assert.is_false(result.ok)
+      assert.is_true(result.retryAfterSeconds > 0)
+      local bucket = math.floor(result.retryAfterSeconds + 1e-9)
+      if not bucketSet[bucket] then
+        bucketSet[bucket] = true
+        buckets[#buckets + 1] = bucket
+      end
+    end
+    assert.is_true(#buckets >= 8, "32 档限流重试应覆盖至少 8 个秒桶")
   end)
 
   it("提交结果未知时用 UseCache=false 且 WithKeyInfo=true 回读核对：已提交恢复原结果，未提交沿用原操作编号重试", function()
@@ -819,6 +1336,143 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.equal(callsBeforeTimeout, #backend.calls)
   end)
 
+  it("离场补写失败仍尝试远端释放写，保留原未决操作且绝不误放已接管的新租约", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    local task = store:register_leave_save_task({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "save-op-failed", opType = "leave_save",
+    }, 110)
+    local callsBefore = #backend.calls
+    local result = store:run_leave_save_task(task.taskKey, 110, {
+      opId = "save-op-failed", reason = "leave_write_timeout",
+    })
+    assert.is_false(result.ok)
+    assert.are.equal("leave_write_timeout", result.reason)
+    assert.are.equal("save-op-failed", result.opId)
+    assert.are.equal(callsBefore + 1, #backend.calls, "补写失败后仍必须发起一次远端释放写")
+    assert.are.equal("update", backend.calls[#backend.calls].op)
+    assert.is_nil(backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").lease.ownerId)
+    assert.is_nil(store:get_active_lease("u_alpha"))
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    local unresolved = store:list_unresolved_saves()
+    assert.are.equal(1, #unresolved)
+    assert.are.equal("save-op-failed", unresolved[1].opId)
+    assert.are.equal("leave_write_timeout", unresolved[1].reason)
+
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_beta", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:2", ownerId = "owner-b", testAccountAlias = "test_beta",
+    }, 200).ok)
+    local nextStore = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-b"),
+      isolation = base_isolation("test_beta"),
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(nextStore:acquire_entry({
+      accountKey = "u_beta", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-b:entry:1", ownerId = "owner-b-next", testAccountAlias = "test_beta",
+    }, 230).ok)
+    local staleTask = store:register_leave_save_task({
+      accountKey = "u_beta", entryId = "srv-a:entry:2", opId = "stale-save",
+    }, 231)
+    local stale = store:run_leave_save_task(staleTask.taskKey, 231, {
+      opId = "stale-save", reason = "leave_write_timeout",
+    })
+    assert.is_false(stale.ok)
+    local persisted = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_beta")
+    assert.are.equal("owner-b-next", persisted.lease.ownerId)
+    assert.are.equal(2, persisted.lease.epoch)
+  end)
+
+  it("释放结果未知时按退避周期重发释放写，读回只作受控确认而不替代重发", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    local task = store:register_leave_save_task({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1", opId = "leave-op",
+    }, 105)
+    for _ = 1, 2 do
+      backend:queue_update_fault("u_alpha", { kind = "unknown_not_committed", message = "reply_lost" })
+    end
+    local callsBefore = #backend.calls
+    local now = 105
+    local retries = 0
+    local result = store:run_leave_save_task(task.taskKey, now, nil, function(outcome)
+      retries = retries + 1
+      assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, outcome.status)
+      now = now + (outcome.retryAfterSeconds or 0.5)
+      return now
+    end)
+    assert.is_true(result.ok)
+    assert.is_true(result.released)
+    assert.are.equal(2, retries)
+    local updates, gets = 0, 0
+    for index = callsBefore + 1, #backend.calls do
+      if backend.calls[index].op == "update" then updates = updates + 1 end
+      if backend.calls[index].op == "get" then gets = gets + 1 end
+    end
+    assert.are.equal(3, updates, "每轮未知后都必须重新发起释放写")
+    assert.are.equal(2, gets, "每轮未知只允许一次受控回读，不能替代释放重发")
+    assert.is_nil(backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").lease.ownerId)
+    assert.is_nil(store:get_active_lease("u_alpha"))
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
+
+    local throttleBackend = datastore_fixture.new()
+    local throttleStore = profile_store.new({
+      storage = throttleBackend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-throttle"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 30,
+    })
+    assert.is_true(throttleStore:acquire_entry({
+      accountKey = "u_alpha", actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-throttle:entry:1", ownerId = "owner-a", testAccountAlias = "test_alpha",
+    }, 100).ok)
+    for _ = 1, 3 do
+      throttleBackend:queue_update_fault("u_alpha", {
+        kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+      })
+    end
+    local throttleTask = throttleStore:register_leave_save_task({
+      accountKey = "u_alpha", entryId = "srv-throttle:entry:1", opId = "leave-throttle",
+    }, 105)
+    local throttleCallsBefore = #throttleBackend.calls
+    local throttleNow = 105
+    local throttleRetries = 0
+    local throttleResult = throttleStore:run_leave_save_task(throttleTask.taskKey, 105, nil, function(outcome)
+      throttleRetries = throttleRetries + 1
+      assert.is_true(outcome.throttled)
+      assert.is_true(outcome.retryAfterSeconds > 0)
+      throttleNow = throttleNow + outcome.retryAfterSeconds
+      return throttleNow
+    end)
+    assert.is_true(throttleResult.ok)
+    assert.are.equal(3, throttleRetries)
+    local throttleGets, throttleUpdates = 0, 0
+    for index = throttleCallsBefore + 1, #throttleBackend.calls do
+      if throttleBackend.calls[index].op == "get" then throttleGets = throttleGets + 1 end
+      if throttleBackend.calls[index].op == "update" then throttleUpdates = throttleUpdates + 1 end
+    end
+    assert.are.equal(4, throttleUpdates)
+    assert.are.equal(0, throttleGets, "变换前 311 不得回读，且每次重试仍应是释放写")
+  end)
+
   it("宿主缺少跨次存储能力时降级为本地快照恢复并明确标注，绝不冒充真实跨次读回且保持两档隔离", function()
     local sharedLocalSnapshots = {}
     local store1 = profile_store.new({
@@ -963,5 +1617,168 @@ describe("server.rules.profile_schema 与 profile_store", function()
     })
     assert.is_nil(futureNext)
     assert.are.equal(profile_schema.CANCEL_REASON.UNSUPPORTED_SCHEMA_VERSION, futureDecision.reason)
+  end)
+
+  it("跨服综合场景：311 与丢回包后过期接管，旧写者被拒且收益幂等释放归零", function()
+    local backend = datastore_fixture.new()
+    local storeA = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-a"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 30,
+    })
+    local storeB = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-b"),
+      isolation = base_isolation("test_alpha"),
+      leaseTtlSeconds = 30,
+    })
+    local function reward(amount)
+      return function(draft)
+        draft.wallet.beriBalance = draft.wallet.beriBalance + amount
+        draft.growth.xpQuarters = draft.growth.xpQuarters + amount
+        return true, { beri = amount, xpQuarters = amount }
+      end
+    end
+    local claimA = storeA:acquire_entry({
+      accountKey = "u_alpha",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-a:entry:1",
+      ownerId = "owner-a",
+      testAccountAlias = "test_alpha",
+    }, 100)
+    assert.is_true(claimA.ok)
+    assert.are.equal(1, claimA.epoch)
+    assert.is_true(storeA:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "kill:credit:reward-1", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 101).ok)
+
+    -- 变换前 311：确定未进入变换，只退避重排，不追加 GetAsync 回读。
+    local callsBeforeThrottle = #backend.calls
+    backend:queue_update_fault("u_alpha", {
+      kind = "before_transform_error", message = "DataStore.GetAsync 311 NormalReadSpaceThrottle",
+    })
+    local throttled = storeA:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "kill:credit:reward-2", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 102)
+    assert.is_false(throttled.ok)
+    assert.is_true(throttled.throttled)
+    assert.is_false(throttled.transformRan)
+    assert.equal(callsBeforeThrottle + 1, #backend.calls, "变换前 311 不得追加回读")
+    assert.equal("update", backend.calls[#backend.calls].op)
+    local retried = storeA:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "kill:credit:reward-2", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 103)
+    assert.is_true(retried.ok)
+    assert.is_false(retried.idempotentReplay)
+
+    -- 写后丢回包，且回读撞 311：远端已入账 60，调用方只得到限流退避信号。
+    backend:queue_update_fault("u_alpha", { kind = "unknown_after_commit", message = "reply_lost_after_commit" })
+    backend:queue_get_fault("u_alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    local unknown = storeA:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "kill:credit:reward-3", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 104)
+    assert.is_false(unknown.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, unknown.status)
+    assert.is_true(unknown.throttled)
+    assert.is_true(unknown.transformRan)
+    assert.is_true(unknown.readbackDeferred)
+    assert.is_true((unknown.retryAfterSeconds or 0) > 0)
+    assert.equal(180, backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha").wallet.beriBalance)
+
+    -- 旧租约在 130s 到期，新服只读预检发现未过期时等待，到期后递增代次接管。
+    local waitingB = storeB:acquire_entry({
+      accountKey = "u_alpha",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-b:entry:1",
+      ownerId = "owner-b",
+      testAccountAlias = "test_alpha",
+    }, 129)
+    assert.is_false(waitingB.ok)
+    assert.are.equal("waiting_lease", waitingB.state)
+    local takeoverB = storeB:acquire_entry({
+      accountKey = "u_alpha",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      entryId = "srv-b:entry:1",
+      ownerId = "owner-b",
+      testAccountAlias = "test_alpha",
+    }, 130)
+    assert.is_true(takeoverB.ok)
+    assert.is_true(takeoverB.takeover)
+    assert.are.equal(2, takeoverB.epoch)
+    assert.are.equal(180, takeoverB.profile.wallet.beriBalance)
+
+    -- 旧写者迟到重放原收益编号：被远端代次拒绝，不覆盖新主档。
+    local staleReplay = storeA:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+      opId = "kill:credit:reward-3", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 131)
+    assert.is_false(staleReplay.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, staleReplay.status)
+    assert.is_true(
+      staleReplay.reason == profile_schema.CANCEL_REASON.LEASE_LOST
+        or staleReplay.reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
+    )
+    assert.is_nil(storeA:get_active_lease("u_alpha"))
+    local staleRelease = storeA:release_entry({
+      accountKey = "u_alpha", entryId = "srv-a:entry:1",
+    }, 132)
+    assert.is_false(staleRelease.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, staleRelease.status)
+    local heldByB = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha")
+    assert.are.equal("owner-b", heldByB.lease.ownerId)
+    assert.are.equal(2, heldByB.lease.epoch)
+    assert.are.equal(180, heldByB.wallet.beriBalance)
+
+    -- 新持有者重放旧收益编号：命中 processedOps 幂等返回，不重复发奖。
+    local replayByB = storeB:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-b:entry:1",
+      opId = "kill:credit:reward-3", opType = "kill_credit", renewLease = false,
+      mutator = reward(60),
+    }, 133)
+    assert.is_true(replayByB.ok)
+    assert.is_true(replayByB.idempotentReplay)
+    assert.are.equal(180, replayByB.profile.wallet.beriBalance)
+    assert.are.equal(60, replayByB.opResult.beri)
+    local newReward = storeB:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-b:entry:1",
+      opId = "kill:credit:reward-b", opType = "kill_credit", renewLease = false,
+      mutator = reward(25),
+    }, 134)
+    assert.is_true(newReward.ok)
+    assert.are.equal(205, newReward.profile.wallet.beriBalance)
+    local replayedNew = storeB:apply_account_mutation({
+      accountKey = "u_alpha", entryId = "srv-b:entry:1",
+      opId = "kill:credit:reward-b", opType = "kill_credit", renewLease = false,
+      mutator = reward(25),
+    }, 135)
+    assert.is_true(replayedNew.ok)
+    assert.is_true(replayedNew.idempotentReplay)
+    assert.are.equal(205, replayedNew.profile.wallet.beriBalance)
+
+    -- 新持有者释放归零：远端租约清空，历史收益与幂等记录保留，未决和本地租约归零。
+    local released = storeB:release_entry({
+      accountKey = "u_alpha", entryId = "srv-b:entry:1",
+    }, 136)
+    assert.is_true(released.ok)
+    assert.is_true(released.released)
+    local persisted = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_alpha")
+    assert.is_nil(persisted.lease.ownerId)
+    assert.are.equal(0, persisted.lease.expiresAtSeconds)
+    assert.are.equal(205, persisted.wallet.beriBalance)
+    assert.is_not_nil(persisted.processedOps["kill:credit:reward-3"])
+    assert.is_not_nil(persisted.processedOps["kill:credit:reward-b"])
+    assert.is_nil(storeB:get_active_lease("u_alpha"))
+    assert.are.equal(0, #storeA:list_pending_save_tasks())
+    assert.are.equal(0, #storeB:list_pending_save_tasks())
+    assert.are.equal(0, #storeA:list_unresolved_saves())
+    assert.are.equal(0, #storeB:list_unresolved_saves())
   end)
 end)
