@@ -31,7 +31,10 @@ local function client()
     previousTime = time
     heartbeat:emit(heartbeatDelta)
   end
-  return main.loadView, frame, heartbeat, main.metricsProbe
+  local function setServerTime(time)
+    serverTime = time
+  end
+  return main.loadView, frame, heartbeat, main.metricsProbe, setServerTime
 end
 
 describe("负载客户端真实帧率", function()
@@ -98,34 +101,76 @@ describe("负载客户端真实帧率", function()
     assert.is_nil(line:find("autoAim_fps=", 1, true))
   end)
 
-  it("右端等值心跳未越过时首次判定即冻结为缺证，越过后的结果保持稳定", function()
+  it("右端同值未严格越过时只返回临时 uncovered，越过后的 FPS 与终局结果冻结", function()
     local probe, frame = client()
     for _, at in ipairs({ 1, 1.5, 2 }) do frame(at) end
-    local atEnd = probe.read("autoAim:1:2")
-    assert.matches("autoAim_count=2 ", atEnd, 1, true)
-    assert.matches("autoAim_status=uncovered", atEnd, 1, true)
-    assert.is_nil(atEnd:find("autoAim_fps=", 1, true))
+    local early = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=2 ", early, 1, true)
+    assert.matches("autoAim_status=uncovered", early, 1, true)
+    assert.is_nil(early:find("autoAim_fps=", 1, true))
     frame(2)
     local duplicate = probe.read("autoAim:1:2")
-    assert.matches("autoAim_count=2 ", duplicate, 1, true)
+    assert.matches("autoAim_count=3 ", duplicate, 1, true)
     assert.matches("autoAim_status=uncovered", duplicate, 1, true)
+    assert.is_nil(duplicate:find("autoAim_fps=", 1, true))
     frame(2.25)
-    local stillFrozen = probe.read("autoAim:1:2")
-    assert.matches("autoAim_count=2 ", stillFrozen, 1, true)
-    assert.matches("autoAim_status=uncovered", stillFrozen, 1, true)
-
-    local readyProbe, readyFrame = client()
-    for _, at in ipairs({ 1, 1.5, 2, 2, 2.25 }) do readyFrame(at) end
-    local ready = readyProbe.read("autoAim:1:2")
-    assert.matches("autoAim_count=3 ", ready, 1, true)
-    assert.matches("autoAim_seconds=1.000000", ready, 1, true)
-    assert.matches("autoAim_fps=3.000000", ready, 1, true)
-    assert.matches("autoAim_status=ok", ready, 1, true)
-    readyFrame(2.5)
-    local stable = readyProbe.read("autoAim:1:2")
+    local completed = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=3 ", completed, 1, true)
+    assert.matches("autoAim_seconds=1.000000", completed, 1, true)
+    assert.matches("autoAim_fps=3.000000", completed, 1, true)
+    assert.matches("autoAim_status=ok", completed, 1, true)
+    frame(2.5)
+    local stable = probe.read("autoAim:1:2")
     assert.matches("autoAim_count=3 ", stable, 1, true)
     assert.matches("autoAim_fps=3.000000", stable, 1, true)
     assert.matches("autoAim_status=ok", stable, 1, true)
+    frame(0.5, 0.016)
+    local frozenAfterRollback = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=3 ", frozenAfterRollback, 1, true)
+    assert.matches("autoAim_fps=3.000000", frozenAfterRollback, 1, true)
+    assert.matches("autoAim_status=ok", frozenAfterRollback, 1, true)
+  end)
+
+  it("读取时采样服务端时钟检测未经过 Heartbeat 的回退，且不追加伪帧", function()
+    local probe, frame, _, _, setServerTime = client()
+    for tick = 1, 20 do frame(tick / 4) end
+    setServerTime(4.125)
+    local rolledBack = probe.read("autoAim:4:4.75")
+    assert.matches("autoAim_count=3 ", rolledBack, 1, true)
+    assert.matches("autoAim_seconds=0.750000", rolledBack, 1, true)
+    assert.matches("autoAim_status=clock_reversed", rolledBack, 1, true)
+    assert.is_nil(rolledBack:find("autoAim_fps=", 1, true))
+
+    local probe2, frame2, _, _, setServerTime2 = client()
+    for tick = 1, 12 do frame2(tick / 4) end
+    setServerTime2(3.5)
+    local frozen = probe2.read("autoAim:0.5:1.5")
+    assert.matches("autoAim_fps=4.000000", frozen, 1, true)
+    assert.matches("autoAim_status=ok", frozen, 1, true)
+    setServerTime2(3.25)
+    local readRollback = probe2.read("autoAim:1.5:2.5")
+    assert.matches("autoAim_count=4 ", readRollback, 1, true)
+    assert.matches("autoAim_status=clock_reversed", readRollback, 1, true)
+    assert.is_nil(readRollback:find("autoAim_fps=", 1, true))
+  end)
+
+  it("单窗边界错误按全局优先级合并，no_frames 仍优先于 uncovered 和 boundary_stall", function()
+    local probe, frame = client()
+    frame(0)
+    frame(2)
+    local early = probe.read("autoAim:0.6:3")
+    assert.matches("autoAim_count=1 ", early, 1, true)
+    assert.matches("autoAim_status=uncovered", early, 1, true)
+    assert.is_nil(early:find("autoAim_fps=", 1, true))
+    frame(4)
+    local terminal = probe.read("autoAim:0.6:3")
+    assert.matches("autoAim_count=1 ", terminal, 1, true)
+    assert.matches("autoAim_status=boundary_stall", terminal, 1, true)
+    assert.is_nil(terminal:find("autoAim_fps=", 1, true))
+    local noFrames = probe.read("volley:0.6:1.5")
+    assert.matches("volley_count=0 ", noFrames, 1, true)
+    assert.matches("volley_status=no_frames", noFrames, 1, true)
+    assert.is_nil(noFrames:find("volley_fps=", 1, true))
   end)
 
   it("首次判定后旧窗冻结，服务端时钟回退时 Heartbeat dt 仍为正", function()
@@ -214,11 +259,11 @@ describe("负载客户端真实帧率", function()
     assert.is_nil(line:find("autoAim_fps=", 1, true))
   end)
 
-  it("新增窗外样本与窗外回退不改变已冻结的 uncovered、no_frames 和 boundary_stall", function()
+  it("新增窗外样本与窗外回退不改变已终局冻结的 uncovered、no_frames 和 boundary_stall", function()
     local probe, frame = client()
     for _, at in ipairs({ 1, 2, 2.2, 3.5, 4 }) do frame(at) end
     local function assert_missing()
-      local uncovered = probe.read("sailing:3.6:4.5")
+      local uncovered = probe.read("sailing:0.5:1.5")
       assert.matches("sailing_count=1 ", uncovered, 1, true)
       assert.matches("sailing_status=uncovered", uncovered, 1, true)
       assert.is_nil(uncovered:find("sailing_fps=", 1, true))
@@ -290,17 +335,17 @@ describe("负载客户端真实帧率", function()
     assert.is_nil(mixed:find("autoAim_fps=", 1, true))
   end)
 
-  it("MAX_FRAMES 满后仍检测 160 到 150 的首次回退且不追加可信帧", function()
+  it("MAX_FRAMES 满后以最后观察值检测 160 到 150 的首次回退且不追加可信帧", function()
     local probe, frame = client()
     local maxFrames = 131072
-    for _ = 1, maxFrames do frame(160) end
+    for _ = 1, maxFrames do frame(140) end
     frame(160)
-    local capped = probe.read("autoAim:159:160")
-    assert.matches("autoAim_count=131072 ", capped, 1, true)
-    assert.matches("autoAim_status=uncovered", capped, 1, true)
-    assert.is_nil(capped:find("autoAim_fps=", 1, true))
+    local pending = probe.read("autoAim:140:160")
+    assert.matches("autoAim_count=0 ", pending, 1, true)
+    assert.matches("autoAim_status=uncovered", pending, 1, true)
+    assert.is_nil(pending:find("autoAim_fps=", 1, true))
     frame(150, 0.016)
-    local reversed = probe.read("autoAim:160:161")
+    local reversed = probe.read("autoAim:140:160")
     assert.matches("autoAim_count=0 ", reversed, 1, true)
     assert.matches("autoAim_status=clock_reversed", reversed, 1, true)
     assert.is_nil(reversed:find("autoAim_fps=", 1, true))
@@ -354,17 +399,30 @@ describe("负载客户端真实帧率", function()
       $report.readStats.periods.steady = @{rolling60sPeakReads = 101; withinLimit = $false};
       $report.readBudgetFailureCode = $null;
       $threw = $false;
-      try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+      $message = '';
+      try { Assert-M2SteadyReadBudget } catch {
+        $threw = $true;
+        $message = [string]$_.Exception.Message;
+      }
       if (!$threw -or $report.readBudgetFailureCode -ne 'steady_read_limit_exceeded' -or
-          $report.c3.passed -or !$report.saved) { throw 'steady gate result missing' }
+          $message -notmatch '101.*100' -or $report.c3.passed -or !$report.saved) {
+        throw 'steady gate result missing'
+      }
       $report.readStats.periods.steady = $null;
+      $report.readStatsError = 'receipt-sentinel';
       $report.c3.passed = $true;
       $report.saved = $false;
       $report.readBudgetFailureCode = $null;
       $threw = $false;
-      try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+      $message = '';
+      try { Assert-M2SteadyReadBudget } catch {
+        $threw = $true;
+        $message = [string]$_.Exception.Message;
+      }
       if (!$threw -or $report.readBudgetFailureCode -ne 'missing_steady_receipt' -or
-          $report.c3.passed -or !$report.saved) { throw 'missing receipt gate' }
+          $message -notmatch 'receipt-sentinel' -or $report.c3.passed -or !$report.saved) {
+        throw 'missing receipt gate'
+      }
       exit 0
     ]]
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
@@ -383,18 +441,28 @@ describe("负载客户端真实帧率", function()
       function Read-M2View { throw 'view-failure' }
       function Save-Report { $report.saved = $true }
       function Read-M2Load($command) { return @{phase = 'formed'} }
-      function Wait-Duel($predicate, $message) { throw 'duel-failure' }
+      function Wait-Duel($predicate, $message, $seconds) {
+        $report.duelCalls++;
+        if ($report.duelCalls -eq 1) { throw 'load-failure' }
+        throw 'cleanup-failure'
+      }
       function Read-M2LoadStats {
         $report.collects++;
         if ($rejectStats) { throw 'stats-failure' }
         $report.readStats = @{totalReads = 137};
       }
       foreach ($rejectStats in $false, $true) {
-        $report = @{phase = 'load'; collects = 0};
+        $report = @{phase = 'load'; collects = 0; duelCalls = 0};
         try { Invoke-M2Load; throw 'expected failure' } catch {
-          if ($_.Exception.Message -ne 'duel-failure') { throw }
+          if ($_.Exception.Message -ne 'load-failure') { throw 'outer failure mismatch' }
         }
-        if (!$report.saved -or $report.collects -ne 1 -or !$report.loadCleanupFailure -or !$report.loadViewStopFailure) {
+        if (!$report.loadFailure -or $report.loadFailure.error -notmatch 'load-failure') {
+          throw 'missing load failure'
+        }
+        if ($report.loadCleanupFailure -notmatch 'cleanup-failure') {
+          throw 'missing cleanup failure'
+        }
+        if (!$report.saved -or $report.collects -ne 1 -or !$report.loadViewStopFailure) {
           throw 'missing failure receipt'
         }
         if ($rejectStats -and $report.readStatsError -ne 'stats-failure') { throw 'missing read error' }

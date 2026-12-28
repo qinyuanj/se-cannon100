@@ -18,7 +18,7 @@ local MAX_BOUNDARY_GAP_SECONDS = 0.5
 local trustedFrames = {}
 local lastObserved
 local clockError
-local connection = run.Heartbeat:Connect(function()
+local function observe_clock(recordFrame)
   if clockError then return end
   local at = world:GetServerTime()
   if lastObserved ~= nil and at < lastObserved then
@@ -26,9 +26,11 @@ local connection = run.Heartbeat:Connect(function()
     return
   end
   lastObserved = at
-  if #trustedFrames >= MAX_FRAMES then return end
-  trustedFrames[#trustedFrames + 1] = at
-end)
+  if recordFrame and #trustedFrames < MAX_FRAMES then
+    trustedFrames[#trustedFrames + 1] = at
+  end
+end
+local connection = run.Heartbeat:Connect(function() observe_clock(true) end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
 local frozenWindows = {}
@@ -38,6 +40,14 @@ local ERROR_PRIORITY = {
   no_frames = 3,
   clock_reversed = 4,
 }
+
+local function merge_error(current, candidate)
+  if not candidate then return current end
+  if not current or ERROR_PRIORITY[candidate] > ERROR_PRIORITY[current] then
+    return candidate
+  end
+  return current
+end
 
 local function last_index_at_or_before(frames, at)
   local low, high = 0, #frames
@@ -63,17 +73,16 @@ end
 
 local function right_boundary_error(frames, rightIndex, endAt)
   local nextIndex = rightIndex + 1
-  if rightIndex == 0 or not frames[nextIndex] or frames[nextIndex] <= endAt then
-    return "uncovered"
-  end
+  if rightIndex == 0 or not frames[nextIndex] then return "uncovered" end
   if frames[rightIndex] == endAt then return end
   if frames[nextIndex] - frames[rightIndex] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
 end
 
 local function evaluate_window(frames, leftIndex, rightIndex, startAt, endAt)
   if leftIndex == rightIndex then return "no_frames" end
-  return left_boundary_error(frames, leftIndex, startAt)
-    or right_boundary_error(frames, rightIndex, endAt)
+  local leftError = left_boundary_error(frames, leftIndex, startAt)
+  local rightError = right_boundary_error(frames, rightIndex, endAt)
+  return merge_error(leftError, rightError)
 end
 
 local function get_frozen_window(phase, startAt, endAt)
@@ -103,17 +112,12 @@ local function window_result(phase, startAt, endAt)
   if frozen then return frozen.count, frozen.error end
   local leftIndex, rightIndex = locate_window(trustedFrames, startAt, endAt)
   local count = rightIndex - leftIndex
+  if not clockError and (#trustedFrames == 0 or trustedFrames[#trustedFrames] <= endAt) then
+    return count, "uncovered"
+  end
   local error = clockError or evaluate_window(trustedFrames, leftIndex, rightIndex, startAt, endAt)
   frozen = freeze_window(phase, startAt, endAt, count, error)
   return frozen.count, frozen.error
-end
-
-local function merge_error(current, candidate)
-  if not candidate then return current end
-  if not current or ERROR_PRIORITY[candidate] > ERROR_PRIORITY[current] then
-    return candidate
-  end
-  return current
 end
 
 -- 服务端 span 逐一保留，相邻同 phase 也不能拼接，避免掩盖整窗缺帧。
@@ -133,6 +137,7 @@ end
 
 -- 由服务端给出已结束的 (start, end]，延迟读取也只统计窗内心跳。
 local function frame_report(bounds)
+  observe_clock(false)
   local phases = {}
   for _, span in ipairs(parse_spans(bounds)) do
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
