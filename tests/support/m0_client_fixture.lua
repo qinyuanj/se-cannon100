@@ -74,14 +74,14 @@ local function make_shop()
     children = children,
   }
 
-  local header = make_label(root, children, "m0_shop_header", 16, 10, 528, 32, "M0 样品商店 | 进度: 3 | 钻石: 100")
+  local header = make_label(root, children, "m0_shop_header", 16, 10, 528, 32, "海战商店 | 万贝里: 3 | 钻石: 100")
   local status = make_label(root, children, "m0_recovery_status", 16, 50, 332, 40, "同步状态: 已同步")
   local retry = make_button(root, children, "m0_retry_sync_btn", 360, 52, 88, 36, "重试")
   local reconcile = make_button(root, children, "m0_reconcile_btn", 456, 52, 88, 36, "核对")
   local autoLabel = make_label(root, children, "m0_auto_aim_status", 16, 98, 256, 44, "自瞄: 未购买")
   local autoBuy = make_button(root, children, "m0_auto_aim_buy_btn", 280, 98, 120, 44, "购买")
   local autoToggle = make_button(root, children, "m0_auto_aim_toggle_btn", 408, 98, 136, 44, "自瞄: 关")
-  local diamondLabel = make_label(root, children, "m0_diamond_100_status", 16, 150, 384, 44, "100钻石: 可购买 (0/10)")
+  local diamondLabel = make_label(root, children, "m0_diamond_100_status", 16, 150, 384, 44, "100钻石: 可购买 (0/5)")
   local diamondBuy = make_button(root, children, "m0_diamond_100_buy_btn", 408, 150, 136, 44, "购买")
 
   return {

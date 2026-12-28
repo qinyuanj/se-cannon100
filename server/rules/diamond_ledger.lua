@@ -1,4 +1,4 @@
--- 服务端 diamond_100 累计份数记账、唯一交付依据、永久限购、消费扣减与待核对结算规则（纯 Lua，零引擎依赖）。
+-- 数量型商品按业务编号、道具版本与交付依据核对，钻石消费沿用旧档操作编号。
 -- 不变式：单次主档转换内原子更新钻石余额、按道具版本保存的已入账份数、交付依据与待核对记录；
 -- 同一种交付来源只采用唯一入账依据；累计份数倒退绝不下调已入账份数；钻石消费绝不回退已入账份数。
 local catalog = require("common.m0.catalog")
@@ -22,7 +22,6 @@ LedgerMethods.__index = LedgerMethods
 
 local DIAMOND_BUSINESS_ID = catalog.BUSINESS_IDS.DIAMOND_100
 local DEFAULT_DIAMOND_ITEM = catalog.get_default_item(DIAMOND_BUSINESS_ID)
-local VERSION_COUNT_PREFIX = DIAMOND_BUSINESS_ID .. ":"
 
 local function is_non_empty_string(value)
   return type(value) == "string" and #value > 0
@@ -67,11 +66,11 @@ local function resolve_delivery_basis(platformQuery, defaultBasis)
   return defaultBasis
 end
 
-local function get_locked_source_basis(profile, sourceKey)
+local function get_locked_source_basis(profile, businessId, sourceKey)
   local entitlements = type(profile) == "table" and profile.entitlements or nil
   local ev = type(entitlements) == "table" and entitlements.deliveryEvidence or nil
-  local diamondEv = type(ev) == "table" and ev[DIAMOND_BUSINESS_ID] or nil
-  local bySource = type(diamondEv) == "table" and diamondEv.bySource or nil
+  local evidence = type(ev) == "table" and ev[businessId] or nil
+  local bySource = type(evidence) == "table" and evidence.bySource or nil
   local sourceEntry = type(bySource) == "table" and bySource[sourceKey] or nil
   return type(sourceEntry) == "table" and sourceEntry.basis or nil
 end
@@ -129,19 +128,19 @@ local function resolve_source_key(item, platformQuery, versionKey)
   return tostring(provider) .. ":" .. tostring(cid)
 end
 
-local function make_version_count_key(versionKey)
-  return VERSION_COUNT_PREFIX .. tostring(versionKey)
+local function make_version_count_key(businessId, versionKey)
+  return businessId .. ":" .. tostring(versionKey)
 end
 
-local function ensure_diamond_evidence(draft)
-  local ev = draft.entitlements.deliveryEvidence[DIAMOND_BUSINESS_ID]
+local function ensure_evidence(draft, businessId)
+  local ev = draft.entitlements.deliveryEvidence[businessId]
   if type(ev) ~= "table" then
     ev = {
       bySource = {},
       deliveries = {},
       versions = {},
     }
-    draft.entitlements.deliveryEvidence[DIAMOND_BUSINESS_ID] = ev
+    draft.entitlements.deliveryEvidence[businessId] = ev
   end
   if type(ev.bySource) ~= "table" then
     ev.bySource = {}
@@ -153,10 +152,6 @@ local function ensure_diamond_evidence(draft)
     ev.versions = {}
   end
   return ev
-end
-
-local function get_total_credited_units(draft)
-  return profile_schema.get_credited_count(draft, DIAMOND_BUSINESS_ID)
 end
 
 local function map_mutation_failure(commitRes, opts)
@@ -208,21 +203,22 @@ local function map_mutation_failure(commitRes, opts)
   return res
 end
 
-local function get_version_credited_units(draft, versionKey)
+local function get_version_credited_units(draft, businessId, versionKey)
   local credited = draft.entitlements.creditedCounts
-  return tonumber(credited[make_version_count_key(versionKey)]) or 0
+  return tonumber(credited[make_version_count_key(businessId, versionKey)]) or 0
 end
 
-local function apply_diamond_credit_in_draft(draft, creditParams)
-  local permanentLimit = creditParams.permanentLimit
-  local diamondPerUnit = creditParams.diamondPerUnit
+local function apply_credit_in_draft(draft, item, creditParams)
+  local businessId = item.businessId
+  local permanentLimit = item.permanentLimit
+  local diamondPerUnit = item.diamondPerUnit or 0
   local versionKey = creditParams.versionKey
   local sourceKey = creditParams.sourceKey
   local basis = creditParams.basis
   local requestedUnits = creditParams.units
 
-  local totalCredited = get_total_credited_units(draft)
-  local versionCredited = get_version_credited_units(draft, versionKey)
+  local totalCredited = profile_schema.get_credited_count(draft, businessId)
+  local versionCredited = get_version_credited_units(draft, businessId, versionKey)
   local remainingQuota = permanentLimit > 0 and math.max(0, permanentLimit - totalCredited) or requestedUnits
   if remainingQuota <= 0 then
     return {
@@ -241,10 +237,14 @@ local function apply_diamond_credit_in_draft(draft, creditParams)
   local nextVersionCount = versionCredited + grantUnits
 
   draft.wallet.diamondBalance = draft.wallet.diamondBalance + grantDiamonds
-  draft.entitlements.creditedCounts[make_version_count_key(versionKey)] = nextVersionCount
-  draft.entitlements.creditedCounts[DIAMOND_BUSINESS_ID] = nextTotal
+  draft.wallet.beriBalance = draft.wallet.beriBalance + grantUnits * (item.beriPerUnit or 0)
+  if profile_schema.is_revive_business_id(businessId) then
+    draft.reviveCounts[businessId] = (draft.reviveCounts[businessId] or 0) + grantUnits
+  end
+  draft.entitlements.creditedCounts[make_version_count_key(businessId, versionKey)] = nextVersionCount
+  draft.entitlements.creditedCounts[businessId] = nextTotal
 
-  local ev = ensure_diamond_evidence(draft)
+  local ev = ensure_evidence(draft, businessId)
   if is_non_empty_string(sourceKey) and is_non_empty_string(basis) then
     if ev.bySource[sourceKey] == nil then
       ev.bySource[sourceKey] = {
@@ -287,7 +287,7 @@ function diamond_ledger.new(config)
   assert(type(config.envCatalog) == "table", "envCatalog must be a table")
   assert(type(config.profileStore) == "table", "profileStore must be a table")
 
-  local defaultBasis = config.defaultBasis or diamond_ledger.DELIVERY_BASIS.MONOTONIC_CUMULATIVE_COUNT
+  local defaultBasis = config.defaultBasis or diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY
   local instance = {
     envCatalog = config.envCatalog,
     profileStore = config.profileStore,
@@ -325,20 +325,20 @@ local function reconcile_unique_deliveries(ctx, params)
   for index = 1, #deliveries do
     opIds[index] = deliveries[index].deliveryId
   end
-  local opId = "diamond_100:dlv:" .. table.concat(opIds, ",")
+  local opId = ctx.item.businessId .. ":dlv:" .. table.concat(opIds, ",")
 
   local commitRes = ctx.store:apply_account_mutation({
     accountKey = ctx.accountKey,
     entryId = ctx.entryId,
     opId = opId,
-    opType = "diamond_100_unique_delivery_credit",
+    opType = ctx.item.businessId .. "_unique_delivery_credit",
     mutator = function(draft)
-      local lockedBasis = get_locked_source_basis(draft, params.sourceKey)
+      local lockedBasis = get_locked_source_basis(draft, ctx.item.businessId, params.sourceKey)
       if lockedBasis ~= nil and lockedBasis ~= basis then
         return false, "basis_conflict_rejected"
       end
 
-      local ev = ensure_diamond_evidence(draft)
+      local ev = ensure_evidence(draft, ctx.item.businessId)
       local totalDeltaUnits = 0
       local totalDeltaDiamonds = 0
       local appliedIds = {}
@@ -349,9 +349,7 @@ local function reconcile_unique_deliveries(ctx, params)
         local dlv = deliveries[index]
         if ev.deliveries[dlv.deliveryId] == nil then
           anyNew = true
-          local creditRes = apply_diamond_credit_in_draft(draft, {
-            permanentLimit = params.permanentLimit,
-            diamondPerUnit = params.diamondPerUnit,
+          local creditRes = apply_credit_in_draft(draft, ctx.item, {
             versionKey = dlv.commodityVersion,
             sourceKey = params.sourceKey,
             basis = basis,
@@ -393,7 +391,7 @@ local function reconcile_unique_deliveries(ctx, params)
         appliedDeliveryIds = appliedIds,
         clippedByPermanentLimit = clipped,
         diamondBalance = draft.wallet.diamondBalance,
-        totalCredited = get_total_credited_units(draft),
+        totalCredited = profile_schema.get_credited_count(draft, ctx.item.businessId),
       }
     end,
   }, params.nowSeconds)
@@ -481,7 +479,8 @@ local function reconcile_mutable_inventory(ctx, params)
     and platformQuery.externalEvidence
     or ctx.externalEvidence
   local hasEvidence = type(rawEvidence) == "table" and next(rawEvidence) ~= nil
-  if observedCount == 0 and not hasEvidence then
+  local notified = ctx.trigger == "GoodsPurchaseCompleted" or ctx.trigger == "CommodityObtain"
+  if observedCount == 0 and not hasEvidence and not notified then
     return {
       ok = true,
       mutated = false,
@@ -494,11 +493,11 @@ local function reconcile_mutable_inventory(ctx, params)
     }
   end
 
-  local creditedUnits = get_total_credited_units(profile)
+  local creditedUnits = profile_schema.get_credited_count(profile, ctx.item.businessId)
   local explicitVerificationId = is_non_empty_string(platformQuery.verificationId) and platformQuery.verificationId or nil
   local verificationId = explicitVerificationId
     or string.format(
-      "diamond_100:pending:%s:%s:%d:%d",
+      ctx.item.businessId .. ":pending:%s:%s:%d:%d",
       tostring(params.sourceKey),
       tostring(params.versionKey),
       observedCount,
@@ -532,13 +531,13 @@ local function reconcile_mutable_inventory(ctx, params)
     }
   end
 
-  local opId = "diamond_100:pending:" .. verificationId
+  local opId = ctx.item.businessId .. ":pending:" .. verificationId
   local evidenceCopy = hasEvidence and profile_schema.deep_copy(rawEvidence) or {}
   local commitRes = ctx.store:apply_account_mutation({
     accountKey = ctx.accountKey,
     entryId = ctx.entryId,
     opId = opId,
-    opType = "diamond_100_pending_verification",
+    opType = ctx.item.businessId .. "_pending_verification",
     mutator = function(draft)
       local found = find_pending_verification(draft.entitlements.pendingVerifications, verificationId)
       if not found and explicitVerificationId == nil then
@@ -547,7 +546,7 @@ local function reconcile_mutable_inventory(ctx, params)
           params.sourceKey,
           params.versionKey,
           observedCount,
-          get_total_credited_units(draft)
+          profile_schema.get_credited_count(draft, ctx.item.businessId)
         )
       end
       if found then
@@ -555,7 +554,7 @@ local function reconcile_mutable_inventory(ctx, params)
       end
       local pendingRecord = {
         verificationId = verificationId,
-        businessId = DIAMOND_BUSINESS_ID,
+        businessId = ctx.item.businessId,
         status = "pending_verification",
         statusLabel = diamond_ledger.PENDING_STATUS_LABEL,
         reason = "mutable_inventory_without_history",
@@ -563,7 +562,7 @@ local function reconcile_mutable_inventory(ctx, params)
         commodityId = ctx.item and ctx.item.commodityId or nil,
         commodityVersion = params.versionKey,
         observedInventoryCount = observedCount,
-        creditedUnitsAtObservation = get_total_credited_units(draft),
+        creditedUnitsAtObservation = profile_schema.get_credited_count(draft, ctx.item.businessId),
         trigger = ctx.trigger or "Reconcile",
         externalEvidence = profile_schema.deep_copy(evidenceCopy),
         createdAtSeconds = params.nowSeconds,
@@ -614,16 +613,16 @@ end
 function LedgerMethods:reconcile(ctx)
   assert(type(ctx) == "table", "ctx must be a table")
   local profile = ctx.profile
-  local item = ctx.item or catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
+  ctx.item = ctx.item or catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
+  local item = ctx.item
   local platformQuery = ctx.platformQuery
   local nowSeconds = ctx.nowSeconds or 0
-  local diamondPerUnit = (item and item.diamondPerUnit) or DEFAULT_DIAMOND_ITEM.diamondPerUnit
-  local permanentLimit = (item and item.permanentLimit) or DEFAULT_DIAMOND_ITEM.permanentLimit
+  local diamondPerUnit = item.diamondPerUnit or 0
   local versionKey = resolve_commodity_version(item, platformQuery)
   local sourceKey = resolve_source_key(item, platformQuery, versionKey)
   local basis = resolve_delivery_basis(platformQuery, self.defaultBasis)
 
-  local lockedBasis = get_locked_source_basis(profile, sourceKey)
+  local lockedBasis = get_locked_source_basis(profile, item.businessId, sourceKey)
   if lockedBasis ~= nil and lockedBasis ~= basis
     and basis ~= diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY then
     return {
@@ -649,8 +648,6 @@ function LedgerMethods:reconcile(ctx)
 
   if basis == diamond_ledger.DELIVERY_BASIS.UNIQUE_DELIVERY_ID then
     return reconcile_unique_deliveries(ctx, {
-      diamondPerUnit = diamondPerUnit,
-      permanentLimit = permanentLimit,
       versionKey = versionKey,
       sourceKey = sourceKey,
       nowSeconds = nowSeconds,
@@ -671,7 +668,7 @@ function LedgerMethods:reconcile(ctx)
     }
   end
 
-  local currentVersionCredited = get_version_credited_units(profile, versionKey)
+  local currentVersionCredited = get_version_credited_units(profile, item.businessId, versionKey)
   if observedCount == currentVersionCredited then
     return {
       ok = true,
@@ -700,7 +697,7 @@ function LedgerMethods:reconcile(ctx)
 
   local rawDelta = observedCount - currentVersionCredited
   local opId = string.format(
-    "diamond_100:cum:%s:%d..%d",
+    ctx.item.businessId .. ":cum:%s:%d..%d",
     tostring(versionKey),
     currentVersionCredited + 1,
     observedCount
@@ -710,20 +707,18 @@ function LedgerMethods:reconcile(ctx)
     accountKey = ctx.accountKey,
     entryId = ctx.entryId,
     opId = opId,
-    opType = "diamond_100_cumulative_credit",
+    opType = ctx.item.businessId .. "_cumulative_credit",
     mutator = function(draft)
-      local latestLockedBasis = get_locked_source_basis(draft, sourceKey)
+      local latestLockedBasis = get_locked_source_basis(draft, ctx.item.businessId, sourceKey)
       if latestLockedBasis ~= nil and latestLockedBasis ~= basis then
         return false, "basis_conflict_rejected"
       end
-      local latestVersionCredited = get_version_credited_units(draft, versionKey)
+      local latestVersionCredited = get_version_credited_units(draft, item.businessId, versionKey)
       if observedCount <= latestVersionCredited then
         return false, observedCount < latestVersionCredited and "count_regression_noop" or "already_credited_noop"
       end
       local delta = observedCount - latestVersionCredited
-      local creditRes = apply_diamond_credit_in_draft(draft, {
-        permanentLimit = permanentLimit,
-        diamondPerUnit = diamondPerUnit,
+      local creditRes = apply_credit_in_draft(draft, ctx.item, {
         versionKey = versionKey,
         sourceKey = sourceKey,
         basis = basis,
@@ -799,7 +794,7 @@ function LedgerMethods:spend_diamonds(params)
         spentAmount = amount,
         reason = reason,
         diamondBalance = draft.wallet.diamondBalance,
-        creditedCount = get_total_credited_units(draft),
+        creditedCount = profile_schema.get_credited_count(draft, DIAMOND_BUSINESS_ID),
       }
     end,
   }, nowSeconds)
@@ -850,7 +845,7 @@ function LedgerMethods:spend_diamonds(params)
     opId = params.opId,
     spentAmount = opResult.spentAmount or amount,
     diamondBalance = commitRes.profile.wallet.diamondBalance,
-    creditedCount = get_total_credited_units(commitRes.profile),
+    creditedCount = profile_schema.get_credited_count(commitRes.profile, DIAMOND_BUSINESS_ID),
     revision = commitRes.revision,
     profile = commitRes.profile,
     sessionProfileData = commitRes.sessionProfileData,
@@ -895,11 +890,14 @@ function LedgerMethods:settle_pending_verification(params)
     }
   end
 
-  local item = catalog.find_by_business_id(self.envCatalog, DIAMOND_BUSINESS_ID)
-  local diamondPerUnit = (item and item.diamondPerUnit) or DEFAULT_DIAMOND_ITEM.diamondPerUnit
-  local permanentLimit = (item and item.permanentLimit) or DEFAULT_DIAMOND_ITEM.permanentLimit
+  local id = params.businessId or DIAMOND_BUSINESS_ID
+  local item = catalog.find_by_business_id(self.envCatalog, id)
+  if not item or item.consumptionMode ~= catalog.CONSUMPTION_MODES.AMOUNT then
+    return { ok = false, reason = "invalid_business_id" }
+  end
+
   local opId = string.format(
-    "diamond_100:settle:%s:%s",
+    id .. ":settle:%s:%s",
     params.verificationId,
     credential.credentialId
   )
@@ -911,17 +909,20 @@ function LedgerMethods:settle_pending_verification(params)
     accountKey = params.accountKey,
     entryId = params.entryId,
     opId = opId,
-    opType = "diamond_100_settle_pending_verification",
+    opType = id .. "_settle_pending_verification",
     mutator = function(draft)
       local pending = find_pending_verification(draft.entitlements.pendingVerifications, params.verificationId)
-      if not pending then
+      if not pending or pending.businessId ~= id then
         return false, "verification_not_found"
       end
       if pending.resolved == true then
         return false, "already_resolved_noop"
       end
 
-      local ev = ensure_diamond_evidence(draft)
+      local basis = diamond_ledger.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
+      local lockedBasis = get_locked_source_basis(draft, id, pending.sourceKey)
+      if lockedBasis and lockedBasis ~= basis then return false, "basis_conflict_rejected" end
+      local ev = ensure_evidence(draft, id)
       if ev.deliveries[credential.credentialId] ~= nil then
         return false, "duplicate_delivery_noop"
       end
@@ -930,12 +931,10 @@ function LedgerMethods:settle_pending_verification(params)
         and credential.commodityVersion
         or (is_non_empty_string(pending.commodityVersion) and pending.commodityVersion or resolve_commodity_version(item, nil))
 
-      local creditRes = apply_diamond_credit_in_draft(draft, {
-        permanentLimit = permanentLimit,
-        diamondPerUnit = diamondPerUnit,
+      local creditRes = apply_credit_in_draft(draft, item, {
         versionKey = versionKey,
-        sourceKey = nil,
-        basis = nil,
+        sourceKey = pending.sourceKey,
+        basis = basis,
         units = confirmedUnits,
         nowSeconds = nowSeconds,
       })
@@ -981,7 +980,7 @@ function LedgerMethods:settle_pending_verification(params)
         callbackName = "PendingVerificationSettle",
         accountKey = params.accountKey,
         entryId = params.entryId,
-        businessId = DIAMOND_BUSINESS_ID,
+        businessId = id,
         deliveryBasis = credential.credentialType,
         grantOutcome = tostring(commitRes.detail or "noop"),
         opId = opId,
@@ -1008,7 +1007,7 @@ function LedgerMethods:settle_pending_verification(params)
     callbackName = "PendingVerificationSettle",
     accountKey = params.accountKey,
     entryId = params.entryId,
-    businessId = DIAMOND_BUSINESS_ID,
+    businessId = id,
     deliveryBasis = credential.credentialType,
     grantOutcome = isReplay and "already_resolved_noop" or "settled",
     profileRevision = commitRes.revision,
@@ -1056,7 +1055,7 @@ function LedgerMethods:record_platform_revocation(params)
     opType = "diamond_100_platform_revocation_record",
     mutator = function(draft)
       local currentBalance = draft.wallet.diamondBalance or 0
-      local currentCredited = get_total_credited_units(draft)
+      local currentCredited = profile_schema.get_credited_count(draft, DIAMOND_BUSINESS_ID)
       local involvesSpentBalance = currentBalance < revokedDiamonds
 
       -- M0 平台撤销只记录原始值与账本快照，绝不凭猜测调整余额或已入账份数。

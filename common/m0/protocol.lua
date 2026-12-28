@@ -445,12 +445,31 @@ function protocol.validate_auto_aim_toggle_request(payload, authorityAccountKey,
   return true, nil
 end
 
+function protocol.build_shop_action_request(fields)
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST, protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId, connectionEpoch = fields.connectionEpoch, operationId = fields.operationId,
+    action = fields.action, businessId = fields.businessId,
+  }
+end
+
+function protocol.validate_shop_action_request(payload, accountKey, actorKind)
+  return type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST
+    and payload.protocolVersion == constants.PROTOCOL_VERSION
+    and is_non_empty_string(accountKey) and check_spoofed_identity(payload, accountKey, actorKind)
+    and is_non_empty_string(payload.entryId) and is_positive_integer(payload.connectionEpoch)
+    and is_non_empty_string(payload.operationId) and #payload.operationId <= 160
+    and catalog.valid_shop_action(payload.action, payload.businessId)
+end
+
 local function clone_shop_item_state(item)
   return {
     businessId = item.businessId,
     rawId = is_non_empty_string(item.rawId) and item.rawId or nil,
     catalogValid = item.catalogValid == true,
     owned = item.owned == true,
+    equipped = item.equipped == true,
+    offer = item.offer == true,
     autoAimEnabled = item.autoAimEnabled == true,
     creditedCount = item.creditedCount or 0,
     permanentLimit = item.permanentLimit or 0,
@@ -492,6 +511,8 @@ local function is_valid_shop_item_state(item)
     return false
   end
   return type(item.catalogValid) == "boolean"
+    and (item.offer == nil or type(item.offer) == "boolean")
+    and (item.equipped == nil or type(item.equipped) == "boolean")
     and type(item.owned) == "boolean"
     and type(item.autoAimEnabled) == "boolean"
     and is_non_negative_integer(item.creditedCount)

@@ -67,6 +67,26 @@ function commodity_fixture.build_default_runtime_goods()
   }
 end
 
+function commodity_fixture.shop_catalog()
+  local bindings = commodity_fixture.build_default_bindings()
+  local goods = commodity_fixture.build_default_runtime_goods()
+  for index, id in ipairs(catalog.ORDERED_BUSINESS_IDS) do
+    if not bindings[id] then
+      local item = catalog.get_default_item(id)
+      local rawId = "fixture_" .. id
+      local commodityId = 10000 + index
+      bindings[id] = { rawId = rawId, commodityId = commodityId }
+      goods[rawId] = {
+        RawId = rawId, Price = { [item.currencyCode] = item.price },
+        CommodityInfos = { { CommodityId = commodityId, CommodityNum = 1 } },
+        Visible = true, ShowInMall = true, IsForSale = true, Status = catalog.GOODS_STATUS.Normal,
+        PurchaseLimit = item.permanentLimit, BatchLimit = 1,
+      }
+    end
+  end
+  return bindings, goods
+end
+
 function commodity_fixture.new(config)
   local cfg = type(config) == "table" and config or {}
   local fixture = {
@@ -177,6 +197,7 @@ function commodity_fixture.new(config)
       ok = true,
       hasCommodity = count > 0,
       count = count,
+      countSemantics = "monotonic_cumulative",
       error = nil,
       isSimulated = isSimulated == true,
     }

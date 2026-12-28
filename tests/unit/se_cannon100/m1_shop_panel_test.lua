@@ -240,6 +240,63 @@ describe("M1 配件商店 EUI 面板", function()
     assert.are.equal(50, view.diamondBalance)
   end)
 
+  it("M2 商城阵亡与航行共用图标和双价，礼包只自动弹一次，关窗后仍可购买", function()
+    local s = make_scene({ icon_goods_skin_01 = "custom://ship1", icon_goods_skin_02 = "custmp://preview" })
+    local sent = {}
+    s.runtime.syncState.operationSeq, s.runtime.syncState.runId = 0, "market"
+    function s.runtime:send_message(msg) sent[#sent + 1] = msg end
+    local function node(name)
+      return assert(s.screen:FindFirstChild("market_" .. name, true), name)
+    end
+    local function click(name)
+      assert.is_true(node(name).TouchEnabled, name)
+      node(name).OnClicked:Fire()
+    end
+    local function sync(version)
+      s.hooks.onCustomMessage(s.runtime, require("common.m0.protocol").build_shop_state_sync({
+        entryId = "entry-1", connectionEpoch = 1, snapshotVersion = version,
+        recoveryStatus = "ready", diamondBalance = 6800,
+        items = {
+          { businessId = "skin_01", rawId = "skin", canOpenPanel = true, catalogValid = true, permanentLimit = 1 },
+          { businessId = "starter_pack", rawId = "first", canOpenPanel = true, catalogValid = true, offer = true },
+          { businessId = "ship_pack", rawId = "pack", canOpenPanel = true, catalogValid = true, offer = true },
+        },
+      }))
+    end
+    s.apply_snapshot({})
+    sync(1)
+    assert.is_true(node("pack").Visible)
+    assert.are.equal("starter_pack", sent[1].businessId)
+    click("pack_close")
+    sync(2)
+    assert.is_false(node("pack").Visible)
+    click("ships")
+    assert.are.equal("ship_pack", sent[2].businessId)
+    assert.are.equal("show_pack", sent[2].action)
+    click("pack_close")
+    assert.are.equal("custom://ship1", node("icon_1").Image)
+    assert.are.equal("official://image/12007", node("icon_2").Image)
+    assert.are.equal("6800钻石", node("local_1").ButtonText)
+    assert.are.equal("198金豆", node("pay_1").ButtonText)
+    click("local_1")
+    assert.are.equal("buy_skin", sent[3].action)
+    assert.are.equal("skin_01", sent[3].businessId)
+    s.apply_snapshot({ snapshotVersion = 2, hp = 0, death = { id = "d", reviveAt = 130 } })
+    sync(3)
+    assert.is_true(s.runtime.sentActions[1].open)
+    click("next")
+    assert.are.equal("9800钻石", node("local_1").ButtonText)
+    click("gold")
+    click("pay_3")
+    assert.are.equal("starter_pack", sent[4].businessId)
+    assert.are.equal("shop_open_panel_request", sent[4].type)
+    click("ships")
+    assert.is_false(node("pack").Visible)
+    click("close")
+    assert.is_false(s.runtime.sentActions[2].open)
+    assert.are.equal(2, #s.runtime.sentActions)
+  end)
+
   it("保留 M0 商店节点与入口，对外开关接口控制同一配件商店面板", function()
     local s = make_scene()
     s.apply_snapshot({})
