@@ -52,4 +52,81 @@ describe("样板布景的归属与重跑", function()
     assert.are.equal("回退完成", run("rollback", before, owned))
     assert.is_true(base.destroyed)
   end)
+
+  it("berths 幂等配置深水2.0海面、光照基线与海底浅滩，违规配置被校验拒绝", function()
+    local run, _, _, _, env = fixture()
+    run("berths")
+    run("berths")
+    assert.is_true(env.lighting.FilmicTonemapEnabled)
+    assert.is_near(1.60, env.lighting.Intensity, 1e-6)
+    assert.is_near(0.35, env.lighting.AmbientIntensity, 1e-6)
+    assert.are.equal("official://mesh/250173", env.water:GetProperty("RenderMeshId"))
+    assert.are.equal("official://skin/250173_12", env.water:GetProperty("SkinId"))
+    assert.is_false(env.water:GetProperty("CastShadow"))
+    assert.is_near(-1.995, env.water:GetPosition().y, 1e-6)
+    assert.are.equal(600, env.water:GetScale().x)
+    assert.are.equal(4, env.water:GetScale().y)
+    assert.are.equal(525, env.water:GetScale().z)
+
+    local skinUnit = env.water:FindFirstChild("水体材质")
+    assert.is_not_nil(skinUnit)
+    assert.are.equal("SkinUnit", skinUnit:GetUnitType())
+    assert.are.equal("official://skin/250173_12", skinUnit:GetProperty("SkinId"))
+    local mp = skinUnit:GetProperty("MaterialParam")
+    assert.is_true(mp.MaterialEnableTiling)
+    assert.is_near(0.58, mp.MaterialDepthContrast, 1e-6)
+    assert.is_near(0.90, mp.MaterialOpacityMax, 1e-6)
+    assert.is_near(0.68, mp.MaterialReflectStrength, 1e-6)
+    assert.is_near(1.15, mp.MaterialFoamWidth, 1e-6)
+
+    local seaEnv = env.world:FindFirstChild("sea_environment")
+    assert.is_not_nil(seaEnv)
+    assert.are.equal(6, #seaEnv:GetChildren())
+    local bed = seaEnv:FindFirstChild("seabed_deep")
+    assert.is_not_nil(bed)
+    assert.is_false(bed:GetProperty("CastShadow"))
+
+    env.root:SetPosition(env.root:GetPosition() + { x = 150, y = 0, z = 150 })
+    env.world:CreateUnit("Folder", { Name = "harbor_east" })
+    env.lighting.FilmicTonemapEnabled = false
+    assert.has_error(function() run("check") end, "未开启 FilmicTonemapEnabled")
+    env.lighting.FilmicTonemapEnabled = true
+    env.water:SetProperty("CastShadow", true)
+    assert.has_error(function() run("check") end, "海面未关闭 CastShadow")
+    env.water:SetProperty("CastShadow", false)
+    env.water:SetProperty("RenderMeshId", "official://mesh/55119")
+    assert.has_error(function() run("check") end, "海面网格非 250173 水体")
+    env.water:SetProperty("RenderMeshId", "official://mesh/250173")
+    mp.MaterialEnableTiling = false
+    assert.has_error(function() run("check") end, "水体材质开关不符 MaterialEnableTiling=false")
+    mp.MaterialEnableTiling = true
+    bed:Destroy()
+    assert.has_error(function() run("check") end, "海底浅滩件数量异常")
+
+    -- 重新布齐后验证 rollback 归属清单同步覆盖 sea_environment 与水体材质
+    local rbRun, rbBase, _, _, rbEnv = fixture()
+    local before = rbRun("poses")
+    rbRun("berths")
+    local rbOwned = {}
+    local offset = 1
+    while true do
+      local page = rbRun("objects" .. offset)
+      local total, rest = page:match("^(%d+)~(.*)$")
+      local count = 0
+      for line in rest:gmatch("[^~]+") do
+        count = count + 1
+        if line:match("^海岛2/AG5/") or line:match("^海岛2/ModelUnit|AG5|")
+          or line == "Folder|sea_environment" or line:match("^sea_environment/")
+          or line:match("^绕岛试航水面/SkinUnit|水体材质|") then
+          rbOwned[#rbOwned + 1] = line
+        end
+      end
+      offset = offset + count
+      if offset > tonumber(total) then break end
+    end
+    assert.are.equal("回退完成", rbRun("rollback", before, table.concat(rbOwned, "~")))
+    assert.is_true(rbBase.destroyed)
+    assert.is_nil(rbEnv.world:FindFirstChild("sea_environment"))
+    assert.is_nil(rbEnv.water:FindFirstChild("水体材质"))
+  end)
 end)
