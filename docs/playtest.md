@@ -15,6 +15,8 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 ## M1 统一验收
 
+复查换边、反杀与续测档见[双人争宝交接](m1-handoff.md)。本轮跳过、模拟和延期的事项见[审阅清单](m1-backlog.md)。
+
 使用空闲的世界版 SE 编辑器。在仓库根运行 [m1_acceptance.ps1](../tools/e2e/m1_acceptance.ps1)。首次调用列计划，加 `-Apply` 逐局运行，完整计划包含仓库门禁、25 局 PC 试玩和默认入口回归。
 
 ```powershell
