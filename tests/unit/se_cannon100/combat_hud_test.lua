@@ -643,6 +643,30 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
   end)
 
+  it("远船实体晚于区域包时按名递归查找，不逐船生成全场后代列表", function()
+    local s = make_scene()
+    local scans = 0
+    function s.world:GetDescendants()
+      scans = scans + 1
+      return {}
+    end
+    local lateHull
+    function s.world:FindFirstChild(name, recursive)
+      if recursive and name == constants.SHIP_UNIT_NAME_PREFIX .. "late" then return lateHull end
+    end
+    local area = { late = { kind = "ship", id = "late", position = vec(1, 0, 1), hp = 300 } }
+    s.hooks.onAreaChanged(s.runtime, area, nil)
+    s.tick(0.1)
+    assert.equal(0, scans)
+    lateHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "late", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    lateHull.Parent = s.worldRoot
+    s.tick(0.1)
+    assert.equal(lateHull, s.combatHud.vfx.shipVisuals.late.hull)
+    assert.equal(0, scans)
+  end)
+
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {

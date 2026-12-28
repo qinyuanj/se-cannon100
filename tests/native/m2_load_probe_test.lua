@@ -71,7 +71,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(0, stats.writing)
   end)
 
-  local function exercise(full)
+  local function exercise(full, returnToBattle)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -130,6 +130,8 @@ describe("样板负载 PC 探针", function()
     end
     local formed = read()
     assert.equal("formed", formed.phase, probe.read())
+    assert.equal(123.5, formed.playerX)
+    assert.equal(64, formed.playerZ)
     probe.fire(full)
     if full then
       for _ = 1, 30 do bus:frame(0.1) end
@@ -141,13 +143,22 @@ describe("样板负载 PC 探针", function()
       assert.is_true(volley.volleyHits > 0)
       assert.equal(30, volley.battleSteps)
       assert.equal(1.5, volley.battleMax)
-      probe.aim()
+      probe.aim(returnToBattle)
     end
     for _ = 1, 110 do bus:frame(0.1) end
     local fired = read()
     assert.is_true(fired.autoHits > 0)
     assert.equal(fired.hits, fired.autoHits + fired.volleyHits)
-    if full then
+    if returnToBattle then
+      for _ = 1, 1400 do
+        bus:frame(0.1)
+        if read().steadySeconds >= 60 then break end
+      end
+      fired = read()
+      assert.is_true(fired.steadySeconds >= 60, probe.read())
+      assert.is_true(fired.respawns > 0 and fired.redepartures > 0)
+      assert.equal(fired.alive, fired.fullShips)
+    elseif full then
       for _ = 1, 500 do bus:frame(0.1) end
       local idle = read()
       assert.equal(0, idle.alive)
@@ -163,6 +174,12 @@ describe("样板负载 PC 探针", function()
     bus:flush_tasks()
     orphan = true
     assert.equal("false", read().cleaned)
+    local unresolved = store.list_unresolved_saves
+    function store:list_unresolved_saves()
+      return { { reason = "lease_lost" }, { reason = "含账号的异常信息" }, { reason = "lease_lost" } }
+    end
+    assert.equal("lease_lost:2,other:1", read().unresolvedReasons)
+    store.list_unresolved_saves = unresolved
     orphan = false
     local closed = read()
     return formed, fired, closed
@@ -182,6 +199,13 @@ describe("样板负载 PC 探针", function()
     assert.equal("true", closed.cleaned)
     assert.equal(1, closed.occupied)
     assert.equal(1, closed.ships)
+  end)
+
+  it("满阶机器人阵亡后使用隔离档免惩罚次数再次出港，累计满一分钟有效交火后清场", function()
+    local _, fired, closed = exercise(true, true)
+    assert.equal(160, fired.peakInFlight)
+    assert.is_true(fired.autoHits > 0 and fired.steadyWrites > 0)
+    assert.equal("true", closed.cleaned)
   end)
 
   it("满阶隔离新档让实连船与七艘机器人都以七阶出港并在同刻实发", function()

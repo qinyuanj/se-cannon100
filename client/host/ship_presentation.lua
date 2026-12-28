@@ -109,10 +109,7 @@ function ship_presentation.find_authoritative_ship(world, voyageId)
   end
   local targetName = constants.SHIP_UNIT_NAME_PREFIX .. voyageId
   if world.FindFirstChild then
-    local direct = world:FindFirstChild(targetName)
-    if direct then
-      return direct
-    end
+    return world:FindFirstChild(targetName, true)
   end
   if world.GetDescendants then
     local descendants = world:GetDescendants() or {}

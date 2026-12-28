@@ -43,7 +43,7 @@ if ($Scenario) {
   . (Join-Path $scriptDir "m1_helm.ps1")
   if ($Scenario -cmatch '^Load(8|32|64|100)$') {
     if ($TestScope -cnotmatch '^m1_contest_load[a-z0-9]+$') { throw "负载场景需要独立测试域" }
-    $case = @{ script = "m2_load.ps1"; invoke = "Invoke-M2Load"; screenshots = "formed volley impact firing cleared" }
+    $case = @{ script = "m2_load.ps1"; invoke = "Invoke-M2Load"; screenshots = "formed volley impact autoImpact firing cleared" }
   } else {
     $case = (Get-M1Cases)[$Scenario]
   }

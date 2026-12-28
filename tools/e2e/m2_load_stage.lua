@@ -37,6 +37,9 @@ return function(engine, bridge, full, persistent)
       unlocked = current and draft and not current.entitlements.autoAimOwned and draft.entitlements.autoAimOwned
       if created and seed then
         draft.growth = schema.deep_copy(seed)
+        local safeRevives = 20
+        draft.reviveCounts.revive_safe = safeRevives
+        draft.entitlements.creditedCounts.revive_safe = safeRevives
         draft.entitlements.packs.starter_pack = { shown = true, purchased = false, granted = false }
       end
       return draft

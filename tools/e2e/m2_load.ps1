@@ -45,6 +45,18 @@ function Invoke-M2Load {
     if ($FullTier -and [int]$formed.fullShips -ne $size) { throw "满阶舰数量异常" }
     $report.loadWindows.sailing = Read-M1Metrics $metricsHandle -Split
     $volley = Read-M2Load "fire(true)"
+    if ($FullTier) {
+      Send-ShipInput W 350
+      $moved = Read-M2Load
+      $report.c3.keyboard = [ordered]@{
+        key = "W"; milliseconds = 350
+        beforeX = $volley.playerX; beforeZ = $volley.playerZ
+        afterX = $moved.playerX; afterZ = $moved.playerZ
+      }
+      if ($moved.playerX -eq "none" -or [double]$moved.playerX -ge [double]$volley.playerX) {
+        throw "齐射后 W 键未推动实连船前进"
+      }
+    }
     Save-C3Step volley $volley
     if ([int]$volley.volleyShips -ne $size -or [int]$volley.volleyPlayers -ne 1 -or
         [int]$volley.cannon -ne $cannon * $size -or [int]$volley.torpedo -ne $torpedo * $size -or
@@ -56,7 +68,7 @@ function Invoke-M2Load {
       if ($sample.inFlight -eq "0" -and [int]$sample.battleSteps -gt 0) { return $sample }
     } "首轮弹道未结算" 60 | Out-Null
     $report.loadWindows.volley = Read-M1Metrics $metricsHandle -Split
-    Read-M2Load "aim()" | Out-Null
+    Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))" | Out-Null
     if ($FullTier) { Move-C3Ship A 120 67 }
     $impact = Wait-Duel {
       $view = Read-M2View
@@ -77,7 +89,7 @@ function Invoke-M2Load {
     $firing = Wait-Duel {
       $sample = Read-M2Load
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
-      if ([int]$sample.alive -lt 2 -and [double]$sample.idleSeconds -gt 0) { return $sample }
+      if (-not $FullTier -and [int]$sample.alive -lt 2 -and [double]$sample.idleSeconds -gt 0) { return $sample }
       Save-Report
       Start-Sleep -Seconds 1
     } "自瞄交火未完成" 180

@@ -27,9 +27,18 @@ local batch, started, firing, aiming, steady, stopped, failure
 local motionMs, battleMs, steadyMs = {}, {}, {}
 local hits, autoSalvos = {}, {}
 local WINDOW_SECONDS = 3
+local returnToBattle
+local RETURN_DISTANCE = 40
+local constants = require("common.m0.constants")
+local knownReasons = {
+  leave_write_timeout = true, release_timeout = true, shutdown_timeout = true,
+  killer_lease_changed = true, update_error_unknown = true, conflict_exhausted = true,
+}
+for _, reason in pairs(require("server.rules.profile_schema").CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
 local windows = {}
 local stats = {
+  respawns = 0, redepartures = 0,
   steadySeconds = 0, idleSeconds = 0, steadyWrites = 0, steadyReturned = 0,
   targetShips = 0, windowShots = 0,
   cannon = 0, torpedo = 0, autoCannon = 0, autoTorpedo = 0, hits = 0, volleyHits = 0, autoHits = 0, enabled = 0,
@@ -45,14 +54,15 @@ local function p95(samples)
 end
 
 local function fleet_counts()
-  local alive, full = 0, 0
+  local alive, full, player = 0, 0, nil
   for _, session in ipairs(registry.list_active_sessions(reg)) do
     if session.shipPosition and session.combat and not combat.is_sunk(session.combat) then
       alive = alive + 1
+      if session.actorKind == constants.ACTOR_KINDS.PLAYER then player = session.shipPosition end
       if session.combat.hullTier == 7 then full = full + 1 end
     end
   end
-  return alive, full
+  return alive, full, player
 end
 
 local function begin_window(at)
@@ -88,12 +98,59 @@ local function finish_window(at)
   begin_window(at)
 end
 
+local function resume_battle(boat, index, at)
+  local session = reg.sessionsByAccount[boat.key]
+  local death = session.combat.death
+  if death then
+    if boat.deathId == death.id then return end
+    local request = assert(combat.build_ship_action(session.entryId, session.voyageId, death.id .. ":load", {
+      action = "revive", route = "revive_safe", deathId = death.id,
+    }, session.connectionEpoch))
+    local result = runtime:submit_weapon_intent(session, request, at)
+    assert(result.action == "pending" or result.message and result.message.accepted, result.reason or "revive_failed")
+    boat.deathId = death.id
+    return
+  end
+  local position = session.shipPosition
+  if boat.deathId and position then
+    boat.deathId, boat.refresh = nil, at
+    stats.respawns = stats.respawns + 1
+    local east = position.x > reg.harbor.center.x
+    local north = position.z > reg.harbor.center.z or position.z == reg.harbor.center.z and index % 2 == 0
+    local gate = reg.harbor.gates[east and (north and 2 or 3) or (north and 1 or 4)]
+    boat.gate = { x = (gate.a.x + gate.b.x) / 2, z = (gate.a.z + gate.b.z) / 2 }
+  end
+  if not boat.gate or at < boat.refresh then return end
+  local center = reg.harbor.center
+  local dx, dz = boat.gate.x - position.x, boat.gate.z - position.z
+  if not geometry.in_harbor(reg.harbor, position) then
+    dx, dz = position.x - center.x, position.z - center.z
+    if dx * dx + dz * dz >= RETURN_DISTANCE ^ 2 then
+      assert(batch.runner:submit_stop(boat.key).accepted)
+      boat.gate = nil
+      stats.redepartures = stats.redepartures + 1
+      return
+    end
+  end
+  local distance = math.sqrt(dx * dx + dz * dz)
+  if distance < 1 then dx, dz, distance = 0, boat.gate.z, math.abs(boat.gate.z) end
+  local result = batch.runner:submit_turn(boat.key, dx / distance, dz / distance, 1)
+  assert(result.accepted, result.reason)
+  boat.refresh = at + constants.CONTROL_INPUT_KEEPALIVE_SECONDS
+end
+
 local function measured_step(instance, dt)
   if window and now() - window.start >= WINDOW_SECONDS then finish_window(now()) end
   profile:ProfileBegin("M2.sailing")
   if batch.phase == "sailing" and not failure then
     local ok, reason = pcall(batch.step, batch, now())
     if not ok then failure = tostring(reason) end
+  elseif returnToBattle and not failure then
+    local at = now()
+    for index, boat in ipairs(batch.boats) do
+      local ok, reason = pcall(resume_battle, boat, index, at)
+      if not ok then failure = tostring(reason) break end
+    end
   end
   simulate(instance, dt)
   local ms = profile:ProfileEnd()
@@ -182,9 +239,10 @@ local function enable_aim(session)
   end)
 end
 
-function probe.aim()
+function probe.aim(redeploy)
   assert(firing and not aiming and not stopped and not failure)
   aiming = now()
+  returnToBattle = redeploy
   stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
   stats.volleyMax = battleMs[#battleMs] or 0
   for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
@@ -216,6 +274,18 @@ function probe.stop()
   return probe.read()
 end
 
+local function summarize_reasons(items)
+  if #items == 0 then return "none" end
+  local counts, fields = {}, {}
+  for _, item in ipairs(items) do
+    local reason = knownReasons[item.reason] and item.reason or "other"
+    counts[reason] = (counts[reason] or 0) + 1
+  end
+  for reason, count in pairs(counts) do fields[#fields + 1] = reason .. ":" .. count end
+  table.sort(fields)
+  return table.concat(fields, ",")
+end
+
 function probe.read(clientHit)
   if clientHit then
     stats.matched = tostring(hits[clientHit] ~= nil)
@@ -229,7 +299,7 @@ function probe.read(clientHit)
   for _, unit in ipairs(world:GetDescendants()) do
     if type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix then units = units + 1 end
   end
-  local alive, fullShips = fleet_counts()
+  local alive, fullShips, player = fleet_counts()
   local occupied = registry.get_occupied_capacity(reg)
   local botLeases, listeners = 0, 0
   if stopped then
@@ -239,18 +309,21 @@ function probe.read(clientHit)
   end
   for _ in pairs(bridge.saveCompletionListeners) do listeners = listeners + 1 end
   local inFlight = in_flight()
+  local unresolved = store:list_unresolved_saves()
   local cleaned = stopped and batch:cleared() and occupied == 1 and #ships <= 1 and units == #ships
     and botLeases == 0 and listeners == 0 and writes.writing == 0 and inFlight == 0
     and #store:list_pending_save_tasks() == 0
-    and #store:list_unresolved_saves() == 0 and not next(runtime.areaState.shotsBySalvo)
+    and #unresolved == 0 and not next(runtime.areaState.shotsBySalvo)
   local fields = {
     "M2_LOAD", "run=" .. runtime.banner.runId, "phase=" .. (batch and batch.phase or "idle"),
     "error=" .. tostring(failure or "none"):gsub("%s+", "_"),
     "clients=" .. #utils.iter_players_sorted(game:GetService("Players")),
     "occupied=" .. occupied, "capacity=" .. registry.get_total_capacity(reg),
     "ships=" .. #ships, "units=" .. units, "outside=" .. outside, "fullShips=" .. fullShips,
+    "playerX=" .. (player and player.x or "none"), "playerZ=" .. (player and player.z or "none"),
     "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
-    "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #store:list_unresolved_saves(),
+    "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #unresolved,
+    "unresolvedReasons=" .. summarize_reasons(unresolved),
     "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
     "botLeases=" .. (stopped and botLeases or "unsampled"), "listeners=" .. listeners, "inFlight=" .. inFlight,
     "sailing=" .. (started and (firing or at) - started or 0),
