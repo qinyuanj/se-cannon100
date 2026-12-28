@@ -2210,10 +2210,12 @@ describe("DataStore 共享准入回归", function()
     assert.is_true(confirmedRevision > stalePredecessor.revision)
 
     local originalGet = store.storage.get
-    local servePredecessor = true
+    local staleResponses = 2
+    local readbackAttempts = 0
     store.storage.get = function(key, options)
-      if servePredecessor and options and options.ReadKind == "unknown_readback" then
-        servePredecessor = false
+      if staleResponses > 0 and options and options.ReadKind == "unknown_readback" then
+        readbackAttempts = readbackAttempts + 1
+        staleResponses = staleResponses - 1
         return profile_schema.clone_profile(stalePredecessor), nil
       end
       return originalGet(key, options)
@@ -2239,8 +2241,21 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(confirmedRevision + 1, cold.revision)
     assert.are.equal(now + 45, cold.lease.expiresAtSeconds)
 
+    local callsBeforeLateReadback = #backend.calls
+    now = 150
+    local latePending = store:renew_lease("alpha", replacement.entryId, now)
+    assert.is_false(latePending.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, latePending.status)
+    assert.are.equal(2, readbackAttempts, "过期旧基线只能产生一次回读，不得继续派发")
+    assert.are.equal(callsBeforeLateReadback, #backend.calls, "前任快照回读不得提前失权或继续写入")
+    assert.is_not_nil(store:get_active_lease("alpha"), "旧本地到期点不得早于未确认续租的硬边界清除会话")
+    assert.is_nil(store:get_confirmed_lease("alpha", now))
+    assert.are.equal(1, table_count(active.renewAttempts))
+    assert.is_true(active.renewAttempts[1].readbackDeferred)
+    assert.are.equal(155, active.renewUnconfirmedUntilSeconds)
+
     local callsBeforeSecondReadback = #backend.calls
-    now = 111
+    now = 151
     local recovered = store:renew_lease("alpha", replacement.entryId, now)
     assert.is_true(recovered.ok)
     assert.is_true(recovered.recoveredFromUnknown)

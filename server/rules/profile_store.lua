@@ -1522,6 +1522,26 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     local baseline = observedIsBaseline and latestRecord or active.profile
     local lease = baseline.lease
     local readbackNow = resolve_now(self, currentNow)
+    local confirmed = token.transformed and token.unconfirmedUntilSeconds ~= nil
+      and baseline.revision > token.startRevision
+      and lease.expiresAtSeconds >= token.unconfirmedUntilSeconds
+    if not observedIsBaseline and not confirmed then
+      -- 前任快照不足以判断本次续租是否落盘，按未确认租约的硬边界继续等待权威无缓存回读。
+      token.readbackDeferred = true
+      refresh_renew_tracking(active)
+      local delay = defer_renewal(active, readbackNow, false)
+      return {
+        ok = false,
+        status = profile_schema.COMMIT_STATUS.UNKNOWN,
+        reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+        retryAfterSeconds = delay,
+        retryAtSeconds = readbackNow + delay,
+        transformRan = false,
+        readbackRequired = true,
+        readbackDeferred = true,
+        leaseUnconfirmed = true,
+      }
+    end
     if lease.ownerId ~= active.ownerId or lease.epoch ~= active.epoch then
       if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
       return {
@@ -1566,15 +1586,6 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       active.renewedAtSeconds = lease.renewedAtSeconds
       -- 回读没有带回 KeyInfo 时清掉旧版本元数据，避免回执混用两个存储版本。
       active.keyInfo = profile_schema.deep_copy(latestKeyInfo)
-    end
-    local confirmed = token.transformed and token.unconfirmedUntilSeconds ~= nil
-      and baseline.revision > token.startRevision
-      and lease.expiresAtSeconds >= token.unconfirmedUntilSeconds
-    if not observedIsBaseline and not confirmed then
-      -- 前任快照不足以判断本次续租是否落盘，保留令牌等待下一次无缓存核对。
-      token.readbackDeferred = true
-      refresh_renew_tracking(active)
-      return nil
     end
     drop_renew_token(active, token)
     settle_covered_renew_tokens(active, active.profile, token.id)
