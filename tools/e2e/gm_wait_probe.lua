@@ -33,8 +33,13 @@ local pending
 local function next_wait(kind, victim)
   if kind == "chest" then
     local site = runtime.pickups.sites[1]
+    -- 两次续租分段之间，正式物理步可能已经按原截止刷出了下一批。
+    if pending and not victim and site.active and pending.batch == site.batch - 1
+      and site.activeFrom == pending.deadline then
+      return pending
+    end
     if victim or site.active or not site.respawnAt then return nil, "无可快进的宝箱" end
-    return { deadline = site.respawnAt, target = site.respawnAt, info = "batch=" .. site.batch }
+    return { deadline = site.respawnAt, target = site.respawnAt, batch = site.batch, info = "batch=" .. site.batch }
   end
   if kind ~= "revival" or not victim then return nil, "没有单船等待复活" end
   local death = victim.combat.death
