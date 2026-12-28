@@ -5,53 +5,107 @@ function Read-M2Load([string]$Command = "read()") {
   if ($sample.run -cne $report.runtime.server.run -or $sample.clients -ne "1") {
     throw "运行号或实连人数不匹配 $line"
   }
+  $report.load = $sample
+  if ([bool]::Parse($sample.persistent) -ne [bool]$Persistent) { throw "负载存储模式与请求不符 $line" }
   if ($sample.error -ne "none" -and $sample.phase -ne "stopped") { throw "负载调度失败 $line" }
   return $sample
 }
 
+function Read-M2View([string]$Method = "read") {
+  $line = Invoke-DuelCode client "return require('client.main').loadView.$Method()"
+  $view = Read-ProbeFields $line M2_VIEW
+  if ($view.run -cne $report.runtime.client.run) { throw "客户端运行号不匹配 $line" }
+  $report.loadView = $view
+  return $view
+}
+
 function Invoke-M2Load {
   $size = [int]$Scenario.Substring(4)
+  $cannon, $torpedo = if ($FullTier) { 18, 2 } else { 3, 1 }
+  $report.loadWindows = [ordered]@{}
+  $report.manualReview = @{ steering = "pending"; impact = "pending" }
   Start-C3Helm
   Move-C3Ship A 123.5 64
   Read-DuelProbe server m2_load_probe | Out-Null
+  Read-M2Load | Out-Null
+  Read-DuelProbe client m2_load_client | Out-Null
   try {
-    Read-M2Load "start($size)" | Out-Null
+    $report.loadWindows.departure = Read-M1Metrics $metricsHandle -Split
+    $started = Read-M2Load "start($size)"
     $formed = Wait-Duel {
       $sample = Read-M2Load
       if ($sample.phase -eq "formed") { return $sample }
-      $report.load = $sample
       Save-Report
       Start-Sleep -Seconds 1
     } "分泊出港未完成" 420
     Save-C3Step formed $formed
-    foreach ($key in "outside","ships","units","capacity","occupied") {
+    foreach ($key in "outside","ships","units","capacity","occupied","created") {
       if ([int]$formed[$key] -ne $size) { throw "集结时 $key 异常 $($formed[$key])" }
     }
-    $volley = Read-M2Load "fire()"
+    if ($FullTier -and [int]$formed.fullShips -ne $size) { throw "满阶舰数量异常" }
+    $report.loadWindows.sailing = Read-M1Metrics $metricsHandle -Split
+    $volley = Read-M2Load "fire(true)"
     Save-C3Step volley $volley
     if ([int]$volley.volleyShips -ne $size -or [int]$volley.volleyPlayers -ne 1 -or
-        [int]$volley.cannon -ne 3 * $size -or [int]$volley.torpedo -ne $size) {
-      throw "初始舰齐射数不符"
+        [int]$volley.cannon -ne $cannon * $size -or [int]$volley.torpedo -ne $torpedo * $size -or
+        [int]$volley.peakInFlight -ne ($cannon + $torpedo) * $size) {
+      throw "同刻齐射或在途登记数不符"
     }
+    Wait-Duel {
+      $sample = Read-M2Load
+      if ($sample.inFlight -eq "0" -and [int]$sample.battleSteps -gt 0) { return $sample }
+    } "首轮弹道未结算" 60 | Out-Null
+    $report.loadWindows.volley = Read-M1Metrics $metricsHandle -Split
+    Read-M2Load "aim()" | Out-Null
+    if ($FullTier) { Move-C3Ship A 120 67 }
+    $impact = Wait-Duel {
+      $view = Read-M2View
+      if ([int]$view.damageTexts -gt 0 -and $view.sample -ne "none") { return $view }
+    } "客户端缺少有效受击与飘字" 60
+    Save-C3Step impact $impact
+    if ($impact.sample -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "受击标识异常" }
+    $matchHit = Read-M2Load "read('$($impact.sample)')"
+    if ($matchHit.matched -ne "true") { throw "双端命中不符 $($impact.sample)" }
+    $stableSeconds = if ($FullTier) { 60 } else { 12 }
     $firing = Wait-Duel {
       $sample = Read-M2Load
-      if ([int]$sample.enabled -eq $size -and [double]$sample.combat -ge 12) { return $sample }
-      Start-Sleep -Milliseconds 500
-    } "自瞄交火未完成" 60
+      if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
+      Save-Report
+      Start-Sleep -Seconds 1
+    } "自瞄交火未完成" 180
+    $rate = [double]$firing.steadyWrites * 60 / [double]$firing.steadySeconds
+    $report.writeRate = [ordered]@{
+      persistent = [bool]$Persistent; attemptsPerMinute = $rate
+      returnedPerMinute = [double]$firing.steadyReturned * 60 / [double]$firing.steadySeconds
+      estimate100 = 1100; budget100 = 2250
+    }
+    if ($size -eq 100) {
+      $report.writeRate.deltaEstimate = $rate - $report.writeRate.estimate100
+      $report.writeRate.deltaBudget = $rate - $report.writeRate.budget100
+    }
+    $report.loadWindows.autoAim = Read-M1Metrics $metricsHandle -Split
+    $firing.view = Read-M2View
     Save-C3Step firing $firing
-    foreach ($key in "autoCannon","autoTorpedo","hits","battleSteps") {
+    foreach ($key in "autoCannon","autoTorpedo","hits","battleSteps","steadySteps") {
       if ([int]$firing[$key] -le 0) { throw "自瞄交火缺少 $key" }
     }
   } finally {
-    Read-M2Load "stop()" | Out-Null
-    $closed = Wait-Duel {
-      $sample = Read-M2Load
-      if ($sample.cleaned -eq "true") { return $sample }
-      $report.load = $sample
-      Save-Report
-      Start-Sleep -Milliseconds 500
-    } "清场未完成" 90
-    Save-C3Step cleared $closed
+    try {
+      $report.stopRequested = Read-M2Load "stop()"
+      if (-not $started -and $report.stopRequested.phase -eq "idle") { throw "船队启动失败，无需等待清场" }
+      $closed = Wait-Duel {
+        $sample = Read-M2Load
+        $view = Read-M2View
+        if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
+        Save-Report
+        Start-Sleep -Milliseconds 500
+      } "双端清场未完成" 90
+      $report.loadWindows.cleanup = Read-M1Metrics $metricsHandle -Split
+      $closed.view = $report.loadView
+      Save-C3Step cleared $closed
+    } finally {
+      Read-M2View stop | Out-Null
+    }
   }
   $report.load = $closed
   $report.c3.passed = $closed.capacity -eq "2" -and $closed.occupied -eq "1" -and $closed.error -eq "none"

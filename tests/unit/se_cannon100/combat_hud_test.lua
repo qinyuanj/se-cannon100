@@ -864,6 +864,31 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
   end)
 
+  it("样板负载客户端记录同包受击、飘字和回收前后的实例数", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local target = { kind = "ship", id = "front", position = vec(0, 0, 8), hp = 500, maxHp = 500 }
+    local objects = { front = target }
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    for index = 1, 2 do
+      target.hp = target.hp - 40
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "dual", shotIndex = index, targetVoyageId = "front", position = target.position, hp = target.hp,
+      }, index == 1, index == 2)
+    end
+    s.tick(0.05)
+    local line = s.loadView.read()
+    assert.matches("maxPacketHits=2", line)
+    assert.matches("sample=dual:1:front:460", line)
+    assert.matches("damageTexts=2", line)
+    assert.matches("cleaned=false", line)
+    s.hooks.onAreaChanged(s.runtime, {}, nil, true, true)
+    s.tick(3)
+    assert.matches("cleaned=true", s.loadView.stop())
+  end)
+
   it("同包双雷波及两船，逐目标飘字、逐弹爆炸，重复致死消息只播一次沉船", function()
     local s = make_scene()
     local objects = {}

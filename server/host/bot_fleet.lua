@@ -1,5 +1,6 @@
 local constants = require("common.m0.constants")
 local combat = require("common.m1.combat_protocol")
+local weapons = require("common.m1.weapons")
 local geometry = require("common.m1.harbor_geometry")
 local registry = require("server.rules.session_registry")
 local local_bot = require("server.rules.local_bot")
@@ -130,8 +131,16 @@ function fleet:fire(now)
       local receipt = result.action == "receipt" and result.message
       assert(receipt and receipt.accepted, receipt and receipt.reason or result.action)
       local salvo = receipt.salvo
+      local registered = runtime.areaState.objects[salvo.id]
+      local tier = session.combat.hullTier or 1
+      local expected = weapons.shot_count(weapon, tier)
       assert(salvo.voyageId == session.voyageId and salvo.firedAt == now and salvo.weapon == weapon
-        and runtime.areaState.shotsBySalvo[salvo.id] == result.shot and #salvo.inFlight > 0, "齐射回执异常")
+        and salvo.hullTier == tier and #salvo.inFlight == expected and result.shot
+        and runtime.areaState.shotsBySalvo[salvo.id] == result.shot and registered
+        and #registered.inFlight == expected, "齐射回执异常")
+      for i = 1, expected do
+        assert(salvo.inFlight[i] == i and registered.inFlight[i] == i, "在途弹序异常")
+      end
       totals[weapon] = totals[weapon] + #salvo.inFlight
     end
     totals.volleyShips = totals.volleyShips + 1

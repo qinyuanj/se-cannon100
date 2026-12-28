@@ -9,7 +9,8 @@ end
 
 local function check_model(state, snapshot, stats)
   local manifest = require("common.assets.migrated_manifest")
-  local entry = manifest.get_entry(manifest.DEFAULT_SHIP_KEY)
+  local tier = snapshot.combat and snapshot.combat.hullTier
+  local entry = manifest.get_entry(tier and "ship_lv" .. tier or manifest.DEFAULT_SHIP_KEY)
   local adapter = state.appearanceAdapter
   local handle = assert(state.appearanceHandle, "appearance_handle_missing")
   local root = assert(handle.rootUnit, "appearance_root_missing")
