@@ -17,6 +17,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Windows 上的 busted 启动器会按本地代码页读取参数。用 ASCII 标签匹配中文用例。
 $mutants = @(
   @{
     Id = 'dedup-input-seq'
@@ -25,7 +26,7 @@ $mutants = @(
     Anchor = 'if not newConnection and payload.inputSeq <= ship.lastInputSeq then'
     Replacement = 'if not newConnection and payload.inputSeq < ship.lastInputSeq then'
     Spec = 'tests/unit/se_cannon100/ship_control_test.lua'
-    Filter = '拒绝旧输入序号、重复序号、过期入场/出船与伪造身份越权操控'
+    Filter = '#dedup_input_seq'
   },
   @{
     Id = 'reject-stale-connection'
@@ -34,7 +35,7 @@ $mutants = @(
     Anchor = 'if payload.connectionEpoch < ship.lastInputEpoch then'
     Replacement = 'if false and payload.connectionEpoch < ship.lastInputEpoch then'
     Spec = 'tests/unit/se_cannon100/ship_control_test.lua'
-    Filter = '新客户端接管失联同船后以新代次 seq=1 操船，旧代次与同代次回放均不改变当前船'
+    Filter = '#reject_stale_connection'
   },
   @{
     Id = 'ledger-idempotent-replay'
@@ -43,7 +44,7 @@ $mutants = @(
     Anchor = "  local opId = params.opId`n  if is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then"
     Replacement = "  local opId = params.opId`n  if false and is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then"
     Spec = 'tests/unit/se_cannon100/profile_store_test.lua'
-    Filter = '同操作编号重放返回原结果不重复增加，新操作编号累计为 2，跨次重进保留且乙测试档保持 0'
+    Filter = '#ledger_idempotent_replay'
   }
 )
 
