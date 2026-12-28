@@ -75,15 +75,77 @@ local function cross_check_local_source(csvIndex)
 end
 
 describe("common.assets.official_catalog", function()
-  it("技能图标按业务键取本图已登记图片，临时资源与异类 URI 回退", function()
+  it("自定义图片来源拒绝官方图、临时图和文件路径", function()
+    local icon = official_catalog.get_entry("icon_skill_27")
+    icon.source = official_catalog.SOURCES.CUSTOM_IMAGE
+    local catalog = { version = official_catalog.CATALOG_VERSION, entries = { icon } }
+    for _, uri in ipairs({ icon.assetUri, "custmp://preview", "custom://", "icons/27.png" }) do
+      icon.assetUri = uri
+      local ok, code = official_catalog.validate_catalog(catalog)
+      assert.is_false(ok)
+      assert.are.equal("invalid_asset_uri", code)
+    end
+  end)
+
+  it("图片按业务键取本图已登记别名，临时资源与异类 URI 回退到目录", function()
     local key = "icon_skill_28"
     local image = "custom://exampleImage28"
     assert.are.equal(image, official_catalog.icon_uri(key, { [key] = image }))
     for _, invalid in ipairs({ "custmp://example", "official://mesh/1", "custom://", "icons/28.png" }) do
-      assert.are.equal("official://image/12007", official_catalog.icon_uri(key, { [key] = invalid }))
+      assert.are.equal("custom://0h956LeFk6ujISitN", official_catalog.icon_uri(key, { [key] = invalid }))
     end
-    assert.are.equal("official://image/14116", official_catalog.icon_uri("icon_skill_30"))
+    assert.are.equal("official://image/31004", official_catalog.icon_uri("icon_activity_sign_in_7d"))
+    assert.are.equal("official://image/11041", official_catalog.icon_uri("icon_activity_subscribe"))
     assert.are.equal("official://image/14118", official_catalog.icon_uri("icon_skill_10"))
+  end)
+
+  it("升阶技能、配件和皮肤按业务编号使用独立的正式图片", function()
+    local seen = {}
+    local function check_image(key)
+      local entry = official_catalog.get_entry(key)
+      assert.are.equal(official_catalog.STATUSES.SELECTED, entry.status)
+      assert.are.equal(official_catalog.SOURCES.CUSTOM_IMAGE, entry.source)
+      assert.are.equal(official_catalog.ASSET_TYPES.IMAGE, entry.assetType)
+      assert.matches("^custom://[%w_-]+$", entry.assetUri)
+      assert.is_nil(entry.temporaryFallbackUri)
+      assert.is_nil(seen[entry.assetUri], key)
+      seen[entry.assetUri] = key
+    end
+    for id = 28, 32 do
+      check_image(string.format("icon_skill_%02d", id))
+    end
+    for _, id in ipairs({ 3, 6, 7, 8, 9, 15, 16, 17, 18, 19, 24, 25, 26, 27, 28 }) do
+      check_image(string.format("icon_accessory_%02d", id))
+    end
+    for id = 1, 10 do
+      check_image(string.format("icon_goods_skin_%02d", id))
+    end
+    for _, entry in ipairs(official_catalog.get_catalog().entries) do
+      if entry.source == official_catalog.SOURCES.CUSTOM_IMAGE then
+        assert.are.equal(entry.key, seen[entry.assetUri])
+      end
+    end
+  end)
+
+  it("自定义图片拒绝互换 URI 或冒用其他类型", function()
+    local icon = official_catalog.get_entry("icon_skill_28")
+    local catalog = { version = official_catalog.CATALOG_VERSION, entries = { icon } }
+    icon.assetType = official_catalog.ASSET_TYPES.MESH
+    assert.is_false(official_catalog.validate_catalog(catalog))
+    icon.assetType = official_catalog.ASSET_TYPES.IMAGE
+    icon.assetUri = official_catalog.icon_uri("icon_skill_29")
+    assert.is_false(official_catalog.validate_catalog(catalog))
+  end)
+
+  it("图片别名不能替代目录中已核实的来源和业务键", function()
+    local icon = official_catalog.get_entry("icon_skill_27")
+    icon.source = official_catalog.SOURCES.CUSTOM_IMAGE
+    icon.assetUri = "custom://exampleImage28"
+    local ok, code = official_catalog.validate_catalog({
+      version = official_catalog.CATALOG_VERSION, entries = { icon },
+    })
+    assert.is_false(ok)
+    assert.are.equal("invalid_asset_uri", code)
   end)
 
   it("默认官方表现选配清单通过严格校验且返回独立深拷贝", function()
@@ -255,7 +317,7 @@ describe("common.assets.official_catalog", function()
 
     for i = 1, 10 do
       local skinItem = official_catalog.get_entry(string.format("icon_goods_skin_%02d", i))
-      assert.are.equal(official_catalog.STATUSES.GAP, skinItem.status)
+      assert.are.equal(official_catalog.STATUSES.SELECTED, skinItem.status)
       assert.are.equal("hull_migration_preview_capture", skinItem.productionPath)
     end
 
@@ -291,8 +353,11 @@ describe("common.assets.official_catalog", function()
     local m3Gaps = official_catalog.list_gaps("M3")
 
     assert.are.equal(114, summary.total)
-    assert.are.equal(82, summary.selected)
-    assert.are.equal(32, summary.gap)
+    assert.are.equal(112, summary.selected)
+    assert.are.equal(2, summary.gap)
+    assert.are.same({ M1 = 0, M2 = 0, M3 = 2 }, summary.gapsByMilestone)
+    assert.are.equal("icon_activity_sign_in_7d", allGaps[1].key)
+    assert.are.equal("icon_activity_subscribe", allGaps[2].key)
     assert.are.equal(summary.gap, #allGaps)
     assert.are.equal(summary.gapsByMilestone.M1, #m1Gaps)
     assert.are.equal(summary.gapsByMilestone.M1 + summary.gapsByMilestone.M2, #m2Gaps)

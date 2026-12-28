@@ -361,6 +361,17 @@ local function find_entry(interactables, name)
 end
 
 describe("M1 选卡 EUI 面板与宿主接线", function()
+  it("第三张升阶卡显示双管鱼雷专图", function()
+    local scene = make_scene()
+    local snapshot = make_snapshot({ growth = {
+      level = 12, experience = 0, choices = { 1, 26, 30 },
+      skills = { 10, 19, 27, 20, 21, 28, 22, 23, 29, 24, 25 },
+    } })
+    scene.hooks.onSnapshotApplied(scene.runtime, snapshot)
+    local icon = scene.screen:FindFirstChild("m1_skill_icon_3", true)
+    assert.are.equal("custom://0h956cukmW36o5uMM", icon.Image)
+  end)
+
   it("同手换肤刷新下一档生命，补选只剩一张时禁用旧格", function()
     local scene = make_scene()
     local first = make_snapshot()
