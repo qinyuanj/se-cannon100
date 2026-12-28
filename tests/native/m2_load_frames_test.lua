@@ -384,7 +384,7 @@ describe("负载客户端真实帧率", function()
   end)
 
   it("持久负载门禁允许冷启动超额，拒绝稳态超额或缺少稳态回执", function()
-    local script = [[
+    local script = [=[
       $ErrorActionPreference = 'Stop';
       . ./tools/e2e/m2_load.ps1;
       $Persistent = $true;
@@ -413,6 +413,7 @@ describe("负载客户端真实帧率", function()
       $report.c3.passed = $true;
       $report.saved = $false;
       $report.readBudgetFailureCode = $null;
+      $missingPrefix = -join ([char[]]@(0x7F3A,0x5C11,0x7A33,0x6001,0x8BFB,0x9884,0x7B97,0x56DE,0x6267));
       $threw = $false;
       $message = '';
       try { Assert-M2SteadyReadBudget } catch {
@@ -420,11 +421,11 @@ describe("负载客户端真实帧率", function()
         $message = [string]$_.Exception.Message;
       }
       if (!$threw -or $report.readBudgetFailureCode -ne 'missing_steady_receipt' -or
-          $message -notmatch 'receipt-sentinel' -or $report.c3.passed -or !$report.saved) {
+          $message -cne "$missingPrefix receipt-sentinel" -or $report.c3.passed -or !$report.saved) {
         throw 'missing receipt gate'
       }
       exit 0
-    ]]
+    ]=]
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
     assert.equal(0, code, out)
   end)
