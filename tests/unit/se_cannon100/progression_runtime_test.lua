@@ -471,7 +471,17 @@ describe("主档与战斗的双端入口", function()
       for _, hit in ipairs(message.hits or {}) do hits[#hits + 1] = hit end
     end
     assert.are.equal(20, #hits)
-    for i = 1, 18 do assert.are.equal(6450 - 200 * i, hits[i].hp) end
+    local indices = {}
+    for i, hit in ipairs(hits) do
+      assert.are.equal(target.voyageId, hit.targetVoyageId)
+      assert.are.equal(i <= 18 and cannon.id or torpedo.id, hit.salvoId)
+      if i <= 18 then
+        assert.are.equal(6450 - 200 * i, hit.hp)
+        indices[i] = hit.shotIndex
+      end
+    end
+    table.sort(indices)
+    for i = 1, 18 do assert.are.equal(i, indices[i]) end
     assert.are.same({ 1, 2530, 2, 2210 }, {
       hits[19].shotIndex, hits[19].hp, hits[20].shotIndex, hits[20].hp,
     })
