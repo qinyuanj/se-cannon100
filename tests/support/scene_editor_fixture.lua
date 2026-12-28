@@ -7,7 +7,7 @@ end
 
 local function unit(parent, name, kind)
   local obj = { Name = name, children = {}, position = vector(), scale = vector(1, 1, 1),
-    rotation = quaternion(0, 0, 0, 1) }
+    rotation = quaternion(0, 0, 0, 1), props = {} }
   if parent then table.insert(parent.children, obj) end
   function obj:GetUnitType() return kind end
   function obj:GetChildren() return self.children end
@@ -27,7 +27,19 @@ local function unit(parent, name, kind)
   function obj:GetProperty(key)
     if key == "Scale" then return self.scale end
     if key == "Capacity" then return 1 end
-    return nil
+    return self.props[key]
+  end
+  function obj:SetProperty(key, val)
+    if key == "Scale" then self.scale = val else self.props[key] = val end
+  end
+  function obj:SetParent(newParent)
+    if parent then
+      for i, child in ipairs(parent.children) do
+        if child == self then table.remove(parent.children, i) break end
+      end
+    end
+    parent = newParent
+    if newParent then table.insert(newParent.children, self) end
   end
   function obj:GetPosition() return self.position end
   function obj:SetPosition(p)
@@ -40,8 +52,10 @@ local function unit(parent, name, kind)
   function obj:SetScale(v) self.scale = v end
   function obj:Destroy()
     self.destroyed = true
-    for i, child in ipairs(parent.children) do
-      if self == child then table.remove(parent.children, i) break end
+    if parent then
+      for i, child in ipairs(parent.children) do
+        if self == child then table.remove(parent.children, i) break end
+      end
     end
   end
   return obj
@@ -49,8 +63,11 @@ end
 
 return function()
   local world = unit(nil, "World", "World")
+  function world:CreateUnit(kind, opts)
+    return unit(self, opts and opts.Name or kind, kind)
+  end
   local root = unit(world, "海岛2", "ModelUnit")
-  unit(world, "绕岛试航水面", "RenderUnit")
+  local water = unit(world, "绕岛试航水面", "RenderUnit")
   unit(world, "西", "SpawnLocationUnit")
   unit(world, "东", "SpawnLocationUnit").position = vector(1, 0, 0)
   local base = unit(root, "AG5", "ModelUnit")
@@ -67,12 +84,13 @@ return function()
     unit(base, name, "WorldUnit")
   end
   for i = #base:GetDescendants() + 1, 84 do unit(base, "装饰" .. i, "WorldUnit") end
-  local services = { World = world, Selection = { Set = function() end },
+  local lighting = { FilmicTonemapEnabled = false, Intensity = 2.8, AmbientIntensity = 0.85 }
+  local services = { World = world, Lighting = lighting, Selection = { Set = function() end },
     PrefabService = { GetPrefabValue = function(_, key) return key end } }
   local editor = { GetService = function(_, name) return services[name] end }
   local assets = { island = "海岛2", reef = "组件组460", rock = "组件组431" }
   local function invoke(mode, restore, owned)
     return run(editor, vector, quaternion, scene, assets, mode, restore or "", owned)
   end
-  return invoke, base, stems, extra
+  return invoke, base, stems, extra, { world = world, water = water, lighting = lighting, root = root }
 end

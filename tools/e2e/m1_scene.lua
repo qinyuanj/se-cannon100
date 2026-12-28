@@ -1,12 +1,92 @@
 -- 由 m1_scene.ps1 向当前地图编辑态注入配置。每批重新按父级和名称查找，重开后无需沿用 UnitID。
-return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
+return function(editor, vector, quaternion, scene, assets, mode, restore, owned, color3, materialParam)
   local world = editor:GetService("World")
   local service = editor:GetService("PrefabService")
+  local lighting = editor:GetService("Lighting")
   local island, harbor = scene.island, scene.harbor
   local POSE_TOLERANCE = 0.005
   local ROTATION_DOT_MIN = 0.999999
   local MIN_GATE_SIDE_METERS = 4.5
   local TRUNK_BASE_HEIGHT_METERS = 0.28
+  local FLOAT_TOLERANCE = 0.01
+  local SEA_LIGHTING = {
+    FilmicTonemapEnabled = true,
+    Intensity = 1.60,
+    AmbientIntensity = 0.35,
+  }
+  local WATER_CONTRACT = {
+    meshId = "official://mesh/250173",
+    skinId = "official://skin/250173_12",
+    skinUnitName = "水体材质",
+    surfaceOffsetY = 0.005,
+    depth = 4,
+    alpha = 1,
+    castShadow = false,
+    colors = {
+      { 8, 54, 96 },
+      { 24, 134, 158 },
+      { 142, 190, 245 },
+      { 242, 248, 255 },
+    },
+    materialParam = {
+      MaterialDepthScale = 0.38,
+      MaterialDepthContrast = 0.58,
+      MaterialOpacityMax = 0.90,
+      MaterialRippleDensity = 1.15,
+      MaterialReflectStrength = 0.68,
+      MaterialReflectScope = 0.65,
+      MaterialWaveLightScale = 1.2,
+      MaterialWaveLightDensity = 0.45,
+      MaterialWaveLightScope = 0.55,
+      MaterialFoamWidth = 1.15,
+      MaterialFoamStep = 0.58,
+      MaterialFoamStrength = 0.65,
+      MaterialFoamSpeed = 2.4,
+      MaterialFoamEmis = 0.10,
+      MaterialEdgeWeaken = 0.50,
+      MaterialEdgeWidth = 0.45,
+      MaterialSFoamType = 0.0,
+      MaterialSFoamBrightness = 0.0,
+      MaterialSFoamContrast = 0.0,
+      MaterialSFoamTiling = 1.0,
+      MaterialEnableTiling = true,
+      MaterialEnableRipples = false,
+    },
+    materialCheckKeys = {
+      "MaterialDepthScale",
+      "MaterialDepthContrast",
+      "MaterialOpacityMax",
+      "MaterialReflectStrength",
+      "MaterialWaveLightScale",
+      "MaterialWaveLightDensity",
+      "MaterialWaveLightScope",
+      "MaterialFoamWidth",
+      "MaterialFoamStep",
+      "MaterialFoamStrength",
+      "MaterialEnableTiling",
+    },
+  }
+  local SEA_ENV_FOLDER = "sea_environment"
+  local SEA_ENV_SEABED = {
+    name = "seabed_deep",
+    meshId = "official://mesh/20201038",
+    skinId = "official://skin/20201038_0",
+    margin = 20,
+    y = -4.3,
+    thickness = 0.5,
+    color = { 8, 24, 42 },
+  }
+  local SEA_ENV_SHOAL_MESH = "official://mesh/59275"
+  local SEA_ENV_SHOAL_SKIN = "official://skin/59275_0"
+  local SEA_ENV_SHOALS = {
+    { name = "shoal_island_ag5", pos = { 150, -3.9, 150 }, scale = { 14.667, 2.067, 14.667 }, color = { 162, 154, 118 } },
+    { name = "shoal_harbor_1", pos = { 187.5, -3.9, 27 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
+    { name = "shoal_harbor_2", pos = { 214.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
+    { name = "shoal_harbor_3", pos = { 187.5, -3.9, -27 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
+    { name = "shoal_harbor_4", pos = { 160.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
+  }
+  local makeColor = color3 or function(r, g, b) return { r = r / 255, g = g / 255, b = b / 255 } end
+  local makeMaterialParam = materialParam or function() return {} end
   local rows = {}
   local function record(line)
     rows[#rows + 1] = line
@@ -26,6 +106,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
   local root = assert(unique(world, island.name, "ModelUnit"), "缺少海岛2")
   local water = assert(unique(world, "绕岛试航水面", "RenderUnit"), "缺少试航水面")
   local port = unique(world, "harbor_east", "Folder")
+  local seaEnv = unique(world, SEA_ENV_FOLDER, "Folder")
   local spawns = {}
   for _, unit in ipairs(world:GetDescendants()) do
     if unit:GetUnitType() == "SpawnLocationUnit" then
@@ -253,11 +334,131 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
     end
   end
 
-  local function build_berths()
+  local function water_pose()
     local sea = scene.sea
-    move(water, vector((sea.minX + sea.maxX) / 2, sea.y + 0.005, (sea.minZ + sea.maxZ) / 2))
-    scale(water, vector((sea.maxX - sea.minX) / 4, 1, (sea.maxZ - sea.minZ) / 4))
+    return vector((sea.minX + sea.maxX) / 2, sea.y + WATER_CONTRACT.surfaceOffsetY - WATER_CONTRACT.depth / 2, (sea.minZ + sea.maxZ) / 2),
+      vector(sea.maxX - sea.minX, WATER_CONTRACT.depth, sea.maxZ - sea.minZ)
+  end
+
+  local function seabed_pose()
+    local sea = scene.sea
+    return vector((sea.minX + sea.maxX) / 2, sea.y + SEA_ENV_SEABED.y, (sea.minZ + sea.maxZ) / 2),
+      vector((sea.maxX - sea.minX) + SEA_ENV_SEABED.margin, SEA_ENV_SEABED.thickness, (sea.maxZ - sea.minZ) + SEA_ENV_SEABED.margin)
+  end
+
+  local function near_float(a, b)
+    return type(a) == "number" and math.abs(a - b) <= FLOAT_TOLERANCE
+  end
+
+  local function build_sea_visual(parent, name, meshId, skinId, pos, sz, rgb)
+    local unit = unique(parent, name, "RenderUnit")
+    if not unit then
+      unit = assert(world:CreateUnit("RenderUnit", { Name = name }), name)
+      unit:SetParent(parent)
+    end
+    unit:SetProperty("RenderMeshId", meshId)
+    unit:SetProperty("SkinId", skinId)
+    move(unit, pos)
+    rotate(unit, quaternion(0, 0, 0, 1))
+    scale(unit, sz)
+    unit:SetProperty("ModelColor1", makeColor(rgb[1], rgb[2], rgb[3]))
+    unit:SetProperty("ModelAlpha", 1)
+    unit:SetProperty("ModelVisible", true)
+    unit:SetProperty("CastShadow", false)
+    return unit
+  end
+
+  local function build_berths()
+    if lighting then
+      lighting.FilmicTonemapEnabled = SEA_LIGHTING.FilmicTonemapEnabled
+      lighting.Intensity = SEA_LIGHTING.Intensity
+      lighting.AmbientIntensity = SEA_LIGHTING.AmbientIntensity
+    end
+    local wPos, wScale = water_pose()
+    water:SetProperty("RenderMeshId", WATER_CONTRACT.meshId)
+    water:SetProperty("SkinId", WATER_CONTRACT.skinId)
+    move(water, wPos)
+    rotate(water, quaternion(0, 0, 0, 1))
+    scale(water, wScale)
+    water:SetProperty("ModelAlpha", WATER_CONTRACT.alpha)
+    water:SetProperty("ModelVisible", true)
+    water:SetProperty("CastShadow", WATER_CONTRACT.castShadow)
+    local skinUnit = unique(water, WATER_CONTRACT.skinUnitName, "SkinUnit")
+    if not skinUnit then
+      skinUnit = assert(world:CreateUnit("SkinUnit", { Name = WATER_CONTRACT.skinUnitName }), WATER_CONTRACT.skinUnitName)
+      skinUnit:SetParent(water)
+    end
+    skinUnit:SetProperty("SkinId", WATER_CONTRACT.skinId)
+    for idx, rgb in ipairs(WATER_CONTRACT.colors) do
+      skinUnit:SetProperty("ModelColor" .. idx, makeColor(rgb[1], rgb[2], rgb[3]))
+    end
+    local mp = makeMaterialParam()
+    for key, val in pairs(WATER_CONTRACT.materialParam) do
+      mp[key] = val
+    end
+    skinUnit:SetProperty("MaterialParam", mp)
+    if not seaEnv then seaEnv = assert(world:CreateUnit("Folder", { Name = SEA_ENV_FOLDER })) end
+    local bedPos, bedScale = seabed_pose()
+    build_sea_visual(seaEnv, SEA_ENV_SEABED.name, SEA_ENV_SEABED.meshId, SEA_ENV_SEABED.skinId,
+      bedPos, bedScale, SEA_ENV_SEABED.color)
+    for _, shoal in ipairs(SEA_ENV_SHOALS) do
+      build_sea_visual(seaEnv, shoal.name, SEA_ENV_SHOAL_MESH, SEA_ENV_SHOAL_SKIN,
+        vector(shoal.pos[1], shoal.pos[2], shoal.pos[3]),
+        vector(shoal.scale[1], shoal.scale[2], shoal.scale[3]),
+        shoal.color)
+    end
     for i = #spawns, 1, -1 do move(spawns[i], point(harbor.berths[i])) end
+  end
+
+  local function check_water_and_lighting()
+    assert(lighting, "缺少 Lighting 服务")
+    assert(lighting.FilmicTonemapEnabled == SEA_LIGHTING.FilmicTonemapEnabled, "未开启 FilmicTonemapEnabled")
+    assert(near_float(lighting.Intensity, SEA_LIGHTING.Intensity), "Lighting.Intensity 偏离基线 " .. tostring(lighting.Intensity))
+    assert(near_float(lighting.AmbientIntensity, SEA_LIGHTING.AmbientIntensity),
+      "Lighting.AmbientIntensity 偏离基线 " .. tostring(lighting.AmbientIntensity))
+    record(string.format("lighting|filmic=%s intensity=%.2f ambient=%.2f",
+      tostring(lighting.FilmicTonemapEnabled), lighting.Intensity, lighting.AmbientIntensity))
+
+    local wPos, wScale = water_pose()
+    assert(water:GetProperty("RenderMeshId") == WATER_CONTRACT.meshId, "海面网格非 250173 水体")
+    assert(water:GetProperty("SkinId") == WATER_CONTRACT.skinId, "海面皮肤非深水2.0材质")
+    assert(water:GetProperty("CastShadow") == false, "海面未关闭 CastShadow")
+    assert(water:GetProperty("ModelVisible") == true, "海面不可见")
+    assert(near_float(water:GetProperty("ModelAlpha"), WATER_CONTRACT.alpha), "海面透明度异常")
+    assert(near(water:GetPosition(), wPos) and near(water:GetScale(), wScale), "海面范围或顶面标高异常")
+
+    local skinUnit = assert(unique(water, WATER_CONTRACT.skinUnitName, "SkinUnit"), "缺少海面水体材质 SkinUnit")
+    assert(skinUnit:GetProperty("SkinId") == WATER_CONTRACT.skinId, "海面 SkinUnit 皮肤不符")
+    local mp = assert(skinUnit:GetProperty("MaterialParam"), "缺少海面 MaterialParam")
+    for _, key in ipairs(WATER_CONTRACT.materialCheckKeys) do
+      local expected = WATER_CONTRACT.materialParam[key]
+      local actual = mp[key]
+      if type(expected) == "boolean" then
+        assert(actual == expected, "水体材质开关不符 " .. key .. "=" .. tostring(actual))
+      else
+        assert(near_float(actual, expected), "水体材质参数不符 " .. key .. "=" .. tostring(actual))
+      end
+    end
+    record(string.format("water|mesh=%s skin=%s topY=%.3f cast=%s tiling=%s",
+      WATER_CONTRACT.meshId, WATER_CONTRACT.skinId, wPos.y + wScale.y / 2,
+      tostring(water:GetProperty("CastShadow")), tostring(mp.MaterialEnableTiling)))
+
+    assert(seaEnv, "缺少海底与浅滩容器 sea_environment")
+    assert(#seaEnv:GetChildren() == 1 + #SEA_ENV_SHOALS, "海底浅滩件数量异常")
+    local bed = assert(unique(seaEnv, SEA_ENV_SEABED.name, "RenderUnit"), "缺少深色海底底板")
+    local bedPos, bedScale = seabed_pose()
+    assert(bed:GetProperty("RenderMeshId") == SEA_ENV_SEABED.meshId and bed:GetProperty("CastShadow") == false
+      and bed:GetProperty("ModelVisible") == true and near(bed:GetPosition(), bedPos) and near(bed:GetScale(), bedScale),
+      "海底底板配置异常")
+    for _, shoal in ipairs(SEA_ENV_SHOALS) do
+      local u = assert(unique(seaEnv, shoal.name, "RenderUnit"), "缺少浅滩 " .. shoal.name)
+      assert(u:GetProperty("RenderMeshId") == SEA_ENV_SHOAL_MESH and u:GetProperty("CastShadow") == false
+        and u:GetProperty("ModelVisible") == true
+        and near(u:GetPosition(), vector(shoal.pos[1], shoal.pos[2], shoal.pos[3]))
+        and near(u:GetScale(), vector(shoal.scale[1], shoal.scale[2], shoal.scale[3])),
+        "浅滩配置异常 " .. shoal.name)
+    end
+    record("sea_env|seabed=1 shoals=" .. #SEA_ENV_SHOALS)
   end
 
   local function check_terrain(modelRoot, expectedRocks, expectedTrees)
@@ -371,6 +572,9 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
       port:Destroy()
     end
     if base then base:Destroy() end
+    if seaEnv then seaEnv:Destroy() end
+    local skinUnit = unique(water, WATER_CONTRACT.skinUnitName, "SkinUnit")
+    if skinUnit then skinUnit:Destroy() end
     originals(function(key, unit)
       local v = poses[key]
       move(unit, vector(v[1], v[2], v[3]))
@@ -398,6 +602,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
           fields[#fields + 1] = tostring(unit:GetProperty(key))
         end
         if kind == "SpawnLocationUnit" then property("Capacity") end
+        if kind == "SkinUnit" then property("SkinId") end
         if physical or kind == "RenderUnit" then
           property("RenderMeshId")
           if physical then
@@ -445,9 +650,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
   elseif mode == "check" then
     assert(near(root:GetPosition(), island.center), "海岛2尚未迁至 AG5")
     assert(port, "缺少东港")
-    local sea = scene.sea
-    assert(near(water:GetPosition(), vector((sea.minX + sea.maxX) / 2, sea.y + 0.005, (sea.minZ + sea.maxZ) / 2))
-      and near(water:GetScale(), vector((sea.maxX - sea.minX) / 4, 1, (sea.maxZ - sea.minZ) / 4)), "海面范围异常")
+    check_water_and_lighting()
     for i, spawn in ipairs(spawns) do
       assert(near(spawn:GetPosition(), harbor.berths[i]), "泊位错误")
       pose("spawn" .. i, spawn)
@@ -475,6 +678,9 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned)
     local base = unique(root, "AG5", "ModelUnit")
     if base then inventory(root, island.name .. "/", base) end
     if port then inventory(world, "", port) end
+    if seaEnv then inventory(world, "", seaEnv) end
+    local skinUnit = unique(water, WATER_CONTRACT.skinUnitName, "SkinUnit")
+    if skinUnit then inventory(water, water.Name .. "/", skinUnit) end
     table.sort(rows)
     assert(table.concat(rows, "~") == owned, "本批创建清单与回退子树不符")
     rows = {}
