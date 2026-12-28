@@ -27,6 +27,15 @@ function Read-M2Load([string]$Command = "read()") {
   return $sample
 }
 
+function Read-M2LoadStats {
+  $json = Invoke-M2Query server "return require('server.main').loadProbe.readStats()"
+  $report.readStats = $json | ConvertFrom-Json -AsHashtable
+  if ($report.readStats.budget.clients -ne 1 -or $report.readStats.budget.limit -le 0 -or
+      $report.readStats.budget.windowSeconds -le 0 -or !$report.readStats.byStage) {
+    throw "读预算回执缺少单实连预算或阶段统计"
+  }
+}
+
 function Get-M2FrameWindows($Sample, $View) {
   $windows = [ordered]@{ clock = "Heartbeat"; duration_clock = "World.GetServerTime" }
   foreach ($phase in "sailing", "volley", "autoAim") {
@@ -216,6 +225,7 @@ function Invoke-M2Load {
         $report.loadWindows.aimThroughCleanup = $endMetrics
       }
       $closed.view = $report.loadView
+      Read-M2LoadStats
       Save-C3Step cleared $closed
       if ($report.loadFailure) {
         $report.lateHits = [ordered]@{}
@@ -235,4 +245,9 @@ function Invoke-M2Load {
   }
   $report.load = $closed
   $report.c3.passed = $closed.capacity -eq "2" -and $closed.occupied -eq "1" -and $closed.error -eq "none"
+  if ($Persistent -and !$report.readStats.budget.withinLimit) {
+    $report.c3.passed = $false
+    Save-Report
+    throw "单实连滚动读峰值 $($report.readStats.rolling60sPeakReads) 超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
+  }
 }

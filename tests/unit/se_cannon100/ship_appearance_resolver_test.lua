@@ -661,6 +661,25 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.are.same(_G.Vector3.New(0.08 * k, 0.10 * k, -0.12 * k), visual.Scale)
     end)
 
+    it("无 IsDescendantOf 的实体移入另一棵树后换绑当前世界船体", function()
+      local presentation = require("client.host.ship_presentation")
+      local name = require("common.core.constants").SHIP_UNIT_NAME_PREFIX .. "v1"
+      local world, other = {}, {}
+      local folder = { Parent = world }
+      local bound = { Name = name, Parent = folder }
+      local replacement = { Name = name, Parent = world }
+      local lookups = 0
+      function world:FindFirstChild()
+        lookups = lookups + 1
+        return replacement
+      end
+      assert.are.equal(bound, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(0, lookups)
+      folder.Parent = other
+      assert.are.equal(replacement, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(1, lookups)
+    end)
+
     it("权威船体查找复用仍挂在世界内的已绑定实体，名称或层级失效才重查", function()
       local presentation = require("client.host.ship_presentation")
       local constants = require("common.core.constants")

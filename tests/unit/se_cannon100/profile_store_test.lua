@@ -14,6 +14,261 @@ local function base_isolation(alias)
 end
 
 describe("server.rules.profile_schema 与 profile_store", function()
+  it("离场回执只允许同持有者同请求重放，且不再改档", function()
+    local backend = datastore_fixture.new()
+    local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "release")
+    local store = profile_store.new({ storage = storage, isolation = base_isolation() })
+    assert.is_true(store:acquire_entry({ accountKey = "alpha", entryId = "entry", ownerId = "owner" }, 100).ok)
+    local mutations = 0
+    local params = {
+      accountKey = "alpha", entryId = "entry", opId = "last",
+      finalMutator = function(draft)
+        mutations = mutations + 1
+        draft.wallet.beriBalance = 7
+        return true, { beri = 7 }
+      end,
+    }
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+    backend:queue_get_fault("alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    assert.is_false(store:release_entry(params, 105).ok)
+    local before, beforeKey = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "alpha")
+    local differentOwner, denied = profile_store.compute_release_transition(before, {
+      ownerId = "other", entryId = "entry", expectedEpoch = 1, opId = "last", nowSeconds = 109,
+      finalMutator = params.finalMutator,
+    })
+    assert.is_nil(differentOwner)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_LOST, denied.reason)
+    local differentRequest = profile_store.compute_release_transition(before, {
+      ownerId = "owner", entryId = "entry", expectedEpoch = 1, opId = "different", nowSeconds = 109,
+      finalMutator = params.finalMutator,
+    })
+    assert.is_nil(differentRequest)
+    local replay = store:release_entry(params, 110)
+    assert.is_true(replay.ok)
+    assert.are.same({ beri = 7 }, replay.opResult)
+    local after, afterKey = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "alpha")
+    assert.are.same(before, after)
+    assert.are.equal(beforeKey.Version, afterKey.Version)
+    assert.are.equal(1, mutations)
+  end)
+
+  it("离场补写已确认超时时不发释放写也不报告远端释放", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "close"),
+      isolation = base_isolation(),
+    })
+    local account = { accountKey = "alpha", entryId = "entry", ownerId = "owner" }
+    assert.is_true(store:acquire_entry(account, 100).ok)
+    local task = store:register_leave_save_task(account, 100)
+    local calls = #backend.calls
+    local result = store:run_leave_save_task(task.taskKey, 130, { reason = "shutdown_timeout", opId = "write" })
+    assert.are.equal("shutdown_timeout", result.reason)
+    assert.is_false(result.remoteReleased)
+    assert.are.equal(calls, #backend.calls)
+    assert.are.equal("owner", backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "alpha").lease.ownerId)
+    assert.are.equal("write", store:list_unresolved_saves()[1].opId)
+  end)
+
+  it("旧租约到期立即停控，未确认续期至最晚可能到期仍无法回读就失权", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "old"),
+      isolation = base_isolation(), leaseTtlSeconds = 30,
+    })
+    assert.is_true(store:acquire_entry({ accountKey = "alpha", entryId = "old", ownerId = "old" }, 100).ok)
+    backend:queue_update_fault("alpha", { kind = "unknown_not_committed" })
+    backend:queue_get_fault("alpha", { message = "311 NormalReadSpaceThrottle" })
+    assert.is_false(store:renew_lease("alpha", "old", 125).ok)
+    local nextStore = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "new"),
+      isolation = base_isolation(),
+    })
+    assert.are.equal(2, nextStore:acquire_entry({ accountKey = "alpha", entryId = "new", ownerId = "new" }, 130).epoch)
+    assert.is_true(store:allows_session_actions("alpha", "old", 129.99))
+    assert.is_false(store:allows_session_actions("alpha", "old", 130))
+    backend:queue_get_fault("alpha", { message = "311 NormalReadSpaceThrottle" })
+    assert.is_true(store:renew_lease("alpha", "old", 150).leaseUnconfirmed)
+    local calls = #backend.calls
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, store:renew_lease("alpha", "old", 155).reason)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.are.equal(calls, #backend.calls)
+  end)
+
+  it("同一次平台更新重入转换使用同一时刻", function()
+    local backend = datastore_fixture.new()
+    local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "retry")
+    local update = storage.update
+    local now, reenter = 100, false
+    storage.update = function(key, transform)
+      return update(key, function(record, info)
+        if not reenter then return transform(record, info) end
+        local first = transform(record, info)
+        now = 130
+        local second = transform(record, info)
+        assert.are.same(first, second)
+        return second
+      end)
+    end
+    local store = profile_store.new({
+      storage = storage, isolation = base_isolation(), leaseTtlSeconds = 30,
+      nowClock = function() return now end,
+    })
+    assert.is_true(store:acquire_entry({ accountKey = "alpha", entryId = "entry", ownerId = "owner" }, 100).ok)
+    now, reenter = 129, true
+    assert.are.equal(159, store:renew_lease("alpha", "entry", 129).expiresAtSeconds)
+  end)
+
+  it("短租约在首轮错峰和后续续租中仍保留安全余量", function()
+    local store = profile_store.new({ isolation = base_isolation(), leaseTtlSeconds = 11, leaseRenewIntervalSeconds = 10 })
+    for _, key in ipairs({ "alpha", "bravo", "charlie", "delta" }) do
+      assert.is_true(store:acquire_entry({ accountKey = key, entryId = key, ownerId = key }, 100).ok)
+    end
+    local calls = 0
+    for second = 101, 139 do
+      store:tick_renewals(second, function(_, _, renew)
+        local result = renew(second)
+        assert.is_true(result.ok)
+        calls = calls + 1
+      end)
+      for _, key in ipairs({ "alpha", "bravo", "charlie", "delta" }) do
+        assert.is_true(store:get_active_lease(key).expiresAtSeconds > second)
+      end
+    end
+    assert.is_true(calls >= 12)
+  end)
+
+  it("首次 311 的相位与复用冷却相同且小于一秒", function()
+    local backend = datastore_fixture.new()
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "cooldown"),
+      isolation = base_isolation(),
+    })
+    local highest = 0
+    for index = 1, 8 do
+      local key, now = "phase" .. index, index * 100
+      backend:queue_get_fault(key, { message = "311 NormalReadSpaceThrottle" })
+      local first = store:read_account_profile({ accountKey = key, nowSeconds = now })
+      local second = store:read_account_profile({ accountKey = key, nowSeconds = now })
+      assert.is_true(first.throttled)
+      assert.are.equal(second.retryAfterSeconds, first.retryAfterSeconds)
+      highest = math.max(highest, first.retryAfterSeconds)
+    end
+    assert.is_true(highest < 3)
+    assert.are.equal(8, #backend.calls)
+  end)
+
+  it("32 账号生命周期的 60 秒滑动读峰值与同步业务突发下界", function()
+    local now, times = 0, {}
+    local backend = datastore_fixture.new()
+    local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "budget")
+    local update, get = storage.update, storage.get
+    function storage.update(...)
+      times[#times + 1] = now
+      return update(...)
+    end
+    function storage.get(...)
+      times[#times + 1] = now
+      return get(...)
+    end
+    local store = profile_store.new({ storage = storage, isolation = base_isolation() })
+    local catalog = require("common.core.catalog")
+    local settlement = require("server.rules.kill_settlement")
+    local growth = require("server.rules.growth_ledger").new({
+      profileStore = store, rng = function(low) return low end,
+    })
+    local ownership = require("server.rules.entitlement_ledger").new({
+      profileStore = store, envCatalog = catalog.build_environment_catalog("studio_test"),
+    })
+    local accounts = {}
+    for index = 1, 32 do
+      local key = "budget_" .. index
+      local account = { accountKey = key, entryId = key, ownerId = key }
+      accounts[index] = account
+      assert.is_true(store:acquire_entry(account, now).ok)
+    end
+    now = 1
+    for _, account in ipairs(accounts) do
+      local before = store:get_active_lease(account.accountKey).profile
+      assert.is_true(growth:choose_skill({
+        accountKey = account.accountKey, entryId = account.entryId, businessId = "first",
+        choiceNumber = 1, skillId = before.growth.choices[1],
+      }, now).ok)
+    end
+    now = 2
+    for _, account in ipairs(accounts) do
+      assert.is_true(store:record_test_progress({
+        accountKey = account.accountKey, entryId = account.entryId, opId = "departure",
+      }, now).ok)
+    end
+    now = 3
+    for _, account in ipairs(accounts) do
+      local result = ownership:reconcile_business_item({
+        accountKey = account.accountKey, entryId = account.entryId, nowSeconds = now,
+        businessId = catalog.BUSINESS_IDS.AUTO_AIM,
+        platformQuery = { ok = true, hasCommodity = true, count = 1, isSimulated = true },
+      })
+      assert.is_true(result.ok)
+      assert.is_true(result.sessionProfileData.entitlements.autoAimEnabled)
+    end
+    assert.are.equal(160, #times)
+
+    local deaths = 0
+    for second = 4, 300 do
+      now = second
+      if second >= 180 and second < 240 and second % 8 == 4 then
+        deaths = deaths + 1
+        local killer, victim = accounts[deaths], accounts[16 + deaths]
+        local incident = settlement.reward_for_victim(1, 0)
+        incident.deathId, incident.hitOrder, incident.reviveAtSeconds = "death-" .. deaths, deaths, now + 15
+        incident.killerAccountKey, incident.killerEntryId = killer.accountKey, killer.entryId
+        incident.killerVoyageId, incident.killerEpoch = "killer-" .. deaths, 1
+        incident.victimAccountKey, incident.victimEntryId = victim.accountKey, victim.entryId
+        incident.victimVoyageId, incident.victimEpoch = "victim-" .. deaths, 1
+        incident.killerActorKind, incident.victimActorKind = constants.ACTOR_KINDS.PLAYER, constants.ACTOR_KINDS.PLAYER
+        incident.accountKey, incident.entryId = killer.accountKey, killer.entryId
+        assert.is_true(growth:register_kill_clue(incident, now).ok)
+        incident.accountKey, incident.entryId = victim.accountKey, victim.entryId
+        assert.is_true(growth:confirm_kill_death(incident, now).ok)
+        incident.accountKey, incident.entryId = killer.accountKey, killer.entryId
+        assert.is_true(growth:credit_kill_reward(incident, now).ok)
+        incident.accountKey, incident.entryId = victim.accountKey, victim.entryId
+        assert.is_true(growth:confirm_kill_receipt(incident, now).ok)
+      end
+      store:tick_renewals(now, function(_, _, renew) assert.is_true(renew(now).ok) end)
+    end
+    assert.are.equal(8, deaths)
+    now = 301
+    local first = accounts[1]
+    assert.is_true(growth:credit_reward({
+      accountKey = first.accountKey, entryId = first.entryId, businessId = "leave",
+      eventType = "pickup", beri = 10,
+    }, now).ok)
+    for _, account in ipairs(accounts) do assert.is_true(store:release_entry(account, now).ok) end
+
+    local function rolling_peak(firstSecond, lastSecond)
+      local peak = 0
+      for finish = firstSecond + 59, lastSecond do
+        local count = 0
+        for _, at in ipairs(times) do
+          if at > finish - 60 and at <= finish then count = count + 1 end
+        end
+        peak = math.max(peak, count)
+      end
+      return peak
+    end
+    assert.is_true(rolling_peak(70, 179) <= 64)
+    assert.is_true(rolling_peak(120, 300) < 100)
+    assert.is_true(rolling_peak(0, 301) >= 160)
+    for _, account in ipairs(accounts) do
+      assert.is_nil(store:get_active_lease(account.accountKey))
+      local record = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", account.accountKey)
+      assert.is_nil(record.lease.ownerId)
+      assert.are.equal(301, record.lease.releasedAtSeconds)
+    end
+    assert.are.equal(70, backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", first.accountKey).wallet.beriBalance)
+  end)
+
   it("显式校验并记录五项存储隔离信息，真人以 UserId 分键而本地机器人使用独立测试键", function()
     local meta = profile_schema.build_isolation_metadata(base_isolation("test_alpha"))
     assert.are.equal("m0_test_map", meta.mapId)
@@ -181,6 +436,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
           return profile_store.new({
             storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", tag),
             isolation = base_isolation(),
+            leaseTtlSeconds = 30, leaseRenewIntervalSeconds = 10,
           })
         end
         local a, b = writer("a"), writer("b")
@@ -1353,10 +1609,11 @@ describe("server.rules.profile_schema 与 profile_store", function()
     }, 110)
     local callsBefore = #backend.calls
     local result = store:run_leave_save_task(task.taskKey, 110, {
-      opId = "save-op-failed", reason = "leave_write_timeout",
+      opId = "save-op-failed", reason = "leave_write_failed",
     })
     assert.is_false(result.ok)
-    assert.are.equal("leave_write_timeout", result.reason)
+    assert.is_true(result.remoteReleased)
+    assert.are.equal("leave_write_failed", result.reason)
     assert.are.equal("save-op-failed", result.opId)
     assert.are.equal(callsBefore + 1, #backend.calls, "补写失败后仍必须发起一次远端释放写")
     assert.are.equal("update", backend.calls[#backend.calls].op)
@@ -1366,7 +1623,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
     local unresolved = store:list_unresolved_saves()
     assert.are.equal(1, #unresolved)
     assert.are.equal("save-op-failed", unresolved[1].opId)
-    assert.are.equal("leave_write_timeout", unresolved[1].reason)
+    assert.are.equal("leave_write_failed", unresolved[1].reason)
 
     assert.is_true(store:acquire_entry({
       accountKey = "u_beta", actorKind = constants.ACTOR_KINDS.PLAYER,
@@ -1385,9 +1642,10 @@ describe("server.rules.profile_schema 与 profile_store", function()
       accountKey = "u_beta", entryId = "srv-a:entry:2", opId = "stale-save",
     }, 231)
     local stale = store:run_leave_save_task(staleTask.taskKey, 231, {
-      opId = "stale-save", reason = "leave_write_timeout",
+      opId = "stale-save", reason = "leave_write_failed",
     })
     assert.is_false(stale.ok)
+    assert.is_false(stale.remoteReleased)
     local persisted = backend:peek_raw("se_cannon100_m0_test", "m0_scope_a", "u_beta")
     assert.are.equal("owner-b-next", persisted.lease.ownerId)
     assert.are.equal(2, persisted.lease.epoch)

@@ -112,7 +112,12 @@ local function still_in_world(unit, world, targetName)
     local ok, inside = pcall(unit.IsDescendantOf, unit, world)
     return ok and inside == true
   end
-  return unit.Parent ~= nil
+  local parent = unit.Parent
+  while parent do
+    if parent == world then return true end
+    parent = parent.Parent
+  end
+  return false
 end
 
 function ship_presentation.find_authoritative_ship(world, voyageId, boundUnit)

@@ -164,6 +164,45 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
   end)
 
+  it("入账写回包丢失且回读受限时，回执核查会改走无缓存权威读", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local deathId = shoot_sink(bus, "alpha", "bravo", "receipt_lost_reply")
+    local credit = bus.service.ledger.credit_kill_reward
+    local injected = false
+    function bus.service.ledger:credit_kill_reward(params, now)
+      if not injected then
+        injected = true
+        bus.backendFixture:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+        bus.backendFixture:queue_get_fault("alpha", { message = "311 NormalReadSpaceThrottle" })
+      end
+      local result = credit(self, params, now)
+      assert.is_false(result.ok)
+      return result
+    end
+    assert.is_true(bus:drain_until(function() return injected end))
+    bus:drop_pending_tasks()
+    bus.service.revival.kills = kill_coordinator.new(bus.service)
+    local coordinator = kill_coordinator.new(bus.service)
+    coordinator:reconcile_session(bus.server, bus:session("bravo"))
+    bus:drain()
+    assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
+    bus:step(10)
+    coordinator:step(bus.server, bus.now)
+    bus:drain()
+    local saved = store:read_account_profile(bus:session("bravo")).record
+    local outgoing = kill_settlement.find_record(saved.reconciliation.outgoingDeaths, deathId)
+    assert.are.equal(kill_settlement.OUTGOING.CONFIRMED, outgoing.status)
+    local reads = 0
+    for _, call in ipairs(bus.backendFixture.calls) do
+      if call.op == "get" and call.storageKey == "alpha" then
+        assert.is_false(call.useCache)
+        reads = reads + 1
+      end
+    end
+    assert.is_true(reads >= 3)
+  end)
+
   it("多个在途击沉重试按账号、阵亡编号与操作确定性错峰，不落在固定整秒", function()
     local bus = start_two()
     local store = bus.bridge.store

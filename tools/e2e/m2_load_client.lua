@@ -35,7 +35,7 @@ local function boundary_error(index, at)
   if frames[index + 1] - frames[index] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
 end
 
-local function through(at)
+local function last_sample_index_at_or_before(at)
   local low, high = 0, #frames
   while low < high do
     local mid = math.ceil((low + high) / 2)
@@ -70,8 +70,8 @@ local function frame_report(bounds)
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
     local state = phases[phase] or { count = 0, seconds = 0 }
     phases[phase] = state
-    local before = through(startAt)
-    local after = through(endAt)
+    local before = last_sample_index_at_or_before(startAt)
+    local after = last_sample_index_at_or_before(endAt)
     state.count = state.count + after - before
     state.seconds = state.seconds + (endAt - startAt)
     state.error = state.error or clockError or (before == after and "no_frames")
