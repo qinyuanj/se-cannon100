@@ -136,6 +136,11 @@ local function project_item_view(state, businessId)
     or state.recoveryStatus ~= constants.RECOVERY_STATUS.READY
   local limitReached = (raw.permanentLimit > 0 and raw.creditedCount >= raw.permanentLimit)
     or raw.owned
+  local canBuyDiamonds = item.diamondPrice ~= nil and not isRecoveringOrVerifying and not limitReached
+    and state.diamondBalance >= item.diamondPrice
+  if canBuyDiamonds and status == constants.SHOP_ITEM_STATUS.UNAVAILABLE then
+    status = constants.SHOP_ITEM_STATUS.AVAILABLE
+  end
   local canOpenPanel = (not isRecoveringOrVerifying)
     and (not limitReached)
     and raw.catalogValid == true
@@ -150,8 +155,7 @@ local function project_item_view(state, businessId)
     diamondPrice = item.diamondPrice,
     equipped = raw.equipped == true,
     offer = raw.offer == true and not isRecoveringOrVerifying and not limitReached,
-    canBuyDiamonds = item.diamondPrice ~= nil and not isRecoveringOrVerifying and not limitReached
-      and state.diamondBalance >= item.diamondPrice,
+    canBuyDiamonds = canBuyDiamonds,
     status = status,
     statusLabel = compute_status_label(state, status),
     rawId = raw.rawId,
