@@ -92,19 +92,28 @@ function Send-C3Tap([string]$Point) {
   if (-not $res.Data.success) { throw "C3 点按 $Point 失败 $($res.Raw)" }
 }
 
-function Set-C3Arena([double]$AX = 120, [double]$BX = 108, [double]$Z = 60, [double]$Heading = 270) {
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',$AX,$Z,$Heading)" | Out-Null
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('B',$BX,$Z,$Heading)" | Out-Null
+function Test-C3Heading([string]$Value, [double]$Expected) {
+  $number = ConvertTo-C3Number $Value
+  if ([double]::IsNaN($number)) { return $false }
+  $delta = [math]::Abs(($number - $Expected) % 360)
+  if ($delta -gt 180) { $delta = 360 - $delta }
+  return $delta -le 4
+}
+
+function Move-C3Pair([double]$AX, [double]$AZ, [double]$AH, [double]$BX, [double]$BZ, [double]$BH) {
+  Move-C3Ship B $BX $BZ $BH
+  Move-C3Ship A $AX $AZ $AH
   return Wait-C3Condition {
     $a = Get-C3State "A"
     $b = Get-C3State "B"
     if ($a.present -ne "true" -or $b.present -ne "true") { return $null }
-    if ([math]::Abs((ConvertTo-C3Number $a.x) - $AX) -gt 1 -or
-        [math]::Abs((ConvertTo-C3Number $a.z) - $Z) -gt 1 -or
-        [math]::Abs((ConvertTo-C3Number $b.x) - $BX) -gt 1 -or
-        [math]::Abs((ConvertTo-C3Number $b.z) - $Z) -gt 1) { return $null }
+    if ([math]::Abs((ConvertTo-C3Number $a.x) - $AX) -gt 2 -or
+        [math]::Abs((ConvertTo-C3Number $a.z) - $AZ) -gt 2 -or
+        [math]::Abs((ConvertTo-C3Number $b.x) - $BX) -gt 2 -or
+        [math]::Abs((ConvertTo-C3Number $b.z) - $BZ) -gt 2) { return $null }
+    if (-not (Test-C3Heading $a.heading $AH) -or -not (Test-C3Heading $b.heading $BH)) { return $null }
     return @{ A = $a; B = $b }
-  } "船体位置 A=$AX,$Z B=$BX,$Z" 6
+  } "正式航行就位 A=$AX,$AZ($AH) B=$BX,$BZ($BH)" 10
 }
 
 function Get-C3Receipts([ValidateSet("cannon", "torpedo", "repair", "sprint")][string]$Kind) {
@@ -125,7 +134,7 @@ function Wait-C3NewReceipt([string]$Kind, [int]$AfterCount, [int]$Seconds = 6) {
 }
 
 function Invoke-C3Ram {
-  $pair = Set-C3Arena 120 108
+  $pair = Move-C3Pair 120 60 270 108 60 270
   Assert-C3 ([double]$pair.A.hp -eq 500 -and [double]$pair.B.hp -eq 500 -and $pair.A.skills -eq "1") "撞角前双船或技能不符"
   Send-ShipInput W 820
   $a = Wait-C3State @{ hp = 350; ramCooldown = 2; ramDamage = 200; ramSelfDamage = 150 } A 5
@@ -150,25 +159,72 @@ function Wait-C3BotRestored([int]$Seconds = 25) {
   } "机器人正常复活、船体回场且复活护盾结束" $Seconds
 }
 
+function Invoke-C3TorpedoDamageA([double]$TargetHp = 300) {
+  Move-C3Pair 60 -30 270 35 -30 90 | Out-Null
+  for ($shot = 0; $shot -lt 6; $shot++) {
+    $ready = Wait-C3Condition {
+      $a = Get-C3State "A"
+      $b = Get-C3State "B"
+      if ($a.dead -ne "false" -or $b.dead -ne "false" -or $b.hull -ne "true") { return $null }
+      if ([double]$a.shieldRemain -gt 0.05 -or [double]$b.torpedoRemain -gt 0.05) { return $null }
+      return @{ A = $a; B = $b }
+    } "乙鱼雷击伤甲前双船存活、甲无护盾且乙鱼雷装填完成" 25
+    if ([double]$ready.A.hp -le $TargetHp) { return $ready.A }
+    $hpBeforeShot = [double]$ready.A.hp
+    $ax = ([double]$ready.A.x).ToString("F3", [Globalization.CultureInfo]::InvariantCulture)
+    $az = ([double]$ready.A.z).ToString("F3", [Globalization.CultureInfo]::InvariantCulture)
+    $raw = Invoke-DuelCode server "return require('server.main').c3SkillProbe.bot_fire_at('torpedo',$ax,$az)"
+    $fired = Read-ProbeFields $raw "C3_BOT_FIRE"
+    Assert-C3 ($fired.accepted -eq "true") "乙实射鱼雷击伤甲未受理 $raw"
+    $hurt = Wait-C3Condition {
+      $sample = Get-C3State "A"
+      if ([double]$sample.hp -ge $hpBeforeShot - 1) { return $null }
+      return $sample
+    } "乙鱼雷真实命中甲（发射前 HP $hpBeforeShot）" 8
+    Assert-C3Close $hurt.hp ($hpBeforeShot - 100) 0.001 "乙单发鱼雷真实伤害"
+  }
+  throw "乙鱼雷击伤甲未降到目标生命 $TargetHp，实际 $((Get-C3State 'A').hp)"
+}
+
 function Invoke-C3KillBotForXp([int]$Ordinal) {
-  $beforeCount = @(Get-C3Receipts "cannon").Count
-  $null = Wait-C3Condition {
+  Move-C3Pair 120 60 270 95 60 90 | Out-Null
+  $ready = Wait-C3Condition {
     $a = Get-C3State "A"
     $b = Get-C3State "B"
-    $ui = Get-C3Client
-    if ($b.dead -ne "false" -or $b.hull -ne "true" -or $b.maxHp -ne "500") { return $null }
-    if ((ConvertTo-C3Number $b.shieldRemain) -gt 0.05) { return $null }
-    if ((ConvertTo-C3Number $a.cannonRemain) -gt 0.05 -or (ConvertTo-C3Number $ui.hudCannonCd) -gt 0.05) { return $null }
-    return $true
-  } "第 $Ordinal 次击杀前炮已装填、目标无护盾" 12
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.hp('B',40)" | Out-Null
-  $target = Wait-C3State @{ hp = "40" } "B" 3
-  Assert-C3Close $target.x 89.35 0.05 "沿用争宝对射位的满射程落点"
-  Send-C3Tap $script:c3Buttons.cannon_px
-  $receipt = Wait-C3NewReceipt "cannon" $beforeCount 6
-  Assert-C3 ($receipt.accepted -eq "true") "第 $Ordinal 次击杀炮击未被服务端受理，实际 $($receipt | ConvertTo-Json -Compress)"
-  $dead = Wait-C3State @{ dead = "true"; hp = "0" } "B" 6
+    if ($a.dead -ne "false" -or $b.dead -ne "false" -or $b.hull -ne "true" -or $b.maxHp -ne "500") { return $null }
+    if ([double]$b.shieldRemain -gt 0.05 -or [double]$a.cannonRemain -gt 0.05 -or [double]$a.torpedoRemain -gt 0.05) { return $null }
+    return @{ A = $a; B = $b }
+  } "第 $Ordinal 次击杀前双方就位、目标满血无护盾且甲武器就绪" 15
+  $hpBeforeShot = [double]$ready.B.hp
+  $salvoDelta = $null
+  $deadline = [DateTime]::UtcNow.AddSeconds(50)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $a = Get-C3State "A"
+    $b = Get-C3State "B"
+    if ($b.dead -eq "true" -or [double]$b.hp -le 0) { break }
+    Assert-C3 ($a.dead -eq "false") "第 $Ordinal 次击沉乙前甲阵亡"
+    $firedAny = $false
+    if ([double]$a.cannonRemain -le 0.05 -and [double]$b.shieldRemain -le 0.05) {
+      $beforeCount = @(Get-C3Receipts "cannon").Count
+      Send-C3Tap $script:c3Buttons.cannon_px
+      $receipt = Wait-C3NewReceipt "cannon" $beforeCount 6
+      Assert-C3 ($receipt.accepted -eq "true") "第 $Ordinal 次击杀炮击未受理 $($receipt | ConvertTo-Json -Compress)"
+      $salvoDelta = $receipt.cooldownDelta
+      $firedAny = $true
+    }
+    $a = Get-C3State "A"
+    $b = Get-C3State "B"
+    if ($b.dead -eq "true" -and [double]$b.hp -le 0) { break }
+    if ([double]$a.torpedoRemain -le 0.05 -and [double]$b.shieldRemain -le 0.05) {
+      $torpBefore = @(Get-C3Receipts "torpedo").Count
+      Send-C3Tap $script:c3Buttons.torpedo_px
+      $torpReceipt = Wait-C3NewReceipt "torpedo" $torpBefore 6
+      Assert-C3 ($torpReceipt.accepted -eq "true") "第 $Ordinal 次击杀鱼雷未受理 $($torpReceipt | ConvertTo-Json -Compress)"
+      $firedAny = $true
+    }
+    Start-Sleep -Milliseconds $(if ($firedAny) { 250 } else { 350 })
+  }
+  $dead = Wait-C3State @{ dead = "true"; hp = "0" } "B" 15
   $a = Wait-C3Condition {
     $sample = Get-C3State "A"
     if ($sample.level -eq "1" -and $sample.xpQuarters -eq "200" -and
@@ -176,11 +232,11 @@ function Invoke-C3KillBotForXp([int]$Ordinal) {
         (Test-C3ValueEqual $sample.dbXpQuarters "200") -and $Ordinal -eq 1) { return $sample }
     if ($sample.level -eq "2" -and $sample.xpQuarters -eq "0" -and $Ordinal -eq 2) { return $sample }
     return $null
-  } "第 $Ordinal 次击杀后 PC 经验门槛不符，实际死亡 $($dead.death)" 5
+  } "第 $Ordinal 次击杀后 PC 经验门槛不符，实际死亡 $($dead.death)" 10
   Save-C3Step "kill_$Ordinal" ([ordered]@{
-    ordinal = $Ordinal; ammo = "霰弹"; hpBeforeShot = $target.hp; targetHp = $dead.hp
+    ordinal = $Ordinal; ammo = "霰弹"; hpBeforeShot = $hpBeforeShot; targetHp = $dead.hp
     xp = $a.xp; xpQuarters = $a.xpQuarters; totalXp = $a.totalXp; level = $a.level
-    dbXpQuarters = $a.dbXpQuarters; wallet = $a.dbBalance; salvoDelta = $receipt.cooldownDelta
+    dbXpQuarters = $a.dbXpQuarters; wallet = $a.dbBalance; salvoDelta = $salvoDelta
   })
   return $a
 }
@@ -189,7 +245,7 @@ function Invoke-C3LearnSecond([int]$First, [int]$Target) {
   $prepared = Invoke-DuelCode server "return require('server.main').c3SkillProbe.prepare($First,$Target)"
   if ($prepared -notmatch "^C3_PREPARE first=$First target=$Target ") { throw "C3 发牌准备回执异常 $prepared" }
   Invoke-C3KillBotForXp 1 | Out-Null
-  Wait-C3BotRestored 25 | Out-Null
+  Wait-C3BotRestored 35 | Out-Null
   Invoke-C3KillBotForXp 2 | Out-Null
   $serverChoice = Wait-C3Condition {
     $a = Get-C3State "A"
@@ -232,10 +288,16 @@ function Invoke-C3TorpedoProbe([int]$Skill, [double]$ExpectedSpeed, [double]$Exp
     if ($sample.dead -ne "false" -or (ConvertTo-C3Number $sample.torpedoRemain) -gt 0.05 -or
         (ConvertTo-C3Number $ui.hudTorpedoCd) -gt 0.05) { return $null }
     return $sample
-  } "鱼雷测试前 PC 存活且装填就绪" 8
+  } "鱼雷测试前 PC 存活且装填就绪" 15
   Assert-C3Close (Get-C3State "A").torpedoSpeed $ExpectedSpeed 0.001 "技能 $Skill 鱼雷速度"
   Assert-C3Close (Get-C3State "A").torpedoCooldownTotal $ExpectedReload 0.001 "技能 $Skill 鱼雷冷却配置"
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',120,60,270)" | Out-Null
+  Move-C3Ship A 120 60 180
+  $null = Wait-C3Condition {
+    $a = Get-C3State "A"
+    if ($a.dead -ne "false" -or -not (Test-C3Heading $a.heading 180) -or
+        [double]$a.torpedoRemain -gt 0.05) { return $null }
+    return $a
+  } "鱼雷实射前 PC 已到 120,60 朝南且装填完成" 10
   Start-Sleep -Milliseconds 350
   $before = @(Get-C3Receipts "torpedo").Count
   Send-C3Tap $script:c3Buttons.torpedo_px
@@ -292,7 +354,7 @@ function Invoke-C3TorpedoProbe([int]$Skill, [double]$ExpectedSpeed, [double]$Exp
       if ((ConvertTo-C3Number $server.torpedoRemain) -gt 0.05 -or
           (ConvertTo-C3Number $ui.hudTorpedoCd) -gt 0.05) { return $null }
       return $ui
-    } "鱼雷冷却结束后 HUD 可再次开火" 12
+    } "鱼雷冷却结束后 HUD 可再次开火" 15
     $count = @(Get-C3Receipts "torpedo").Count
     Send-C3Tap $script:c3Buttons.torpedo_px
     $second = Wait-C3NewReceipt "torpedo" $count 6
@@ -312,9 +374,15 @@ function Invoke-C3CannonReloadProbe {
     if ($a.dead -ne "false" -or (ConvertTo-C3Number $a.cannonRemain) -gt 0.05 -or
         (ConvertTo-C3Number $ui.hudCannonCd) -gt 0.05) { return $null }
     return $a
-  } "火炮冷却验证前 PC 存活且装填就绪" 8
+  } "火炮冷却验证前 PC 存活且装填就绪" 15
   Assert-C3Close (Get-C3State "A").cannonCooldownTotal 5 0.001 "技能 19 火炮冷却配置"
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',120,60,270)" | Out-Null
+  Move-C3Ship A 120 60 180
+  $null = Wait-C3Condition {
+    $a = Get-C3State "A"
+    if ($a.dead -ne "false" -or -not (Test-C3Heading $a.heading 180) -or
+        [double]$a.cannonRemain -gt 0.05) { return $null }
+    return $a
+  } "火炮实射前 PC 已到 120,60 朝南且装填完成" 10
   Start-Sleep -Milliseconds 350
   $before = @(Get-C3Receipts "cannon").Count
   Send-C3Tap $script:c3Buttons.cannon_px
@@ -374,31 +442,25 @@ function Invoke-C3RepairProbe([int]$Skill, [double]$ExpectedHeal, [double]$Expec
     if (-not $ui.ContainsKey("repair_px")) { return $null }
     return $a
   } "损管按钮真实可用且不在冷却" 8
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',120,60,270)" | Out-Null
-  $null = Wait-C3Condition {
-    $a = Get-C3State "A"
-    if ([math]::Abs((ConvertTo-C3Number $a.x) - 120) -gt 1 -or
-        [math]::Abs((ConvertTo-C3Number $a.z) - 60) -gt 1) { return $null }
-    return $a
-  } "损管取样前 PC 已到港外 120,60" 4
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.hp('A',300)" | Out-Null
-  $null = Wait-C3State @{ hp = "300" } "A" 3
+  $hurt = Invoke-C3TorpedoDamageA 300
+  $hpBefore = [double]$hurt.hp
+  $expectedFirst = [math]::Min([double]$hurt.maxHp, $hpBefore + $ExpectedHeal)
   $ui = Wait-C3Condition {
     $sample = Get-C3Client
-    if ((ConvertTo-C3Number $sample.hp) -ne 300 -or $sample.ContainsKey("repair_px") -eq $false) { return $null }
+    if (-not (Test-C3ValueEqual $sample.hp ([string]$hpBefore)) -or $sample.ContainsKey("repair_px") -eq $false) { return $null }
     return $sample
-  } "客户端 HP 300 与可点按损管" 3
+  } "客户端同步鱼雷伤害后 HP $hpBefore 与可点按损管" 5
   Send-C3Tap $ui.repair_px
   $receipt = Wait-C3NewReceipt "repair" $beforeCount 5
   Assert-C3 ($receipt.accepted -eq "true" -and $receipt.kind -eq "repair") "损管点按未受理 $($receipt | ConvertTo-Json -Compress)"
   Assert-C3Close $receipt.cooldownDelta $ExpectedCooldown 0.1 "技能 $Skill 损管实际冷却"
-  Assert-C3Close $receipt.hp (300 + $ExpectedHeal) 0.001 "损管首次恢复"
+  Assert-C3Close $receipt.hp $expectedFirst 0.001 "损管首次恢复"
   $immediate = Wait-C3State @{ repairHeal = $ExpectedHeal; repairCooldown = $ExpectedCooldown } "A" 3
   Assert-C3 ((ConvertTo-C3Number $immediate.repairCdRemain) -gt 0) "损管未进入冷却"
   $ui = Wait-C3Client @{ repairAvailable = "false" } 3
   Assert-C3 ([double]$ui.hp -ge [double]$receipt.hp) "客户端未收到首跳损管"
   $data = [ordered]@{
-    skill = $Skill; hpBefore = 300; hpImmediate = $receipt.hp; heal = $immediate.repairHeal
+    skill = $Skill; hpBefore = $hpBefore; hpImmediate = $receipt.hp; heal = $immediate.repairHeal
     cooldown = $receipt.cooldownDelta; configuredCooldown = $immediate.repairCooldown
     repairUntilDelta = (ConvertTo-C3Number $immediate.repairAt) - (ConvertTo-C3Number $immediate.time)
     repairLabel = $ui.repairLabel
@@ -406,14 +468,14 @@ function Invoke-C3RepairProbe([int]$Skill, [double]$ExpectedHeal, [double]$Expec
   if ($FinishAllTicks) {
     $final = Wait-C3Condition {
       $a = Get-C3State "A"
-      $expectedFinal = 300 + 10 * $ExpectedHeal
+      $expectedFinal = [math]::Min([double]$hurt.maxHp, $hpBefore + 10 * $ExpectedHeal)
       if ([math]::Abs((ConvertTo-C3Number $a.hp) - $expectedFinal) -gt 0.001) { return $null }
       if ((ConvertTo-C3Number $a.repairRemain) -gt 0.05) { return $null }
       return $a
-    } "损管 1 次即时加 9 次周期恢复，共 $ExpectedHeal×10" 13
+    } "损管 1 次即时加 9 次周期恢复，共 $ExpectedHeal×10" 16
     $null = Wait-C3Client @{ hp = $final.hp; hudHp = $final.hp } 4
     $data.hpFinal = $final.hp
-    $data.totalHeal = (ConvertTo-C3Number $final.hp) - 300
+    $data.totalHeal = (ConvertTo-C3Number $final.hp) - $hpBefore
   }
   return $data
 }
@@ -443,27 +505,41 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   if ($before.chestActive -eq "true") {
     Assert-C3 ($batchBefore -eq 1) "仅首轮宝箱可直接 active，实际 batch=$batchBefore"
   } elseif ($before.chestActive -eq "false") {
-    Invoke-DuelCode server "return require('server.main').c3SkillProbe.expire_chest_respawn_timer()" | Out-Null
-    $before = Wait-C3Condition {
+    Assert-C3 ([double]$before.chestRespawn -gt [double]$before.time) "未激活宝箱应有真实刷新截止 $before"
+    if ($null -ne $script:c3LastChestClaimAt) {
+      Assert-C3Close $before.chestRespawn ($script:c3LastChestClaimAt + 180) 0.05 "宝箱刷新间隔应为真实 180 秒"
+    }
+    $waitUntil = [DateTime]::UtcNow.AddSeconds(210)
+    do {
+      Start-Sleep -Seconds 2
       $sample = Get-C3State "A"
-      if ($sample.chestActive -ne "true" -or [int]$sample.chestBatch -ne ($batchBefore + 1)) { return $null }
-      return $sample
-    } "宝箱第 $($batchBefore + 1) 批由正式 chest_respawn 发布" 4
-    Assert-C3 ($before.chestId -ne $oldChestId) "宝箱批次编号应变化，旧 $oldChestId"
+      if ($sample.chestActive -eq "true" -and [int]$sample.chestBatch -eq ($batchBefore + 1)) {
+        $before = $sample
+        break
+      }
+    } while ([DateTime]::UtcNow -lt $waitUntil)
+    Assert-C3 ($before.chestActive -eq "true" -and [int]$before.chestBatch -eq ($batchBefore + 1) -and
+        $before.chestId -ne $oldChestId) "宝箱第 $($batchBefore + 1) 批未按真实 180 秒刷新，旧 $oldChestId 现 $($before.chestId)"
   } else {
     throw "C3 宝箱状态异常 active=$($before.chestActive)"
   }
   Invoke-DuelCode server "return require('server.main').contestProbe.roll('chest',$Roll)" | Out-Null
-  Invoke-DuelCode server "return require('server.main').contestProbe.island(true)" | Out-Null
+  $markLine = Invoke-DuelCode server "local m=require('server.main'); local p=m.contestProbe.island_mark(-45,m.contestProbe.session('A').combat); return string.format('%.6f,%.6f',p.x,p.z)"
+  $mx, $mz = $markLine.Split(",")
+  $markX = [double]::Parse($mx, [Globalization.CultureInfo]::InvariantCulture)
+  $markZ = [double]::Parse($mz, [Globalization.CultureInfo]::InvariantCulture)
+  Move-C3Ship A $markX $markZ -45
   $ready = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Get-C3Client
     if ($a.dead -ne "false" -or $a.chestActive -ne "true" -or
-        [math]::Abs((ConvertTo-C3Number $a.x) - 166.049) -gt 1 -or
-        [math]::Abs((ConvertTo-C3Number $a.z) - 132.395) -gt 1) { return $null }
-    if ((ConvertTo-C3Number $a.cannonRemain) -gt 0.05 -or (ConvertTo-C3Number $ui.hudCannonCd) -gt 0.05) { return $null }
+        [math]::Abs((ConvertTo-C3Number $a.x) - $markX) -gt 1.5 -or
+        [math]::Abs((ConvertTo-C3Number $a.z) - $markZ) -gt 1.5 -or
+        -not (Test-C3Heading $a.heading -45)) { return $null }
+    if ((ConvertTo-C3Number $a.cannonRemain) -gt 0.05 -or (ConvertTo-C3Number $ui.hudCannonCd) -gt 0.05 -or
+        (ConvertTo-C3Number $a.sealRemain) -gt 0.05) { return $null }
     return @{ Server = $a; Client = $ui }
-  } "宝箱 $Row 开炮前 PC 已到海岛射位且火炮装填就绪" 10
+  } "宝箱 $Row 开炮前 PC 已航行至 island_mark 射位且火炮可用" 15
   $beforeAt = ConvertTo-C3Number $before.pickupAt
   $beforeId = $before.pickupId
   $shotBefore = @(Get-C3Receipts "cannon").Count
@@ -525,6 +601,7 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   Assert-C3 ((ConvertTo-C3Number $ui.noticeRemain) -gt 0.05) "宝箱 $Row 播报应仍在显示，剩余 $($ui.noticeRemain)"
   Assert-C3 ((ConvertTo-C3Number $ui.hudCannonCd) -gt 0) "宝箱 $Row 播报有效期内 HUD 应显示火炮冷却，实际 $($ui.hudCannonCd)"
   Assert-C3 ($hit.pickupMoved -eq "nil") "宝箱不应携带迷航标志"
+  $script:c3LastChestClaimAt = [double]$hit.pickupAt
   $stepName = if ($Tag) { "chest_${Tag}_row$Row" } else { "chest_row$Row" }
   Save-C3Step $stepName ([ordered]@{
     row = $Row; roll = $Roll; pickup = $hit.pickupId; batch = $hit.chestBatch
@@ -539,18 +616,19 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   return $settled.Server
 }
 
-function Invoke-C3BottlePickup([string]$Actor, [int]$Roll, [int]$Row) {
-  Wait-C3NoticeGone 6 | Out-Null
+function Invoke-C3BottlePickup([string]$Actor, [int]$Roll, [int]$Row, [double]$X, [double]$Z) {
+  if ($Actor -eq "A") { Wait-C3NoticeGone 6 | Out-Null }
   $before = Get-C3State $Actor
   $beforeAt = ConvertTo-C3Number $before.pickupAt
-  Invoke-DuelCode server "return require('server.main').contestProbe.bottle('$Actor',$Roll)" | Out-Null
+  Collect-C3Bottle $Actor $Roll $X $Z
   $after = Wait-C3Condition {
     $sample = Get-C3State $Actor
     $at = ConvertTo-C3Number $sample.pickupAt
     if ($sample.pickupRow -ne [string]$Row -or $sample.pickupStatus -ne "confirmed" -or
-        [double]::IsNaN($at) -or $at -le $beforeAt) { return $null }
+        [double]::IsNaN($at)) { return $null }
+    if (-not [double]::IsNaN($beforeAt) -and $at -le $beforeAt) { return $null }
     return $sample
-  } "船体接触漂流瓶 roll=$Roll 应命中第 $Row 行且已生效" 4
+  } "船体接触漂流瓶 roll=$Roll 应命中第 $Row 行且已生效" 10
   Assert-C3 ($after.pickupXpQuarters -ceq "nil" -or (Test-C3ValueEqual $after.pickupXpQuarters "0")) "漂流瓶第 $Row 行不携带经验"
   return $after
 }
@@ -563,55 +641,32 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     diamonds = $initial.diamonds; xp = $initial.xp; isolation = $initial.scope
   })
 
-  $rows = @(
-    @{ Roll = 20; Row = 2; Need = "300_万贝里" }, @{ Roll = 35; Row = 3; Need = "500_万贝里" },
-    @{ Roll = 50; Row = 4; Need = "700_万贝里" }, @{ Roll = 60; Row = 5; Need = "1,000_万贝里" },
-    @{ Roll = 75; Row = 6; Need = "50_钻石" }, @{ Roll = 85; Row = 7; Need = "100_钻石" },
-    @{ Roll = 90; Row = 8; Need = "200_钻石" }, @{ Roll = 97; Row = 9; Need = "25_经验" },
-    @{ Roll = 100; Row = 10; Need = "50_经验" }
-  )
-  foreach ($item in $rows) {
-    Invoke-C3ChestReward $item.Roll $item.Row $item.Need | Out-Null
-  }
-  $afterChest = Wait-C3State @{
-    dead = "false"; level = "1"; xpQuarters = "300"; xp = "75"; dbBalance = "2500"
-    diamonds = "350"; dbXpQuarters = "300"
-  } "A" 3
-  $uiChest = Wait-C3Client @{ hp = $afterChest.hp; balance = "2500"; diamonds = "350"; xp = "75" } 4
-  Save-C3Step "chests_done" ([ordered]@{
-    rows = "2..10"; wallet = $afterChest.dbBalance; diamonds = $afterChest.diamonds
-    xp = $afterChest.xp; xpQuarters = $afterChest.xpQuarters; hudDiamonds = $uiChest.diamonds
-  })
+  Start-C3Helm -Bottles '20,-80;48,-80;76,-80;104,-80;132,-80;160,-80;188,-80;216,-80'
+  Move-C3Ship A 130 10
 
-  $null = Invoke-DuelCode server "return require('server.main').c3SkillProbe.stock_bottles(12)"
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  $null = Set-C3Arena 120 89.35 60 270
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('B',89.35,60,90)" | Out-Null
-  Start-Sleep -Milliseconds 350
-
-  $row11 = Invoke-C3BottlePickup "A" 25 11
+  $row11 = Invoke-C3BottlePickup "A" 25 11 20 -80
   $ui11 = Wait-C3Notice "50_万贝里"
-  Assert-C3 (Test-C3ValueEqual $row11.dbBalance "2550") "漂流瓶11行后主档贝里应为2550"
+  Assert-C3 (Test-C3ValueEqual $row11.dbBalance "50") "漂流瓶11行后主档贝里应为50"
   Save-C3Step "bottle_row11" ([ordered]@{ row = 11; roll = 25; wallet = $row11.dbBalance; notice = $ui11.notice })
-  $row12 = Invoke-C3BottlePickup "A" 40 12
+  $row12 = Invoke-C3BottlePickup "A" 40 12 48 -80
   $ui12 = Wait-C3Notice "100_万贝里"
-  Assert-C3 (Test-C3ValueEqual $row12.dbBalance "2650") "漂流瓶12行后主档贝里应为2650"
+  Assert-C3 (Test-C3ValueEqual $row12.dbBalance "150") "漂流瓶12行后主档贝里应为150"
   Save-C3Step "bottle_row12" ([ordered]@{ row = 12; roll = 40; wallet = $row12.dbBalance; notice = $ui12.notice })
 
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.hp('A',300)" | Out-Null
-  $hurt = Wait-C3State @{ hp = "300" } "A" 3
-  $heal = Invoke-C3BottlePickup "A" 70 15
-  $expectedHealHp = 300 + 0.2 * (ConvertTo-C3Number $heal.maxHp)
+  $hurt = Invoke-C3TorpedoDamageA 300
+  $hpBeforeBottleHeal = [double]$hurt.hp
+  $heal = Invoke-C3BottlePickup "A" 70 15 76 -80
+  $expectedHealHp = [math]::Min([double]$heal.maxHp, $hpBeforeBottleHeal + 0.2 * [double]$heal.maxHp)
   Assert-C3Close $heal.hp $expectedHealHp 0.001 "漂流瓶15行应回复最大生命的20%"
   $ui15 = Wait-C3Notice "生命符（回复_20%）"
   Save-C3Step "bottle_row15" ([ordered]@{
-    row = 15; roll = 70; hpBefore = 300; hpAfter = $heal.hp; maxHp = $heal.maxHp
-    heal = (ConvertTo-C3Number $heal.hp) - 300; notice = $ui15.notice
+    row = 15; roll = 70; hpBefore = $hpBeforeBottleHeal; hpAfter = $heal.hp; maxHp = $heal.maxHp
+    heal = (ConvertTo-C3Number $heal.hp) - $hpBeforeBottleHeal; notice = $ui15.notice
   })
 
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Start-Sleep -Milliseconds 400
-  $storm = Invoke-C3BottlePickup "B" 80 16
+  Move-C3Ship A 76 -80
+  Move-C3Ship B 104 -40
+  $storm = Invoke-C3BottlePickup "B" 80 16 104 -80
   $slowed = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Get-C3Client
@@ -627,7 +682,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     hp = $slowed.A.hp
   })
 
-  $boost = Invoke-C3BottlePickup "A" 60 14
+  $boost = Invoke-C3BottlePickup "A" 60 14 132 -80
   $boosted = Wait-C3Condition {
     $a = Get-C3State "A"
     $delta = (ConvertTo-C3Number $a.boostAt) - (ConvertTo-C3Number $boost.pickupAt)
@@ -641,7 +696,10 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     speedBefore = $slowed.A.speedFactor; speedAfter = $boosted.speedFactor; notice = $ui14.notice
   })
 
-  $shield = Invoke-C3BottlePickup "A" 50 13
+  Move-C3Ship B 110 -108
+  Move-C3Ship B 174 -92
+  $null = Wait-C3State @{ dead = "false"; hull = "true" } "B" 10
+  $shield = Invoke-C3BottlePickup "A" 50 13 160 -80
   $guarded = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Wait-C3Client @{ hudShield = "true" } 2
@@ -651,23 +709,34 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     return @{ A = $a; UI = $ui }
   } "漂流瓶13行护盾持续10秒并在客户端生效" 4
   $ui13 = Wait-C3Notice "无敌盾（10_秒）"
-  $hpBeforeShot = $guarded.A.hp
-  $fired = Invoke-DuelCode server "return require('server.main').contestProbe.fire()"
-  Assert-C3 ($fired -match ":salvo:") "护盾期间机器人真实开炮失败，实际 $fired"
+  $aBeforeFire = Get-C3State "A"
+  $hpBeforeShot = $aBeforeFire.hp
+  $aimX = ([double]$aBeforeFire.x).ToString("F3", [Globalization.CultureInfo]::InvariantCulture)
+  $aimZ = ([double]$aBeforeFire.z).ToString("F3", [Globalization.CultureInfo]::InvariantCulture)
+  $fireRaw = Invoke-DuelCode server "return require('server.main').c3SkillProbe.bot_fire_at('cannon',$aimX,$aimZ)"
+  $botFire = Read-ProbeFields $fireRaw "C3_BOT_FIRE"
+  Assert-C3 ($botFire.accepted -eq "true" -and $botFire.salvo -cne "nil") "护盾期间乙真实开炮失败，实际 $fireRaw"
+  $botSalvo = $botFire.salvo
   $blocked = Wait-C3Condition {
     $a = Get-C3State "A"
     if ((ConvertTo-C3Number $a.activeSalvos) -ne 0) { return $null }
     return $a
   } "护盾吸收机器人炮弹后区域清空" 5
-  Assert-C3Close $blocked.hp $hpBeforeShot 0.001 "护盾期间受炮击不应掉血"
+  Assert-C3 ([double](Get-C3State "B").cannonRemain -gt 0) "乙开炮后应进入真实火炮冷却"
+  Assert-C3Close $blocked.hp ([double]$hpBeforeShot) 0.001 "护盾期间受炮击不应掉血"
   Assert-C3 ((ConvertTo-C3Number $guarded.A.shieldRemain) -gt 0) "吸收炮弹时护盾尚未过期"
   Save-C3Step "bottle_row13" ([ordered]@{
     row = 13; roll = 50; shieldSeconds = (ConvertTo-C3Number $guarded.A.shieldAt) - (ConvertTo-C3Number $shield.pickupAt)
-    hp = $blocked.hp; botSalvo = $fired; notice = $ui13.notice
+    hp = $blocked.hp; botSalvo = $botSalvo; notice = $ui13.notice
   })
 
   $driftBefore = Get-C3State "A"
-  Invoke-DuelCode server "return require('server.main').contestProbe.drift(false)" | Out-Null
+  Invoke-DuelCode server "return require('server.main').c3SkillProbe.arm_drift_rng(220,-140)" | Out-Null
+  try {
+    $null = Invoke-C3BottlePickup "A" 81 17 188 -80
+  } finally {
+    Invoke-DuelCode server "return require('server.main').c3SkillProbe.disarm_drift_rng()" | Out-Null
+  }
   $drifted = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Get-C3Client
@@ -678,7 +747,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     if ([math]::Abs((ConvertTo-C3Number $ui.x) - (ConvertTo-C3Number $a.x)) -gt 1 -or
         [math]::Abs((ConvertTo-C3Number $ui.z) - (ConvertTo-C3Number $a.z)) -gt 1) { return $null }
     return @{ A = $a; UI = $ui }
-  } "漂流瓶17行迷航把甲实际移离原位且客户端同步服务端落点" 4
+  } "漂流瓶17行迷航把甲实际移离原位且客户端同步服务端落点" 6
   $ui17 = Wait-C3Notice "迷航_·_已安全转移"
   Assert-C3 ((ConvertTo-C3Number $drifted.A.x) -ne (ConvertTo-C3Number $driftBefore.x)) "迷航应改变实际坐标"
   Save-C3Step "bottle_row17" ([ordered]@{
@@ -687,9 +756,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     client = "$($drifted.UI.x),$($drifted.UI.z)"; notice = $ui17.notice
   })
 
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Start-Sleep -Milliseconds 400
-  $seal = Invoke-C3BottlePickup "A" 100 18
+  $seal = Invoke-C3BottlePickup "A" 100 18 216 -80
   $sealed = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Get-C3Client
@@ -730,6 +797,26 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     receipts = @($denials | ForEach-Object { "$($_.control):$($_.accepted):$($_.serverReason):#$($_.seq)" }) -join ","
   })
 
+  $rows = @(
+    @{ Roll = 20; Row = 2; Need = "300_万贝里" }, @{ Roll = 35; Row = 3; Need = "500_万贝里" },
+    @{ Roll = 50; Row = 4; Need = "700_万贝里" }, @{ Roll = 60; Row = 5; Need = "1,000_万贝里" },
+    @{ Roll = 75; Row = 6; Need = "50_钻石" }, @{ Roll = 85; Row = 7; Need = "100_钻石" },
+    @{ Roll = 90; Row = 8; Need = "200_钻石" }, @{ Roll = 97; Row = 9; Need = "25_经验" },
+    @{ Roll = 100; Row = 10; Need = "50_经验" }
+  )
+  foreach ($item in $rows) {
+    Invoke-C3ChestReward $item.Roll $item.Row $item.Need | Out-Null
+  }
+  $afterChest = Wait-C3State @{
+    dead = "false"; level = "1"; xpQuarters = "300"; xp = "75"; dbBalance = "2650"
+    diamonds = "350"; dbXpQuarters = "300"
+  } "A" 4
+  $uiChest = Wait-C3Client @{ hp = $afterChest.hp; balance = "2650"; diamonds = "350"; xp = "75" } 4
+  Save-C3Step "chests_done" ([ordered]@{
+    rows = "2..10"; wallet = $afterChest.dbBalance; diamonds = $afterChest.diamonds
+    xp = $afterChest.xp; xpQuarters = $afterChest.xpQuarters; hudDiamonds = $uiChest.diamonds
+  })
+
   Invoke-DuelCode server "return require('server.main').contestProbe.verify()" | Out-Null
   $persisted = Wait-C3Condition {
     $fresh = Invoke-DuelCode server "return require('server.main').contestProbe.fresh"
@@ -750,6 +837,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
 function Invoke-C3Skills {
   $expectedFirst = [string]$FirstSkill
   $targetSecond = $case.second
+  $script:c3LastChestClaimAt = $null
   $report.phase = "c3_skills_$Scenario"
   Save-Report
   try {
