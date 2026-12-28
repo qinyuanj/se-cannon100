@@ -71,7 +71,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(0, stats.writing)
   end)
 
-  local function exercise(full, returnToBattle)
+  local function exercise(full, returnToBattle, disconnected)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -143,7 +143,16 @@ describe("样板负载 PC 探针", function()
       assert.is_true(volley.volleyHits > 0)
       assert.equal(30, volley.battleSteps)
       assert.equal(1.5, volley.battleMax)
-      probe.aim(returnToBattle)
+      if disconnected ~= "volley" then probe.aim(returnToBattle) end
+    end
+    if disconnected then
+      for _ = 1, 750 do bus:frame(0.1) end
+      local closed = read()
+      assert.equal("stopped", closed.phase)
+      assert.equal("true", closed.cleaned)
+      assert.equal(7, closed.releaseAttempts)
+      assert.equal("true", probe.stop():match("cleaned=(%w+)"))
+      return formed, probe.firing(), closed
     end
     for _ = 1, 110 do bus:frame(0.1) end
     local fired = read()
@@ -206,6 +215,24 @@ describe("样板负载 PC 探针", function()
     assert.equal(160, fired.peakInFlight)
     assert.is_true(fired.autoHits > 0 and fired.steadyWrites > 0)
     assert.equal("true", closed.cleaned)
+  end)
+
+  it("客户端失联后服务端自主停火清场，保留停测前的满阶持续交火回执", function()
+    local _, firing, closed = exercise(true, true, "aim")
+    assert.equal("complete", closed.stopReason)
+    assert.is_true(closed.steadySeconds >= 60 and closed.steadySeconds < 65)
+    assert.matches("phase=firing", firing)
+    assert.matches("enabled=8 ", firing)
+    assert.matches("peakInFlight=160 ", firing)
+    assert.equal(0, closed.botLeases)
+    assert.equal(0, closed.inFlight)
+  end)
+
+  it("首轮齐射后客户端未再启动自瞄也能超时清场", function()
+    local _, _, closed = exercise(true, true, "volley")
+    assert.equal("volley_timeout", closed.stopReason)
+    assert.equal(0, closed.autoCannon)
+    assert.equal(0, closed.steadySeconds)
   end)
 
   it("满阶隔离新档让实连船与七艘机器人都以七阶出港并在同刻实发", function()

@@ -36,6 +36,9 @@ local knownReasons = {
 }
 for _, reason in pairs(require("server.rules.profile_schema").CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
+local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
+local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
+local RAMP_SECONDS = 3
 local windows = {}
 local stats = {
   respawns = 0, redepartures = 0,
@@ -95,6 +98,9 @@ local function finish_window(at)
     stats.idleSeconds = stats.idleSeconds + seconds
   end
   windows[#windows + 1] = string.format("%.3f:%d:%d:%d:%s", seconds, alive, targets, shots, active and "on" or "off")
+  print("M2_LOAD WINDOW " .. windows[#windows] .. " steady=" .. stats.steadySeconds
+    .. " cannon=" .. stats.autoCannon .. " torpedo=" .. stats.autoTorpedo .. " hits=" .. stats.autoHits
+    .. " writes=" .. stats.steadyWrites .. " returned=" .. stats.steadyReturned)
   begin_window(at)
 end
 
@@ -234,9 +240,21 @@ local function enable_aim(session)
     stats.enabled = stats.enabled + 1
     if stats.enabled == batch.size then
       steady = now()
+      stats.rampSeconds = steady - aiming
+      print("M2_LOAD STEADY enabled=" .. stats.enabled .. " ramp=" .. stats.rampSeconds)
       begin_window(steady)
     end
   end)
+end
+
+local function advance_aim(at)
+  if not aimQueue then return end
+  local due = math.min(#aimQueue, 1 + math.floor((at - aiming) * #aimQueue / RAMP_SECONDS))
+  while stats.requested < due do
+    stats.requested = stats.requested + 1
+    enable_aim(aimQueue[stats.requested])
+  end
+  if stats.requested == #aimQueue then aimQueue = nil end
 end
 
 function probe.aim(redeploy)
@@ -245,8 +263,46 @@ function probe.aim(redeploy)
   returnToBattle = redeploy
   stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
   stats.volleyMax = battleMs[#battleMs] or 0
-  for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
+  print("M2_LOAD AIM volleyHits=" .. stats.volleyHits .. " inFlight=" .. in_flight())
+  local sessions = registry.list_active_sessions(reg)
+  if redeploy and batch.size > 8 then
+    aimQueue, stats.requested = sessions, 0
+    advance_aim(aiming)
+  else
+    for _, session in ipairs(sessions) do enable_aim(session) end
+  end
   return probe.read()
+end
+
+function probe.firing()
+  return firingSample or probe.read()
+end
+
+local function supervise()
+  local at = now()
+  if stopped then
+    if nextCleanupCheck and at < nextCleanupCheck then return end
+    nextCleanupCheck = at + 0.5
+    if at - stopped >= 90 or probe.read():find("cleaned=true", 1, true) then
+      guard:Disconnect()
+    end
+    return
+  end
+  if not completedAt and stats.steadySeconds >= ACTIVE_SECONDS then completedAt = at end
+  local reason
+  if failure then reason = "failed"
+  elseif completedAt and at - completedAt >= 1 then reason = "complete"
+  elseif not aiming and at - firing >= VOLLEY_TIMEOUT then reason = "volley_timeout"
+  elseif aiming and at - aiming >= AIM_TIMEOUT then reason = "aim_timeout"
+  end
+  if reason then
+    stats.stopReason = reason
+    firingSample = probe.read()
+    print("M2_LOAD STOP " .. firingSample)
+    probe.stop()
+  else
+    advance_aim(at)
+  end
 end
 
 function probe.fire(deferAim)
@@ -259,13 +315,18 @@ function probe.fire(deferAim)
   if not ok then error(totals) end
   for key, value in pairs(totals) do stats[key] = value end
   stats.peakInFlight = in_flight()
+  print("M2_LOAD VOLLEY cannon=" .. stats.cannon .. " torpedo=" .. stats.torpedo
+    .. " inFlight=" .. stats.peakInFlight .. " fireMs=" .. stats.fireMs)
   if not deferAim then return probe.aim() end
+  guard = run.Heartbeat:Connect(supervise)
   return probe.read()
 end
 
 function probe.stop()
   if batch and not stopped then
     stopped, stopWrites = now(), writes.writes
+    aimQueue = nil
+    if guard and not firingSample then guard:Disconnect() end
     aim.select_target = selectTarget
     runtime.hooks.onSimulationStep, battle.advance = simulate, advance
     runtime.submit_weapon_intent = submit

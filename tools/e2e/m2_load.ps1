@@ -19,10 +19,18 @@ function Read-M2View([string]$Method = "read") {
   return $view
 }
 
+function Save-M2Checkpoint([string]$Stage) {
+  $report.phase = "load_$Stage"
+  $report.loadStages[$Stage] = [DateTime]::UtcNow.ToString("o")
+  Save-Report
+  Write-Host "[M2] $Stage $($report.loadStages[$Stage])"
+}
+
 function Invoke-M2Load {
   $size = [int]$Scenario.Substring(4)
   $cannon, $torpedo = if ($FullTier) { 18, 2 } else { 3, 1 }
   $report.loadWindows = [ordered]@{}
+  $report.loadStages = [ordered]@{}
   $report.manualReview = @{ steering = "pending"; impact = "pending" }
   Start-C3Helm
   Move-C3Ship A 123.5 64
@@ -68,27 +76,36 @@ function Invoke-M2Load {
       if ($sample.inFlight -eq "0" -and [int]$sample.battleSteps -gt 0) { return $sample }
     } "首轮弹道未结算" 60 | Out-Null
     $report.loadWindows.volley = Read-M1Metrics $metricsHandle -Split
+    Save-M2Checkpoint volleyResolved
     Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))" | Out-Null
-    if ($FullTier) { Move-C3Ship A 120 67 }
+    Save-M2Checkpoint aimRequested
+    if ($FullTier) {
+      Move-C3Ship A 120 67
+      Save-M2Checkpoint steeringComplete
+    }
     $impact = Wait-Duel {
       $view = Read-M2View
       if ([int]$view.damageTexts -gt 0 -and $view.sample -ne "none") { return $view }
     } "客户端缺少有效受击与飘字" 60
-    Save-C3Step impact $impact
+    Save-M2Checkpoint impactReceived
     if ($impact.sample -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "受击标识异常" }
     $matchHit = Read-M2Load "read('$($impact.sample)')"
     if ($matchHit.matched -ne "true") { throw "双端命中不符 $($impact.sample)" }
+    Save-M2Checkpoint impactMatched
+    Save-C3Step impact $impact
     $autoImpact = Wait-Duel {
       $view = Read-M2View
       if ($view.latest -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "自瞄受击标识异常" }
       $matchHit = Read-M2Load "read('$($view.latest)')"
       if ($matchHit.autoMatched -eq "true") { return $view }
     } "缺少双端一致的自瞄命中" 60
+    Save-M2Checkpoint autoMatched
     Save-C3Step autoImpact $autoImpact
     $stableSeconds = if ($FullTier) { 60 } else { 12 }
     $firing = Wait-Duel {
-      $sample = Read-M2Load
+      $sample = Read-M2Load "firing()"
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
+      if ($sample.stopReason) { throw "服务端提前停火 $($sample.stopReason)" }
       if (-not $FullTier -and [int]$sample.alive -lt 2 -and [double]$sample.idleSeconds -gt 0) { return $sample }
       Save-Report
       Start-Sleep -Seconds 1
@@ -113,6 +130,10 @@ function Invoke-M2Load {
     foreach ($key in "autoCannon","autoTorpedo","volleyHits","autoHits","hits","battleSteps","steadySteps") {
       if ([int]$firing[$key] -le 0) { throw "自瞄交火缺少 $key" }
     }
+  } catch {
+    $report.loadFailure = @{ phase = $report.phase; error = [string]$_ }
+    Save-Report
+    throw
   } finally {
     try {
       $report.stopRequested = Read-M2Load "stop()"
