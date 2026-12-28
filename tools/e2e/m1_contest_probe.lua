@@ -215,9 +215,31 @@ function probe.island_mark(heading, state)
   return { x = center.x - origin.x - range * dx, z = center.z - origin.z - range * dz, dx = dx, dz = dz }
 end
 
+function probe.claim_status(id)
+  local objects = server and runtime.areaState.objects or runtime.syncState.area.objects
+  local fields = { "M1_COLLECTED", "id=" .. id, "inArea=" .. tostring(objects[id] ~= nil) }
+  if server then
+    local active = runtime.pickups.bottles[id] ~= nil
+    for _, site in ipairs(runtime.pickups.sites) do
+      if site.active and site.object.id == id then active = true end
+    end
+    fields[#fields + 1] = "inPool=" .. tostring(active)
+  else
+    local visible = false
+    for _, model in ipairs(main.rewardPresenter:get_models()) do
+      if model.id == id then visible = true end
+    end
+    fields[#fields + 1] = "model=" .. tostring(visible)
+    fields[#fields + 1] = "claims=" .. tostring(probe.claimCounts[id] or 0)
+  end
+  return table.concat(fields, " ")
+end
+
 if not server then
+  probe.claimCounts = {}
   local previous = runtime.hooks.onPickupClaim
   local function watch(instance, claim)
+    probe.claimCounts[claim.id] = (probe.claimCounts[claim.id] or 0) + 1
     probe.lastClaim = claim.id .. "/" .. claim.voyageId
     if previous then previous(instance, claim) end
   end
@@ -366,12 +388,16 @@ function probe.verify()
         local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
         profile_fields(profile, add)
         add("schema", profile.schemaVersion)
+        add("growthXpQuarters", profile.growth.xpQuarters)
         add("ammo", profile.equipment.ammoId)
         add("choices", #profile.growth.choices)
         add("autoOwned", profile.entitlements.autoAimOwned)
         add("autoEnabled", profile.entitlements.autoAimEnabled)
         for i, death in ipairs(profile.deathHistory) do
           add("death" .. i, table.concat({ death.deathId, death.settlementMode, death.newVoyageId }, "/"))
+        end
+        for i, debit in ipairs(profile.reconciliation.outgoingDeaths) do
+          add("debit" .. i, record_status(debit))
         end
         for i, credit in ipairs(profile.reconciliation.incomingKills) do
           add("credit" .. i, record_status(credit))
@@ -485,6 +511,31 @@ function probe.release_berths(failFirst)
   return "released"
 end
 
+local ammoWatch
+function probe.watch_switch()
+  assert(not ammoWatch, "已开始观察在途切弹")
+  local pc = session("A")
+  local target = assert(session("B"))
+  assert(pc.combat.ammoId == 1 and target.combat.hp == 500, "切弹前需要霰弹和满血靶船")
+  probe.ammoSwitch = "waiting"
+  ammoWatch = run.Heartbeat:Connect(function()
+    if pc.combat.ammoId ~= 2 then return end
+    ammoWatch:Disconnect()
+    ammoWatch = nil
+    probe.ammoSwitch = "missed"
+    for id, shot in pairs(runtime.areaState.shotsBySalvo) do
+      local salvo = runtime.areaState.objects[id]
+      if salvo and salvo.voyageId == pc.voyageId and salvo.weapon == "cannon" then
+        probe.ammoSwitch = string.format(
+          "M1_SWITCH id=%s ammo=%s damage=%s count=%d current=%d hp=%s fired=%.6f switched=%.6f ready=%.6f",
+          id, salvo.ammo, tostring(shot.damage), #salvo.inFlight, pc.combat.ammoId, tostring(target.combat.hp),
+          salvo.firedAt, world:GetServerTime(), pc.combat.cooldowns.cannon)
+      end
+    end
+  end)
+  return "ready"
+end
+
 function probe.fire(weapon)
   local result = runner:submit_weapon(botId, { weapon = weapon or "cannon", aimMode = "tap" })
   if result.accepted then probe.lastShot = result.payload end
@@ -499,6 +550,7 @@ end
 function probe.stop()
   if probe.story then probe.story.stop() end
   fault = nil
+  if ammoWatch then ammoWatch:Disconnect() end
   if capacities then probe.release_berths() end
   if spawnHook then runtime.hooks.onSessionSpawned = spawnHook end
   if sea then

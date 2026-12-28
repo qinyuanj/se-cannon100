@@ -256,8 +256,41 @@ return "waiting"
   }
 }
 
+function Confirm-C3InFlightAmmo($Revived, $Bot) {
+  $buttons = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) M1_A3
+  Assert-C3 ($buttons.voyage -ceq $Revived.voyage -and $buttons.grape_px -and $buttons.solid_px) "复活后弹位与航次不符"
+  Read-DuelProbe client m1_combat_probe | Out-Null
+  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
+  Send-WeaponTouch grape
+  Wait-C3Contest A @{ voyage = $Revived.voyage; ammo = 1; salvos = 0 } "霰弹就绪" | Out-Null
+  Wait-C3Contest PC @{ ammo = 1; wallet = 50 } "客户端切换霰弹" | Out-Null
+  Invoke-DuelCode server "return require('server.main').contestProbe.watch_switch()" | Out-Null
+  Send-WeaponTouch cannon
+  Send-WeaponTouch solid
+  $line = Wait-Duel {
+    $sample = Invoke-DuelCode server "return require('server.main').contestProbe.ammoSwitch"
+    if ($sample -ne "waiting") { return $sample }
+  } "未收到切弹回执"
+  if ($line -eq "missed") { throw "切换实心弹时旧齐射已结束" }
+  $switch = Read-ProbeFields $line M1_SWITCH
+  Assert-C3Fields $switch @{ ammo = "grape"; current = 2; damage = 40; count = 3; hp = 500 } "切换时的在途霰弹"
+  Assert-C3 ([double]$switch.switched -gt [double]$switch.fired -and
+      [math]::Abs([double]$switch.ready - [double]$switch.fired - 6) -lt 0.001) "切弹改变了齐射装填 $line"
+  $target = Wait-C3Contest B @{ voyage = $Bot.voyage; hp = 420; salvos = 0 } "霰弹原伤害"
+  $frame = Wait-Duel {
+    $view = Invoke-DuelCode client "return require('client.main').combatProbe.read()"
+    if (Test-DuelShipHp $view $Bot.voyage 420) { return $view }
+  } "客户端未收到切弹后的生命值"
+  $hits = @($frame -split "\r?\n" | Where-Object { $_.StartsWith("salvo=$($switch.id) index=") })
+  Assert-C3 ((Test-DuelHit ($hits -join "`n") $Bot.voyage 1 460 "3") -and
+      (Test-DuelHit ($hits -join "`n") $Bot.voyage 2 420 "3")) "切弹后缺少原齐射两枚霰弹命中回执 $frame"
+  $pc = Wait-C3Contest PC @{ ammo = 2; wallet = 50 } "客户端应保留实心弹与余额"
+  Save-C3Step "shop_switch_in_flight" ([ordered]@{
+    switch = $switch; hits = $hits; targetHp = $target.hp; ammo = $pc.ammo
+  })
+}
+
 function Invoke-C3Shop {
-  Read-DuelProbe client m1_weapon_probe | Out-Null
   Read-DuelProbe client m1_shop_probe | Out-Null
   Read-DuelProbe client m1_contest_probe | Out-Null
   Read-DuelProbe server m1_contest_probe | Out-Null
@@ -357,6 +390,7 @@ function Invoke-C3Shop {
     serverWallet = [double]$revived.wallet; clientWallet = [double]$pc.wallet; ammo = [int]$revived.ammo
     history = [int]$profFinal.A.history; route = $profFinal.A.route; shieldDuration = [double]$revived.shieldDuration
   })
+  Confirm-C3InFlightAmmo $revived $b
 }
 
 function Invoke-C3ShopBack {

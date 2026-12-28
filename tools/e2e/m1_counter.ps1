@@ -1,36 +1,3 @@
-function Read-C3Profiles {
-  Invoke-DuelCode server "return require('server.main').contestProbe.verify()" | Out-Null
-  $lines = Wait-Duel {
-    $fresh = Invoke-DuelCode server "return require('server.main').contestProbe.fresh"
-    if ($fresh -ne "pending") { return $fresh }
-  } "双档读回"
-  $rows = $lines -split "\r?\n"
-  if ($rows.Count -ne 2) { throw "双档回执不全 $lines" }
-  $a = Read-ProbeFields $rows[0] A
-  $b = Read-ProbeFields $rows[1] B
-  if ($a.balance -ne "320" -or $a.ammo -ne "2" -or $a.owned.Split(",") -notcontains "2" -or $a.inCount -ne "2" -or
-      $b.history -ne "2" -or $b.outCount -ne "2" -or -not $a.xp -or [double]$a.xp -ne 0) {
-    throw "双档装备、余额或两次击沉记录异常 $lines"
-  }
-  return @{ A = $a; B = $b }
-}
-
-function Read-C3Growth {
-  $pair = Read-C3Profiles
-  $a, $b = $pair.A, $pair.B
-  if ($a.skills -ne "10,19" -or $a.level -ne "2" -or $a.history -ne "0" -or $b.balance -ne "50" -or
-      $a.incoming -cne "$($b.lastDeath)/credited/60/200") {
-    throw "续测档和阵亡记录不符 $($pair | ConvertTo-Json -Compress)"
-  }
-  foreach ($i in 1, 2) {
-    $id, $route, $voyage = $b["death$i"].Split("/")
-    if (-not $id -or -not $voyage -or $route -ne "normal" -or $a["credit$i"] -cne "$id/credited/60/200") {
-      throw "第 $i 笔击沉未与乙的普通复活对齐 $id"
-    }
-  }
-  return $pair
-}
-
 function Wait-C3Counter([string]$Side, [string]$Call, [string]$Prefix) {
   return Wait-Duel {
     $line = Invoke-DuelCode $Side "return require('$Side.main').contestProbe.counter.$Call"
@@ -43,7 +10,8 @@ function Invoke-C3Rejoin {
   $other = Wait-Contest B @{ balance = 50; hp = 500; hull = "true" }
   foreach ($side in "client", "server") { Read-DuelProbe $side m1_counter_probe | Out-Null }
   $watch = Wait-C3Counter client "watch('$($old.voyage)')" M1_WATCH
-  if (($PlayerSide -eq "B" -and $watch.bar -ne "true") -or $watch.voyage -cne $old.voyage) {
+  $bar = if ($PlayerSide -eq "B") { "true" } else { "not_applicable" }
+  if ($watch.bar -ne $bar -or $watch.voyage -cne $old.voyage) {
     throw "离场前未见甲的血条或航次不符"
   }
   Save-C3Step "watch" @{ old = $watch; B = $other }
@@ -82,7 +50,7 @@ function Invoke-C3Rejoin {
     entry = $self.entry; voyage = $self.voyage; hp = [int]$self.hp; wallet = $self.balance
     chosen = $self.skills; bounty = $self.bounty; streak = $self.streak; controllable = "true"
   }
-  $profiles = Read-C3Growth
+  $profiles = Read-ContestGrowth
   Save-C3Step "rejoin" @{
     A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; profiles = $profiles
   }
@@ -130,10 +98,11 @@ function Invoke-C3Counter {
     balance = 320; ammo = 2; reload = 6; history = 1; lastDeath = $dead.death; removed = 19; death = "nil"
     hull = "true"; route = "normal"; shieldDuration = 5
   } 30
-  $profiles = Read-C3Profiles
+  $profiles = Read-ContestSettlement
   if ($alive.voyage -eq $victim.voyage -or [double]$alive.spawned -lt [double]$dead.reviveAt -or
       $profiles.A.lastDeath -cne $dead.death -or $profiles.A.removed -ne "19" -or $profiles.A.skills -ne "10" -or
       $profiles.A.level -ne "1" -or $profiles.A.history -ne "1" -or $profiles.B.incoming -cne $won.incoming -or
+      $profiles.A.outgoing -cne "$($dead.death)/confirmed/$bounty/300" -or $profiles.B.growthXpQuarters -ne "300" -or
       $profiles.B.balance -ne "$balance" -or [double]$profiles.B.xp -ne 75) {
     throw "甲复活或乙反杀的持久账不符 $($profiles | ConvertTo-Json -Compress)"
   }
@@ -165,8 +134,8 @@ function Confirm-C3Handoff {
     $a = Wait-Contest A @{ balance = 320; level = 2; xp = 0; goal = 150; skills = "10,19"; streak = 0; bounty = 70 }
     $b = Wait-Contest B @{ balance = 50; history = 2; hp = 500 } 25
     $pc = Wait-Contest PC @{ chosen = "10,19"; wallet = 320; goal = 150; progress = 0; hp = 600 }
-    $first = Read-C3Growth
-    $second = Read-C3Growth
+    $first = Read-ContestGrowth
+    $second = Read-ContestGrowth
     foreach ($role in "A", "B") {
       if ($first[$role].schema -ne "2" -or $first[$role].choices -ne "0") { throw "$role 存档版本或候选异常" }
       foreach ($field in $first[$role].Keys) {

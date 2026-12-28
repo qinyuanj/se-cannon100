@@ -10,15 +10,16 @@ local world = game:GetService("World")
 local prefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX
 
 if run:IsClient() then
-  local old, visual
+  local old, visual, own
   function counter.watch(voyage)
     local current = main.combatHud.vfx.shipVisuals[voyage]
     if not current then return "waiting" end
-    local own = runtime.syncState.currentSnapshot.voyageId == voyage
+    own = runtime.syncState.currentSnapshot.voyageId == voyage
     if not own and not (current.hull and current.barNode and current.hpLabel) then return "waiting" end
     old, visual = voyage, current
     if own then contest.remember() end
-    return "M1_WATCH voyage=" .. old .. " own=" .. tostring(own) .. " bar=" .. tostring(visual.barNode ~= nil)
+    local bar = own and "not_applicable" or tostring(visual.barNode ~= nil)
+    return "M1_WATCH voyage=" .. old .. " own=" .. tostring(own) .. " bar=" .. bar
   end
 
   function counter.cleared()
@@ -28,7 +29,9 @@ if run:IsClient() then
     if bound ~= snapshot.voyageId or bound == old or runtime.syncState.area.objects[old]
       or main.combatHud.vfx.shipVisuals[old] or visual.barNode or visual.hpLabel
       or visual.hull or world:FindFirstChild(prefix .. old) then return "waiting" end
-    return "M1_CLEARED old=" .. old .. " bound=" .. bound .. " oldHull=false oldBar=false oldText=false"
+    local bar = own and "not_applicable" or tostring(visual.barNode ~= nil)
+    local label = own and "not_applicable" or tostring(visual.hpLabel ~= nil)
+    return "M1_CLEARED old=" .. old .. " bound=" .. bound .. " oldHull=false oldBar=" .. bar .. " oldText=" .. label
   end
 
   return "ready"

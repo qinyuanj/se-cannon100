@@ -23,9 +23,9 @@ function Get-M1Cases {
         "revived"
     }
     Shop = @{
-      screenshots = "shop_dead shop_replay_paused shop_revived"
+      screenshots = "shop_dead shop_replay_paused shop_revived shop_switch_in_flight"
       script = "m1_special.ps1"; invoke = "Invoke-C3Special"
-      steps = "shop_dead shop_replay_paused shop_revived"
+      steps = "shop_dead shop_replay_paused shop_revived shop_switch_in_flight"
     }
     ShopBack = @{
       screenshots = "shop_back_checkout"

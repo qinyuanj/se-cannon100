@@ -88,7 +88,8 @@ function Save-ContestStep([string]$Name, $ExpectedA, $ExpectedB, [string]$Resume
   $steps = $report.contest.steps
   $before = if ($steps.Count) { $steps[-1].after } else { @{ A = $a.balance; B = $b.balance } }
   if ($Name -eq "berths" -and (-not $a.operations -or -not $b.operations)) { throw "缺少首选操作编号" }
-  $shot = Capture-ValidShot "contest_$Name.png"
+  $file = if ($Name -eq "ammo" -and $PlayerSide -eq "B") { "contest_b_observing.png" } else { "contest_$Name.png" }
+  $shot = Capture-ValidShot $file
   if (-not $shot.valid) { throw "$Name 截图无效" }
   $report.contest.steps += [ordered]@{
     step = $steps.Count + 1; name = $Name; before = $before; after = @{ A = $a.balance; B = $b.balance }
@@ -101,9 +102,19 @@ function Save-ContestStep([string]$Name, $ExpectedA, $ExpectedB, [string]$Resume
   Write-Host "[M1-B] $Name 甲 $($a.hp)/$($a.maxHp) $($a.balance) 万贝里，乙 $($b.hp)/$($b.maxHp) $($b.balance) 万贝里"
 }
 
+function Confirm-ContestClaim([string]$Id) {
+  if ($Id -cnotmatch '^[A-Za-z0-9:-]+$') { throw "无效拾取编号 $Id" }
+  $server = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').contestProbe.claim_status('$Id')") M1_COLLECTED
+  $client = Read-ProbeFields (Invoke-DuelCode client "return require('client.main').contestProbe.claim_status('$Id')") M1_COLLECTED
+  if ($server.id -cne $Id -or $client.id -cne $Id -or $server.inArea -ne "false" -or $server.inPool -ne "false" -or
+      $client.inArea -ne "false" -or $client.model -ne "false" -or $client.claims -ne "1") {
+    throw "拾取对象未唯一回收 $Id 服务端 $($server | ConvertTo-Json -Compress) 客户端 $($client | ConvertTo-Json -Compress)"
+  }
+  return @{ server = $server; client = $client }
+}
+
 function Buy-ContestAmmo {
   if ($PlayerSide -ne "A") {
-
     $cannonBefore = $report.contest.steps[-1].A.cannon
     Invoke-DuelCode server "return require('server.main').contestProbe.bot_action('purchase_ammo')" | Out-Null
     Wait-Contest A @{ balance = 200; wallet = 200 } | Out-Null
@@ -132,6 +143,8 @@ function Buy-ContestAmmo {
   $report.contest.purchase = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
   $shop = Read-ProbeFields (Read-DuelProbe client m1_shop_probe) M1_SHOP
   if ($shop.owned -ne "1,2" -or $shop.balance -ne 200) { throw "实心弹重交后账面异常" }
+  $receipt = Capture-ValidShot "contest_shop.png"
+  if (-not $receipt.valid) { throw "甲购买实心弹截图无效" }
   Send-WeaponTouch close tap $shop.close_px
   Send-WeaponTouch solid
   $selected = Wait-Contest PC @{ ammo = 2; wallet = 200 }
@@ -185,11 +198,17 @@ function Invoke-ContestKill([int]$Count) {
       if (-not $shot.valid) { throw "升级选卡截图无效" }
       Send-WeaponTouch skill19 tap $skills.skill19_px
     } else {
-      Wait-Contest A @{ choices = "2,6,19"; hp = 520 } | Out-Null
-      $shot = Capture-ValidShot "contest_choice.png"
-      if (-not $shot.valid) { throw "升级选卡截图无效" }
-      Invoke-DuelCode server "return require('server.main').contestProbe.bot_action('choose_skill')" | Out-Null
-      Wait-Contest A @{ chosen = "10,19" } 20 | Out-Null
+      $offered = Wait-Contest A @{ choices = "2,6,19"; hp = 520 }
+      $observer = Wait-Contest PC @{ death = $dead.death; hp = 0 }
+      $shot = Capture-ValidShot "contest_b_sunk.png"
+      if (-not $shot.valid) { throw "观察方乙的阵亡画面无效" }
+      $receipt = Invoke-DuelCode server "return require('server.main').contestProbe.bot_action('choose_skill')"
+      $action = Read-ProbeFields $receipt M1_BOT_ACTION
+      $result = Wait-Contest A @{ chosen = "10,19" } 20
+      if ($result.operations.Split(",") -cnotcontains $action.op) { throw "甲的选卡操作未受理 $receipt" }
+      $report.contest.botChoice = @{
+        choices = $offered.choices; chosen = $result.chosen; operation = $action.op; observerDeath = $observer.death
+      }
     }
   }
   $restored = Wait-Contest B @{
@@ -202,20 +221,47 @@ function Invoke-ContestKill([int]$Count) {
   }
 }
 
-function Confirm-ContestProfiles {
+function Read-ContestSettlement {
   Invoke-DuelCode server "return require('server.main').contestProbe.verify()" | Out-Null
-  $profiles = Wait-Duel {
+  $lines = Wait-Duel {
     $fresh = Invoke-DuelCode server "return require('server.main').contestProbe.fresh"
     if ($fresh -ne "pending") { return $fresh }
-  } "等待双档回读"
-  $rows = $profiles -split "\r?\n"
-  if ($rows.Count -ne 2) { throw "双档回执缺行 $profiles" }
+  } "双档读回"
+  $rows = $lines -split "\r?\n"
+  if ($rows.Count -ne 2) { throw "双档回执不全 $lines" }
   $a = Read-ProbeFields $rows[0] A
   $b = Read-ProbeFields $rows[1] B
-  if ($a.balance -ne "320" -or $a.level -ne "2" -or [double]$a.xp -ne 0 -or $a.skills -ne "10,19" -or
-      $a.owned.Split(",") -notcontains "2" -or $a.inCount -ne "2" -or $b.balance -ne "50" -or
-      $b.history -ne "2" -or $b.outCount -ne "2" -or $b.lastDeath -cne $report.contest.deaths[-1].B.death) {
-    throw "第七步实际主档不符 $profiles"
+  if ($a.growthXpQuarters -ne "0" -or $a.balance -ne "320" -or $a.ammo -ne "2" -or $a.owned.Split(",") -notcontains "2" -or $a.inCount -ne "2" -or
+      $b.history -ne "2" -or $b.outCount -ne "2" -or -not $a.xp -or [double]$a.xp -ne 0) {
+    throw "双档装备、余额或两次击沉记录异常 $lines"
+  }
+  return @{ A = $a; B = $b; raw = $lines }
+}
+
+function Read-ContestGrowth {
+  $pair = Read-ContestSettlement
+  $a, $b = $pair.A, $pair.B
+  if ($a.skills -ne "10,19" -or $a.level -ne "2" -or $a.history -ne "0" -or $b.balance -ne "50" -or
+      $a.incoming -cne "$($b.lastDeath)/credited/60/200") {
+    throw "续测档和阵亡记录不符 $($pair | ConvertTo-Json -Compress)"
+  }
+  foreach ($i in 1, 2) {
+    $id, $route, $voyage = $b["death$i"].Split("/")
+    if (-not $id -or -not $voyage -or $route -ne "normal" -or
+        $a["credit$i"] -cne "$id/credited/60/200" -or $b["debit$i"] -cne "$id/confirmed/60/200") {
+      throw "第 $i 笔击沉未与乙的普通复活对齐 $id"
+    }
+  }
+  return $pair
+}
+
+function Confirm-ContestProfiles {
+  $profiles = Read-ContestGrowth
+  $a, $b = $profiles.A, $profiles.B
+  foreach ($i in 1, 2) {
+    if ($b["death$i"].Split("/")[0] -cne $report.contest.deaths[$i - 1].B.death) {
+      throw "第七步的第 $i 次阵亡与实弹记录不符"
+    }
   }
   $summary = [ordered]@{
     scope = $report.contest.initial.scope; session = $report.play_session; server = $report.contest.initial.run
@@ -224,7 +270,7 @@ function Confirm-ContestProfiles {
     checkpoint = $report.contest.steps[-1]
   }
   $summary | ConvertTo-Json -Depth 8 | Out-File -LiteralPath (Join-Path $OutDir "step7.json") -Encoding utf8NoBOM -NoClobber
-  $report.contest.profiles = $profiles
+  $report.contest.profiles = $profiles.raw
 }
 
 function Invoke-Contest {
@@ -268,7 +314,6 @@ function Invoke-Contest {
     if ($PlayerSide -eq "A") {
       Send-WeaponTouch cannon
     } else {
-
       $botVolley = Invoke-DuelCode server "return require('server.main').contestProbe.fire('cannon')"
       if ($botVolley -notmatch ":salvo:") { throw "机器人甲宝箱开炮失败 $botVolley" }
       Send-WeaponTouch cannon
@@ -324,6 +369,8 @@ function Invoke-Contest {
       level = 2; hp = 520; maxHp = 600; ammo = 2; skills = "10,19"; goal = 150; xp = 0
       balance = 320; earned = 120; streak = 2; bounty = 105; reload = 5
     } @{ balance = 50; hp = 500; history = 2 } "核对两次阵亡编号和 step7.json。离场前反杀用同局，其他分支用独立域。"
+    $report.contest.bottleClaim = Confirm-ContestClaim $bottle.B.pickupId
+    $report.contest.chestClaim = Confirm-ContestClaim $chest.A.pickupId
     Confirm-ContestProfiles
     $report.contest.passed = $true
     Save-Report

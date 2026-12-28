@@ -29,11 +29,22 @@ function Confirm-M1Scope([string]$Name, $Row, $Summary) {
           $Summary.client_probe -notmatch " snapProgress=$progress ") { throw "重进进度应为 $progress" }
     }
     "ShopBack" {
-      if (-not $last.lastDeath -or $last.lastDeath -cne $before.c3.steps[-1].data.deathId) {
+      $revived = $before.c3.steps | Where-Object { $_.name -eq "shop_revived" }
+      if (-not $last.lastDeath -or $last.lastDeath -cne $revived.data.deathId) {
         throw "重进后的买弹阵亡编号不符 $($last.lastDeath)"
       }
     }
     "Handoff" {
+      $previousProfiles = $before.c3.steps[-1].data.profiles
+      foreach ($side in "A", "B") {
+        foreach ($field in "level", "growthXpQuarters", "skills", "choices", "owned", "ammo", "balance",
+            "diamonds", "autoOwned", "autoEnabled", "history", "lastDeath", "incoming", "outgoing") {
+          $value = $previousProfiles[$side][$field]
+          if ($null -eq $value -or $value -cne $last.first[$side][$field] -or $value -cne $last.second[$side][$field]) {
+            throw "M2 续测档跨局回读 $side.$field 不符"
+          }
+        }
+      }
       if (-not $last.B.lastDeath -or $last.B.lastDeath -cne $before.contest.deaths[-1].B.death) {
         throw "M2 续测档的乙阵亡编号不符 $($last.B.lastDeath)"
       }
@@ -69,8 +80,21 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
       throw "$Name 第 $($i + 1) 笔击沉回执不符"
     }
   }
+  foreach ($item in "bottle", "chest") {
+    $claim = $story["${item}Claim"]
+    $id = if ($item -eq "bottle") { $story.steps[1].B.pickupId } else { $story.steps[2].A.pickupId }
+    if (-not $id -or $claim.server.id -cne $id -or $claim.client.id -cne $id -or $claim.client.claims -ne "1" -or
+        $claim.server.inPool -ne "false" -or $claim.server.inArea -ne "false" -or
+        $claim.client.inArea -ne "false" -or $claim.client.model -ne "false") { throw "$Name $item 重复领取或回收不完整" }
+  }
+  if ($side -eq "B" -and ($story.botChoice.observerDeath -cne $Step7.deathIds[1] -or
+      $story.botChoice.choices -ne "2,6,19" -or $story.botChoice.chosen -ne "10,19" -or
+      $last.operations.Split(",") -cnotcontains $story.botChoice.operation)) {
+    throw "$Name 乙的阵亡与机器人甲的选卡回执不符"
+  }
   foreach ($step in $story.steps) {
-    if ($step.screenshot -cne "contest_$($step.name).png" -or $step.A.run -cne $Step7.server -or $step.B.run -cne $Step7.server -or
+    $file = if ($step.name -eq "ammo" -and $side -eq "B") { "contest_b_observing.png" } else { "contest_$($step.name).png" }
+    if ($step.screenshot -cne $file -or $step.A.run -cne $Step7.server -or $step.B.run -cne $Step7.server -or
         $step.PC.run -cne $Summary.runtime.client.run -or $step.PC.voyage -cne $step[$side].voyage -or
         -not $Summary.captures[$step.screenshot]) { throw "$Name 第 $($step.step) 步双端或截图不符" }
   }
@@ -78,14 +102,19 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
   foreach ($step in $Summary.c3.steps) { $data[$step.name] = $step.data }
   if ($Name -ne "Before") {
     $entry = $data.rejoin
+    $before = if ($side -eq "B") { "true" } else { "not_applicable" }
+    $after = if ($side -eq "B") { "false" } else { "not_applicable" }
+    if ($data.watch.old.bar -ne $before -or $entry.old.oldBar -ne $after -or $entry.old.oldText -ne $after) {
+      throw "$Name 甲的头顶节点与 PC 观察身份不符"
+    }
     if ($data.release.lease -ne "false" -or $data.release.bodies -ne "1" -or $data.release.occupied -ne "1" -or
         $data.release.voyage -cne $last.voyage -or $entry.old.old -cne $last.voyage -or
-        $entry.old.oldBar -ne "false" -or $entry.old.oldHull -ne "false" -or $entry.replay.moving -ne "false" -or
+        $entry.old.oldHull -ne "false" -or $entry.replay.moving -ne "false" -or
         $entry.A.voyage -ceq $last.voyage -or $entry.A.level -ne "2" -or $entry.A.skills -ne "10,19" -or
         $entry.A.ammo -ne "2" -or $entry.A.balance -ne "320" -or [double]$entry.A.hp -ne 600 -or
         $entry.A.streak -ne "0" -or $entry.A.bounty -ne "70" -or
         $entry.A.entry -ceq $Step7.checkpoint.A.entry -or $entry.B.voyage -cne $Step7.checkpoint.B.voyage -or
-        $entry.B.balance -ne "50" -or $entry.replay.reason -cne "stale_entry" -or $entry.old.oldText -ne "false") {
+        $entry.B.balance -ne "50" -or $entry.replay.reason -cne "stale_entry") {
       throw "$Name 第八步离场重进回执不符"
     }
   }
@@ -132,6 +161,11 @@ function Confirm-M1Steps([string]$Name, $Summary) {
         $Summary.duel.serverRun -cne $Summary.runtime.server.run) { throw "双船交火运行编号不符" }
     $expected += @("harbor.png", "held.png", "aiming.png", "gate.png", "ready.png", "salvo.png",
       "reload.png", "incoming.png", "torpedo.png", "damage.png", "sprint.png", "late.png", "cleanup.png")
+  }
+  if ($cases[$Name].ending) {
+    $expected += "contest_approach.png", "contest_salvo.png"
+    if ($cases[$Name].side -eq "A") { $expected += "contest_shop.png", "contest_choice.png" }
+    else { $expected += "contest_b_sunk.png" }
   }
   if ($Name -eq "Voyage") { $expected += "voyage_checkpoint_0.png", "voyage_shore.png" }
   foreach ($file in $expected) {

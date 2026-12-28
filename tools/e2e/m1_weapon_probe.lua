@@ -30,6 +30,7 @@ local hud = main.combatHud
 if hud then
   centers = table.concat({
     centers, coordinates("sprint", assert(root:FindFirstChild("btn_冲刺", true))),
+    coordinates("grape", assert(root:FindFirstChild("btn_弹位_1", true))),
     coordinates("solid", assert(root:FindFirstChild("btn_弹位_2", true))),
   }, " ")
 end
