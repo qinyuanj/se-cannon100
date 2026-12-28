@@ -288,7 +288,7 @@ function Methods:_pump_notice(now)
     if self.currentNotice and now >= self.currentNotice.expiresAt then
         self.currentNotice = nil
     end
-    while self.currentNotice == nil and #self.noticeQueue > 0 do
+    if self.currentNotice == nil and #self.noticeQueue > 0 then
         local nextNotice = table.remove(self.noticeQueue, 1)
         nextNotice.startedAt = now
         nextNotice.expiresAt = now + nextNotice.duration
