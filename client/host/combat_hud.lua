@@ -1171,7 +1171,7 @@ function Methods:tick(runtimeInstance)
     if not self.uiBuilt then self:_ensure_ui() end
     local snapshot = self:_current_snapshot(runtimeInstance)
     if self.areaShipsAt ~= now or self.areaSnapshot ~= snapshot then
-        self.vfx:update_ships(self.lastAreaObjects, snapshot, self.shipPresentation, now)
+        self.vfx:update_ships(self.lastAreaObjects, snapshot, self.shipPresentation, now, true)
     end
     self.areaShipsAt, self.areaSnapshot = nil, nil
     self.vfx:update(now)

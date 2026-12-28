@@ -175,6 +175,7 @@ function combat_vfx.new(deps)
         replay = salvo_replay.new(),
         projectiles = {},
         shipVisuals = {},
+        shipIndex = nil,
         effects = {},
         effectCounts = {},
         floats = {},
@@ -362,11 +363,18 @@ function combat_vfx.new(deps)
     end
 
     local function remove_ship_bar(visual)
-        destroy_scene_node(visual.barNode)
+        if visual.barNode then
+            destroy_scene_node(visual.barNode)
+        end
         visual.barNode = nil
         visual.hpBar = nil
         visual.hpLabel = nil
         visual.shieldLabel = nil
+        visual.barPosition = nil
+        visual.barHp = nil
+        visual.barMaxHp = nil
+        visual.barShieldVisible = nil
+        visual.barShieldSeconds = nil
     end
 
     local function ensure_ship_fx(visual, shieldActive, wakeActive)
@@ -651,11 +659,58 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function find_ship_unit(shipPresentation, voyageId, isSelf)
+    local function find_ship_unit(shipPresentation, voyageId, isSelf, boundUnit)
         if isSelf and shipPresentation and shipPresentation.get_bound_ship_unit then
             return shipPresentation:get_bound_ship_unit()
         end
-        return ship_presentation.find_authoritative_ship(instance.world, voyageId)
+        return ship_presentation.find_authoritative_ship(instance.world, voyageId, boundUnit)
+    end
+
+    -- 血条只写变化字段，避免每帧对同一场景节点重复赋值。
+    local function update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
+        local bar = visual.barNode
+        if not bar then
+            return
+        end
+        local x, y, z = position.x, position.y + HP_BAR_OFFSET_Y, position.z
+        local lastPosition = visual.barPosition
+        if not lastPosition or lastPosition.x ~= x or lastPosition.y ~= y or lastPosition.z ~= z then
+            visual.barPosition = { x = x, y = y, z = z }
+            safe_call(function()
+                bar.Position = Vector3.New(x, y, z)
+            end)
+        end
+        if visual.hpBar and maxHp > 0 then
+            if visual.barHp ~= hp or visual.barMaxHp ~= maxHp then
+                visual.barHp, visual.barMaxHp = hp, maxHp
+                local percent = math.max(0, math.min(100, hp / maxHp * 100))
+                local label = string.format("%.0f / %.0f", hp, maxHp)
+                safe_call(function()
+                    visual.hpBar.Percent = percent
+                    visual.hpLabel.Text = label
+                end)
+            end
+        end
+        if visual.shieldLabel then
+            local active = shieldUntil > serverNow
+            if visual.barShieldVisible ~= active then
+                visual.barShieldVisible = active
+                safe_call(function()
+                    visual.shieldLabel.Visible = active
+                end)
+            end
+            if active then
+                local seconds = math.ceil(shieldUntil - serverNow)
+                if visual.barShieldSeconds ~= seconds then
+                    visual.barShieldSeconds = seconds
+                    safe_call(function()
+                        visual.shieldLabel.Text = string.format("护盾 %ds", seconds)
+                    end)
+                end
+            else
+                visual.barShieldSeconds = nil
+            end
+        end
     end
 
     local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
@@ -664,7 +719,10 @@ function combat_vfx.new(deps)
             dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
             speed = math.sqrt(dx * dx + dz * dz) / (serverNow - visual.lastAt)
         end
-        visual.lastPos = { x = position.x, y = position.y, z = position.z }
+        local lastPos = visual.lastPos
+        if not lastPos or lastPos.x ~= position.x or lastPos.y ~= position.y or lastPos.z ~= position.z then
+            visual.lastPos = { x = position.x, y = position.y, z = position.z }
+        end
         visual.lastAt = serverNow
         instance.shieldUntilById[visual.voyageId] = shieldUntil
 
@@ -673,26 +731,7 @@ function combat_vfx.new(deps)
         else
             remove_ship_bar(visual)
         end
-        if visual.barNode then
-            safe_call(function()
-                visual.barNode.Position = Vector3.New(position.x, position.y + HP_BAR_OFFSET_Y, position.z)
-            end)
-            if visual.hpBar and maxHp > 0 then
-                local percent = math.max(0, math.min(100, hp / maxHp * 100))
-                safe_call(function()
-                    visual.hpBar.Percent = percent
-                    visual.hpLabel.Text = string.format("%.0f / %.0f", hp, maxHp)
-                end)
-            end
-            if visual.shieldLabel then
-                safe_call(function()
-                    visual.shieldLabel.Visible = shieldUntil > serverNow
-                    if shieldUntil > serverNow then
-                        visual.shieldLabel.Text = string.format("护盾 %ds", math.ceil(shieldUntil - serverNow))
-                    end
-                end)
-            end
-        end
+        update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
 
         ensure_ship_fx(visual, shieldUntil > serverNow, speed > 0.9)
         if visual.wakeFx then
@@ -714,7 +753,29 @@ function combat_vfx.new(deps)
         end
     end
 
-    function instance:update_ships(areaObjects, snapshot, shipPresentation, serverNow)
+    -- 区域包之间复用候选舰船索引；对象字段仍在循环内逐舰复查，避免把 hp 状态烘进索引。
+    local function index_ships(areaObjects, selfId, previous)
+        if previous and previous.source == areaObjects and previous.selfId == selfId then
+            return previous
+        end
+        local byId, ids = {}, {}
+        for _, object in pairs(areaObjects or {}) do
+            local id = type(object) == "table" and object.kind == "ship" and (object.voyageId or object.id) or nil
+            if id then
+                if not byId[id] then
+                    ids[#ids + 1] = id
+                end
+                byId[id] = object
+            end
+        end
+        if selfId and not byId[selfId] then
+            ids[#ids + 1] = selfId
+        end
+        table.sort(ids)
+        return { source = areaObjects, selfId = selfId, ids = ids, byId = byId }
+    end
+
+    function instance:update_ships(areaObjects, snapshot, shipPresentation, serverNow, reuseArea)
         if self.destroyed then
             return
         end
@@ -725,63 +786,61 @@ function combat_vfx.new(deps)
         local sunk = combat_protocol.is_sunk(combat)
         local activeKeys = {}
 
-        local shipIds, areaById = {}, {}
-        for _, object in pairs(areaObjects or {}) do
-            local id = type(object) == "table" and object.kind == "ship" and (object.voyageId or object.id) or nil
-            if id and object.hp ~= 0 and not (id == selfId and sunk) then
-                if not areaById[id] then shipIds[#shipIds + 1] = id end
-                areaById[id] = object
-            end
-        end
-        if selfId and not sunk and not areaById[selfId] then
-            shipIds[#shipIds + 1] = selfId
-        end
-        table.sort(shipIds)
-
-        for _, voyageId in ipairs(shipIds) do
-            local object = areaById[voyageId]
+        local index = index_ships(areaObjects, selfId, reuseArea and self.shipIndex or nil)
+        self.shipIndex = index
+        for _, voyageId in ipairs(index.ids) do
             local isSelf = selfId ~= nil and voyageId == selfId
-            local unit = find_ship_unit(shipPresentation, voyageId, isSelf)
-            local pivot = unit and unit:GetPivot()
-            local livePos = pivot and pivot.Position
-            local key = tostring(voyageId)
-            local visual = self.shipVisuals[key]
-            if not visual then
-                visual = { voyageId = voyageId, lastPos = nil }
-                self.shipVisuals[key] = visual
-            end
-            if not isSelf and pivot then
-                follow_remote_ship(visual, unit, pivot, object)
-            elseif visual.hull then
-                detach_ship(visual)
-            end
-            if object and object.position then
-                local oldArea = visual.areaPos
-                if not oldArea or oldArea.x ~= object.position.x
-                    or oldArea.y ~= object.position.y or oldArea.z ~= object.position.z then
-                    visual.areaPos = { x = object.position.x, y = object.position.y, z = object.position.z }
-                end
-            end
-            local position = livePos or visual.areaPos or (isSelf and snapshot.shipPosition)
-            if position then
-                activeKeys[key] = true
-                local hp = isSelf and (combat.hp or 500) or (object and object.hp) or 500
-                local maxHp = isSelf and (combat.maxHp or (object and object.maxHp)) or (object and object.maxHp)
-                if type(maxHp) ~= "number" or maxHp <= 0 then
-                    maxHp = isSelf and 500 or math.max(500, hp)
-                end
-                local shieldUntil = isSelf and (combat.shieldUntil or (object and object.shieldUntil))
-                    or (object and object.shieldUntil) or 0
-                if hp and not self.pendingTargets[voyageId] then
-                    self.lastHp[voyageId] = hp
-                end
-                update_one_ship(
-                    visual, position, hp, maxHp, shieldUntil,
-                    serverNow, object ~= nil and not isSelf
-                )
+            local object = index.byId[voyageId]
+            local visible
+            if isSelf then
+                visible = not sunk
+                if object and object.hp == 0 then object = nil end
             else
-                remove_ship_bar(visual)
-                ensure_ship_fx(visual, false, false)
+                visible = object ~= nil and object.hp ~= 0
+            end
+            if visible then
+                local key = tostring(voyageId)
+                local visual = self.shipVisuals[key]
+                if not visual then
+                    visual = { voyageId = voyageId, lastPos = nil }
+                    self.shipVisuals[key] = visual
+                end
+                local unit = find_ship_unit(shipPresentation, voyageId, isSelf, visual.hull)
+                local pivot = unit and unit:GetPivot()
+                local livePos = pivot and pivot.Position
+                if not isSelf and pivot then
+                    follow_remote_ship(visual, unit, pivot, object)
+                elseif visual.hull then
+                    detach_ship(visual)
+                end
+                if object and object.position then
+                    local oldArea = visual.areaPos
+                    if not oldArea or oldArea.x ~= object.position.x
+                        or oldArea.y ~= object.position.y or oldArea.z ~= object.position.z then
+                        visual.areaPos = { x = object.position.x, y = object.position.y, z = object.position.z }
+                    end
+                end
+                local position = livePos or visual.areaPos or (isSelf and snapshot.shipPosition)
+                if position then
+                    activeKeys[key] = true
+                    local hp = isSelf and (combat.hp or 500) or (object and object.hp) or 500
+                    local maxHp = isSelf and (combat.maxHp or (object and object.maxHp)) or (object and object.maxHp)
+                    if type(maxHp) ~= "number" or maxHp <= 0 then
+                        maxHp = isSelf and 500 or math.max(500, hp)
+                    end
+                    local shieldUntil = isSelf and (combat.shieldUntil or (object and object.shieldUntil))
+                        or (object and object.shieldUntil) or 0
+                    if hp and not self.pendingTargets[voyageId] then
+                        self.lastHp[voyageId] = hp
+                    end
+                    update_one_ship(
+                        visual, position, hp, maxHp, shieldUntil,
+                        serverNow, object ~= nil and not isSelf
+                    )
+                else
+                    remove_ship_bar(visual)
+                    ensure_ship_fx(visual, false, false)
+                end
             end
         end
 
@@ -927,6 +986,7 @@ function combat_vfx.new(deps)
         end
         self.templates = {}
         self.lastHp = {}
+        self.shipIndex = nil
         self.replay:clear_active()
     end
 
