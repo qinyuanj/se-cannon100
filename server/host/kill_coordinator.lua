@@ -3,6 +3,7 @@ local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
 local settlement = require("server.rules.kill_settlement")
+local profile_store = require("server.rules.profile_store")
 
 local kill_coordinator = {}
 local Methods = {}
@@ -52,8 +53,22 @@ local function cancel(self, runtime, flow)
   publish(runtime, flow, fields)
 end
 
-local function retry(self, flow)
-  flow.retryAt = self.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+local MAX_RETRY_BASE_SECONDS = 4
+
+local function retry(self, flow, operation)
+  flow.retryAttempts = (flow.retryAttempts or 0) + 1
+  local base = math.min(
+    MAX_RETRY_BASE_SECONDS,
+    constants.SYNC_RETRY_INTERVAL_SECONDS * (2 ^ math.max(0, flow.retryAttempts - 1))
+  )
+  local key = table.concat({
+    tostring(flow.killerAccountKey or ""),
+    tostring(flow.victimAccountKey or ""),
+    tostring(flow.deathId or ""),
+    "kill",
+    tostring(operation or "retry"),
+  }, ":")
+  flow.retryAt = self.bridge:_now() + profile_store.staggered_retry_delay(key, base)
 end
 
 local function read(self, flow, accountKey, actorKind, complete)
@@ -61,8 +76,17 @@ local function read(self, flow, accountKey, actorKind, complete)
   self.bridge:_spawn(function()
     local result = self.bridge.store:read_account_profile({ accountKey = accountKey, actorKind = actorKind })
     flow.busy = false
-    if not result.ok then return retry(self, flow) end
+    if not result.ok then return retry(self, flow, "read:" .. tostring(accountKey)) end
     complete(result)
+  end)
+end
+
+-- 本机租约已是权威快照时只保留异步回调边界，不发起任何显式 GetAsync。
+local function use_local_snapshot(self, flow, record, complete)
+  flow.busy = true
+  self.bridge:_spawn(function()
+    flow.busy = false
+    complete({ ok = true, found = true, record = record })
   end)
 end
 
@@ -84,17 +108,30 @@ local function write(self, runtime, flow, lease, method, complete)
     local profile = result.sessionProfileData
     if not result.ok then
       local latest = self.bridge.store:get_active_lease(lease.accountKey)
-      if not latest or latest.entryId ~= lease.entryId then return retry(self, flow) end
+      if not latest or latest.entryId ~= lease.entryId then
+        return retry(self, flow, "write:" .. tostring(method))
+      end
       local record = latest.profile
       local saved = method == "credit_kill_reward" and settlement.verify_killer_credit(
         record, flow.deathId, flow.killerAccountKey
       ) or method == "confirm_kill_death" and settlement.verify_victim_confirmation(record, flow)
-      if not saved then return retry(self, flow) end
+      if not saved then return retry(self, flow, "write:" .. tostring(method)) end
       profile = schema.to_session_profile_data(record)
     end
     flow.retryAt = nil
+    flow.retryAttempts = nil
     if valid and profile then runtime:apply_profile(lease, profile) end
     complete()
+  end)
+end
+
+local function continue_receipt(self, runtime, flow, victim, killerRecord)
+  local ok, incoming = settlement.verify_killer_credit(killerRecord, flow.deathId, flow.killerAccountKey)
+  if not ok or not settlement.verify_victim_confirmation(victim.profile, incoming) then
+    return retry(self, flow, "receipt_verify")
+  end
+  write(self, runtime, flow, victim, "confirm_kill_receipt", function()
+    self.flows[flow.deathId] = nil
   end)
 end
 
@@ -109,14 +146,14 @@ local function finish_receipt(self, runtime, flow)
     self.flows[flow.deathId] = nil
     return
   end
-  read(self, flow, flow.killerAccountKey, flow.killerActorKind, function(result)
-    local ok, incoming = settlement.verify_killer_credit(result.record, flow.deathId, flow.killerAccountKey)
-    if not ok or not settlement.verify_victim_confirmation(victim.profile, incoming) then
-      return retry(self, flow)
-    end
-    write(self, runtime, flow, victim, "confirm_kill_receipt", function()
-      self.flows[flow.deathId] = nil
+  local killer = self.bridge.store:get_active_lease(flow.killerAccountKey)
+  if killer and killer.entryId == flow.killerEntryId and killer.epoch == flow.killerEpoch then
+    return use_local_snapshot(self, flow, killer.profile, function(result)
+      continue_receipt(self, runtime, flow, victim, result.record)
     end)
+  end
+  read(self, flow, flow.killerAccountKey, flow.killerActorKind, function(result)
+    continue_receipt(self, runtime, flow, victim, result.record)
   end)
 end
 
@@ -128,7 +165,7 @@ local function pay(self, runtime, flow)
     return
   end
   if not killer.profile.pendingDeath and self.progression.revival:awaiting_freeze(killer.entryId, flow.hitOrder) then
-    return retry(self, flow)
+    return retry(self, flow, "await_freeze")
   end
   write(self, runtime, flow, killer, "credit_kill_reward", function()
     self:advance(runtime, flow)
@@ -136,7 +173,7 @@ local function pay(self, runtime, flow)
 end
 
 local function confirm(self, runtime, flow)
-  read(self, flow, flow.victimAccountKey, flow.victimActorKind, function(result)
+  local function handle(result)
     if settlement.verify_victim_confirmation(result.record, flow) then
       return pay(self, runtime, flow)
     end
@@ -152,15 +189,20 @@ local function confirm(self, runtime, flow)
     end
     local victim = self.bridge.store:get_active_lease(flow.victimAccountKey)
     if not victim or victim.entryId ~= flow.victimEntryId or victim.epoch ~= flow.victimEpoch then
-      return retry(self, flow)
+      return retry(self, flow, "victim_changed")
     end
     if settlement.find_record(victim.profile.reconciliation.outgoingDeaths, flow.deathId) then
-      return retry(self, flow)
+      return retry(self, flow, "victim_confirmation_wait")
     end
     write(self, runtime, flow, victim, "confirm_kill_death", function()
       confirm(self, runtime, flow)
     end)
-  end)
+  end
+  local victim = self.bridge.store:get_active_lease(flow.victimAccountKey)
+  if victim and victim.entryId == flow.victimEntryId and victim.epoch == flow.victimEpoch then
+    return use_local_snapshot(self, flow, victim.profile, handle)
+  end
+  read(self, flow, flow.victimAccountKey, flow.victimActorKind, handle)
 end
 
 function Methods:advance(runtime, flow)

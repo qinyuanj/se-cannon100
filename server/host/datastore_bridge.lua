@@ -4,6 +4,7 @@ local host_utils = require("server.host.host_utils")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local session_registry = require("server.rules.session_registry")
+local shutdown_orchestrator = require("server.rules.shutdown_orchestrator")
 
 local datastore_bridge = {}
 local BridgeMethods = {}
@@ -104,31 +105,45 @@ function datastore_bridge.new(config)
     ))
   end
 
-  local store = profile_store.new({
-    storage = storageHandle,
-    isolation = isolation,
-    leaseTtlSeconds = cfg.leaseTtlSeconds,
-    leaseRenewIntervalSeconds = cfg.leaseRenewIntervalSeconds,
-    leaseWaitRetrySeconds = cfg.leaseWaitRetrySeconds,
-    maxConflictRetries = cfg.maxConflictRetries,
-    shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
-  })
-
   local bridge = {
     world = world,
     taskService = taskService,
     isolation = isolation,
-    store = store,
+    store = nil,
     inFlightRecoveryEntries = {},
     inFlightSaveTasks = {},
     releasingCount = 0,
+    releaseWriteGate = nil,
     outstandingTasks = 0,
     saveCompletionListeners = {},
     accountQueuePumping = {},
     renewalAccumulatorSeconds = 0,
     closeBound = false,
+    shutdownReport = nil,
   }
-  return setmetatable(bridge, BridgeMethods)
+  setmetatable(bridge, BridgeMethods)
+  bridge.releaseWriteGate = {
+    acquire = function(deadlineSeconds)
+      return bridge:_acquire_release_write_slot(deadlineSeconds)
+    end,
+    release = function()
+      bridge:_release_release_write_slot()
+    end,
+  }
+  bridge.store = profile_store.new({
+    storage = storageHandle,
+    isolation = isolation,
+    nowClock = function()
+      return server_now(world)
+    end,
+    leaseTtlSeconds = cfg.leaseTtlSeconds,
+    leaseRenewIntervalSeconds = cfg.leaseRenewIntervalSeconds,
+    leaseWaitRetrySeconds = cfg.leaseWaitRetrySeconds,
+    maxConflictRetries = cfg.maxConflictRetries,
+    shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
+    releaseWriteGate = bridge.releaseWriteGate,
+  })
+  return bridge
 end
 
 function BridgeMethods:_now()
@@ -152,6 +167,21 @@ function BridgeMethods:_wait(seconds)
   if self.taskService and self.taskService.Wait then
     self.taskService:Wait(seconds)
   end
+end
+
+function BridgeMethods:_acquire_release_write_slot(deadlineSeconds)
+  while self.releasingCount >= MAX_CONCURRENT_RELEASES do
+    if type(deadlineSeconds) == "number" and self:_now() >= deadlineSeconds then
+      return false
+    end
+    self:_wait(SHUTDOWN_POLL_INTERVAL_SECONDS)
+  end
+  self.releasingCount = self.releasingCount + 1
+  return true
+end
+
+function BridgeMethods:_release_release_write_slot()
+  self.releasingCount = math.max(0, self.releasingCount - 1)
 end
 
 function BridgeMethods:_pump_account_queue(accountKey)
@@ -392,7 +422,9 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
   local failure, renewing
   while remaining > 0 do
     if not renewing then
+      if type(bridge.onLeaveSavePhase) == "function" then bridge.onLeaveSavePhase(true) end
       local ok, failed = pcall(beforeRelease, bridge:_now())
+      if type(bridge.onLeaveSavePhase) == "function" then bridge.onLeaveSavePhase(false) end
       if not ok then return { reason = tostring(failed) } end
       bridge.store:set_pending_leave_write(taskInfo.taskKey, failed and failed.opId)
       if not failed then return end
@@ -424,27 +456,26 @@ local function release_with_retry(self, taskInfo, failure)
   local deadline = taskInfo.deadline
   local remaining = deadline - self:_now()
   if remaining <= 0 and not failure then failure = { reason = "release_timeout" } end
-  while self.releasingCount >= MAX_CONCURRENT_RELEASES and not failure do
-    self:_wait(SHUTDOWN_POLL_INTERVAL_SECONDS)
-    remaining = math.min(remaining - SHUTDOWN_POLL_INTERVAL_SECONDS, deadline - self:_now())
-    if remaining <= 0 then failure = { reason = "release_timeout" } end
-  end
   local backoff = INITIAL_RELEASE_BACKOFF_SECONDS
   local function retry(outcome)
     remaining = math.min(remaining, deadline - self:_now())
+    local suggested = type(outcome) == "table" and type(outcome.retryAfterSeconds) == "number"
+      and outcome.retryAfterSeconds > 0 and outcome.retryAfterSeconds or 0
+    local delay = math.min(MAX_RELEASE_BACKOFF_SECONDS, math.max(backoff, suggested))
+    local delaySeconds = remaining > delay and delay or 0
     print(string.format("[se-cannon100] release entry=%s error=%s retryDelay=%.2f",
-      taskInfo.entryId, tostring(outcome.error or outcome.reason), remaining > backoff and backoff or 0))
-    if remaining <= backoff then return end
-    self:_wait(backoff)
-    remaining = remaining - backoff
+      taskInfo.entryId, tostring(outcome.error or outcome.reason), delaySeconds))
+    if remaining <= delay or delay <= 0 then return end
+    self:_wait(delay)
+    remaining = math.max(0, math.min(remaining - delay, deadline - self:_now()))
     backoff = math.min(MAX_RELEASE_BACKOFF_SECONDS, backoff * 2)
     local now = self:_now()
     if now < deadline then return now end
   end
-  self.releasingCount = self.releasingCount + 1
-  local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure, retry)
-  self.releasingCount = self.releasingCount - 1
-  return result
+  return self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure, retry, {
+    writeGate = self.releaseWriteGate,
+    deadlineSeconds = deadline,
+  })
 end
 
 function BridgeMethods:schedule_leave_save(cleanup, onComplete)
@@ -523,16 +554,53 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     -- 对账回读还可能向另一账号投递写入，先等整个任务链空闲，再冻结离场清单。
     drain()
     local tracker = self.store:begin_shutdown_tracking(started)
-    for _, task in ipairs(tracker.pendingTasks) do
-      if not self.inFlightSaveTasks[task.taskKey] and waited < maxWait then
-        local session = session_registry.get_session(runtimeInstance.registry, task.accountKey)
-        if session and session.entryId == task.entryId then
-          task.beforeRelease, task.prerequisite = runtimeInstance:prepare_leave(session)
+    if self:_now() < self.closeDeadline then
+      local orchestrator = shutdown_orchestrator.new({ maxCloseWaitSeconds = maxWait })
+      orchestrator:begin_bind_to_close(closeReason, started)
+      local pendingByTaskId = {}
+      for _, task in ipairs(tracker.pendingTasks) do
+        if not self.inFlightSaveTasks[task.taskKey] then
+          local session = session_registry.get_session(runtimeInstance.registry, task.accountKey)
+          if session and session.entryId == task.entryId then
+            task.beforeRelease, task.prerequisite = runtimeInstance:prepare_leave(session)
+          end
+          pendingByTaskId[task.taskKey] = task
+          orchestrator:register_account_release({
+            taskId = task.taskKey,
+            accountKey = task.accountKey,
+            entryId = task.entryId,
+            startedAtSeconds = started,
+          })
         end
-        self:schedule_leave_save(task)
       end
+      local function dispatch(taskView)
+        local task = pendingByTaskId[taskView.taskId]
+        if not task then
+          return { status = orchestrator.TASK_STATUS.CANCELLED, reason = "missing_task" }
+        end
+        local finishedSync, syncResult = false, nil
+        self:schedule_leave_save(task, function(result)
+          syncResult = result
+          orchestrator:complete_task(taskView.taskId, result, self:_now())
+          finishedSync = true
+        end)
+        if finishedSync then return syncResult end
+        return { status = orchestrator.TASK_STATUS.IN_FLIGHT }
+      end
+      while true do
+        local step = orchestrator:step_drain(self:_now(), dispatch)
+        if step.allFinished and self.outstandingTasks == 0 then break end
+        local now = self:_now()
+        if now >= self.closeDeadline then break end
+        local interval = math.min(SHUTDOWN_POLL_INTERVAL_SECONDS, self.closeDeadline - now)
+        if interval <= 0 then break end
+        self:_wait(interval)
+      end
+      self.shutdownReport = orchestrator:finalize_bind_to_close(
+        math.min(self:_now(), self.closeDeadline)
+      )
     end
-    drain()
+    waited = math.min(maxWait, math.max(waited, self:_now() - started))
     report = self.store:finalize_shutdown_tracking(tracker, {
       nowSeconds = self:_now(), elapsedSeconds = waited,
     })
@@ -588,7 +656,11 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
           local renewed = renew(due and bridge:_now())
           if renewed and not renewed.ok then
             local lease = bridge.store:get_active_lease(accountKey)
-            if lease and bridge:_now() >= lease.expiresAtSeconds then
+            local leaseLost = renewed.status == profile_schema.COMMIT_STATUS.CANCELLED
+              and profile_store.is_lease_lost_reason(renewed.reason)
+            if leaseLost then
+              runtimeInstance:retire_entry(accountKey, entryId)
+            elseif lease and bridge:_now() >= lease.expiresAtSeconds and not renewed.leaseUnconfirmed then
               runtimeInstance:retire_entry(accountKey, entryId)
             end
           end

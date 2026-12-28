@@ -136,6 +136,87 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(120, bus:session("alpha").combat.bountyEarned)
   end)
 
+  it("同服击沉、确认、入账与回执复用本机租约快照，零显式 GetAsync 且重放不重复发奖", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local originalRead = store.read_account_profile
+    local explicitReads = 0
+    function store:read_account_profile(params)
+      explicitReads = explicitReads + 1
+      return originalRead(self, params)
+    end
+    local deathId = shoot_sink(bus, "alpha", "bravo", "zero_explicit_read")
+    bus:drain()
+    assert.are.equal(0, explicitReads, "双档均在本机租约内时击沉四步不应再发显式 GetAsync")
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
+    assert.are.equal(1, #bus:profile("alpha").reconciliation.incomingKills)
+    assert.are.equal(kill_settlement.OUTGOING.CONFIRMED,
+      bus:profile("bravo").reconciliation.outgoingDeaths[1].status)
+    assert.are.same({ deathId = deathId, status = "confirmed", beri = 60, xpQuarters = 200 },
+      bus:session("alpha").combat.killReward)
+
+    bus.service:reconcile_kills(bus.server, bus:session("alpha"))
+    bus.service:reconcile_kills(bus.server, bus:session("bravo"))
+    bus:drain()
+    assert.are.equal(0, explicitReads)
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
+  end)
+
+  it("多个在途击沉重试按账号、阵亡编号与操作确定性错峰，不落在固定整秒", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local originalApply = store.apply_account_mutation
+    function store:apply_account_mutation(params, now)
+      if params.opType == "kill_clue" then
+        return { ok = false, reason = "retry_busy" }
+      end
+      return originalApply(self, params, now)
+    end
+    local attacker = bus:session("alpha")
+    local seenDelays, uniqueDelays = {}, 0
+    for index = 1, 8 do
+      local accountKey = "victim_" .. ((index * 7919) % 100000)
+      local entryId = "fake-entry-" .. index
+      local voyageId = "fake-voyage-" .. index
+      local deathId = "death_" .. ((index * 104729) % 1000000)
+      local acquired = store:acquire_entry({
+        accountKey = accountKey,
+        entryId = entryId,
+        actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+        ownerId = "owner_" .. accountKey,
+        testAccountAlias = accountKey,
+      }, bus.now)
+      assert.is_true(acquired.ok)
+      bus.service.revival:sunk(bus.server, {
+        victim = {
+          accountKey = accountKey,
+          entryId = entryId,
+          voyageId = voyageId,
+          actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+          combat = { growth = { level = 1 }, streak = 0, death = { id = deathId, reviveAt = bus.now + 15 } },
+        },
+        time = bus.now,
+        cause = "projectile",
+        attacker = attacker.accountKey,
+        attackerEntryId = attacker.entryId,
+        attackerVoyageId = attacker.voyageId,
+        hitOrder = 100 + index,
+      })
+      bus:drain()
+      local flow = assert(bus.service.revival.kills:find_flow(deathId))
+      local delay = flow.retryAt - bus.now
+      assert.is_true(delay >= 0.5 and delay < 1, "重试延迟必须错峰且不超过原固定 1 秒上界")
+      local rounded = string.format("%.6f", delay)
+      if not seenDelays[rounded] then
+        seenDelays[rounded] = true
+        uniqueDelays = uniqueDelays + 1
+      end
+    end
+    assert.is_true(uniqueDelays >= 4, "不同账号与阵亡编号应产生多个确定性退避相位")
+  end)
+
   it("击沉 2 级两连杀目标给 75 经验与 105 赏金，目标赏格随后变化不改写冻结记录", function()
     local bus = start_two()
     local bravo = bus:session("bravo")

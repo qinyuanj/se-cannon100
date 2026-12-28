@@ -2,6 +2,9 @@ local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")
+local profile_store = require("server.rules.profile_store")
+
+local MAX_RETRY_BASE_SECONDS = 4
 
 local revival_flow = {}
 local Methods = {}
@@ -30,8 +33,24 @@ end
 local function waiting(session)
   return {
     accountKey = session.accountKey, entryId = session.entryId, deathId = session.combat.death.id,
-    requests = {}, retryAt = 0, pauses = {}, pauseWriting = false, pauseRetryAt = 0,
+    requests = {}, retryAt = 0, pauses = {}, pauseWriting = false, pauseRetryAt = 0, retryCounts = {},
   }
+end
+
+local function next_retry_at(entry, operation, accountKey, nowSeconds, identity)
+  entry.retryCounts[operation] = (entry.retryCounts[operation] or 0) + 1
+  local attempt = entry.retryCounts[operation]
+  local base = math.min(
+    MAX_RETRY_BASE_SECONDS,
+    constants.SYNC_RETRY_INTERVAL_SECONDS * (2 ^ math.max(0, attempt - 1))
+  )
+  local key = table.concat({
+    tostring(accountKey or entry.accountKey or ""),
+    tostring(identity or entry.deathId or entry.entryId or ""),
+    "revive",
+    tostring(operation),
+  }, ":")
+  return nowSeconds + profile_store.staggered_retry_delay(key, base)
 end
 
 local function write_pause(self, runtime, session, entry)
@@ -49,9 +68,16 @@ local function write_pause(self, runtime, session, entry)
     if result.ok then
       if entry.pauses[1] == pending then table.remove(entry.pauses, 1) end
       entry.pauseRetryAt = 0
+      entry.retryCounts.pause = nil
       if #entry.pauses > 0 then write_pause(self, runtime, session, entry) end
     else
-      entry.pauseRetryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+      entry.pauseRetryAt = next_retry_at(
+        entry,
+        "pause",
+        session.accountKey,
+        self.progression.bridge:_now(),
+        entry.deathId
+      )
     end
   end)
 end
@@ -124,7 +150,7 @@ function Methods:prepare_leave(session)
   end, prerequisite
 end
 
-local function freeze(self, runtime, session, entry, now)
+local function freeze(self, runtime, session, entry, _now)
   entry.writing = true
   self.progression:write(runtime, session, function(ledger, params, at)
     return ledger:record_pending_death(params, at)
@@ -132,8 +158,9 @@ local function freeze(self, runtime, session, entry, now)
     entry.writing = false
     if result.ok then
       entry.freeze = nil
+      entry.retryCounts.freeze = nil
     else
-      entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+      entry.retryAt = next_retry_at(entry, "freeze", session.accountKey, self.progression.bridge:_now(), entry.deathId)
     end
   end)
 end
@@ -183,7 +210,7 @@ function Methods:submit(runtime, session, intent, complete)
   }
 end
 
-local function settle(self, runtime, session, entry, now)
+local function settle(self, runtime, session, entry, _now)
   local requests = entry.requests
   entry.requests, entry.writing = {}, true
   entry.nextVoyage = entry.nextVoyage or registry.next_voyage_id(runtime.registry)
@@ -202,8 +229,9 @@ local function settle(self, runtime, session, entry, now)
       entry.pauses = {}
       entry.pauseWriting = false
       entry.pauseRetryAt = 0
+      entry.retryCounts.settle = nil
     elseif not result.ok then
-      entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+      entry.retryAt = next_retry_at(entry, "settle", session.accountKey, self.progression.bridge:_now(), entry.deathId)
     end
     for _, request in ipairs(requests) do
       if result.settled and result.opResult and result.opResult.requestId == request.requestId then
@@ -216,7 +244,7 @@ local function settle(self, runtime, session, entry, now)
   end)
 end
 
-local function confirm_spawn(self, runtime, session, entry, now)
+local function confirm_spawn(self, runtime, session, entry, _now)
   entry.writing = true
   self.progression.bridge:enqueue_write(runtime, {
     accountKey = session.accountKey, entryId = session.entryId, voyageId = session.voyageId,
@@ -227,8 +255,15 @@ local function confirm_spawn(self, runtime, session, entry, now)
     if self.entries[entry.entryId] ~= entry then return end
     if result.ok then
       self.entries[entry.entryId] = nil
+      entry.retryCounts.confirm_spawn = nil
     else
-      entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+      entry.retryAt = next_retry_at(
+        entry,
+        "confirm_spawn",
+        session.accountKey,
+        self.progression.bridge:_now(),
+        entry.spawn and entry.spawn.voyageId
+      )
     end
   end)
 end
@@ -241,9 +276,13 @@ local function try_spawn(self, runtime, session, entry, now)
     shieldDurationSeconds = entry.spawn.shieldDurationSeconds, profile = lease.profile,
   }, now)
   if result.action ~= "spawned" then
-    entry.retryAt = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+    if result.action == "waiting_berth" then
+      entry.retryCounts.spawn = nil
+    end
+    entry.retryAt = next_retry_at(entry, "spawn", session.accountKey, now, entry.spawn and entry.spawn.voyageId)
     return
   end
+  entry.retryCounts.spawn = nil
   entry.confirmAt = now
   confirm_spawn(self, runtime, result.session, entry, now)
 end
