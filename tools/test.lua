@@ -6,7 +6,7 @@ local test_snapshot = require("tools.test_snapshot")
 local M = {}
 
 M.LANES = {
-  { name = "fast", summary = "轻量玩法测试：日常快速反馈" },
+  { name = "fast", summary = "日常快速反馈：轻量玩法与仓库机械契约" },
   { name = "game", summary = "玩法完整车道：fast 加玩法慢测，含复活重放与状态枚举" },
   { name = "tools", summary = "工具车道：CLI、工程守卫、探针、Git 与传输集成测试" },
   { name = "full", summary = "完整车道：game 与 tools 的并集" },
