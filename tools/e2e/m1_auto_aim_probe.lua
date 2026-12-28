@@ -2,8 +2,10 @@
 -- 前置：先注入 tools/e2e/m1_contest_probe.lua（同端），再注入本文件。
 -- 首次注入：exec --platform server|client --file tools/e2e/m1_auto_aim_probe.lua
 -- 查询：poll() 返回 M1_AUTO_AIM_POLL tag=<tag> done=<bool> [execOk=<bool> k=v ...]，结果字段以空格分隔。
--- C3 专项接口：lease_view / ledger_route_info / catalog_status / place_bot_on_next_manual_cannon /
--- manual_status（服务端）与 hold_shop_sync / release_shop_sync（客户端）。
+-- C3 专项接口：lease_view / ledger_route_info / catalog_status（服务端）与
+-- queue_priority_pair / hold_shop_sync / release_shop_sync（客户端）。
+-- 隔离平台查询的领取、累计与扣款仅作商品目录重放和样品结算证据，不冒充普通玩家真实购买。
+-- queue_priority_pair 只在同一客户端 Heartbeat 内用官方 ScreenGui:SimulateTap 点击真实手动按钮与自瞄开关。
 -- DataStore 写入与无缓存回读均在 Task:Spawn 内执行；poll() 轮询结果，完成后日志也打印 M1_AUTO_AIM_ASYNC。
 local run = game:GetService("RunService")
 local sideServer = run and run:IsServer()
@@ -76,7 +78,6 @@ if sideServer then
     asyncResult = "idle",
     lastDbText = "none",
     asyncExecOk = true,
-    manualArm = nil,
     originalSubmit = runtime.submit_weapon_intent,
     previousLogEnabled = runtime.autoAimLogEnabled,
   }
@@ -238,7 +239,7 @@ if sideServer then
       local leaseCounts = leaseEnt.creditedCounts or {}
       local autoCredited = tonumber(leaseCounts[catalog.BUSINESS_IDS.AUTO_AIM]) or 0
       local diamondBal = leaseProfile.wallet and leaseProfile.wallet.diamondBalance or 0
-      return string.format("ok=%s outcome=%s basis=%s sessionOwned=%s sessionEnabled=%s autoCredited=%d diamondBal=%d db=%s",
+      return string.format("ok=%s outcome=%s basis=%s sessionOwned=%s sessionEnabled=%s autoCredited=%d diamondBal=%d db=%s evidence=isolated_simulated_reconcile",
         tostring(res.ok), clean(res.grantOutcome), clean(res.deliveryBasis),
         tostring(session.entitlements.autoAimOwned == true),
         tostring(session.entitlements.autoAimEnabled == true), autoCredited, diamondBal, clean(probe.lastDbText))
@@ -251,7 +252,7 @@ if sideServer then
       local s = step_diamond(session, count)
       local rb = store:read_account_profile(session)
       probe.lastDbText = rb.ok and diamond_summary(rb.record) or ("db_failed=" .. clean(rb.reason))
-      return string.format("obs=%d delta=%s outcome=%s bal=%d credited=%d autoCredited=%d db=%s",
+      return string.format("obs=%d delta=%s outcome=%s bal=%d credited=%d autoCredited=%d db=%s evidence=isolated_simulated_reconcile",
         count, num(s.delta), clean(s.outcome), s.balance, s.credited, s.autoCredited, clean(probe.lastDbText))
     end)
   end
@@ -304,7 +305,7 @@ if sideServer then
       contest.verify()
       local pass = seq_ok and limit6_ok and replay_ok and db_ok and spend_balance == 0
       return string.format(
-        "pass=%s seq=%s seqOk=%s sixth=%s delta=%d limit6Ok=%s spend=%d->%d replay=%s finalBal=%d db=%s",
+        "pass=%s seq=%s seqOk=%s sixth=%s delta=%d limit6Ok=%s spend=%d->%d replay=%s finalBal=%d db=%s evidence=isolated_simulated_reconcile",
         tostring(pass), seq, tostring(seq_ok), clean(sixth.outcome), sixth.delta, tostring(limit6_ok),
         before_spend, spend_balance, replay, final_balance, clean(probe.lastDbText)
       )
@@ -317,7 +318,7 @@ if sideServer then
       local res, profile = spend_diamond(session, amount, op_id)
       contest.verify()
       local effective_op = res.opId or op_id
-      return string.format("ok=%s replay=%s mutated=%s op=%s spent=%s %s reason=%s",
+      return string.format("ok=%s replay=%s mutated=%s op=%s spent=%s %s reason=%s evidence=isolated_ledger_spend",
         tostring(res.ok), tostring(res.idempotentReplay == true), tostring(res.mutated == true),
         clean(effective_op), num(res.spentAmount), diamond_summary(profile), clean(res.reason))
     end)
@@ -378,49 +379,7 @@ if sideServer then
       describe_item(catalog.BUSINESS_IDS.DIAMOND_100))
   end
 
-  local function release_trigger(trigger)
-    if trigger.connection then
-      trigger.connection:Disconnect()
-      trigger.connection = nil
-    end
-    if runtime.hooks.onPostSimulation == trigger.onStep then
-      runtime.hooks.onPostSimulation = trigger.previousPost
-    end
-    trigger.active = false
-  end
-
-  function probe.place_bot_on_next_manual_cannon(x, z, heading)
-    if probe.manualArm then release_trigger(probe.manualArm) end
-    local trigger = { active = true, op = "none", placedAt = "none", previousPost = runtime.hooks.onPostSimulation }
-    function trigger.onStep(inst, at)
-      if trigger.op ~= "none" then
-        release_trigger(trigger)
-        trigger.hpBefore = contest.session("B").combat.hp
-        contest.place("B", x, z, heading or 90)
-        trigger.placedAt = string.format("%.3f", at)
-      end
-      if trigger.previousPost then return trigger.previousPost(inst, at) end
-    end
-    trigger.connection = runtime.remoteEvent.OnServerEvent:Connect(function(_, input)
-      if type(input) == "table" and input.type == constants.MESSAGE_TYPES.WEAPON_INTENT and
-          input.weapon == "cannon" and trigger.op == "none" then
-        trigger.op = tostring(input.operationId)
-      end
-    end)
-    probe.manualArm = trigger
-    runtime.hooks.onPostSimulation = trigger.onStep
-    return TAG .. "_ARM active=true"
-  end
-
-  function probe.manual_status()
-    local arm = probe.manualArm
-    if not arm then
-      return TAG .. "_MANUAL present=false active=false op=none placedAt=none"
-    end
-    return string.format("%s_MANUAL present=true active=%s op=%s placedAt=%s hpBefore=%s",
-      TAG, tostring(arm.active), clean(arm.op), tostring(arm.placedAt), tostring(arm.hpBefore))
-  end
-
+  -- 兼容既有离线探针用例的旧适配；C3 验收脚本不调用这两个摆位接口。
   function probe.duel()
     contest.duel()
     return probe.read()
@@ -532,7 +491,6 @@ if sideServer then
     if runtime.submit_weapon_intent == wrapped_submit then
       runtime.submit_weapon_intent = probe.originalSubmit
     end
-    if probe.manualArm then release_trigger(probe.manualArm) end
     runtime.autoAimLogEnabled = probe.previousLogEnabled
     main.autoAimProbe = nil
     return TAG .. "_SERVER stopped"
@@ -569,6 +527,9 @@ local probe = {
   lastToggleOp = "none",
   unownedBlocked = 0,
   stage = "init",
+  pendingPair = nil,
+  pairState = "none",
+  pairCount = 0,
   originalRequestToggle = panel.request_toggle_auto_aim,
   originalCustomMessage = runtime.hooks and runtime.hooks.onCustomMessage or nil,
   stopped = false,
@@ -644,6 +605,7 @@ function probe.read()
     "lastToggleAction=" .. clean(probe.lastToggleAction),
     "lastToggleReason=" .. clean(probe.lastToggleReason),
     "lastToggleOp=" .. clean(probe.lastToggleOp),
+    "lastPair=" .. clean(probe.pairState),
     "unownedBlocked=" .. tostring(probe.unownedBlocked),
     "holdShop=" .. tostring(probe.holdShopSync),
     "heldCount=" .. tostring(#probe.heldShopSync),
@@ -654,6 +616,28 @@ end
 function probe.set_stage(name)
   probe.stage = tostring(name or "stage")
   return TAG .. "_CLIENT stage=" .. clean(probe.stage)
+end
+
+local function parse_ui_point(text)
+  local x, y = tostring(text or ""):match("^([+-]?%d+%.?%d*),([+-]?%d+%.?%d*)$")
+  x, y = tonumber(x), tonumber(y)
+  assert(x and y, "UI 坐标无效: " .. tostring(text))
+  return { x = x, y = y }
+end
+
+function probe.queue_priority_pair(weapon, manual_ui, toggle_ui)
+  assert(weapon == "cannon" or weapon == "torpedo", "仅支持正式武器按钮: " .. tostring(weapon))
+  assert(not probe.pendingPair, "已有待发送的同帧按钮组")
+  local players = game:GetService("Players")
+  local gui = players and players.LocalPlayer and players.LocalPlayer.PlayerGui
+    and players.LocalPlayer.PlayerGui.ScreenGui
+  assert(gui and type(gui.SimulateTap) == "function", "缺少 ScreenGui:SimulateTap")
+  local manual, toggle = parse_ui_point(manual_ui), parse_ui_point(toggle_ui)
+  probe.pendingPair = { screen = gui, weapon = weapon, manual = manual, toggle = toggle }
+  probe.pairState = "queued:" .. weapon
+  log("PAIR_QUEUE", string.format("manual=%s@%.1f,%.1f toggle@%.1f,%.1f order=manual_then_toggle",
+    weapon, manual.x, manual.y, toggle.x, toggle.y))
+  return string.format("%s_PAIR queued=true manual=%s order=manual_then_toggle", TAG, weapon)
 end
 
 function probe.show()
@@ -694,6 +678,7 @@ end
 function probe.stop()
   if probe.stopped then return TAG .. "_CLIENT stopped" end
   probe.stopped = true
+  probe.pendingPair = nil
   probe.release_shop_sync()
   for _, conn in ipairs(probe.connections) do
     pcall(function() conn:Disconnect() end)
@@ -748,6 +733,23 @@ end
 
 if run.Heartbeat then
   probe.connections[#probe.connections + 1] = run.Heartbeat:Connect(function()
+    if probe.pendingPair and not probe.stopped then
+      local pair = probe.pendingPair
+      probe.pendingPair = nil
+      local ok, err = pcall(function()
+        pair.screen:SimulateTap(Vector2.New(pair.manual.x, pair.manual.y))
+        pair.screen:SimulateTap(Vector2.New(pair.toggle.x, pair.toggle.y))
+      end)
+      if ok then
+        probe.pairCount = probe.pairCount + 1
+        probe.pairState = "fired:" .. pair.weapon
+        log("PAIR_FIRED", string.format("n=%d manual=%s order=manual_then_toggle",
+          probe.pairCount, pair.weapon))
+      else
+        probe.pairState = "failed"
+        log("PAIR_FAILED", clean(err))
+      end
+    end
     local snapshot = runtime.syncState and runtime.syncState.currentSnapshot
     local cd = snapshot and snapshot.combat and snapshot.combat.cooldowns or {}
     local sig = table.concat({
