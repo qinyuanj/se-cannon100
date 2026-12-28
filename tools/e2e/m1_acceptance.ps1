@@ -116,6 +116,19 @@ function Invoke-M1Case([string]$Name) {
   Save-M1Json $indexPath $suite
 }
 
+function Reset-M1InterruptedPair {
+  if (-not $suite.current) { return }
+  $name = ($suite.current -split "-", 2)[0]
+  if ($name -notin $plan) { throw "未知的中断场景 $name" }
+  $previous = $cases[$name].previous
+  if ($previous) {
+    $suite.runs.Remove($previous)
+    Write-Host "[M1] $name 中断，将从 $previous 的新隔离档重新采集两局"
+  }
+  $suite.current = $null
+  Save-M1Json $indexPath $suite
+}
+
 function Confirm-M1Index {
   if ($suite.head -cnotmatch '^[0-9a-f]{40}$' -or $suite.sourceHash -cnotmatch '^[A-F0-9]{64}$' -or
       $suite.mode -cne "SE Studio PC" -or -not $suite.build -or -not $suite.protocol -or -not $suite.map) {
@@ -162,6 +175,7 @@ if ($Resume) {
     throw "候选提交、三端代码、验收脚本、地图或场景已变，请另选结果目录"
   }
   foreach ($name in $suite.runs.Keys) { Confirm-M1Run $name $suite.runs[$name] }
+  if (-not $suite.passed) { Reset-M1InterruptedPair }
 } else {
   if (Test-Path -LiteralPath $indexPath) { throw "已存在 $indexPath，使用 -Resume 或另选结果目录" }
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

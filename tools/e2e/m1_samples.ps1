@@ -225,7 +225,7 @@ return "pending"
     action = $cUnowned.lastToggleAction; reason = $cUnowned.lastToggleReason
     toggleCalls = [int]$cUnowned.toggleCalls; directOp = "c3_unowned_direct_1"; audit = $audit
     serverEnabled = $sUnowned.enabled; leaseEnabled = $leaseUnowned.enabled
-  }) -Screenshot
+  })
 
   $unlock = Invoke-C3Async "inject_auto_aim()" "inject_auto_aim"
   if ($unlock.ok -cne "true" -or $unlock.outcome -cne "granted" -or $unlock.basis -cne "has_commodity_permanent" -or
@@ -248,7 +248,7 @@ return "pending"
   Save-C3Step "permanent_unlock" ([ordered]@{
     outcome = $unlock.outcome; basis = $unlock.basis; autoCredited = [int]$unlock.autoCredited
     diamondUnchanged = [int]$unlock.diamondBal; labelText = $cOwned.labelText
-  }) -Screenshot
+  })
 
   $off1 = Invoke-C3ToggleSwitch $false "首次关闭自瞄"
   $dbOff1 = Invoke-C3Async "read_back()" "read_back"
@@ -292,7 +292,7 @@ return "pending"
     botHp = $d40.bot.hp; torpedoAutoAccepted = $d40.torp.Count; cannonAutoRows = $cannonAuto.Count
     cannonRange = [double]$sD40.cannonRange; torpedoRange = [double]$sD40.torpedoRange
     salvo = $d40.torp[0].salvo
-  }) -Screenshot
+  })
 
   Invoke-DuelCode server "local c=require('server.main').contestProbe c.place('B',181.5,0,270) return c.place('A',120,60,270)" | Out-Null
   $null = Wait-C3 -Label "两件武器装填归零" -Seconds 16 -Check {
@@ -303,7 +303,7 @@ return "pending"
     return $null
   }
   Invoke-C3AutoCall server 'set_stage("manual")' | Out-Null
-  $arm = Read-ProbeFields (Invoke-C3AutoCall server "arm_manual_target(96, 60, 90)") "M1_AUTO_AIM_ARM"
+  $arm = Read-ProbeFields (Invoke-C3AutoCall server "place_bot_on_next_manual_cannon(96, 60, 90)") "M1_AUTO_AIM_ARM"
   if ($arm.active -cne "true") { throw "同帧靶位监听未挂上：$($arm | ConvertTo-Json -Compress)" }
   $w = Wait-C3 -Label "出港后正式火炮控件就绪" -Check {
     param($ctx)
@@ -352,7 +352,7 @@ return "pending"
     manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo
     hpBefore = $mst.hpBefore; botHp = $bHit.hp
     cannonCount = $sameStep.cannonCount; cannonCd = $cCd.snapCannonCd; torpedoCd = $cCd.snapTorpedoCd
-  }) -Screenshot
+  })
 
   $nextCannon = Wait-C3 -Label "下一轮自动火炮受理" -Seconds 10 -Check {
     param($ctx)
@@ -410,7 +410,7 @@ return "pending"
     credited = [int]$leaseD.credited; autoCredited = [int]$leaseD.autoCredited
     diamond = [int]$leaseD.diamond; spendFirst = $spendLines[0].status; spendSecond = $spendLines[1].status
     uiDiamond = [int]$cD.uiDiamond; diamondStatus = $cD.diamondStatus
-  }) -Screenshot
+  })
 }
 
 function Invoke-C3ScenarioAimBack([string]$ScopeName) {
@@ -433,7 +433,7 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   Save-C3Step "back_restored" ([ordered]@{
     scope = $ScopeName; entry = $serverEntry; diamond = [int]$leaseInit.diamond; credited = [int]$leaseInit.credited
     autoCredited = [int]$leaseInit.autoCredited; owned = $true; enabled = $false; statusLabel = $cInit.statusLabel
-  }) -Screenshot
+  })
 
   $null = Invoke-C3AutoCall client "hold_shop_sync()"
   $cHeldPre = Read-C3AutoClient
@@ -450,7 +450,7 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   if ($cPending.labelText -cne "自瞄:_核对中") { throw "核对中文案不符：$($cPending.labelText)" }
   Save-C3Step "reconcile_pending" ([ordered]@{
     reconciling = $true; heldCount = [int]$cPending.heldCount; statusLabel = $cPending.statusLabel; labelText = $cPending.labelText
-  }) -Screenshot
+  })
 
   $rel = Read-ProbeFields (Invoke-C3AutoCall client "release_shop_sync()") "M1_AUTO_AIM_RELEASE"
   if ([int]$rel.replayed -lt 1) { throw "放行暂存商店同步包数异常：$($rel | ConvertTo-Json -Compress)" }
@@ -475,7 +475,7 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   }
   Save-C3Step "back_toggle_on" ([ordered]@{
     enabled = $true; op = $on.client.lastToggleOp; run = $w.run
-  }) -Screenshot
+  })
   $null = Invoke-C3ToggleSwitch $false "重进后正式关闭"
 
   $spReplay = Invoke-C3Async 'spend_diamonds(100,"c1_spend_1")' "spend_diamonds"
@@ -495,7 +495,7 @@ function Invoke-C3ScenarioAimBack([string]$ScopeName) {
   Save-C3Step "reentry_ledger_replay" ([ordered]@{
     spendReplay = $spReplay.replay; cumulativeDelta = [int]$dReplay.delta
     diamond = [int]$dbFinal.diamond; credited = [int]$dbFinal.credited; enabled = $dbFinal.enabled
-  }) -Screenshot
+  })
 }
 
 function Invoke-C3ScenarioGems([string]$ScopeName) {
@@ -553,7 +553,7 @@ function Invoke-C3ScenarioGems([string]$ScopeName) {
     committedCredits = $cumCommitted.Count; blockedSixth = $cumBlocked.Count
     diamond = [int]$dbEnd.diamond; credited = [int]$dbEnd.credited; autoOwned = $false
     diamondLabelText = $cEnd.diamondLabelText
-  }) -Screenshot
+  })
 }
 
 function Invoke-C3Samples {

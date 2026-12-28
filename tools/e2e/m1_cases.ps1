@@ -2,72 +2,89 @@ function Get-M1Cases {
   return [ordered]@{
     Duel = @{}
     Rejoin = @{
+      screenshots = "watch rejoin"
       side = "A"; ending = "Rejoin"; script = "m1_counter.ps1"
       steps = "watch release rejoin"
     }
     Handoff = @{
+      screenshots = "handoff"
       previous = "Rejoin"; script = "m1_counter.ps1"; invoke = "Confirm-C3Handoff"
       steps = "handoff"
     }
     Before = @{
+      screenshots = "counter_start counter_1 counter_2 counter_3 frozen revived"
       side = "A"; ending = "Before"; script = "m1_counter.ps1"
       steps = "counter_start counter_1 counter_2 counter_3 frozen revived"
     }
     After = @{
+      screenshots = "watch rejoin counter_start counter_1 counter_2 counter_3 counter_4 frozen revived"
       side = "B"; ending = "After"; script = "m1_counter.ps1"
       steps = "watch release rejoin counter_start counter_1 counter_2 counter_3 counter_4 frozen " +
         "revived"
     }
     Shop = @{
+      screenshots = "shop_dead shop_replay_paused shop_revived"
       script = "m1_special.ps1"; invoke = "Invoke-C3Special"
       steps = "shop_dead shop_replay_paused shop_revived"
     }
     ShopBack = @{
+      screenshots = "shop_back_checkout"
       previous = "Shop"; script = "m1_special.ps1"; invoke = "Invoke-C3Special"
       steps = "shop_back_checkout"
     }
     Mutual = @{
+      screenshots = "mutual_ready mutual_sunk mutual_revived"
       script = "m1_special.ps1"; invoke = "Invoke-C3Special"
       steps = "mutual_ready mutual_sunk mutual_breakpoints mutual_revived mutual_replay"
     }
     Leave = @{
+      screenshots = "leave_ready leave_cleanup leave_settled"
       script = "m1_special.ps1"; invoke = "Invoke-C3Special"
       steps = "leave_ready leave_cleanup leave_settled"
     }
     Join = @{
+      screenshots = "join_first_area join_salvo_entry join_batch_two"
       settle = 12; script = "m1_special.ps1"; invoke = "Invoke-C3Special"
       steps = "join_first_area join_salvo_entry join_batch_two"
     }
     Skill1 = @{
+      screenshots = "ram_hit torpedo_skill2"
       skill = 1; second = 2; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready ram_hit kill_1 kill_2 choice_2 learned_2 torpedo_skill2"
     }
     Skill6 = @{
+      screenshots = "torpedo_skill6"
       skill = 1; second = 6; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready kill_1 kill_2 choice_6 learned_6 torpedo_skill6 torpedo_reloaded_6"
     }
     Skill10 = @{
+      screenshots = "repair_skill10"
       skill = 10; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready repair_skill10"
     }
     Skill11 = @{
+      screenshots = "repair_skill11"
       skill = 10; second = 11; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready kill_1 kill_2 choice_11 learned_11 repair_skill11"
     }
     Skill15 = @{
+      screenshots = "repair_skill15"
       skill = 10; second = 15; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready kill_1 kill_2 choice_15 learned_15 repair_skill15"
     }
     Skill19 = @{
+      screenshots = "cannon_skill19"
       skill = 1; second = 19; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready kill_1 kill_2 choice_19 learned_19 cannon_skill19 cannon_reloaded_19 " +
         "chest_skill19_xp1_row9 chest_skill19_xp2_row9 xp_level2_two_quarters"
     }
     Skill23 = @{
+      screenshots = "reinforcement_23 reinforcement_24"
       skill = 23; second = 24; script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready reinforcement_23 kill_1 kill_2 choice_24 learned_24 reinforcement_24"
     }
     Rewards = @{
+      screenshots = "bottle_row16_storm bottle_row18_seal"
       script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
       steps = "ready start chest_row2 chest_row3 chest_row4 chest_row5 chest_row6 chest_row7 " +
         "chest_row8 chest_row9 chest_row10 chests_done bottle_row11 bottle_row12 bottle_row15 " +
@@ -75,16 +92,19 @@ function Get-M1Cases {
         "rewards_final"
     }
     Aim = @{
+      screenshots = "unowned_rejected permanent_unlock auto_torpedo_40m manual_auto_same_step diamond_100_replay"
       script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
       steps = "preflight fresh_domain unowned_rejected permanent_unlock toggle_off_preserved " +
         "auto_torpedo_40m manual_auto_same_step next_auto_cannon diamond_100_replay"
     }
     AimBack = @{
+      screenshots = "back_restored reconcile_pending back_toggle_on reentry_ledger_replay"
       previous = "Aim"; script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
       steps = "preflight back_restored reconcile_pending reconcile_released back_toggle_on " +
         "reentry_ledger_replay"
     }
     Gems = @{
+      screenshots = "gems_limit_and_replay"
       script = "m1_samples.ps1"; invoke = "Invoke-C3Samples"
       steps = "preflight gems_fresh_domain gems_limit_and_replay"
     }
@@ -120,7 +140,7 @@ return string.format("M1_RUN side=%s build=%s protocol=%s run=%s scope=%s", b.si
   Save-Report
 }
 
-function Save-C3Step([string]$Name, $Data, [switch]$Screenshot) {
+function Save-C3Step([string]$Name, $Data) {
   $report.phase = "c3_$Name"
   $state = Get-EditorStatus
   if (-not $state.in_game_runtime -or $state.play_session -cne $report.play_session -or $state.map_id -cne $report.map_id) {
@@ -129,7 +149,7 @@ function Save-C3Step([string]$Name, $Data, [switch]$Screenshot) {
   $step = [ordered]@{ name = $Name; session = $report.play_session; data = $Data }
   $report.c3.steps += $step
   Save-Report
-  if ($Screenshot) {
+  if ($Name -cin ($case.screenshots -split " ")) {
     $shot = Capture-ValidShot "c3_$Name.png"
     if (-not $shot.valid) { throw "$Name 截图无效" }
     $step.screenshot = $shot.file

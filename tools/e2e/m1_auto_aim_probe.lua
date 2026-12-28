@@ -2,8 +2,8 @@
 -- 前置：先注入 tools/e2e/m1_contest_probe.lua（同端），再注入本文件。
 -- 首次注入：exec --platform server|client --file tools/e2e/m1_auto_aim_probe.lua
 -- 查询：poll() 返回 M1_AUTO_AIM_POLL tag=<tag> done=<bool> [execOk=<bool> k=v ...]，结果字段以空格分隔。
--- C3 专项接口：lease_view / ledger_route_info / catalog_status / arm_manual_target / manual_status /
--- disarm_manual_target（服务端）与 hold_shop_sync / release_shop_sync（客户端）。
+-- C3 专项接口：lease_view / ledger_route_info / catalog_status / place_bot_on_next_manual_cannon /
+-- manual_status（服务端）与 hold_shop_sync / release_shop_sync（客户端）。
 -- DataStore 写入与无缓存回读均在 Task:Spawn 内执行；poll() 轮询结果，完成后日志也打印 M1_AUTO_AIM_ASYNC。
 local run = game:GetService("RunService")
 local sideServer = run and run:IsServer()
@@ -378,56 +378,38 @@ if sideServer then
       describe_item(catalog.BUSINESS_IDS.DIAMOND_100))
   end
 
-  function probe.disarm_manual_target()
-    local arm = probe.manualArm
-    if not arm then return TAG .. "_ARM active=false" end
-    arm.active = false
-    if arm.connection then
-      pcall(function() arm.connection:Disconnect() end)
-      arm.connection = nil
+  local function release_trigger(trigger)
+    if trigger.connection then
+      trigger.connection:Disconnect()
+      trigger.connection = nil
     end
-    if arm.hookFn and runtime.hooks and runtime.hooks.onPostSimulation == arm.hookFn then
-      runtime.hooks.onPostSimulation = arm.previousPost
+    if runtime.hooks.onPostSimulation == trigger.onStep then
+      runtime.hooks.onPostSimulation = trigger.previousPost
     end
-    probe.manualArm = nil
-    return TAG .. "_ARM active=false"
+    trigger.active = false
   end
 
-  function probe.arm_manual_target(x, z, heading)
-    assert(runtime.remoteEvent and runtime.remoteEvent.OnServerEvent, "缺少 remoteEvent.OnServerEvent")
-    probe.disarm_manual_target()
-    local types = constants.MESSAGE_TYPES
-    local arm = {
-      active = true, x = x, z = z, heading = heading or 90,
-      op = "none", placedAt = "none", connection = nil, previousPost = nil, hookFn = nil,
-    }
-    arm.connection = runtime.remoteEvent.OnServerEvent:Connect(function(_, input)
-      if type(input) == "table" and input.type == types.WEAPON_INTENT and input.weapon == "cannon" then
-        arm.op = tostring(input.operationId)
+  function probe.place_bot_on_next_manual_cannon(x, z, heading)
+    if probe.manualArm then release_trigger(probe.manualArm) end
+    local trigger = { active = true, op = "none", placedAt = "none", previousPost = runtime.hooks.onPostSimulation }
+    function trigger.onStep(inst, at)
+      if trigger.op ~= "none" then
+        release_trigger(trigger)
+        trigger.hpBefore = contest.session("B").combat.hp
+        contest.place("B", x, z, heading or 90)
+        trigger.placedAt = string.format("%.3f", at)
+      end
+      if trigger.previousPost then return trigger.previousPost(inst, at) end
+    end
+    trigger.connection = runtime.remoteEvent.OnServerEvent:Connect(function(_, input)
+      if type(input) == "table" and input.type == constants.MESSAGE_TYPES.WEAPON_INTENT and
+          input.weapon == "cannon" and trigger.op == "none" then
+        trigger.op = tostring(input.operationId)
       end
     end)
-    local previous_post = runtime.hooks and runtime.hooks.onPostSimulation
-    arm.previousPost = previous_post
-    local function wrapped_post(inst, at)
-      if arm.active and arm.op ~= "none" then
-        arm.active = false
-        if arm.connection then
-          arm.connection:Disconnect()
-          arm.connection = nil
-        end
-        if runtime.hooks and runtime.hooks.onPostSimulation == arm.hookFn then
-          runtime.hooks.onPostSimulation = previous_post
-        end
-        arm.hpBefore = contest.session("B").combat.hp
-        contest.place("B", arm.x, arm.z, arm.heading)
-        arm.placedAt = string.format("%.3f", at)
-      end
-      return previous_post and previous_post(inst, at)
-    end
-    arm.hookFn = wrapped_post
-    probe.manualArm = arm
-    runtime.hooks.onPostSimulation = wrapped_post
-    return string.format("%s_ARM active=true", TAG)
+    probe.manualArm = trigger
+    runtime.hooks.onPostSimulation = trigger.onStep
+    return TAG .. "_ARM active=true"
   end
 
   function probe.manual_status()
@@ -550,7 +532,7 @@ if sideServer then
     if runtime.submit_weapon_intent == wrapped_submit then
       runtime.submit_weapon_intent = probe.originalSubmit
     end
-    probe.disarm_manual_target()
+    if probe.manualArm then release_trigger(probe.manualArm) end
     runtime.autoAimLogEnabled = probe.previousLogEnabled
     main.autoAimProbe = nil
     return TAG .. "_SERVER stopped"

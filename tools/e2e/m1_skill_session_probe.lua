@@ -249,7 +249,7 @@ local originalFinish = registry.finish_intent
 local originalRng = main.progression.ledger.rng
 local receipts, installedRng = {}, nil
 
-local function observe_finish(state, sender, payload, decision, options)
+local function finish_intent_and_record_receipt(state, sender, payload, decision, options)
   local result = originalFinish(state, sender, payload, decision, options)
   if sender.accountKey == playerKey and result.message then
     local message, shot = result.message, result.shot
@@ -265,7 +265,7 @@ local function observe_finish(state, sender, payload, decision, options)
   end
   return result
 end
-registry.finish_intent = observe_finish
+registry.finish_intent = finish_intent_and_record_receipt
 
 probe.read = read
 
@@ -307,7 +307,7 @@ function probe.hp(side, amount)
   return contest.hp(side, amount)
 end
 
-function probe.arm_chest()
+function probe.expire_chest_respawn_timer()
   local site = assert(pickups and pickups.sites and pickups.sites[1], "没有宝箱位点")
   assert(not site.active and type(site.respawnAt) == "number", "宝箱仍在刷新倒计时外")
   site.respawnAt = world:GetServerTime() - 0.01
@@ -326,7 +326,7 @@ function probe.stock_bottles(count)
 end
 
 function probe.stop()
-  if registry.finish_intent == observe_finish then registry.finish_intent = originalFinish end
+  if registry.finish_intent == finish_intent_and_record_receipt then registry.finish_intent = originalFinish end
   if main.progression.ledger.rng == installedRng then main.progression.ledger.rng = originalRng end
   installedRng = nil
   if main.c3SkillProbe == probe then main.c3SkillProbe = nil end

@@ -282,7 +282,7 @@ function Invoke-C3Shop {
   Save-C3Step "shop_dead" ([ordered]@{
     deathId = $deathId; salvo = $salvo; oldVoyage = $script:C3Voyage
     serverHp = [double]$dead.hp; clientHp = [double]$pcDead.hp; wallet = [double]$dead.wallet
-  }) -Screenshot | Out-Null
+  })
 
   $rev = Wait-Duel {
     $p = Read-ProbeFields (Read-DuelProbe client m1_progression_probe) "M1_PROGRESS"
@@ -330,7 +330,7 @@ function Invoke-C3Shop {
   Save-C3Step "shop_replay_paused" ([ordered]@{
     buyOp = $buyOp; replayOp = $replayOp; revision = [int]$profReplay.A.revision
     balance = 50; remaining = [double]$switched.a.remaining; paused = $switched.a.paused; ammo = 2; owned = $switched.shop.owned
-  }) -Screenshot | Out-Null
+  })
 
   Send-WeaponTouch close tap $switched.shop.close_px
   Wait-Duel {
@@ -356,7 +356,7 @@ function Invoke-C3Shop {
     deathId = $deathId; previousVoyage = $remembered; newVoyage = $revived.voyage; revision = [int]$profFinal.A.revision
     serverWallet = [double]$revived.wallet; clientWallet = [double]$pc.wallet; ammo = [int]$revived.ammo
     history = [int]$profFinal.A.history; route = $profFinal.A.route; shieldDuration = [double]$revived.shieldDuration
-  }) -Screenshot | Out-Null
+  })
 }
 
 function Invoke-C3ShopBack {
@@ -386,7 +386,7 @@ function Invoke-C3ShopBack {
     entry = $serverEntry; voyage = $serverVoyage; revision = [int]$prof.A.revision
     serverBalance = $serverProgress.dbBalance; clientWallet = $client.wallet; ammo = [int]$prof.A.ammo
     history = [int]$prof.A.history; lastDeath = $prof.A.lastDeath; route = $prof.A.route; shieldDuration = [double]$prof.A.shieldDuration
-  }) -Screenshot | Out-Null
+  })
 }
 
 function Prepare-C3Mutual([bool]$Leave) {
@@ -419,7 +419,7 @@ function Invoke-C3Mutual {
   Invoke-DuelCode client "return require('client.main').contestProbe.remember()" | Out-Null
   Save-C3Step "mutual_ready" ([ordered]@{
     aHp = 80; bHp = 80; ammo = 2; wallet = 0; xp = 0; aVoyage = $oldAVoyage; bVoyage = $oldBVoyage
-  }) -Screenshot | Out-Null
+  })
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_death_confirm')" | Out-Null
   Send-WeaponTouch cannon tap $ready.cannon
@@ -442,7 +442,7 @@ function Invoke-C3Mutual {
   Save-C3Step "mutual_sunk" ([ordered]@{
     aDeath = $aDeath; bDeath = $bDeath; bSunkAt = [double]$mut.BSunkAt; aSunkAt = [double]$mut.ASunkAt
     sunkGap = $sunkGap; replyDelay = $replyDelay; aBalance = 0; bBalance = 0
-  }) -Screenshot | Out-Null
+  })
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_credit')" | Out-Null
   $interruptedWrites = Wait-Duel {
@@ -482,7 +482,7 @@ function Invoke-C3Mutual {
   Save-C3Step "mutual_revived" ([ordered]@{
     aXp = [double]$profRevived.A.xp; bXp = [double]$profRevived.B.xp; aBalance = 60; bBalance = 60
     aVoyage = $ra.voyage; bVoyage = $rb.voyage; clientWallet = [double]$pc.wallet; aHistory = 1; bHistory = 1
-  }) -Screenshot | Out-Null
+  })
 
   $beforeRev = @($profRevived.A.revision, $profRevived.B.revision)
   Invoke-DuelCode server "return require('server.main').mutualProbe.replay_ledger()" | Out-Null
@@ -512,7 +512,7 @@ function Invoke-C3Leave {
   $ready = Prepare-C3Mutual $true
   Save-C3Step "leave_ready" ([ordered]@{
     aHp = 80; bHp = 80; ammo = 2; bVoyage = $ready.b.voyage
-  }) -Screenshot | Out-Null
+  })
   Send-WeaponTouch cannon tap $ready.cannon
   $mut = Wait-Duel {
     $m = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').mutualProbe.read()") "M1_MUTUAL"
@@ -553,7 +553,7 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
   Save-C3Step "leave_cleanup" ([ordered]@{
     deathId = $bDeathId; beforeLeave = $true; cleared = $true; leaveGapSeconds = $leaveGap
     salvos = 0; bodies = 1; aHp = 80; clientHp = [double]$pc.hp; aBalance = 60; aXp = 50; bOffline = $true
-  }) -Screenshot | Out-Null
+  })
 
   Wait-Duel {
     $v = Invoke-DuelCode server "local p=require('server.main').contestProbe return p and p.stop() or 'cleaned'"
@@ -575,7 +575,7 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
     deathId = $bDeathId; aRevision = [int]$final.A.revision; bRevision = [int]$final.B.revision
     aBalance = [double]$final.A.balance; aXp = [double]$final.A.xp; bOutgoing = $final.B.outgoing
     bHistory = [int]$final.B.history; bRoute = $final.B.route; bVoyage = $rb.voyage; clientHp = [double]$pcEnd.hp
-  }) -Screenshot | Out-Null
+  })
 }
 
 function Invoke-C3Join {
@@ -627,7 +627,7 @@ return "M1_C3_AREA chests=" .. chests .. " version=" .. area.version
   Save-C3Step "join_first_area" ([ordered]@{
     entry = $gate.playerEntry; claimedId = $gate.id; claimedAt = [double]$gate.at; batch = [int]$gate.batch
     areaChests = 0; claim = $null; respawnAt = [double]$gate.next
-  }) -Screenshot | Out-Null
+  })
 
   Invoke-DuelCode server "return require('server.main').joinProbe.arm()" | Out-Null
   $approach = Read-ProbeFields (Invoke-DuelCode client "return require('client.main').joinProbe.approach()") "M1_JOIN"
@@ -652,7 +652,7 @@ return "M1_C3_AREA chests=" .. chests .. " version=" .. area.version
   Save-C3Step "join_salvo_entry" ([ordered]@{
     salvo = $clientSalvo.salvo; serverFraction = $sFrac; clientFraction = $cFrac; visualFraction = $visual
     flight = [int]$clientSalvo.flight; spawned = [int]$clientSalvo.spawned; flashes = 0
-  }) -Screenshot | Out-Null
+  })
 
   Start-Sleep -Milliseconds 1500
   foreach ($round in 1, 2) {
@@ -727,7 +727,7 @@ return table.concat({ "M1_C3_SITE", "batch=" .. s.batch, "active=" .. tostring(s
     firstId = $gate.id; secondId = $batchTwo.chest; model = $batchTwo.chestModel; batch = [int]$siteF.batch
     activeFrom = [double]$siteF.activeFrom; elapsed = [double]$siteF.activeFrom - [double]$gate.at; claim = $pcNow.claim
     spawned = [int]$pullEnd.spawned; splashes = [int]$pullEnd.splashes; aBalance = [double]$profJoin.A.balance; botVoyage = $siteF.botVoyage
-  }) -Screenshot | Out-Null
+  })
 }
 
 function Invoke-C3Special {

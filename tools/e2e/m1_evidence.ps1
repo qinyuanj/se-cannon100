@@ -53,8 +53,24 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
       $story.steps.Count -ne 7 -or $story.deaths.Count -ne 2 -or -not $story.purchase) {
     throw "$Name 争宝回执、角色或第七步隔离档不符"
   }
+  $names = "berths bottle chest ammo crossfire first second"
+  if (($story.steps.name -join " ") -cne $names) { throw "$Name 七步路线顺序异常" }
+  $last = $story.steps[-1].A
+  if ($last.level -ne "2" -or [double]$last.hp -ne 520 -or [double]$last.maxHp -ne 600 -or
+      $last.streak -ne "2" -or $last.bounty -ne "105" -or $last.ammo -ne "2" -or
+      -not $last.xp -or [double]$last.xp -ne 0 -or $last.goal -ne "150" -or
+      $Step7.checkpoint.A.voyage -cne $last.voyage -or $Step7.checkpoint.A.entry -cne $last.entry) {
+    throw "$Name 第七步生命、成长、连杀或航次不符"
+  }
+  foreach ($i in 0, 1) {
+    $death = $story.deaths[$i].B.death
+    if (-not $death -or $death -cne $Step7.deathIds[$i] -or
+        $story.deaths[$i].A.incoming -cne "$death/credited/60/200") {
+      throw "$Name 第 $($i + 1) 笔击沉回执不符"
+    }
+  }
   foreach ($step in $story.steps) {
-    if ($step.A.run -cne $Step7.server -or $step.B.run -cne $Step7.server -or
+    if ($step.screenshot -cne "contest_$($step.name).png" -or $step.A.run -cne $Step7.server -or $step.B.run -cne $Step7.server -or
         $step.PC.run -cne $Summary.runtime.client.run -or $step.PC.voyage -cne $step[$side].voyage -or
         -not $Summary.captures[$step.screenshot]) { throw "$Name 第 $($step.step) 步双端或截图不符" }
   }
@@ -62,7 +78,12 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
   foreach ($step in $Summary.c3.steps) { $data[$step.name] = $step.data }
   if ($Name -ne "Before") {
     $entry = $data.rejoin
-    if (-not $data.release -or $entry.A.streak -ne "0" -or $entry.A.bounty -ne "70" -or
+    if ($data.release.lease -ne "false" -or $data.release.bodies -ne "1" -or $data.release.occupied -ne "1" -or
+        $data.release.voyage -cne $last.voyage -or $entry.old.old -cne $last.voyage -or
+        $entry.old.oldBar -ne "false" -or $entry.old.oldHull -ne "false" -or $entry.replay.moving -ne "false" -or
+        $entry.A.voyage -ceq $last.voyage -or $entry.A.level -ne "2" -or $entry.A.skills -ne "10,19" -or
+        $entry.A.ammo -ne "2" -or $entry.A.balance -ne "320" -or [double]$entry.A.hp -ne 600 -or
+        $entry.A.streak -ne "0" -or $entry.A.bounty -ne "70" -or
         $entry.A.entry -ceq $Step7.checkpoint.A.entry -or $entry.B.voyage -cne $Step7.checkpoint.B.voyage -or
         $entry.B.balance -ne "50" -or $entry.replay.reason -cne "stale_entry" -or $entry.old.oldText -ne "false") {
       throw "$Name 第八步离场重进回执不符"
@@ -71,7 +92,11 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
   if ($Name -eq "Rejoin") { return }
   $expected = if ($Name -eq "Before") { 105 } else { 70 }
   $frozen, $alive = $data.frozen, $data.revived
-  if ($frozen.A.frozen -ne "$expected" -or $frozen.A.death -cne $alive.A.lastDeath -or
+  if (-not $frozen.A.death -or $frozen.B.incoming -cne "$($frozen.A.death)/credited/$expected/300" -or
+      $alive.profiles.B.incoming -cne $frozen.B.incoming -or $alive.profiles.A.lastDeath -cne $frozen.A.death -or
+      [math]::Abs([double]$frozen.A.reviveAt - [double]$frozen.at - 20) -gt 0.001 -or
+      [double]$alive.A.spawned -lt [double]$frozen.A.reviveAt -or $alive.A.level -ne "1" -or $alive.A.ammo -ne "2" -or
+      $frozen.A.frozen -ne "$expected" -or $frozen.A.death -cne $alive.A.lastDeath -or
       $alive.profiles.B.balance -ne [string](50 + $expected) -or [double]$alive.profiles.B.xp -ne 75 -or
       $alive.A.balance -ne "320" -or $alive.A.skills -ne "10" -or $alive.A.removed -ne "19" -or
       [double]$alive.A.reload -ne 6 -or [double]$alive.A.hp -ne 500 -or $alive.A.route -ne "normal") {
@@ -86,10 +111,12 @@ function Confirm-M1Steps([string]$Name, $Summary) {
     throw "$Name 步骤缺失或顺序不符，收到 $actual"
   }
   $shots = @()
+  $requiredShots = $cases[$Name].screenshots -split " "
   foreach ($step in $Summary.c3.steps) {
-    if ($step.session -cne $Summary.play_session -or -not $step.data) {
+    if ($step.session -cne $Summary.play_session -or -not $step.data.Count) {
       throw "$Name 步骤 $($step.name) 缺回执或会话不符"
     }
+    if ($step.name -cin $requiredShots -and -not $step.screenshot) { throw "$Name 缺少 $($step.name) 截图" }
     if ($step.screenshot) {
       if ($step.screenshot -cne "c3_$($step.name).png" -or -not $Summary.captures[$step.screenshot]) {
         throw "$Name 步骤 $($step.name) 缺截图"

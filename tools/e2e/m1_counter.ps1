@@ -46,7 +46,7 @@ function Invoke-C3Rejoin {
   if (($PlayerSide -eq "B" -and $watch.bar -ne "true") -or $watch.voyage -cne $old.voyage) {
     throw "离场前未见甲的血条或航次不符"
   }
-  Save-C3Step "watch" @{ old = $watch; B = $other } -Screenshot
+  Save-C3Step "watch" @{ old = $watch; B = $other }
   $counter = "require('server.main').contestProbe.counter"
   Invoke-DuelCode server "return $counter.leave('$($old.voyage)')" | Out-Null
   $released = Wait-C3Counter server "released()" M1_RELEASE
@@ -85,7 +85,7 @@ function Invoke-C3Rejoin {
   $profiles = Read-C3Growth
   Save-C3Step "rejoin" @{
     A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; profiles = $profiles
-  } -Screenshot
+  }
 }
 
 function Send-C3Volley([string]$Weapon) {
@@ -106,14 +106,14 @@ function Invoke-C3Counter {
   $balance = 50 + $bounty
   $victim = Wait-Contest A @{ bounty = $bounty; level = 2; balance = 320; hull = "true" }
   $killer = Wait-Contest B @{ hp = 500; level = 1; xp = 0; balance = 50 }
-  Save-C3Step "counter_start" @{ A = $victim; B = $killer } -Screenshot
+  Save-C3Step "counter_start" @{ A = $victim; B = $killer }
   $health = if ($Ending -eq "Before") { @(300, 180, 0) } else { @(380, 260, 40, 0) }
   for ($round = 1; $round -le $health.Count; $round++) {
     Send-C3Volley cannon
     if ($round -in 1, 3) { Send-C3Volley torpedo }
     $hit = Wait-Contest A @{ hp = $health[$round - 1] }
     $shots = Invoke-DuelCode server "return require('server.main').contestProbe.story.shots()"
-    Save-C3Step "counter_$round" @{ A = $hit; shots = $shots } -Screenshot
+    Save-C3Step "counter_$round" @{ A = $hit; shots = $shots }
   }
   $dead = Wait-Contest A @{ hp = 0; hull = "false"; frozen = $bounty; outCount = 1 }
   $won = Wait-Contest B @{ balance = $balance; level = 1; xp = 75; inCount = 1; voyage = $killer.voyage }
@@ -124,7 +124,7 @@ function Invoke-C3Counter {
   }
   $expected = if ($PlayerSide -eq "A") { @{ hp = 0; death = $dead.death } } else { @{ wallet = $balance; progress = 75 } }
   $pc = Wait-Contest PC $expected
-  Save-C3Step "frozen" @{ A = $dead; B = $won; PC = $pc; at = $sunk.sunkAt } -Screenshot
+  Save-C3Step "frozen" @{ A = $dead; B = $won; PC = $pc; at = $sunk.sunkAt }
   $alive = Wait-Contest A @{
     entry = $victim.entry; hp = 500; maxHp = 500; level = 1; xp = 0; goal = 100; skills = "10"
     balance = 320; ammo = 2; reload = 6; history = 1; lastDeath = $dead.death; removed = 19; death = "nil"
@@ -141,7 +141,7 @@ function Invoke-C3Counter {
     $pc = Wait-Contest PC @{ voyage = $alive.voyage; hp = 500; wallet = 320; chosen = "10"; reload = 6 }
   }
   $writes = Invoke-DuelCode server "return require('server.main').contestProbe.writes()"
-  Save-C3Step "revived" @{ A = $alive; B = $won; PC = $pc; profiles = $profiles; writes = $writes } -Screenshot
+  Save-C3Step "revived" @{ A = $alive; B = $won; PC = $pc; profiles = $profiles; writes = $writes }
 }
 
 function Invoke-C3Ending {
@@ -175,7 +175,7 @@ function Confirm-C3Handoff {
         }
       }
     }
-    Save-C3Step "handoff" @{ A = $a; B = $b; PC = $pc; first = $first; second = $second } -Screenshot
+    Save-C3Step "handoff" @{ A = $a; B = $b; PC = $pc; first = $first; second = $second }
     $report.c3.passed = $true
   } finally {
     Invoke-DuelCode client "local m=require('client.main') if m.contestProbe then m.contestProbe.stop() end return m.weaponProbe.stop()" | Out-Null

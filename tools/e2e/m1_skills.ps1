@@ -138,7 +138,7 @@ function Invoke-C3Ram {
     skill = 1; hp = $a.hp; maxHp = $a.maxHp; targetHp = $b.hp; gap = $gap
     targetDamage = [double]$pair.B.hp - [double]$b.hp; selfDamage = [double]$pair.A.hp - [double]$a.hp
     cooldown = $a.ramCooldown; remaining = $a.ramRemain; hudHp = $ui.hudHp
-  }) -Screenshot
+  })
 }
 
 function Wait-C3BotRestored([int]$Seconds = 25) {
@@ -205,8 +205,13 @@ function Invoke-C3LearnSecond([int]$First, [int]$Target) {
     return $ui
   } "客户端真实显示 $Target 可点按卡槽" 8
   Assert-C3Csv $clientChoice.choices @($serverChoice.choices -split ",") "双端候选一致"
+  if ($Target -eq 24) {
+    Assert-C3Close $serverChoice.hp 650 0.001 "舰体强化 10% 时升级加 100 当前生命"
+    Assert-C3Close $serverChoice.maxHp 660 0.001 "2 级尚未学 24 的生命上限"
+  }
   Save-C3Step "choice_$Target" ([ordered]@{
     offered = $serverChoice.choices; picked = $Target; level = $serverChoice.level
+    hp = $serverChoice.hp; maxHp = $serverChoice.maxHp
     xp = $serverChoice.xp; wallet = $serverChoice.dbBalance; panelOpen = $clientChoice.open
     point = $clientChoice["skill${Target}_px"]
   })
@@ -273,7 +278,7 @@ function Invoke-C3TorpedoProbe([int]$Skill, [double]$ExpectedSpeed, [double]$Exp
     $data.deniedSalvo = $deniedReceipt.salvo
     $data.deniedReceiptSeq = $deniedReceipt.seq
   }
-  Save-C3Step "torpedo_skill$Skill" $data -Screenshot
+  Save-C3Step "torpedo_skill$Skill" $data
   $expired = Wait-C3Condition {
     $server = Get-C3State "A"
     if ((ConvertTo-C3Number $server.activeTorpedoes) -ne 0) { return $null }
@@ -342,7 +347,7 @@ function Invoke-C3CannonReloadProbe {
     denied = $denied.lastReason; toast = $denied.toast
     deniedAccepted = $deniedReceipt.accepted; deniedSalvo = $deniedReceipt.salvo
     deniedCooldownRemain = $deniedReceipt.cooldownDelta; deniedReceiptSeq = $deniedReceipt.seq
-  }) -Screenshot
+  })
   $ready = Wait-C3Condition {
     $server = Get-C3State "A"
     $ui = Get-C3Client
@@ -438,7 +443,7 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   if ($before.chestActive -eq "true") {
     Assert-C3 ($batchBefore -eq 1) "仅首轮宝箱可直接 active，实际 batch=$batchBefore"
   } elseif ($before.chestActive -eq "false") {
-    Invoke-DuelCode server "return require('server.main').c3SkillProbe.arm_chest()" | Out-Null
+    Invoke-DuelCode server "return require('server.main').c3SkillProbe.expire_chest_respawn_timer()" | Out-Null
     $before = Wait-C3Condition {
       $sample = Get-C3State "A"
       if ($sample.chestActive -ne "true" -or [int]$sample.chestBatch -ne ($batchBefore + 1)) { return $null }
@@ -620,7 +625,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     row = 16; roll = 80; caster = "B"; stormSeconds = (ConvertTo-C3Number $slowed.A.stormAt) - (ConvertTo-C3Number $storm.pickupAt)
     speedFactor = $slowed.A.speedFactor; rainFx = $slowed.UI.rainFx; rainRemaining = $slowed.A.rainRemain
     hp = $slowed.A.hp
-  }) -Screenshot
+  })
 
   $boost = Invoke-C3BottlePickup "A" 60 14
   $boosted = Wait-C3Condition {
@@ -723,7 +728,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     row = 18; roll = 100; sealSeconds = (ConvertTo-C3Number $afterSeal.sealAt) - (ConvertTo-C3Number $seal.pickupAt)
     denied = @($denials | ForEach-Object { "$($_.control):$($_.reason)" }) -join ","; notice = $ui18.notice
     receipts = @($denials | ForEach-Object { "$($_.control):$($_.accepted):$($_.serverReason):#$($_.seq)" }) -join ","
-  }) -Screenshot
+  })
 
   Invoke-DuelCode server "return require('server.main').contestProbe.verify()" | Out-Null
   $persisted = Wait-C3Condition {
@@ -776,7 +781,7 @@ function Invoke-C3Skills {
       Save-C3Step "reinforcement_23" ([ordered]@{
         skill = 23; level = $a.level; baseHp = 500; maxHp = $a.maxHp; hp = $a.hp
         hudMaxHp = $ui.hudMaxHp; reinforcement = "10%"
-      }) -Screenshot
+      })
     }
     if ($targetSecond) { Invoke-C3LearnSecond $FirstSkill $targetSecond | Out-Null }
     switch ($Scenario) {
@@ -784,15 +789,15 @@ function Invoke-C3Skills {
       "Skill6" { Invoke-C3TorpedoProbe 6 20 9 -CheckGate }
       "Skill10" {
         $repair = Invoke-C3RepairProbe 10 10 60 -FinishAllTicks
-        Save-C3Step "repair_skill10" $repair -Screenshot
+        Save-C3Step "repair_skill10" $repair
       }
       "Skill11" {
         $repair = Invoke-C3RepairProbe 11 15 60 -FinishAllTicks
-        Save-C3Step "repair_skill11" $repair -Screenshot
+        Save-C3Step "repair_skill11" $repair
       }
       "Skill15" {
         $repair = Invoke-C3RepairProbe 15 10 53
-        Save-C3Step "repair_skill15" $repair -Screenshot
+        Save-C3Step "repair_skill15" $repair
       }
       "Skill19" {
         Invoke-C3CannonReloadProbe
@@ -817,12 +822,12 @@ function Invoke-C3Skills {
         })
       }
       "Skill23" {
-        $a = Wait-C3State @{ level = "2"; skills = "23,24"; maxHp = "720"; hp = "720" } "A" 6
-        $ui = Wait-C3Client @{ level = "2"; skills = "23,24"; maxHp = "720"; hudMaxHp = "720" } 6
+        $a = Wait-C3State @{ level = "2"; skills = "23,24"; maxHp = "720"; hp = "710" } "A" 6
+        $ui = Wait-C3Client @{ level = "2"; skills = "23,24"; maxHp = "720"; hudMaxHp = "720"; hp = "710"; hudHp = "710" } 6
         Save-C3Step "reinforcement_24" ([ordered]@{
-          skill = 24; level = $a.level; maxHpBefore = 550; maxHpAfter = $a.maxHp
-          hp = $a.hp; hudMaxHp = $ui.hudMaxHp; baseHpAtLevel2 = 600; reinforcement = "20%"
-        }) -Screenshot
+          skill = 24; level = $a.level; hpBefore = 650; maxHpBefore = 660; maxHpAfter = $a.maxHp
+          hp = $a.hp; hudHp = $ui.hudHp; hudMaxHp = $ui.hudMaxHp; baseHpAtLevel2 = 600; reinforcement = "20%"
+        })
       }
       "Rewards" { Invoke-C3RewardsScenario $boot.skills }
     }
