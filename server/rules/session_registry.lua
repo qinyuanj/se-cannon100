@@ -1,11 +1,12 @@
 -- 服务端唯一入场、出船、身份去重与泊位分配规则（纯 Lua，零引擎依赖）。
--- 不变式：同一 accountKey 始终最多拥有一个有效入场与一艘船；所有泊位容量均来自本图出生点配置，不硬编码上限。
+-- 同一 accountKey 始终最多拥有一个有效入场与一艘船。玩家席位由本图出生点配置决定。
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local combat = require("common.m1.combat_protocol")
 local ship_stats = require("common.m1.ship_stats")
 local revival = require("server.rules.revival")
 local berth_allocator = require("server.rules.berth_allocator")
+local harbor_geometry = require("common.m1.harbor_geometry")
 local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
@@ -55,9 +56,10 @@ local function clone_session_view(session)
   }
 end
 
-local function allocate_berth(state)
+local function allocate_berth(state, actorKind)
   for _, spawn in ipairs(state.spawnPoints) do
-    for slotIndex = 1, spawn.capacity do
+    local extra = actorKind == constants.ACTOR_KINDS.LOCAL_BOT and spawn.botSlots or 0
+    for slotIndex = 1, spawn.capacity + extra do
       if not spawn.occupants[slotIndex] then
         local position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
         if position then return spawn, slotIndex, position end
@@ -182,7 +184,7 @@ function session_registry.update_kill_state(state, accountKey, entryId, fields, 
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
-  local spawn, slotIndex, position = allocate_berth(state)
+  local spawn, slotIndex, position = allocate_berth(state, session.actorKind)
   if not spawn then
     return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
   end
@@ -270,8 +272,17 @@ function session_registry.new(config)
   }
 end
 
+-- 仅给 Studio 机器人扩展逻辑席位，实际建船仍须在本图出生点周围找到空泊位。
+function session_registry.open_bot_slots(state, total)
+  local spawn = state.spawnPoints[#state.spawnPoints]
+  if not spawn or spawn.botSlots or total < state.totalCapacity then return nil end
+  spawn.botSlots = total - state.totalCapacity
+  return function() spawn.botSlots = nil end
+end
+
 function session_registry.get_total_capacity(state)
-  return state.totalCapacity
+  local last = state.spawnPoints[#state.spawnPoints]
+  return state.totalCapacity + (last and last.botSlots or 0)
 end
 
 function session_registry.get_occupied_capacity(state)
@@ -758,6 +769,10 @@ function session_registry.update_ship_pose(state, accountKey, position, headingD
     return nil
   end
   session.shipPosition = copy_position(position)
+  if session.berthPosition and state.harbor and state.harbor.boundary
+    and not harbor_geometry.in_harbor(state.harbor, position) then
+    session.berthPosition = nil
+  end
   session.shipHeadingDeg = headingDeg
   -- 位姿由引擎复制，只刷新下次补发的基准，不消耗本人消息版本。
   return build_snapshot_message(session, session.lastRequestId)

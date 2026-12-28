@@ -39,7 +39,12 @@ if ($Scenario) {
   . (Join-Path $scriptDir "m1_cases.ps1")
   . (Join-Path $scriptDir "m1_metrics.ps1")
   . (Join-Path $scriptDir "m1_helm.ps1")
-  $case = (Get-M1Cases)[$Scenario]
+  if ($Scenario -cmatch '^Load(8|32|64|100)$') {
+    if ($TestScope -cnotmatch '^m1_contest_load[a-z0-9]+$') { throw "负载场景需要独立测试域" }
+    $case = @{ script = "m2_load.ps1"; invoke = "Invoke-M2Load"; screenshots = "formed volley firing cleared" }
+  } else {
+    $case = (Get-M1Cases)[$Scenario]
+  }
   if (-not $case -or -not $TestScope) { throw "需要有效的 -Scenario 和 -TestScope" }
   if ($TestScope -like "m1_contest_gm*") { throw "GM 调试局不能用于 M1 验收" }
   $Duel = $Scenario -eq "Duel"

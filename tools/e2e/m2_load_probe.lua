@@ -1,0 +1,169 @@
+local run = game:GetService("RunService")
+assert(run:IsStudio() and run:IsServer(), "仅限 Studio 服务端")
+local main = require("server.main")
+local bridge = main.profileBridge
+assert(bridge.isolation.testScope:match("^m1_contest_load%w+$"), "需要独立负载档")
+if main.loadProbe then return main.loadProbe.read() end
+
+local fleet = require("server.host.bot_fleet")
+local runner = require("server.host.bot_runner")
+local registry = require("server.rules.session_registry")
+local battle = require("server.rules.battle")
+local geometry = require("common.m1.harbor_geometry")
+local catalog = require("common.m0.catalog")
+local prefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX
+local utils = require("server.host.host_utils")
+local world = game:GetService("World")
+local profile = game:GetService("ProfileService")
+local runtime, store = main.runtime, main.profileStore
+local reg = runtime.registry
+local simulate, advance = runtime.hooks.onSimulationStep, battle.advance
+local submit, update = runtime.submit_weapon_intent, store.storage.update
+local batch, started, firing, stopped, failure
+local motionMs, battleMs = {}, {}
+local stats = {
+  cannon = 0, torpedo = 0, autoCannon = 0, autoTorpedo = 0, hits = 0, enabled = 0, writes = 0,
+}
+local probe = {}
+
+local function now() return world:GetServerTime() end
+
+local function p95(samples)
+  if #samples == 0 then return 0 end
+  table.sort(samples)
+  return samples[math.ceil(#samples * 0.95)]
+end
+
+local function measured_step(instance, dt)
+  profile:ProfileBegin("M2.sailing")
+  if batch.phase == "sailing" and not failure then
+    local ok, reason = pcall(batch.step, batch, now())
+    if not ok then failure = tostring(reason) end
+  end
+  simulate(instance, dt)
+  motionMs[#motionMs + 1] = profile:ProfileEnd()
+end
+
+local function measured_battle(...)
+  profile:ProfileBegin("M2.battle")
+  local frame = advance(...)
+  local ms = profile:ProfileEnd()
+  if firing then
+    battleMs[#battleMs + 1] = ms
+    for _, impact in ipairs(frame.impacts) do
+      stats.hits = stats.hits + #impact.victims
+    end
+  end
+  return frame
+end
+
+local function observe_fire(instance, sender, intent, at, options)
+  local result = submit(instance, sender, intent, at, options)
+  local salvo = result.action == "receipt" and result.message and result.message.salvo
+  if salvo then
+    local key = salvo.weapon
+    if intent.operationId:find(":auto_aim:", 1, true) then
+      key = key == "cannon" and "autoCannon" or "autoTorpedo"
+    end
+    stats[key] = stats[key] + #salvo.inFlight
+  end
+  return result
+end
+
+local function observe_write(...)
+  stats.writes = stats.writes + 1
+  return update(...)
+end
+
+function probe.start(size)
+  assert(not batch, "负载已启动")
+  local bots = runner.new(main, { testEnabled = true, logRosterOnChange = false })
+  local reason
+  batch, reason = fleet.start(bots, size)
+  if not batch then
+    bots:stop()
+    error(reason)
+  end
+  started = now()
+  runtime.hooks.onSimulationStep, battle.advance = measured_step, measured_battle
+  runtime.submit_weapon_intent, store.storage.update = observe_fire, observe_write
+  print("M2_LOAD BEGIN run=" .. runtime.banner.runId .. " size=" .. size)
+  return probe.read()
+end
+
+local function enable_aim(session)
+  local params = {
+    accountKey = session.accountKey, entryId = session.entryId, businessId = catalog.BUSINESS_IDS.AUTO_AIM,
+    platformQuery = { ok = true, hasCommodity = true, count = 1, isSimulated = true },
+    trigger = "M2Load",
+  }
+  bridge:enqueue_write(runtime, params, function(_, request, at)
+    request.nowSeconds = at
+    return main.entitlementLedger:reconcile_business_item(request)
+  end, function(result, valid)
+    if stopped then return end
+    local data = result.sessionProfileData
+    if not valid or not result.ok or not data or not data.entitlements.autoAimEnabled then
+      failure = result.reason or result.error or "aim_failed"
+      return
+    end
+    registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
+    runtime:send_snapshot(session.accountKey)
+    stats.enabled = stats.enabled + 1
+  end)
+end
+
+function probe.fire()
+  assert(batch and batch.phase == "formed" and not failure)
+  batch.runner:log_roster()
+  firing = now()
+  batch:fire(firing)
+  for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
+  return probe.read()
+end
+
+function probe.stop()
+  if batch and not stopped then
+    stopped = now()
+    runtime.hooks.onSimulationStep, battle.advance = simulate, advance
+    runtime.submit_weapon_intent, store.storage.update = submit, update
+    batch:stop()
+  end
+  return probe.read()
+end
+
+function probe.read()
+  local at = stopped or now()
+  local ships, outside, units = main.shipBody:list_ship_poses(), 0, 0
+  for _, ship in ipairs(ships) do
+    if not geometry.in_harbor(reg.harbor, ship.position) then outside = outside + 1 end
+  end
+  for _, unit in ipairs(world:GetDescendants()) do
+    if type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix then units = units + 1 end
+  end
+  local occupied = registry.get_occupied_capacity(reg)
+  local cleaned = stopped and batch:cleared() and occupied == 1 and #ships <= 1 and units == #ships
+    and not next(bridge.saveCompletionListeners) and #store:list_pending_save_tasks() == 0
+    and #store:list_unresolved_saves() == 0 and not next(runtime.areaState.shotsBySalvo)
+  local fields = {
+    "M2_LOAD", "run=" .. runtime.banner.runId, "phase=" .. (batch and batch.phase or "idle"),
+    "error=" .. tostring(failure or "none"):gsub("%s+", "_"),
+    "clients=" .. #utils.iter_players_sorted(game:GetService("Players")),
+    "occupied=" .. occupied, "capacity=" .. registry.get_total_capacity(reg),
+    "ships=" .. #ships, "units=" .. units, "outside=" .. outside,
+    "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
+    "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
+    "motionP95=" .. p95(motionMs), "battleP95=" .. p95(battleMs), "battleSteps=" .. #battleMs,
+  }
+  for key, value in pairs(stats) do fields[#fields + 1] = key .. "=" .. value end
+  local line = table.concat(fields, " ")
+  if cleaned then
+    print("M2_LOAD RESULT " .. line)
+    probe.read = function() return line end
+    batch = nil
+  end
+  return line
+end
+
+main.loadProbe = probe
+return probe.read()
