@@ -1,5 +1,3 @@
-# 由 m0_smoke.ps1 在首选 10 后按 -Scenario 点入，覆盖 roadmap 复活期买弹、在途互杀与离场回收、中途加入。
-# 复用 m1_duel / m0_voyage 与现有 Lua 探针；每局只做探针与机器人清理，试玩退出和日志由外层处理。
 
 function Assert-C3([bool]$Condition, [string]$Message) {
   if (-not $Condition) { throw $Message }
@@ -310,7 +308,6 @@ function Invoke-C3Shop {
   Assert-C3 (-not [string]::IsNullOrWhiteSpace($buyOp) -and $bought.confirmed -ceq "2@$buyOp" -and
       $bought.lastIntent -ceq "purchase_ammo:2:$buyOp") `
     "购买回执与操作号不一致 op=$buyOp confirmed=$($bought.confirmed) lastIntent=$($bought.lastIntent) receipt=$($bought.lastReceipt)"
-  # 购买只入账持有不自动切弹，切弹前持久档余额 50、装配仍为霰弹。
   $profBought = Wait-C3Profiles "bot_contest" @{ balance = 50; ammo = 1 } $null "购买主档落盘" 15
   Assert-C3 (($profBought.A.owned -split ',') -contains "2") "购买后持久档未持有实心弹 $($profBought._raw)"
   $revBeforeReplay = [int]$profBought.A.revision
@@ -558,7 +555,6 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
     salvos = 0; bodies = 1; aHp = 80; clientHp = [double]$pc.hp; aBalance = 60; aXp = 50; bOffline = $true
   }) -Screenshot | Out-Null
 
-  # 同域内让乙以同一账号正式重新入场：离线暂停解除、剩余倒计时推进、普通复活并确认回执。
   Wait-Duel {
     $v = Invoke-DuelCode server "local p=require('server.main').contestProbe return p and p.stop() or 'cleaned'"
     if ($v -eq "cleaned" -or $v -match '(?:^|\s)clean=true(?:\s|$)') { return $true }
@@ -583,7 +579,6 @@ return table.concat({ "M1_LEAVE_FIELD", "salvos=" .. salvos, "ships=" .. ships,
 }
 
 function Invoke-C3Join {
-  # 延迟首包、机器人开箱与测试开关由主线程部署；此处等待开箱完成并放行 PC 入场。
   $gate = Wait-Duel {
     $line = Invoke-DuelCode server @'
 local m = require("server.main")

@@ -24,7 +24,6 @@ local function start_handoff_runtime()
       profile.wallet.beriBalance = 50
     end
   end)
-  -- 2 级候选固定为 2、6、19；交换下标 1、2、3 依次取 6、2、3。
   local draws = { 6, 2, 3 }
   local function fixed_rng(minimum, maximum)
     local value = table.remove(draws, 1)

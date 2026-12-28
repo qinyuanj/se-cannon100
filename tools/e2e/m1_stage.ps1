@@ -1,4 +1,3 @@
-# 仅在临时三端副本里修改 Studio 隔离域。正式入口始终来自同一候选。
 function Confirm-M1Editor {
   function Read-Editor([string[]]$Arguments) {
     $result = & $CliPath --editor-instance $EditorInstance --timeout 60 --json @Arguments | ConvertFrom-Json

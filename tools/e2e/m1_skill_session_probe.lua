@@ -1,4 +1,3 @@
--- #41 skills 专项探针。复用 m1_contest_probe 的机器人与真实拾取，只额外记录当前 PC 的战斗事实。
 local run = game:GetService("RunService")
 assert(run:IsStudio() and (run:IsServer() or run:IsClient()), "仅限 SE 试玩")
 local server = run:IsServer()
@@ -161,7 +160,6 @@ local function read(side)
   add("hp", state.hp)
   add("maxHp", state.maxHp)
   add("level", growthState.level)
-  -- 战斗态只同步 experience（本级经验，单位与 xpQuarters/4 相同）；xpQuarters 仅存于主档 growth。
   local experience = growthState.experience or 0
   local levelInfo = growth.level_info(growthState.level or 1)
   add("xpQuarters", math.floor(experience * 4 + 0.5))
@@ -251,7 +249,6 @@ local originalFinish = registry.finish_intent
 local originalRng = main.progression.ledger.rng
 local receipts, installedRng = {}, nil
 
--- 损管在物理步和伤害一起结算，炮雷在随后结算。两条路径都在这里生成本人回执。
 local function observe_finish(state, sender, payload, decision, options)
   local result = originalFinish(state, sender, payload, decision, options)
   if sender.accountKey == playerKey and result.message then
@@ -310,7 +307,6 @@ function probe.hp(side, amount)
   return contest.hp(side, amount)
 end
 
--- 只把已失效宝箱的刷新截止拨到当前帧，新批次仍由 battle.advance 的 chest_respawn 正常发布。
 function probe.arm_chest()
   local site = assert(pickups and pickups.sites and pickups.sites[1], "没有宝箱位点")
   assert(not site.active and type(site.respawnAt) == "number", "宝箱仍在刷新倒计时外")
@@ -318,7 +314,6 @@ function probe.arm_chest()
   return "C3_CHEST_ARM batch=" .. tostring(site.batch)
 end
 
--- 用正式刷瓶函数补足测试样本，随后仍由 contestProbe.bottle 经船体接触与 battle.advance 结算。
 function probe.stock_bottles(count)
   assert(type(count) == "number" and count >= 1 and count <= 40, "瓶子样本数必须为 1..40")
   local attempts = 0

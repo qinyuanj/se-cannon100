@@ -11,7 +11,6 @@ local probe = { pc_side = "A", bot_side = "B" }
 local botId = "contest"
 local botKey = "bot_" .. botId
 
--- 旧探针的 A、B 指 PC 和机器人。争宝剧本按甲、乙读档，换边时只有角色映射改变。
 function probe.set_player_side(side)
   assert(side == "A" or side == "B", "playerSide 只能是 A 或 B")
   probe.pc_side = side
@@ -314,7 +313,6 @@ function probe.writes(first)
   return table.concat(writes, "\n", first or 1)
 end
 
--- 机器人侧正式协议动作：经 bot_runner 提交 build_ship_action 载荷，购买、装配与选卡由账本裁定。
 local botActionSeq = 0
 local botPayloads = {}
 local function submit_bot_payload(payload)

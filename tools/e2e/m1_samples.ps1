@@ -1,6 +1,3 @@
-# m0_smoke.ps1 在 PC 正常首选 10 后调用 Invoke-C3Samples（$Scenario 为 Aim / AimBack / Gems）。
-# 正式开关、核对、火炮按钮均走真实触摸点按；两件样品均经 entitlementLedger:reconcile_business_item
-# 以隔离 platformQuery 入账并落同一 profileStore。探针钩子与机器人由本脚本 try/finally 清理，退出与日志归主线程。
 
 function Invoke-C3AutoCall([string]$Platform, [string]$MethodExpr) {
   return Invoke-DuelCode $Platform "return require('${Platform}.main').autoAimProbe.$MethodExpr"
@@ -193,7 +190,6 @@ function Invoke-C3ScenarioAim([string]$ScopeName) {
   if ($cUnowned.lastToggleAction -cne "blocked" -or $cUnowned.lastToggleReason -cne "entitlement_not_owned") {
     throw "未持有开关回执不符：action=$($cUnowned.lastToggleAction) reason=$($cUnowned.lastToggleReason)"
   }
-  # 另发直接开启请求验证服务端权威拒绝，不依赖客户端按钮拦截。
   Invoke-DuelCode client @'
 local m = require('client.main')
 local ss = m.runtime.syncState.currentSnapshot
@@ -574,7 +570,6 @@ function Invoke-C3Samples {
     Read-DuelProbe server m1_auto_aim_probe | Out-Null
     Read-DuelProbe client m1_auto_aim_probe | Out-Null
     Invoke-C3AutoCall client "show()" | Out-Null
-    # EUI 初次创建后坐标会随布局收敛，连续两次一致后再用于触摸点按。
     $null = Wait-C3 -Label "商店按钮坐标稳定" -Seconds 6 -Check {
       param($ctx)
       $p1 = Read-C3AutoPositions
