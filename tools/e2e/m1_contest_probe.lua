@@ -10,6 +10,16 @@ local runtime = main.runtime
 local probe = {}
 local botId = "contest"
 local botKey = "bot_" .. botId
+probe.pc_side = "A"
+probe.bot_side = "B"
+
+-- 默认身份映射保持 A=本地 PC、B=机器人；角色侧重绑只影响 role_session/role_read 与 verify 的角色标签。
+function probe.set_player_side(side)
+  assert(side == "A" or side == "B", "playerSide 只能是 A 或 B")
+  probe.pc_side = side
+  probe.bot_side = side == "A" and "B" or "A"
+  return table.concat({ "M1_SIDES", "pcSide=" .. probe.pc_side, "botSide=" .. probe.bot_side }, " ")
+end
 
 local function session(side)
   if not server then return assert(runtime.syncState.currentSnapshot) end
@@ -22,6 +32,12 @@ local function session(side)
     end
   end
   return assert(found, "请等玩家入场")
+end
+
+local function role_session(role)
+  assert(role == "A" or role == "B", "未知角色侧 " .. tostring(role))
+  if role == probe.pc_side then return session("A") end
+  return session("B")
 end
 
 local function record_status(record)
@@ -99,11 +115,13 @@ local function state_fields(current, add)
   add("choices", state.growth and table.concat(state.growth.choices, ","))
 end
 
-function probe.read(side)
+local function read_snapshot(current, roleLabel)
   local fields = { "M1_CONTEST", "run=" .. runtime.banner.runId }
   local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
   add("time", world:GetServerTime())
-  local current = session(side)
+  if roleLabel then add("role", roleLabel) end
+  add("pcSide", probe.pc_side)
+  add("botSide", probe.bot_side)
   add("present", current ~= nil)
   if current then state_fields(current, add) end
   local objects = server and runtime.areaState.objects or runtime.syncState.area.objects
@@ -184,6 +202,10 @@ function probe.read(side)
   return table.concat(fields, " ")
 end
 
+function probe.read(side)
+  return read_snapshot(session(side))
+end
+
 function probe.island_mark(heading, state)
   local center = require("common.m1.scene_config").get_scene().island.chest
   local pose = { headingDeg = heading, position = { x = 0, y = 0, z = 0 } }
@@ -244,9 +266,14 @@ local joined = runner:spawn_bot(botId, { displayName = "试航乙" })
 assert(joined.ok and joined.identity.accountKey == botKey, joined.reason or "机器人入场失败")
 
 probe.runner, probe.botId, probe.session = runner, botId, session
+probe.role_session = role_session
+function probe.role_read(role)
+  return read_snapshot(role_session(role), role)
+end
 local store = main.profileStore
 local area = require("server.rules.area_sync")
 local sea = runtime.pickups
+local combat_protocol = require("common.m1.combat_protocol")
 local originalMutation = store.apply_account_mutation
 local override = rawget(store, "apply_account_mutation")
 local originalRng = main.progression.ledger.rng
@@ -256,7 +283,7 @@ local writes = {}
 local fault, loseReply
 local function observe_write(self, params, now)
   local step = params.opType or "-"
-  local account = params.accountKey == botKey and "B" or "A"
+  local account = params.accountKey == botKey and probe.bot_side or probe.pc_side
   local function log(status, profile)
     writes[#writes + 1] = table.concat({
       account, step, tostring(params.opId), status, profile and profile.revision or "-",
@@ -289,14 +316,55 @@ function probe.writes(first)
   return table.concat(writes, "\n", first or 1)
 end
 
+-- 机器人侧正式协议动作：经 bot_runner 提交 build_ship_action 载荷，购买、装配与选卡由账本裁定。
+local botActionSeq = 0
+local botPayloads = {}
+local function submit_bot_payload(payload)
+  local result = runner:submit_weapon(botId, nil, { payload = payload })
+  return table.concat({
+    "M1_BOT_ACTION",
+    "action=" .. tostring(payload.action),
+    "op=" .. tostring(payload.operationId),
+    "result=" .. tostring(result.action),
+    "accepted=" .. tostring(result.accepted),
+    "reason=" .. tostring(result.reason or "nil"):gsub("%s+", "_"),
+  }, " ")
+end
+
+function probe.bot_action(action, operationId)
+  local actor = assert(session("B"), "机器人未入场")
+  local intent = { action = action }
+  if action == "purchase_ammo" or action == "select_ammo" then
+    intent.ammoId = 2
+  elseif action == "choose_skill" then
+    local learned = actor.combat and actor.combat.growth and actor.combat.growth.skills or {}
+    intent.skillId = 19
+    intent.choiceNumber = #learned + 1
+  else
+    error("不支持的机器人动作 " .. tostring(action))
+  end
+  botActionSeq = botActionSeq + 1
+  local opId = operationId or ("contest_" .. action .. "_" .. tostring(botActionSeq))
+  local payload, buildReason = combat_protocol.build_ship_action(
+    actor.entryId, actor.voyageId, opId, intent, actor.connectionEpoch)
+  assert(payload, buildReason or "机器人动作构造失败")
+  botPayloads[action] = payload
+  return submit_bot_payload(payload)
+end
+
+function probe.replay_bot_action(action)
+  local payload = assert(botPayloads[action], "请先执行该机器人动作 " .. tostring(action))
+  return submit_bot_payload(payload)
+end
+
 function probe.verify()
   probe.fresh = "pending"
   game:GetService("Task"):Spawn(function()
     local lines = {}
     for _, side in ipairs({ "A", "B" }) do
-      local current = assert(session(side))
+      local current = assert(role_session(side))
       local result = store:read_account_profile(current)
-      local fields = { side }
+      local fields = { side, "pc=" .. tostring(current.accountKey ~= botKey) }
       if result.ok and result.record then
         profile_fields(result.record, function(k, v) fields[#fields + 1] = k .. "=" .. tostring(v) end)
       else

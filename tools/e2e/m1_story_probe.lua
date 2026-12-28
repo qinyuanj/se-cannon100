@@ -12,36 +12,88 @@ local originalYaw = camera and camera.Yaw
 local story = { leg = "idle", index = 1, waypoints = {} }
 local trace = {}
 local cleanup
+local CROSS_ANCHOR = { x = 135, z = 114 }
 
-local function island_points()
-  local actor = server and contest.session("B") or main.runtime.syncState.currentSnapshot
-  local mark = contest.island_mark(server and -45 or 45, actor.combat)
+local function local_role()
+  return server and (contest.bot_side or "B") or (contest.pc_side or "A")
+end
+
+local function approach_points()
+  local approach = require("common.m0.route_config").get_approach()
+  local points = {}
+  for index = 1, 6 do points[index] = approach[index] end
+  return points
+end
+
+-- 角色船位：服务端读角色会话；客户端本角色读当前船体，对手角色读区域同步对象。
+local function position_of(role)
+  if server then
+    local actor = contest.role_session(role)
+    if actor and actor.shipPosition then return actor.shipPosition end
+    return CROSS_ANCHOR
+  end
+  local presentation = main.shipPresentation
+  local snapshot = main.runtime.syncState.currentSnapshot
+  if role == (contest.pc_side or "A") then
+    local unit = presentation:get_bound_ship_unit()
+    if unit then return unit:GetPivot().Position end
+    return CROSS_ANCHOR
+  end
+  local ownVoyage = snapshot and snapshot.voyageId
+  for _, object in pairs(main.runtime.syncState.area.objects or {}) do
+    if object.kind == "ship" and object.id ~= ownVoyage and object.position then
+      story.otherPos = object.position
+      return object.position
+    end
+  end
+  return story.otherPos or CROSS_ANCHOR
+end
+
+local function island_points(role)
+  local heading = role == "A" and 45 or -45
+  local state = server and contest.session("B").combat or main.runtime.syncState.currentSnapshot.combat
+  local mark = contest.island_mark(heading, state)
   return { { x = mark.x - 9 * mark.dx, z = mark.z - 9 * mark.dz }, mark }
 end
 
 local function course(leg)
-  if leg == "island" then return island_points() end
-  if leg == "race" then return { { x = server and 160 or 154, z = 70 } } end
-  if leg == "cross" and not server then
-    return { { x = 128, z = 114 }, { x = 135, z = 114, dx = 1, dz = 0 } }
+  local role = local_role()
+  if leg == "island" then return island_points(role) end
+  if leg == "race" then return { { x = role == "B" and 160 or 154, z = 70 } } end
+  if leg == "depart" then
+    local points = server and approach_points() or {}
+    points[#points + 1] = { x = role == "B" and 178 or 142, z = 70 }
+    return points
   end
-  local points = {}
-  if leg == "depart" or leg == "return" then
-    if server then
-      local approach = require("common.m0.route_config").get_approach()
-      for i = 1, 6 do points[i] = approach[i] end
+  local aPos = position_of("A")
+  local az = aPos.z or CROSS_ANCHOR.z
+  local ax = aPos.x or CROSS_ANCHOR.x
+  if leg == "cross" then
+    if role == "A" then
+      return { { x = 128, z = 114 }, { x = 135, z = 114, dx = 1, dz = 0 } }
     end
-    if leg == "depart" then
-      points[#points + 1] = { x = server and 178 or 142, z = 70 }
-      return points
-    end
+    local distance = require("server.rules.duel_bot").DISTANCE_METERS
+    return { { x = 174, z = az }, { x = ax + distance, z = az, dx = -1, dz = 0 } }
   end
-  assert(server and (leg == "cross" or leg == "close" or leg == "return"), "未知航段")
-  local player = contest.session().shipPosition
-  if leg ~= "close" then points[#points + 1] = { x = 174, z = player.z } end
-  local distance = leg == "cross" and require("server.rules.duel_bot").DISTANCE_METERS or 25
-  points[#points + 1] = { x = player.x + distance, z = player.z, dx = -1, dz = 0 }
-  return points
+  if leg == "close" then
+    return { { x = ax + 25, z = az, dx = -1, dz = 0 } }
+  end
+  if leg == "return" then
+    -- 乙从复活泊位出港回到甲附近 25 米朝西对准甲。
+    local points = approach_points()
+    points[#points + 1] = { x = 174, z = az }
+    points[#points + 1] = { x = ax + 25, z = az, dx = -1, dz = 0 }
+    return points
+  end
+  if leg == "redeploy" then
+    -- 甲离场重进后从泊位走西北门，经 (128,80) 到交火点 (135,114) 朝东。
+    local points = approach_points()
+    points[#points + 1] = { x = 128, z = 80 }
+    points[#points + 1] = { x = 128, z = 114 }
+    points[#points + 1] = { x = 135, z = 114, dx = 1, dz = 0 }
+    return points
+  end
+  error("未知航段 " .. tostring(leg))
 end
 
 function story.read()
@@ -49,13 +101,16 @@ function story.read()
     "M1_STORY", "run=" .. main.runtime.banner.runId, "leg=" .. story.leg, "index=" .. story.index,
     "done=" .. tostring(story.index > #story.waypoints), "error=" .. tostring(story.error),
     "fired=" .. #trace, "sunkAt=" .. tostring(story.sunkAt),
+    "role=" .. local_role(),
   }, " ")
 end
 
 function story.sail(leg)
   assert(story.index > #story.waypoints, "请先等上一航段结束")
   story.waypoints = course(leg)
-  if camera then camera.Yaw = leg == "island" and 45 or 90 end
+  if camera then
+    camera.Yaw = leg == "island" and (local_role() == "A" and 45 or -45) or 90
+  end
   story.leg, story.index, story.deadline = leg, 1, world:GetServerTime() + 45
   return story.read()
 end
@@ -101,9 +156,11 @@ if server then
     local result = fire(instance, actor, intent, now)
     if result.salvo then
       local salvo = result.salvo
-      local side = actor.actorKind == "player" and "A" or "B"
+      local side = actor.actorKind == "player" and (contest.pc_side or "A") or (contest.bot_side or "B")
       trace[#trace + 1] = table.concat({ side, intent.operationId, salvo.id, salvo.ammo, now }, " ")
-      if side == "A" and story.leg == "island" and #trace == 1 then replyAt = now + 0.15 end
+      if side == "A" and (contest.bot_side or "B") == "B" and story.leg == "island" and #trace == 1 then
+        replyAt = now + 0.15
+      end
     end
     return result
   end
@@ -113,8 +170,9 @@ if server then
   end
   function story.shots() return table.concat(trace, "\n") end
   local connection = run.PreSimulation:Connect(function()
-    if story.index <= #story.waypoints then
-      local ship = contest.session("B")
+    local ship = contest.session("B")
+    if ship and ship.shipPosition and not (ship.combat and ship.combat.death)
+      and story.index <= #story.waypoints then
       local dx, dz, throttle = steer(ship.shipPosition)
       local result
       if dx then
@@ -144,7 +202,10 @@ else
   local sample = mapper.sample
   local presentation = main.shipPresentation
   mapper.sample = function(state, raw, now)
-    if state == presentation.state.mapper and story.index <= #story.waypoints then
+    local snapshot = main.runtime.syncState.currentSnapshot
+    local alive = snapshot and snapshot.voyageId == presentation.state.boundVoyageId
+      and not (snapshot.combat and snapshot.combat.death)
+    if state == presentation.state.mapper and alive and story.index <= #story.waypoints then
       local dx, dz, throttle = steer(presentation:get_bound_ship_unit():GetPivot().Position)
       if dx then
         local rx, rz = mapper.world_direction(raw, 1, 0)
