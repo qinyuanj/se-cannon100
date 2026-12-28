@@ -256,17 +256,81 @@ return "waiting"
   }
 }
 
+function Wait-C3Pose([string]$Side, [double]$X, [double]$Z, [double]$Heading, [string]$Reason, [double]$Tolerance = 0.15) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(20)
+  $last = ""
+  do {
+    $state = Read-C3Contest $Side
+    $last = $state._line
+    if ($state.hull -eq "true" -and $state.moving -ceq "false") {
+      $dx = [math]::Abs([double]$state.x - $X)
+      $dz = [math]::Abs([double]$state.z - $Z)
+      $headingDelta = [math]::Abs(((([double]$state.heading - $Heading) % 360) + 540) % 360 - 180)
+      if ($dx -le $Tolerance -and $dz -le $Tolerance -and $headingDelta -le 2.0) { return $state }
+    }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "$Reason 超时：预期($X,$Z,朝$Heading)，最后 $last"
+}
+
+function Wait-C3WeaponReady([string]$Side, [string]$Weapon, [int]$Seconds = 20) {
+  return Wait-Duel {
+    $state = Read-C3Contest $Side
+    $readyAt = $state[$Weapon]
+    if ($readyAt -eq "nil" -or [double]$state.time -ge [double]$readyAt + 0.05) { return $state }
+  } "$Side $Weapon 装填" $Seconds
+}
+
+function Get-C3BotSalvo([string]$Weapon) {
+  $salvo = Invoke-DuelCode server "return require('server.main').contestProbe.fire('$Weapon')"
+  if ($salvo -notmatch ':salvo:') { throw "机器人 $Weapon 未受理：$salvo" }
+  return $salvo
+}
+
+function Invoke-C3BotAction([string]$Action, [switch]$Replay) {
+  $member = if ($Replay) { "replay_bot_action('$Action')" } else { "bot_action('$Action')" }
+  $line = Invoke-DuelCode server "return require('server.main').contestProbe.$member"
+  $fields = Read-ProbeFields $line M1_BOT_ACTION
+  Assert-C3 ($fields.action -ceq $Action) "机器人 $Action 回执动作不符：$line"
+  if ($fields.result -cne "pending") {
+    Assert-C3 ($fields.accepted -eq "true" -and $fields.result -cin @("receipt", "replay")) `
+      "机器人 $Action 被拒绝：$line"
+  }
+  return $fields
+}
+
+function Wait-C3Mutation([string]$Side, [string]$Step, [string]$Status, [int]$Seconds = 15) {
+  $pattern = "^(?:$([regex]::Escape($Side))) $([regex]::Escape($Step)) \S+ $([regex]::Escape($Status)) "
+  return Wait-Duel {
+    $writes = Invoke-DuelCode server "return require('server.main').contestProbe.writes()"
+    $hit = @($writes -split "`r?`n" | Where-Object { $_ -match $pattern })
+    if ($hit.Count -gt 0) { return $hit[-1] }
+  } "$Side $Step $Status 写入回执" $Seconds
+}
+
+function Wait-C3BottlePickup([string]$Side, [int]$Row, [int]$Balance, [string]$Reason) {
+  return Wait-Duel {
+    $state = Read-C3Contest $Side
+    if ($state.status -ceq "confirmed" -and [int]$state.row -eq $Row -and
+        [double]$state.balance -eq $Balance -and [double]$state.wallet -eq $Balance) { return $state }
+  } $Reason 15
+}
+
 function Confirm-C3InFlightAmmo($Revived, $Bot) {
+  Move-C3Ship A 120 60 90
+  Move-C3Ship B 145 60 270
+  Wait-C3Pose B 145 60 270 "切弹靶船 25 米射位" | Out-Null
+  Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 90 return 'facing'" | Out-Null
   $buttons = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) M1_A3
   Assert-C3 ($buttons.voyage -ceq $Revived.voyage -and $buttons.grape_px -and $buttons.solid_px) "复活后弹位与航次不符"
   Read-DuelProbe client m1_combat_probe | Out-Null
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Send-WeaponTouch grape
+  Send-WeaponTouch grape tap $buttons.grape_px
   Wait-C3Contest A @{ voyage = $Revived.voyage; ammo = 1; salvos = 0 } "霰弹就绪" | Out-Null
   Wait-C3Contest PC @{ ammo = 1; wallet = 50 } "客户端切换霰弹" | Out-Null
+  Wait-C3WeaponReady A cannon 10 | Out-Null
   Invoke-DuelCode server "return require('server.main').contestProbe.watch_switch()" | Out-Null
-  Send-WeaponTouch cannon
-  Send-WeaponTouch solid
+  Send-WeaponTouch cannon tap $buttons.cannon_px
+  Send-WeaponTouch solid tap $buttons.solid_px
   $line = Wait-Duel {
     $sample = Invoke-DuelCode server "return require('server.main').contestProbe.ammoSwitch"
     if ($sample -ne "waiting") { return $sample }
@@ -276,14 +340,15 @@ function Confirm-C3InFlightAmmo($Revived, $Bot) {
   Assert-C3Fields $switch @{ ammo = "grape"; current = 2; damage = 40; count = 3; hp = 500 } "切换时的在途霰弹"
   Assert-C3 ([double]$switch.switched -gt [double]$switch.fired -and
       [math]::Abs([double]$switch.ready - [double]$switch.fired - 6) -lt 0.001) "切弹改变了齐射装填 $line"
-  $target = Wait-C3Contest B @{ voyage = $Bot.voyage; hp = 420; salvos = 0 } "霰弹原伤害"
+  $target = Wait-C3Contest B @{ voyage = $Bot.voyage; hp = 380; salvos = 0 } "25 米霰弹三发原伤害"
   $frame = Wait-Duel {
     $view = Invoke-DuelCode client "return require('client.main').combatProbe.read()"
-    if (Test-DuelShipHp $view $Bot.voyage 420) { return $view }
+    if (Test-DuelShipHp $view $Bot.voyage 380) { return $view }
   } "客户端未收到切弹后的生命值"
   $hits = @($frame -split "\r?\n" | Where-Object { $_.StartsWith("salvo=$($switch.id) index=") })
   Assert-C3 ((Test-DuelHit ($hits -join "`n") $Bot.voyage 1 460 "3") -and
-      (Test-DuelHit ($hits -join "`n") $Bot.voyage 2 420 "3")) "切弹后缺少原齐射两枚霰弹命中回执 $frame"
+      (Test-DuelHit ($hits -join "`n") $Bot.voyage 2 420 "3") -and
+      (Test-DuelHit ($hits -join "`n") $Bot.voyage 3 380 "3")) "切弹后缺少原齐射三枚霰弹命中回执 $frame"
   $pc = Wait-C3Contest PC @{ ammo = 2; wallet = 50 } "客户端应保留实心弹与余额"
   Save-C3Step "shop_switch_in_flight" ([ordered]@{
     switch = $switch; hits = $hits; targetHp = $target.hp; ammo = $pc.ammo
@@ -299,22 +364,51 @@ function Invoke-C3Shop {
   $init = Wait-C3Contest A @{ chosen = "10"; level = 1; hp = 500; ammo = 1; wallet = 0; balance = 0; history = 0; death = "nil" } "甲初始隔离档"
   Assert-C3 ($init.entry -ceq $script:C3Entry -and $init.voyage -ceq $script:C3Voyage) "首包与当前船不一致 $($init._line)"
 
-  Invoke-DuelCode server "return require('server.main').contestProbe.fund_shop()" | Out-Null
-  Wait-C3Contest A @{ wallet = 150; balance = 150; history = 0 } "发放 150 万贝里" | Out-Null
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Start-Sleep -Milliseconds 500
-  Invoke-DuelCode server "return require('server.main').contestProbe.hp('A',40)" | Out-Null
+  Start-C3Helm -Bottles '150,90;130,75'
+  Collect-C3Bottle A 30 150 90 270
+  $bottle12 = Wait-C3BottlePickup A 12 100 "甲拾取 100 万贝里漂流瓶"
+  Wait-C3Profiles "bot_contest" @{ balance = 100 } $null "甲首瓶余额落盘" 20 | Out-Null
+  Collect-C3Bottle A 20 130 75 270
+  $bottle11 = Wait-C3BottlePickup A 11 150 "甲拾取 50 万贝里漂流瓶"
+  $profFunded = Wait-C3Profiles "bot_contest" @{ balance = 150 } $null "甲漂流瓶本金落盘" 20
+  Assert-C3 (($profFunded.A.owned -split ',') -notcontains "2") "购弹前持久档已意外持有实心弹 $($profFunded._raw)"
+
+  Move-C3Ship A 120 60 90
+  Move-C3Ship B 150.65 60 270
+  $aPose = Wait-C3Pose A 120 60 90 "甲 30.65 米挨打位"
+  $bPose = Wait-C3Pose B 150.65 60 270 "乙 30.65 米射击位"
+  $distance = [math]::Sqrt(([double]$bPose.x - [double]$aPose.x) * ([double]$bPose.x - [double]$aPose.x) +
+      ([double]$bPose.z - [double]$aPose.z) * ([double]$bPose.z - [double]$aPose.z))
+  Assert-C3 ([math]::Abs($distance - 30.65) -le 0.2) "购物阵亡射位不是 30.65 米：$distance"
+  Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 90 return 'facing'" | Out-Null
   $remembered = Invoke-DuelCode client "return require('client.main').contestProbe.remember()"
   Assert-C3 ($remembered -ceq $script:C3Voyage) "留存旧船航次不符 $remembered"
-  $salvo = Invoke-DuelCode server "return require('server.main').contestProbe.fire()"
-  Assert-C3 ($salvo -match ':salvo:') "乙开火未受理 $salvo"
+
+  $salvos = @()
+  $salvos += Get-C3BotSalvo cannon
+  Wait-C3Contest A @{ hp = 420; death = "nil" } "乙首轮霰弹两发命中" 20 | Out-Null
+  $salvos += Get-C3BotSalvo torpedo
+  Wait-C3Contest A @{ hp = 320; death = "nil" } "乙首枚鱼雷命中" 20 | Out-Null
+  Wait-C3WeaponReady B cannon 15 | Out-Null
+  $salvos += Get-C3BotSalvo cannon
+  Wait-C3Contest A @{ hp = 240; death = "nil" } "乙第二轮霰弹命中" 20 | Out-Null
+  Wait-C3WeaponReady B torpedo 20 | Out-Null
+  $salvos += Get-C3BotSalvo torpedo
+  Wait-C3Contest A @{ hp = 140; death = "nil" } "乙第二枚鱼雷命中" 20 | Out-Null
+  Wait-C3WeaponReady B cannon 15 | Out-Null
+  $salvos += Get-C3BotSalvo cannon
+  Wait-C3Contest A @{ hp = 60; death = "nil" } "乙第三轮霰弹命中" 20 | Out-Null
+  Wait-C3WeaponReady B cannon 15 | Out-Null
+  $salvos += Get-C3BotSalvo cannon
   $dead = Wait-C3Contest A @{ hp = 0; death = [regex]'.+' } "甲被乙击沉" 20
   $dead = Wait-C3Contest A @{ hull = "false" } "甲船体已回收" 15
+  $salvo = $salvos[-1]
   $deathId = $dead.death
   $pcDead = Wait-C3Contest PC @{ death = $deathId; hp = 0 } "客户端同步甲阵亡" 15
   Save-C3Step "shop_dead" ([ordered]@{
     deathId = $deathId; salvo = $salvo; oldVoyage = $script:C3Voyage
-    serverHp = [double]$dead.hp; clientHp = [double]$pcDead.hp; wallet = [double]$dead.wallet
+    salvos = $salvos; bottleRows = @([int]$bottle12.row, [int]$bottle11.row); startingHp = 500
+    range = $distance; serverHp = [double]$dead.hp; clientHp = [double]$pcDead.hp; wallet = [double]$dead.wallet
   })
 
   $rev = Wait-Duel {
@@ -346,7 +440,8 @@ function Invoke-C3Shop {
   $revBeforeReplay = [int]$profBought.A.revision
   $replayOp = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
   Assert-C3 ($replayOp -ceq $buyOp) "重发购买操作号改变 $replayOp != $buyOp"
-  Start-Sleep -Milliseconds 800
+  Wait-C3Mutation A ammo_purchase replay 12 | Out-Null
+  Start-Sleep -Milliseconds 200
   $afterReplay = Read-C3Shop
   $profReplay = Read-C3Profiles "bot_contest"
   Assert-C3 ([double]$afterReplay.balance -eq 50 -and ($afterReplay.owned -split ',').Count -eq 2 -and
@@ -425,25 +520,123 @@ function Invoke-C3ShopBack {
 
 function Prepare-C3Mutual([bool]$Leave) {
   Read-DuelProbe client m1_weapon_probe | Out-Null
+  Read-DuelProbe client m1_shop_probe | Out-Null
   Read-DuelProbe client m1_contest_probe | Out-Null
   Read-DuelProbe server m1_contest_probe | Out-Null
   Read-DuelProbe server m1_mutual_probe | Out-Null
-  $bot = Wait-C3Contest B @{ chosen = "10"; hull = "true" } "乙机器人就绪" 30
+  $bot = Wait-C3Contest B @{ chosen = "10"; hull = "true"; hp = 500; ammo = 1; wallet = 0; balance = 0 } "乙机器人就绪" 30
   Assert-C3 ($bot.scope -ceq $TestScope) "乙与甲的隔离域不符 $($bot.scope)"
-  Wait-C3Contest A @{ chosen = "10"; level = 1; xp = 0; balance = 0; hp = 500; ammo = 1 } "甲全新 1 级档" | Out-Null
-  Invoke-DuelCode server "return require('server.main').mutualProbe.prepare()" | Out-Null
-  Wait-C3Contest A @{ ammo = 2; wallet = 0; balance = 0 } "甲买弹并扣款至 0" 20 | Out-Null
-  Wait-C3Contest B @{ ammo = 2; wallet = 0; balance = 0 } "乙买弹并扣款至 0" 20 | Out-Null
+  Wait-C3Contest A @{ chosen = "10"; level = 1; xp = 0; wallet = 0; balance = 0; hp = 500; ammo = 1 } "甲全新 1 级档" | Out-Null
+
+  Start-C3Helm -Bottles '130,80;155,85'
+  Collect-C3Bottle A 30 130 80 270
+  $aBottle = Wait-C3BottlePickup A 12 100 "甲拾取 100 万贝里漂流瓶"
+  Collect-C3Bottle B 30 155 85 270
+  $bBottle = Wait-C3BottlePickup B 12 100 "乙拾取 100 万贝里漂流瓶"
+  Wait-C3Profiles "bot_contest" @{ balance = 100 } @{ balance = 100 } "双方漂流瓶本金落盘" 20 | Out-Null
+
+  Move-C3Ship A 120 60 90
+  Move-C3Ship B 145 60 270
+  $aPose = Wait-C3Pose A 120 60 90 "甲 25 米对射位"
+  $bPose = Wait-C3Pose B 145 60 270 "乙 25 米对射位"
+  $distance = [math]::Sqrt(([double]$bPose.x - [double]$aPose.x) * ([double]$bPose.x - [double]$aPose.x) +
+      ([double]$bPose.z - [double]$aPose.z) * ([double]$bPose.z - [double]$aPose.z))
+  Assert-C3 ([math]::Abs($distance - 25) -le 0.2) "互杀射位不是 25 米：$distance"
+  Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 90 return 'facing'" | Out-Null
+  $weapon = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) "M1_A3"
+  Assert-C3 ($weapon.cannon_px -match '^\d+,\d+$' -and $weapon.torpedo_px -match '^\d+,\d+$') `
+    "缺少火炮或鱼雷按钮点位 $($weapon.cannon_px) $($weapon.torpedo_px)"
+
+  $preDamageSalvos = @()
+  Send-WeaponTouch cannon tap $weapon.cannon_px
+  Wait-C3Contest B @{ hp = 380; death = "nil" } "甲霰弹三轮命中乙" 20 | Out-Null
+  $preDamageSalvos += Get-C3BotSalvo cannon
+  Wait-C3Contest A @{ hp = 380; death = "nil" } "乙霰弹三轮命中甲" 20 | Out-Null
+  Send-WeaponTouch torpedo tap $weapon.torpedo_px
+  Wait-C3Contest B @{ hp = 280; death = "nil" } "甲首雷命中乙" 20 | Out-Null
+  $preDamageSalvos += Get-C3BotSalvo torpedo
+  Wait-C3Contest A @{ hp = 280; death = "nil" } "乙首雷命中甲" 20 | Out-Null
+  foreach ($round in 2, 3) {
+    Wait-C3WeaponReady A torpedo 20 | Out-Null
+    Wait-C3WeaponReady B torpedo 20 | Out-Null
+    $want = 380 - 100 * $round
+    Send-WeaponTouch torpedo tap $weapon.torpedo_px
+    $preDamageSalvos += Get-C3BotSalvo torpedo
+    Wait-C3Contest B @{ hp = $want; death = "nil" } "甲第 $round 枚鱼雷命中乙" 20 | Out-Null
+    Wait-C3Contest A @{ hp = $want; death = "nil" } "乙第 $round 枚鱼雷命中甲" 20 | Out-Null
+  }
+  Wait-C3Contest A @{ hp = 80; ammo = 1; balance = 100 } "甲合法受损至 80" 15 | Out-Null
+  Wait-C3Contest B @{ hp = 80; ammo = 1; balance = 100 } "乙合法受损至 80" 15 | Out-Null
+  Wait-C3WeaponReady A cannon 20 | Out-Null
+  Wait-C3WeaponReady B cannon 20 | Out-Null
+
+  $shop = Read-C3Shop
+  Assert-C3 ($shop.open -eq "false" -and $shop.balance -eq "100") "实战购物前余额或商店状态不符 $($shop | ConvertTo-Json -Compress)"
+  Send-WeaponTouch entry tap $shop.entry_px
+  $opened = Wait-Duel {
+    $s = Read-C3Shop
+    if ($s.open -eq "true" -and $s.balance -eq "100" -and $s.pendingBuy -eq "none") { return $s }
+  } "甲打开配件商店" 12
+  Send-WeaponTouch buy2 tap $opened.buy2_px
+  $bought = Wait-Duel {
+    $s = Read-C3Shop
+    $owned = @($s.owned -split ',')
+    if ($s.balance -eq "0" -and $s.pendingBuy -eq "none" -and $s.lastReceipt -like 'purchase_ammo:true:*' -and
+        $owned.Count -eq 2 -and $owned -contains "1" -and $owned -contains "2") { return $s }
+  } "甲真实点按购买实心弹" 12
+  $pcBuyOp = Invoke-DuelCode client "return require('client.main').shopProbe.lastPurchase.operationId"
+  Assert-C3 (-not [string]::IsNullOrWhiteSpace($pcBuyOp) -and $bought.confirmed -ceq "2@$pcBuyOp" -and
+      $bought.lastIntent -ceq "purchase_ammo:2:$pcBuyOp") "甲购买回执与操作号不一致 $pcBuyOp"
+  $profBought = Wait-C3Profiles "bot_contest" @{ balance = 0; ammo = 1 } @{ balance = 100 } "甲购弹主档" 20
+  $pcRevision = [int]$profBought.A.revision
+  $pcReplay = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
+  Assert-C3 ($pcReplay -ceq $pcBuyOp) "甲重发购买操作号改变 $pcReplay != $pcBuyOp"
+  Wait-C3Mutation A ammo_purchase replay 12 | Out-Null
+  Start-Sleep -Milliseconds 200
+  $afterPcReplay = Read-C3Shop
+  $profAfterPcReplay = Read-C3Profiles "bot_contest"
+  Assert-C3 ([double]$afterPcReplay.balance -eq 0 -and [int]$profAfterPcReplay.A.revision -eq $pcRevision) `
+    "甲重发购买导致重复扣款或修订号变化 op=$pcReplay rev=$($profAfterPcReplay.A.revision)"
+  Send-WeaponTouch switch2 tap $afterPcReplay.switch2_px
+  $pcSwitched = Wait-Duel {
+    $s = Read-C3Shop
+    $c = Read-C3Contest A
+    if ($s.ammoId -eq "2" -and $c.ammo -eq "2" -and $s.balance -eq "0") { return $s }
+  } "甲正式按钮切换实心弹" 12
+  Send-WeaponTouch close tap $pcSwitched.close_px
+  Wait-Duel {
+    $s = Read-C3Shop
+    $c = Read-C3Contest A
+    if ($s.open -eq "false" -and $c.ammo -eq "2" -and $c.wallet -eq 0) { return $true }
+  } "甲关店后切弹同步" 12 | Out-Null
+
+  $botBuy = Invoke-C3BotAction purchase_ammo
+  Wait-C3Contest B @{ ammo = 1; wallet = 0; balance = 0 } "机器人自带接口购弹扣款至 0" 20 | Out-Null
+  Wait-C3Mutation B ammo_purchase committed 12 | Out-Null
+  $beforeBotReplay = Read-C3Profiles "bot_contest"
+  $botReplay = Invoke-C3BotAction purchase_ammo -Replay
+  Wait-C3Mutation B ammo_purchase replay 12 | Out-Null
+  Start-Sleep -Milliseconds 200
+  $afterBotReplay = Read-C3Profiles "bot_contest"
+  Assert-C3 ([double]$afterBotReplay.B.balance -eq 0 -and
+      [int]$afterBotReplay.B.revision -eq [int]$beforeBotReplay.B.revision) `
+    "机器人原号重交购弹导致重复扣款或修订号变化 $($afterBotReplay._raw)"
+  $botSelect = Invoke-C3BotAction select_ammo
+  Wait-C3Contest B @{ ammo = 2; wallet = 0; balance = 0 } "机器人自带接口切换实心弹" 20 | Out-Null
+  Wait-C3Mutation B ammo_equip committed 12 | Out-Null
   $prof = Wait-C3Profiles "bot_contest" @{ balance = 0; ammo = 2 } @{ balance = 0; ammo = 2 } "双方购弹主档" 20
   Assert-C3 (($prof.A.owned -split ',') -contains "2" -and ($prof.B.owned -split ',') -contains "2") "双方持久档未持有实心弹"
+
   Invoke-DuelCode server "return require('server.main').mutualProbe.arm($($Leave.ToString().ToLower()))" | Out-Null
-  Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 270 return 'facing'" | Out-Null
-  $a = Wait-C3Contest A @{ hp = 80; ammo = 2 } "甲布置 80 生命" 15
-  $b = Wait-C3Contest B @{ hp = 80; ammo = 2 } "乙布置 80 生命" 15
+  $a = Wait-C3Contest A @{ hp = 80; ammo = 2 } "甲正式对射前 80 生命" 15
+  $b = Wait-C3Contest B @{ hp = 80; ammo = 2 } "乙正式对射前 80 生命" 15
   $pc = Wait-C3Contest PC @{ hp = 80; ammo = 2 } "客户端同步 80 生命" 15
-  $weapon = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) "M1_A3"
-  Assert-C3 ($weapon.cannon_px -match '^\d+,\d+$') "缺少火炮按钮点位 $($weapon.cannon_px)"
-  return @{ a = $a; b = $b; pc = $pc; cannon = $weapon.cannon_px; prof = $prof }
+  return @{
+    a = $a; b = $b; pc = $pc; buttons = $weapon; prof = $prof
+    bottleRows = @([int]$aBottle.row, [int]$bBottle.row); range = $distance
+    preDamageSalvos = $preDamageSalvos; pcBuyOp = $pcBuyOp; botBuyOp = $botBuy.op
+    pcReplay = $pcReplay; botReplay = $botReplay.op; botSelect = $botSelect.op
+  }
 }
 
 function Invoke-C3Mutual {
@@ -453,10 +646,13 @@ function Invoke-C3Mutual {
   Invoke-DuelCode client "return require('client.main').contestProbe.remember()" | Out-Null
   Save-C3Step "mutual_ready" ([ordered]@{
     aHp = 80; bHp = 80; ammo = 2; wallet = 0; xp = 0; aVoyage = $oldAVoyage; bVoyage = $oldBVoyage
+    range = $ready.range; bottleRows = $ready.bottleRows; preDamageSalvos = $ready.preDamageSalvos
+    pcBuyOp = $ready.pcBuyOp; botBuyOp = $ready.botBuyOp; pcReplay = $ready.pcReplay
+    botReplay = $ready.botReplay; botSelect = $ready.botSelect
   })
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_death_confirm')" | Out-Null
-  Send-WeaponTouch cannon tap $ready.cannon
+  Send-WeaponTouch cannon tap $ready.buttons.cannon_px
   $sunkA = Wait-C3Contest A @{ hp = 0; hull = "false"; death = [regex]'.+' } "甲被乙在途实心弹击沉" 20
   $sunkB = Wait-C3Contest B @{ hp = 0; hull = "false"; death = [regex]'.+' } "乙先被甲实心弹击沉" 15
   $aDeath = $sunkA.death
@@ -466,7 +662,9 @@ function Invoke-C3Mutual {
     if ($m.ASunkAt -and $m.ASunkAt -ne "nil" -and $m.BSunkAt -and $m.BSunkAt -ne "nil" -and
         $m.ADeath -and $m.BDeath -and $m.BAt -and $m.AAt) { return $m }
   } "互杀探针未记全双方沉没时刻" 15
-  Assert-C3 ($mut.AAmmo -ceq "solid" -and $mut.BAmmo -ceq "solid" -and $mut.ACount -eq "1" -and $mut.BCount -eq "1") `
+  Assert-C3 ($mut.AAmmo -ceq "solid" -and $mut.BAmmo -ceq "solid" -and
+      $mut.ACount -eq "3" -and $mut.BCount -eq "3" -and
+      $mut.ADamage -eq "80" -and $mut.BDamage -eq "80") `
     "互杀弹种或发数异常 $($mut | ConvertTo-Json -Compress)"
   $replyDelay = [double]$mut.BAt - [double]$mut.AAt
   $sunkGap = [double]$mut.ASunkAt - [double]$mut.BSunkAt
@@ -475,7 +673,8 @@ function Invoke-C3Mutual {
   $held = Wait-C3Profiles "bot_contest" @{ balance = 0 } @{ balance = 0 } "阵亡确认断点期间双方余额保持 0" 15
   Save-C3Step "mutual_sunk" ([ordered]@{
     aDeath = $aDeath; bDeath = $bDeath; bSunkAt = [double]$mut.BSunkAt; aSunkAt = [double]$mut.ASunkAt
-    sunkGap = $sunkGap; replyDelay = $replyDelay; aBalance = 0; bBalance = 0
+    sunkGap = $sunkGap; replyDelay = $replyDelay; aCount = 3; bCount = 3
+    aDamage = [int]$mut.ADamage; bDamage = [int]$mut.BDamage; aBalance = 0; bBalance = 0
   })
 
   Invoke-DuelCode server "return require('server.main').contestProbe.interrupt('kill_credit')" | Out-Null
@@ -545,14 +744,19 @@ function Invoke-C3Mutual {
 function Invoke-C3Leave {
   $ready = Prepare-C3Mutual $true
   Save-C3Step "leave_ready" ([ordered]@{
-    aHp = 80; bHp = 80; ammo = 2; bVoyage = $ready.b.voyage
+    aHp = 80; bHp = 80; ammo = 2; bVoyage = $ready.b.voyage; range = $ready.range
+    bottleRows = $ready.bottleRows; preDamageSalvos = $ready.preDamageSalvos
+    pcBuyOp = $ready.pcBuyOp; botBuyOp = $ready.botBuyOp; botReplay = $ready.botReplay; botSelect = $ready.botSelect
   })
-  Send-WeaponTouch cannon tap $ready.cannon
+  Send-WeaponTouch cannon tap $ready.buttons.cannon_px
   $mut = Wait-Duel {
     $m = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').mutualProbe.read()") "M1_MUTUAL"
     if ($m.beforeLeave -and $m.cleared -and $m.BDeath) { return $m }
   } "乙沉船后下一物理步未完成离场清理" 20
   Assert-C3 ($mut.beforeLeave -ceq "true" -and $mut.cleared -ceq "true") "乙离场前余弹不存在或离场后未清空 $($mut | ConvertTo-Json -Compress)"
+  Assert-C3 ($mut.AAmmo -ceq "solid" -and $mut.BAmmo -ceq "solid" -and
+      $mut.ACount -eq "3" -and $mut.BCount -eq "3" -and
+      $mut.ADamage -eq "80" -and $mut.BDamage -eq "80") "离场场景原生实心弹齐射异常 $($mut | ConvertTo-Json -Compress)"
   $bDeathId = $mut.BDeath
   $leaveGap = [double]$mut.leaveAt - [double]$mut.BSunkAt
   Assert-C3 ($leaveGap -ge 0 -and $leaveGap -lt 1) "乙未在沉船后紧接着离场 leaveGap=$leaveGap"
