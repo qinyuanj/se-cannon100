@@ -1,7 +1,9 @@
 -- M1 #39 永久自瞄与两件样品实机探针。仅限 Studio 且 profileBridge 位于 m1_contest_%w+ 隔离测试域。
 -- 前置：先注入 tools/e2e/m1_contest_probe.lua（同端），再注入本文件。
 -- 首次注入：exec --platform server|client --file tools/e2e/m1_auto_aim_probe.lua
--- 查询：exec --platform server "local p = require('server.main').autoAimProbe return p.poll()"
+-- 查询：poll() 返回 M1_AUTO_AIM_POLL tag=<tag> done=<bool> [execOk=<bool> k=v ...]，结果字段以空格分隔。
+-- C3 专项接口：lease_view / ledger_route_info / catalog_status / arm_manual_target / manual_status /
+-- disarm_manual_target（服务端）与 hold_shop_sync / release_shop_sync（客户端）。
 -- DataStore 写入与无缓存回读均在 Task:Spawn 内执行；poll() 轮询结果，完成后日志也打印 M1_AUTO_AIM_ASYNC。
 local run = game:GetService("RunService")
 local sideServer = run and run:IsServer()
@@ -73,6 +75,8 @@ if sideServer then
     asyncTag = "none",
     asyncResult = "idle",
     lastDbText = "none",
+    asyncExecOk = true,
+    manualArm = nil,
     originalSubmit = runtime.submit_weapon_intent,
     previousLogEnabled = runtime.autoAimLogEnabled,
   }
@@ -132,9 +136,11 @@ if sideServer then
   local function run_async(tag_name, fn)
     probe.asyncTag = tag_name
     probe.asyncResult = "pending"
+    probe.asyncExecOk = false
     task_service:Spawn(function()
       local ok, result = pcall(fn)
-      local text = ok and tostring(result) or (tag_name .. "_error=" .. clean(result))
+      probe.asyncExecOk = ok
+      local text = ok and tostring(result) or ("error=" .. clean(result))
       probe.asyncResult = text
       print(string.format("%s_ASYNC %s %s", TAG, tag_name, text))
     end)
@@ -166,11 +172,13 @@ if sideServer then
     sync_session(session, res.sessionProfileData, lease and lease.profile)
     local ent = lease and lease.profile.entitlements or {}
     local wallet = lease and lease.profile.wallet or {}
+    local counts = ent.creditedCounts or {}
     return {
       delta = res.deltaDiamonds or 0,
       outcome = res.grantOutcome or res.reason,
       balance = wallet.diamondBalance or 0,
-      credited = tonumber(ent.creditedCounts and ent.creditedCounts.diamond_100) or 0,
+      credited = tonumber(counts[catalog.BUSINESS_IDS.DIAMOND_100]) or 0,
+      autoCredited = tonumber(counts[catalog.BUSINESS_IDS.AUTO_AIM]) or 0,
     }
   end
 
@@ -199,8 +207,11 @@ if sideServer then
   end
 
   function probe.poll()
-    return string.format("%s_ASYNC tag=%s result=%s",
-      TAG, clean(probe.asyncTag), clean(probe.asyncResult))
+    if probe.asyncResult == "pending" then
+      return string.format("%s_POLL tag=%s done=false", TAG, clean(probe.asyncTag))
+    end
+    return string.format("%s_POLL tag=%s done=true execOk=%s %s",
+      TAG, clean(probe.asyncTag), tostring(probe.asyncExecOk), probe.asyncResult)
   end
 
   function probe.inject_auto_aim()
@@ -222,10 +233,15 @@ if sideServer then
       contest.verify()
       local rb = store:read_account_profile(session)
       probe.lastDbText = rb.ok and diamond_summary(rb.record) or ("db_failed=" .. clean(rb.reason))
-      return string.format("ok=%s outcome=%s basis=%s sessionOwned=%s sessionEnabled=%s db=[%s]",
+      local leaseProfile = lease and lease.profile or {}
+      local leaseEnt = leaseProfile.entitlements or {}
+      local leaseCounts = leaseEnt.creditedCounts or {}
+      local autoCredited = tonumber(leaseCounts[catalog.BUSINESS_IDS.AUTO_AIM]) or 0
+      local diamondBal = leaseProfile.wallet and leaseProfile.wallet.diamondBalance or 0
+      return string.format("ok=%s outcome=%s basis=%s sessionOwned=%s sessionEnabled=%s autoCredited=%d diamondBal=%d db=%s",
         tostring(res.ok), clean(res.grantOutcome), clean(res.deliveryBasis),
         tostring(session.entitlements.autoAimOwned == true),
-        tostring(session.entitlements.autoAimEnabled == true), probe.lastDbText)
+        tostring(session.entitlements.autoAimEnabled == true), autoCredited, diamondBal, clean(probe.lastDbText))
     end)
   end
 
@@ -235,8 +251,8 @@ if sideServer then
       local s = step_diamond(session, count)
       local rb = store:read_account_profile(session)
       probe.lastDbText = rb.ok and diamond_summary(rb.record) or ("db_failed=" .. clean(rb.reason))
-      return string.format("obs=%d delta=%s outcome=%s bal=%d credited=%d db=[%s]",
-        count, num(s.delta), clean(s.outcome), s.balance, s.credited, probe.lastDbText)
+      return string.format("obs=%d delta=%s outcome=%s bal=%d credited=%d autoCredited=%d db=%s",
+        count, num(s.delta), clean(s.outcome), s.balance, s.credited, s.autoCredited, clean(probe.lastDbText))
     end)
   end
 
@@ -288,9 +304,9 @@ if sideServer then
       contest.verify()
       local pass = seq_ok and limit6_ok and replay_ok and db_ok and spend_balance == 0
       return string.format(
-        "pass=%s seq=%s seqOk=%s sixth=%s delta=%d limit6Ok=%s spend=%d->%d replay=%s finalBal=%d db=[%s]",
+        "pass=%s seq=%s seqOk=%s sixth=%s delta=%d limit6Ok=%s spend=%d->%d replay=%s finalBal=%d db=%s",
         tostring(pass), seq, tostring(seq_ok), clean(sixth.outcome), sixth.delta, tostring(limit6_ok),
-        before_spend, spend_balance, replay, final_balance, probe.lastDbText
+        before_spend, spend_balance, replay, final_balance, clean(probe.lastDbText)
       )
     end)
   end
@@ -301,9 +317,9 @@ if sideServer then
       local res, profile = spend_diamond(session, amount, op_id)
       contest.verify()
       local effective_op = res.opId or op_id
-      return string.format("ok=%s replay=%s op=%s spent=%s %s reason=%s",
-        tostring(res.ok), tostring(res.idempotentReplay == true), clean(effective_op),
-        num(res.spentAmount), diamond_summary(profile), clean(res.reason))
+      return string.format("ok=%s replay=%s mutated=%s op=%s spent=%s %s reason=%s",
+        tostring(res.ok), tostring(res.idempotentReplay == true), tostring(res.mutated == true),
+        clean(effective_op), num(res.spentAmount), diamond_summary(profile), clean(res.reason))
     end)
   end
 
@@ -316,6 +332,114 @@ if sideServer then
       contest.verify()
       return probe.lastDbText
     end)
+  end
+
+  -- 同步读当前租约快照，逐步核对自瞄与钻石两样品是否互相串账。
+  function probe.lease_view()
+    local session = assert_isolated_session()
+    local lease = store:get_active_lease(session.accountKey)
+    local profile = lease and lease.profile or {}
+    local ent = profile.entitlements or {}
+    local counts = ent.creditedCounts or {}
+    local wallet = profile.wallet or {}
+    return table.concat({
+      TAG .. "_LEASE",
+      "scope=" .. clean(main.profileBridge.isolation.testScope),
+      "entry=" .. clean(session.entryId),
+      "owned=" .. tostring(ent.autoAimOwned == true),
+      "enabled=" .. tostring(ent.autoAimEnabled == true),
+      "autoCredited=" .. num(counts[catalog.BUSINESS_IDS.AUTO_AIM] or 0),
+      "diamond=" .. num(wallet.diamondBalance or 0),
+      "credited=" .. num(counts[catalog.BUSINESS_IDS.DIAMOND_100] or 0),
+      "rev=" .. num(profile.revision or 0),
+    }, " ")
+  end
+
+  -- 核对两件样品经同一 entitlementLedger:reconcile_business_item 分派并落同一 profileStore。
+  function probe.ledger_route_info()
+    local auto_handler = ledger.handlers and ledger.handlers[catalog.BUSINESS_IDS.AUTO_AIM]
+    local diamond_handler = ledger.handlers and ledger.handlers[catalog.BUSINESS_IDS.DIAMOND_100]
+    local same_store = ledger.profileStore == store and diamond_ledger.profileStore == store
+    return string.format("%s_ROUTE autoHandler=%s diamondHandler=%s sameStore=%s",
+      TAG, tostring(type(auto_handler) == "function"), tostring(type(diamond_handler) == "function"),
+      tostring(same_store))
+  end
+
+  -- 回报目录绑定状态；未绑定项的 rawId、productId 记为 none、commodityId 记为 none。
+  function probe.catalog_status()
+    local commodity_bridge = main.commodityBridge
+    local env_catalog = commodity_bridge and commodity_bridge.envCatalog
+    local function describe_item(business_id)
+      local item = env_catalog and catalog.find_by_business_id(env_catalog, business_id) or nil
+      if not item then return "none" end
+      return string.format("%s|%s|%s|%d",
+        clean(item.rawId), clean(item.productId), clean(item.commodityId), #(item.commodityInfos or {}))
+    end
+    local env_name = (env_catalog and env_catalog.environment) or (commodity_bridge and commodity_bridge.environment)
+    return string.format("%s_CATALOG env=%s auto=%s diamond=%s",
+      TAG, clean(env_name), describe_item(catalog.BUSINESS_IDS.AUTO_AIM),
+      describe_item(catalog.BUSINESS_IDS.DIAMOND_100))
+  end
+
+  function probe.disarm_manual_target()
+    local arm = probe.manualArm
+    if not arm then return TAG .. "_ARM active=false" end
+    arm.active = false
+    if arm.connection then
+      pcall(function() arm.connection:Disconnect() end)
+      arm.connection = nil
+    end
+    if arm.hookFn and runtime.hooks and runtime.hooks.onPostSimulation == arm.hookFn then
+      runtime.hooks.onPostSimulation = arm.previousPost
+    end
+    probe.manualArm = nil
+    return TAG .. "_ARM active=false"
+  end
+
+  -- 一次性监听正式火炮意图，在随后的同一物理步提交队列前把乙移入指定射位，不绕过正式武器链路。
+  function probe.arm_manual_target(x, z, heading)
+    assert(runtime.remoteEvent and runtime.remoteEvent.OnServerEvent, "缺少 remoteEvent.OnServerEvent")
+    probe.disarm_manual_target()
+    local types = constants.MESSAGE_TYPES
+    local arm = {
+      active = true, x = x, z = z, heading = heading or 90,
+      op = "none", placedAt = "none", connection = nil, previousPost = nil, hookFn = nil,
+    }
+    arm.connection = runtime.remoteEvent.OnServerEvent:Connect(function(_, input)
+      if type(input) == "table" and input.type == types.WEAPON_INTENT and input.weapon == "cannon" then
+        arm.op = tostring(input.operationId)
+      end
+    end)
+    local previous_post = runtime.hooks and runtime.hooks.onPostSimulation
+    arm.previousPost = previous_post
+    local function wrapped_post(inst, at)
+      if arm.active and arm.op ~= "none" then
+        arm.active = false
+        if arm.connection then
+          arm.connection:Disconnect()
+          arm.connection = nil
+        end
+        if runtime.hooks and runtime.hooks.onPostSimulation == arm.hookFn then
+          runtime.hooks.onPostSimulation = previous_post
+        end
+        contest.place("B", arm.x, arm.z, arm.heading)
+        arm.placedAt = string.format("%.3f", at)
+      end
+      return previous_post and previous_post(inst, at)
+    end
+    arm.hookFn = wrapped_post
+    probe.manualArm = arm
+    runtime.hooks.onPostSimulation = wrapped_post
+    return string.format("%s_ARM active=true", TAG)
+  end
+
+  function probe.manual_status()
+    local arm = probe.manualArm
+    if not arm then
+      return TAG .. "_MANUAL present=false active=false op=none placedAt=none"
+    end
+    return string.format("%s_MANUAL present=true active=%s op=%s placedAt=%s",
+      TAG, tostring(arm.active), clean(arm.op), tostring(arm.placedAt))
   end
 
   function probe.duel()
@@ -375,6 +499,7 @@ if sideServer then
       "account=" .. clean(session.accountKey),
       "entry=" .. clean(session.entryId),
       "voyage=" .. clean(session.voyageId),
+      "diamond=" .. num(ent.diamondBalance or 0),
       "state=" .. clean(session.state),
       "recovery=" .. clean(session.recoveryStatus),
       "owned=" .. tostring(ent.autoAimOwned == true),
@@ -428,6 +553,7 @@ if sideServer then
     if runtime.submit_weapon_intent == wrapped_submit then
       runtime.submit_weapon_intent = probe.originalSubmit
     end
+    probe.disarm_manual_target()
     runtime.autoAimLogEnabled = probe.previousLogEnabled
     main.autoAimProbe = nil
     return TAG .. "_SERVER stopped"
@@ -457,6 +583,12 @@ local probe = {
   events = {},
   toggleCalls = {},
   connections = {},
+  heldShopSync = {},
+  holdShopSync = false,
+  lastToggleAction = "none",
+  lastToggleReason = "none",
+  lastToggleOp = "none",
+  unownedBlocked = 0,
   stage = "init",
   originalRequestToggle = panel.request_toggle_auto_aim,
   originalCustomMessage = runtime.hooks and runtime.hooks.onCustomMessage or nil,
@@ -482,23 +614,28 @@ end
 
 function probe.positions()
   local widgets = (panel.itemWidgets or {})[catalog.BUSINESS_IDS.AUTO_AIM] or {}
+  local diamond_widgets = (panel.itemWidgets or {})[catalog.BUSINESS_IDS.DIAMOND_100] or {}
   local fields = {
     TAG .. "_POS",
     coordinates("label", widgets.label),
     coordinates("toggle", widgets.toggleButton),
     coordinates("buy", widgets.buyButton),
     coordinates("reconcile", panel.reconcileButton),
+    coordinates("dlabel", diamond_widgets.label),
+    coordinates("dbuy", diamond_widgets.buyButton),
   }
   return table.concat(fields, " ")
 end
 
 function probe.read()
   local view = shop_view.get_item_view(panel.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
+  local dview = shop_view.get_item_view(panel.viewState, catalog.BUSINESS_IDS.DIAMOND_100)
   local snapshot = runtime.syncState and runtime.syncState.currentSnapshot or panel.lastSnapshot
   local combat = snapshot and snapshot.combat or {}
   local ent = snapshot and snapshot.entitlements or {}
   local cd = combat.cooldowns or {}
   local widgets = (panel.itemWidgets or {})[catalog.BUSINESS_IDS.AUTO_AIM] or {}
+  local diamond_widgets = (panel.itemWidgets or {})[catalog.BUSINESS_IDS.DIAMOND_100] or {}
   return table.concat({
     TAG .. "_CLIENT",
     "stage=" .. clean(probe.stage),
@@ -514,10 +651,23 @@ function probe.read()
     "buttonDisabled=" .. tostring(widgets.toggleButton and widgets.toggleButton.Disabled == true),
     "uiDiamond=" .. num(panel.viewState.diamondBalance),
     "snapDiamond=" .. num(ent.diamondBalance),
+    "diamondCredited=" .. num(dview.creditedCount),
+    "diamondLimit=" .. num(dview.permanentLimit),
+    "diamondStatus=" .. clean(dview.statusLabel),
+    "diamondLabelText=" .. clean(diamond_widgets.label and diamond_widgets.label.Text),
+    "buyDisabled=" .. tostring(widgets.buyButton and widgets.buyButton.Disabled == true),
+    "dbuyDisabled=" .. tostring(diamond_widgets.buyButton and diamond_widgets.buyButton.Disabled == true),
+    "reconcileDisabled=" .. tostring(panel.reconcileButton and panel.reconcileButton.Disabled == true),
     "snapCannonCd=" .. num(cd.cannon or 0),
     "snapTorpedoCd=" .. num(cd.torpedo or 0),
     "ver=" .. num(snapshot and snapshot.snapshotVersion),
     "toggleCalls=" .. #probe.toggleCalls,
+    "lastToggleAction=" .. clean(probe.lastToggleAction),
+    "lastToggleReason=" .. clean(probe.lastToggleReason),
+    "lastToggleOp=" .. clean(probe.lastToggleOp),
+    "unownedBlocked=" .. tostring(probe.unownedBlocked),
+    "holdShop=" .. tostring(probe.holdShopSync),
+    "heldCount=" .. tostring(#probe.heldShopSync),
     (probe.positions():gsub("^" .. TAG .. "_POS ", "")),
   }, " ")
 end
@@ -544,9 +694,29 @@ function probe.trace()
   return #probe.events > 0 and table.concat(probe.events, "\n") or TAG .. "_CLIENT_TRACE empty"
 end
 
+function probe.hold_shop_sync()
+  probe.heldShopSync = {}
+  probe.holdShopSync = true
+  return TAG .. "_HOLD holding=true held=0"
+end
+
+-- 放行暂存的商店同步包，直接走注入时的原始分发链，触发 store 状态与界面重绘。
+function probe.release_shop_sync()
+  local held = probe.heldShopSync
+  probe.heldShopSync = {}
+  probe.holdShopSync = false
+  for _, msg in ipairs(held) do
+    if probe.originalCustomMessage then
+      probe.originalCustomMessage(runtime, msg)
+    end
+  end
+  return string.format("%s_RELEASE replayed=%d", TAG, #held)
+end
+
 function probe.stop()
   if probe.stopped then return TAG .. "_CLIENT stopped" end
   probe.stopped = true
+  probe.release_shop_sync()
   for _, conn in ipairs(probe.connections) do
     pcall(function() conn:Disconnect() end)
   end
@@ -562,6 +732,12 @@ end
 
 local function wrapped_request_toggle(self, enabled, ...)
   local res = probe.originalRequestToggle(self, enabled, ...)
+  probe.lastToggleAction = res.action or "none"
+  probe.lastToggleReason = clean(res.reason)
+  probe.lastToggleOp = clean(res.message and res.message.operationId)
+  if res.action == "blocked" and res.reason == constants.REJECT_REASON.ENTITLEMENT_NOT_OWNED then
+    probe.unownedBlocked = probe.unownedBlocked + 1
+  end
   push_bounded(probe.toggleCalls, {
     enabled = enabled == true, action = res.action, operationId = res.message and res.message.operationId,
   }, 64)
@@ -574,6 +750,10 @@ panel.request_toggle_auto_aim = wrapped_request_toggle
 if runtime.hooks then
   runtime.hooks.onCustomMessage = function(instance, payload)
     if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.SHOP_STATE_SYNC then
+      if probe.holdShopSync then
+        probe.heldShopSync[#probe.heldShopSync + 1] = payload
+        return true
+      end
       local auto_item
       for _, item in ipairs(payload.items or {}) do
         if item.businessId == catalog.BUSINESS_IDS.AUTO_AIM then auto_item = item end
