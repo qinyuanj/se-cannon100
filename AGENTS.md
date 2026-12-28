@@ -1,38 +1,31 @@
 # se-cannon100
 
-蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。工程环境、宿主绑定与命令见 `README.md`，当前里程碑、实测范围与待验项见 `docs/roadmap.md`。
+蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。工程环境、宿主绑定与命令见 `README.md`，当前里程碑、实测范围与待验项见 `docs/roadmap.md`，代码审查标准与阻断条件见 `CODING_STANDARD.md`。
 
 ## 验证
 
 - `lua tools/cli.lua --help` 与 `lua tools/cli.lua <子命令> --help` 是命令与参数的单一真源。
-- 日常玩法开发运行 `lua tools/cli.lua test fast --compact`。完整玩法回归用 `test game`。改动工具、探针或工程配置时运行 `test tools`。CI 用 `test full` 覆盖玩法与工具。
-- 提交前在仓库根运行 `lua tools/cli.lua test fast --compact` 和 `lua tools/cli.lua emmylua`。语法用 `luac -p`、lint 用 `luacheck . --no-color --codes`，都要零报错。
-- 这些只证明语法、lint、离线测试与诊断基线通过；不代表编辑器试玩、地图可运行或玩法验收。没有实际做过的验证不要写进回复、文档或提交信息。
-- 增加或移动 Lua 文件，或改 `.luacheckrc` / `.busted` / 工作流 / 结构守卫后，重跑受影响的检查；只有有意改变契约时才改守卫与锚点。
+- 日常玩法开发运行 `lua tools/cli.lua test fast --compact`。完整玩法回归运行 `lua tools/cli.lua test game`。改动工具、探针或工程配置时运行 `lua tools/cli.lua test tools`。CI 运行 `lua tools/cli.lua test full --compact` 覆盖玩法与工具。
+- 提交前在仓库根运行 `lua tools/cli.lua test fast --compact`、`lua tools/cli.lua emmylua` 与 `luacheck . --no-color --codes`。对改动的 Lua 文件逐个运行 `luac -p <文件>`。所有检查都须通过。
+- 改动 `tests/tla/` 或防重、旧包拒绝、账本重放守卫时，补跑 `tools/check_gameplay.ps1 -SelfTest` 与 `tools/check_mutations.ps1`。前置依赖与参数见 `README.md`。
+- 以上门禁只证明语法、lint、离线测试、模型检查与诊断基线通过，不代表编辑器试玩、地图可运行或玩法验收。未实际执行的验证不得写进回复、文档或提交信息。
+- 增加或移动 Lua 文件，或修改 `.luacheckrc`、`.busted`、工作流或结构守卫后，重跑受影响的检查。只有有意变更契约时才改守卫与锚点。
 
 ## 边界
 
-- `common/` 是零引擎依赖的纯 Lua，不 require `client/` 或 `server/`；`client/` 与 `server/` 互不 require。具体分层与结构由 `tests/` 的机械契约检查。
-- `common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的 35 文件只读镜像。只经 `common.packages.spoke.api` 导入，不深层引用内部模块；升级只能整体替换镜像并同步 `docs/spoke_vendor_manifest.json`。
-- `EggyAPI.lua` 与 `data/` 只来自本仓当前绑定的这张地图宿主（`lua tools/cli.lua sync`），不带入其他地图的配置、内部路径或历史。`EggyEditorAPI.lua` 是可选宿主产物，被 gitignore，lint 与 EmmyLua 都忽略它。
-- 宿主路径按 `EGGY_WORKSPACE` 环境变量 > 仓库根 `.eggy-workspace` 解析，必须是绝对路径，没有隐式默认宿主。`.eggy-workspace` 已被 gitignore；文档、issue 与提交只用占位路径 `D:/path/to/LuaSource_<你的地图名>`，不写本机真实路径。
-- 三端顶层的 `_trigger/` 是编辑器触发生成目录，归编辑器所有：`deploy` 不复制、不覆盖、不删除，`deploy --clean` 也不清理它。
-- `deploy` / `sync` 缺省 dry-run、零写入；落盘要 `--apply`；计划含删除时必须同时给 `--allow-delete`。不要放宽这些默认值。
-- 思考、回复、注释与文档用中文；标识符、路径与命令保留英文。
+- `common/` 是零引擎依赖的纯 Lua，不 require `client/`、`server/`、`EggyAPI` 或 `EggyEditorAPI`。`client/` 与 `server/` 互不 require。三端都禁止调用 SE 沙箱裁剪库（`os`、`io`、`package`、`debug`）和导入 `tools/` 下的模块。静态检查的覆盖范围见 `tests/native/repo_contracts_test.lua`。
+- `common/packages/spoke/` 是上游 `spoke` 的只读镜像，来源提交与文件清单以 `docs/spoke_vendor_manifest.json` 为准。只经 `common.packages.spoke.api` 导入，不深层引用内部模块，也不做本地修补。升级只能整体替换镜像并同步清单。
+- `EggyAPI.lua` 与 `data/` 只来自当前**绑定宿主**（经 `lua tools/cli.lua sync` 获取），不混入其他地图的配置、路径或历史。`EggyEditorAPI.lua` 是可选宿主产物，已被 gitignore，lint 与 EmmyLua 均忽略它。
+- **宿主目录**按 `EGGY_WORKSPACE` 环境变量优先于仓库根 `.eggy-workspace` 解析，必须是绝对路径，没有隐式默认宿主。`.eggy-workspace` 已被 gitignore。文档、issue 与提交统一使用占位路径 `D:/path/to/LuaSource_<你的地图名>`，不写本机真实路径。
+- 三端顶层的 `_trigger/` 是**触发器目录**，归编辑器维护。`deploy` 不复制、不覆盖、不删除，`deploy --clean` 也不清理它。
+- `deploy` 与 `sync` 缺省 dry-run 且零写入。落盘必须显式传 `--apply`，计划含删除时必须同时传 `--allow-delete`。新增宿主工具沿用相同安全默认值，不放宽既有守卫。
+- 思考、回复、注释与文档用中文。标识符、路径与命令保留英文。
 
-## Agent skills
+## 代理协作文档
 
-### Issue tracker
-
-GitHub Issues on `qinyuanj/se-cannon100` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Default five canonical roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context. `GLOSSARY.md` and `docs/adr/` are created lazily only when a real term or decision is settled; do not pre-create them. See `docs/agents/domain.md`.
+- **问题跟踪**：GitHub Issues 托管在 `qinyuanj/se-cannon100`，通过 `gh` CLI 操作，见 `docs/agents/issue-tracker.md`。
+- **分诊标签**：使用五个规范角色标签（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`），见 `docs/agents/triage-labels.md`。
+- **领域文档**：单上下文仓库。`GLOSSARY.md` 与 `docs/adr/` 现已存在，只在术语或架构决策落定时增量维护，不为未决概念预写占位条目或草稿 ADR，见 `docs/agents/domain.md`。
 
 ## 编辑器与验收
 
