@@ -31,7 +31,6 @@ local function start_handoff_runtime()
     return value
   end
   bus.service.ledger.rng = fixed_rng
-  bus.service.fullLedger.rng = fixed_rng
   bus.server.hooks.onShipSunk = function(_, event)
     bus.sunkAt = event.time
   end
@@ -406,7 +405,10 @@ describe("M1-C3 反杀与 M2 交接", function()
     })
     assert.are.equal(2, #bravo.reconciliation.outgoingDeaths)
     for index = 1, 2 do
-      assert.are.equal("confirmed", bravo.reconciliation.outgoingDeaths[index].status)
+      local credit, debit = alpha.reconciliation.incomingKills[index], bravo.reconciliation.outgoingDeaths[index]
+      assert.are.same({ "credited", "confirmed", credit.deathId, credit.deathId }, {
+        credit.status, debit.status, debit.deathId, bravo.deathHistory[index].deathId,
+      })
     end
 
     local acquired = m2Store:acquire_entry({

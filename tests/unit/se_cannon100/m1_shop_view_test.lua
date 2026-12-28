@@ -20,9 +20,9 @@ local function snap(fields)
 end
 
 describe("M1 配件商店纯视图规则", function()
-  it("顺序固定 2/1/3/4/5，默认第 2 格霰弹且只开放前两格", function()
-    assert.are.same({ 2, 1, 3, 4, 5 }, ammo_shop.ORDER)
-    assert.are.same({ 2, 1, 3, 4, 5 }, shop_view.AMMO_SHOP_ORDER)
+  it("五弹后展示前桅横帆和 48 磅炮，默认第 2 格霰弹", function()
+    assert.are.same({ 2, 1, 3, 4, 5, 7, 19 }, ammo_shop.ORDER)
+    assert.are.same({ 2, 1, 3, 4, 5, 7, 19 }, shop_view.AMMO_SHOP_ORDER)
     assert.are.same({ "实心弹", "霰弹", "链弹", "爆破弹", "燃烧弹" }, {
       ammo_shop.NAMES[2], ammo_shop.NAMES[1], ammo_shop.NAMES[3],
       ammo_shop.NAMES[4], ammo_shop.NAMES[5],
@@ -54,6 +54,24 @@ describe("M1 配件商店纯视图规则", function()
       assert.are.equal("blocked", blocked.action)
       assert.are.equal("invalid_ammo", blocked.reason)
     end
+  end)
+
+  it("直购火炮的余额不足提示在凑齐缺失前置的总价后清除", function()
+    local state = ammo_shop.new()
+    local function refresh(balance, version)
+      local snapshot = snap({ balance = balance, snapshotVersion = version })
+      snapshot.combat.equipment = { owned = { 6, 14, 20 } }
+      ammo_shop.apply_snapshot(state, snapshot, version)
+      return ammo_shop.project(state).statusText
+    end
+    refresh(5400, 1)
+    ammo_shop.request_purchase(state, 19, 1)
+    ammo_shop.bind_operation(state, "purchase", 19, "buy")
+    ammo_shop.apply_receipt(state, {
+      action = "purchase_equipment", accepted = false, reason = "insufficient_beri", operationId = "buy",
+    }, 1.5)
+    assert.matches("余额不足", refresh(8069, 2), 1, true)
+    assert.matches("就绪", refresh(8070, 3), 1, true)
   end)
 
   it("区分余额不足、持有、购买与切弹核对中，余额和持有只随快照变化", function()
@@ -117,7 +135,7 @@ describe("M1 配件商店纯视图规则", function()
     ammo_shop.bind_operation(state, "select", 2, "op-3")
     assert.is_false(ammo_shop.project(state).items[1].canSwitch)
     assert.are.equal("noop", ammo_shop.request_select(state, 1, 3.1).action)
-    assert.are.equal("invalid_ammo", ammo_shop.request_select(state, 5, 3.2).reason)
+    assert.are.equal("ammo_locked", ammo_shop.request_select(state, 5, 3.2).reason)
     assert.are.equal("op-3", state.pendingSelect and state.pendingSelect.operationId)
 
     ammo_shop.apply_receipt(state, {

@@ -344,6 +344,7 @@ local function validate_growth_fields(growth)
     and is_positive_integer(growth.level)
     and growth.level <= profile_schema.MAX_LEVEL
     and is_non_negative_integer(growth.xpQuarters)
+    and growth.xpQuarters <= growth_rules.level_info(growth.level).xpToNext * 4
     and is_unique_positive_integer_sequence(growth.skills)
     and is_unique_positive_integer_sequence(growth.choices)
 end

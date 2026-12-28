@@ -226,10 +226,11 @@ function runtime.start(hooks)
   end
 
   function instance:apply_profile(session, profile)
-    local message, diamondsChanged = session_registry.apply_profile(
+    local message, diamondsChanged, newSpeed = session_registry.apply_profile(
       self.registry, session.accountKey, session.entryId, profile
     )
     if not message then return end
+    if newSpeed then safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed) end
     if message.voyageId then area.publish_ship(field, message.voyageId, message.shipPosition, message.combat) end
     queue_personal(session.accountKey, message)
     if diamondsChanged and self.playersByAccount[session.accountKey] then

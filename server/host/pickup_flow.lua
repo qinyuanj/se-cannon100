@@ -102,8 +102,7 @@ function Methods:prepare_leave(session)
     for _, award in ipairs(awards) do
       local opId = profile_schema.make_event_op_id(award.eventType, award.businessId)
       if not lease.profile.processedOps[opId] then
-        local ledger = lease.profile.growth.level > service.ledger.maxLevel and service.fullLedger or service.ledger
-        local result = credit(ledger, award, now)
+        local result = credit(service.ledger, award, now)
         if not result.ok then return { opId = opId, reason = result.reason } end
       end
     end

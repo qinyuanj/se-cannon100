@@ -681,7 +681,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     end
   end)
 
-  it("M1 默认账本与快照统一只放行弹种 1、2，拒绝 3..5 与错包且无扣款不改档", function()
+  it("显式 M1 配置与旧快照统一只放行弹种 1、2，拒绝 3..5 与错包且无扣款不改档", function()
     local m1_weapons = require("common.m1.weapons")
     local m2_weapons = require("common.m2.weapons")
     local ship_stats = require("common.m1.ship_stats")
@@ -703,7 +703,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     local store = open_test_store(backend, "srv-m1-ammo-scope")
     local account, entry = "u_m1_scope", "entry-m1-scope"
     assert.is_true(acquire(store, account, entry, "owner-m1-scope", 100).ok)
-    local ledger = growth_ledger.new({ profileStore = store })
+    local ledger = growth_ledger.new({ profileStore = store, is_cannon_ammo = m1_weapons.is_cannon_ammo })
     assert.is_true(ledger:credit_reward({
       accountKey = account, entryId = entry, eventType = "test_grant", businessId = "grant-m1-scope", beri = 5000,
     }, 101).ok)
@@ -1109,7 +1109,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     local result = ledger:credit_reward(reward, 102)
     assert.is_true(result.ok)
     assert.is_true(result.recoveredFromUnknown)
-    assert.are.same({ level = 2, xpQuarters = 600, skills = { 10 }, choices = { 1, 2, 6 } }, result.profile.growth)
+    assert.are.same({ level = 3, xpQuarters = 0, skills = { 10 }, choices = { 1, 2, 6 } }, result.profile.growth)
     assert.are.equal(3, draws)
     assert.is_true(ledger:credit_reward(reward, 103).idempotentReplay)
     assert.are.equal(3, draws)
@@ -1121,6 +1121,31 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     local restored = acquire(open_test_store(backend, "second"), account, "entry-2", "owner-2", 107)
     assert.are.same(result.profile.growth, restored.profile.growth)
     assert.are.equal(320, restored.profile.wallet.beriBalance)
+  end)
+
+  it("接管二级满经验旧档时补升一次，连升后仍按原候选、必出舰体的顺序补选", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "m2")
+    local account = "u_return"
+    local old = acquire(store, account, "old", "m1", 0).profile
+    old.growth = { level = 2.0, xpQuarters = 600.0, skills = { 10 }, choices = { 2, 6, 19 } }
+    backend:seed_raw(old.isolation.dataStoreName, old.isolation.testScope, account, old)
+    assert.are.equal(2, store:read_account_profile({ accountKey = account }).record.growth.level)
+    local joined = acquire(store, account, "new", "m2", 100)
+    assert.are.same({ level = 3, xpQuarters = 0, skills = { 10 }, choices = { 2, 6, 19 } },
+      joined.sessionProfileData.growth)
+    local ledger = growth_ledger.new({ profileStore = store, rng = function(first) return first end })
+    local reward = ledger:credit_reward({
+      accountKey = account, entryId = "new", eventType = "chest", businessId = "gain", xpQuarters = 1800,
+    }, 101)
+    assert.are.equal(5, reward.profile.growth.level)
+    assert.are.same({ 2, 6, 19 }, reward.profile.growth.choices)
+    local chosen = ledger:choose_skill({
+      accountKey = account, entryId = "new", businessId = "pick", choiceNumber = 2, skillId = 19,
+    }, 102)
+    assert.are.same({ 1, 2, 27 }, chosen.profile.growth.choices)
+    local again = acquire(store, account, "next", "m3", 200)
+    assert.are.same(chosen.profile.growth, again.profile.growth)
   end)
 
   it("M2 从二级主档升阶、补买前桅并重放，回读余额与实际航速", function()
@@ -1152,6 +1177,20 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     local persisted = store:read_account_profile({ accountKey = account }).record
     assert.are.equal(20, persisted.wallet.beriBalance)
     assert.are.equal(13, require("common.m2.ship_stats").resolve(persisted).speed)
+  end)
+
+  it("接管拒绝超出等级门槛的损坏经验并原样保留旧档", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "recovery")
+    local account = "u_corrupt"
+    local old = acquire(store, account, "old", "m1", 0).profile
+    old.growth = { level = 2, xpQuarters = 601, skills = { 10, 19 }, choices = {} }
+    local ds, scope = old.isolation.dataStoreName, old.isolation.testScope
+    backend:seed_raw(ds, scope, account, old)
+    local result = acquire(store, account, "next", "m2", 100)
+    assert.is_false(result.allowSpawn)
+    assert.are.equal("invalid_profile", result.reason)
+    assert.are.same(old, backend:peek_raw(ds, scope, account))
   end)
 
   it("读失败与未知新版进入保护恢复且不覆盖存储，双档对账数组可完整读回", function()

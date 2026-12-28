@@ -13,6 +13,22 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 - **证据汇总**默认扫描 `tmp/asset-previews`，可用 `-PreviewDir` 指定目录。按[命名规范](asset-official-selection.md#65-文件命名与存放路径约定)核对 PNG 文件头和宽高。可用 `-ReopenDir` 指向对应批次的历史回执目录，其中 `sessions.json` 记录不同的 `oldPid`、`newPid` 及 `cleanBefore`、`cleanAfter`，`saved.json` 和 `reopened.json` 的 `prefabs` 按 URI 映射名称。缺少回执时 `reopen` 标为 `pending`。图像或重开证据缺失时 `assets.evidence_complete` 为假。美术验收按[资产流程](assets-and-map.md#混合搬迁流水线与保底重组)审图。
 - **`-Voyage`** 使用正常键盘输入，要求单人单船、位于东港泊位的新航次。从西北门出港，沿岛西侧抵达北检查点，依次经过东、南、西，再回北岸。完成绕岛会按正常记账链路增加测试进度。重复完整试航需重开试玩。
 
+## M2-A1 续档买帆与普通复活
+
+2026-12-28，SE Studio 单人 PC 与一名本地机器人，协议 6，构建标记 `m1-c3-r2`。用 `Set-M1Stage` 只替换 Studio 存储域，`lua tools/cli.lua deploy` 预览后加 `--apply` 部署。准备局 `142418d` 和初测局 `1910836` 分别从已释放的 [M1 双人交接档](m1-handoff.md)复制两份主档到新隔离域。初测发现切换航次重新开店仍显示上次购买成功，修复后完整复跑。
+
+复测会话 `d156854`，回执在本机 `tmp/m2-a1-t54/recheck/`。用 `editor-cli play start` 走正常入口，以 `exec --platform server` 注入 [争宝探针](../tools/e2e/m1_contest_probe.lua)安排对手和射位。两次升级各通过 `pickup_flow:claim` 提交两批第 10 行宝箱奖励，每批 75 经验。击沉前用探针将甲生命调至 40，由乙实际齐射。选卡、购物与操船使用 `input touch` 和 `input key`，画面来自 `screenshot game`。
+
+| 回执 | 双端与主档结果 |
+| --- | --- |
+| `first-server.json`、`second-server.json` | 两次回读相同。甲修订 31，2 级 0/150、技能 10 和 19、实心弹、320 万贝里。乙修订 30、50 万贝里。甲两条入账与乙两条回执、两次普通复活逐一同号。 |
+| `cards.png`、`steering-server.json`、`reopened-client.json` | 甲升至 3 级 0/200，收起选卡按 W 前进 5.33 米，再展开仍为 2、6、27。 |
+| `beforebuy.png`、`bought.png`、`firstSail-server.json` | 选 27 后花 300 万贝里买前桅横帆，余 20。同一出船的控制器航速从 10 升至 13。 |
+| `sunk.png`、`penalty-server.json`、`disabled.png` | 普通复活回到 2 级 0/150，600/600 生命，移除 27，航速 10。前桅横帆显示已持有、已停用，重新开店显示就绪。 |
+| `restored.png`、`sailing-server.json`、`receipts-server.json` | 再选 27 后帆自动生效，航速 13，余额 20。两次提速后在开阔水面各按 W 500 毫秒，实船各前进 6.93 米。仅一笔买帆操作。 |
+
+探针回收后仅余甲船。`play stop` 后三次会话的 `log trace` 均为 `FRESH_COMPLETE`，零错误、零警告。恢复试玩前宿主源码，`editor_verified=true`，`code diff` 三类差异均为零，地图空闲且 `dirty=false`。
+
 ## M1 统一验收
 
 复查换边、反杀与续测档见[双人争宝交接](m1-handoff.md)。本轮跳过、模拟和延期的事项见[审阅清单](m1-backlog.md)。

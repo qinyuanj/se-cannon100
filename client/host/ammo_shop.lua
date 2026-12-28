@@ -4,8 +4,7 @@ local ammo_shop_eui = {}
 
 local ROOT_NAME = "m1_ammo_shop_panel"
 local PANEL_HEIGHT = 540
-local ROW_HEIGHT = 66
-local ROW_GAP = 8
+local ROW_HEIGHT = 54
 local FONT_HEADER = 24
 local FONT_BODY = 20
 local FONT_SMALL = 18
@@ -165,7 +164,7 @@ function ammo_shop_eui.build(panel, parentRoot, order)
 
   local items = {}
   for index, ammoId in ipairs(order) do
-    local bottom = 40 + (5 - index) * (ROW_HEIGHT + ROW_GAP)
+    local bottom = 18 + (#order - index) * ROW_HEIGHT
     local switchW, buyW = 104, 104
     local switchLeft = panelW - 18 - switchW
     local buyLeft = switchLeft - 10 - buyW
@@ -227,7 +226,8 @@ function ammo_shop_eui.render(widgets, view)
     local w = widgets.items[item.ammoId]
     if w then
       if w.label then
-        w.label.Text = string.format("%s  %d万贝里", item.name, item.price)
+        w.label.Text = item.gear and item.owned and item.name
+          or string.format("%s  %d万贝里", item.name, item.price)
       end
       if w.statusLabel then
         w.statusLabel.Text = item.statusLabel
@@ -237,6 +237,7 @@ function ammo_shop_eui.render(widgets, view)
         w.buyButton.ButtonText = item.buyLabel
       end
       if w.switchButton then
+        w.switchButton.Visible = not item.gear
         set_button_enabled(w.switchButton, item.canSwitch)
         w.switchButton.ButtonText = item.switchLabel
       end

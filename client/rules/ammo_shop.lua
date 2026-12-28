@@ -1,10 +1,11 @@
 local equipment = require("common.m2.equipment")
-local m1_weapons = require("common.m1.weapons")
-local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
+local weapons = require("common.m2.weapons")
+local catalog = require("common.assets.official_catalog")
 
 local ammo_shop = {}
 
-ammo_shop.ORDER = { 2, 1, 3, 4, 5 }
+local FORE_SAIL, HEAVY_CANNON = 7, 19
+ammo_shop.ORDER = { 2, 1, 3, 4, 5, FORE_SAIL, HEAVY_CANNON }
 ammo_shop.DEFAULT_AMMO_ID = 1
 ammo_shop.PENDING_TIMEOUT_SECONDS = 6
 
@@ -17,9 +18,12 @@ ammo_shop.NAMES = {
 }
 
 ammo_shop.PRICES = {}
-for id = 1, 5 do
+for _, id in ipairs(ammo_shop.ORDER) do
   local info = equipment.item_info(id)
-  ammo_shop.PRICES[id] = info and info.price or 0
+  ammo_shop.PRICES[id] = info.price
+  if info.category ~= "ammo" then
+    ammo_shop.NAMES[id] = catalog.get_entry(string.format("icon_accessory_%02d", id)).displayName
+  end
 end
 
 local REASON_TEXTS = {
@@ -32,10 +36,11 @@ local REASON_TEXTS = {
   ammo_locked = "未持有弹种",
   ammo_not_owned = "未持有弹种",
   locked_ammo = "未持有弹种",
-  invalid_ammo = "M1 未开放该弹种",
-  invalid_item = "M1 未开放该弹种",
-  ammo_unavailable = "M1 未开放该弹种",
-  not_available = "M1 未开放该弹种",
+  invalid_ammo = "该弹种暂未开放",
+  invalid_item = "配件不可用",
+  hull_tier_required = "舰体阶数不足",
+  ammo_unavailable = "该弹种暂未开放",
+  not_available = "暂未开放",
   sync_not_ready = "核对中，请稍候",
   purchase_pending = "购买核对中，请稍候",
   select_pending = "切弹核对中，请稍候",
@@ -54,8 +59,19 @@ local function finite_number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
-local function valid_ammo_id(ammoId)
-  return type(ammoId) == "number" and ammoId % 1 == 0 and ammoId >= 1 and ammoId <= 5
+local function is_gear(itemId)
+  return itemId == FORE_SAIL or itemId == HEAVY_CANNON
+end
+
+local function is_owned(state, itemId)
+  return state.ownedSet[itemId] == true or equipment.is_owned(state.gear.owned, itemId)
+end
+
+local function purchase_price(state, itemId)
+  local price = ammo_shop.PRICES[itemId] or math.huge
+  if not is_gear(itemId) or not state.hasSnapshot then return price end
+  local quote = equipment.quote(state.gear, itemId, state.growth, state.balance)
+  return quote.cost or price, quote
 end
 
 local function copy_owned_set(ownedAmmo)
@@ -123,6 +139,7 @@ function ammo_shop.new()
     snapshotVersion = 0,
     balance = nil,
     ownedSet = { [1] = true },
+    gear = {},
     ammoId = ammo_shop.DEFAULT_AMMO_ID,
     dead = false,
     deathId = nil,
@@ -156,14 +173,15 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   end
 
   state.hasSnapshot = true
-  state.fullAmmo = combat.growth and (combat.growth.level or 1) > m1_level_cap
+  state.gear = combat.equipment or {}
+  state.growth = combat.growth or {}
   state.snapshotVersion = finite_number(snapshot.snapshotVersion) and snapshot.snapshotVersion
     or state.snapshotVersion
   if type(combat.growth) == "table" and finite_number(combat.growth.balance) then
-    state.balance = combat.growth.balance
+    state.balance = math.floor(combat.growth.balance)
     local notice = state.notice
     if notice and notice.reason == "insufficient_beri"
-      and state.balance >= (ammo_shop.PRICES[notice.ammoId] or math.huge) then
+      and state.balance >= purchase_price(state, notice.ammoId) then
       state.notice = nil
     end
   end
@@ -178,14 +196,14 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   state.cooldownUntil = (type(combat.cooldowns) == "table" and finite_number(combat.cooldowns.cannon))
     and combat.cooldowns.cannon or 0
 
-  if state.pendingPurchase and state.ownedSet[state.pendingPurchase.ammoId] then
+  if state.pendingPurchase and is_owned(state, state.pendingPurchase.ammoId) then
     state.pendingPurchase = nil
   end
   if state.pendingSelect and state.ammoId == state.pendingSelect.ammoId then
     state.pendingSelect = nil
   end
   for ammoId, startedAt in pairs(state.awaitingOwned) do
-    if state.ownedSet[ammoId] or (now and now - startedAt >= ammo_shop.PENDING_TIMEOUT_SECONDS) then
+    if is_owned(state, ammoId) or (now and now - startedAt >= ammo_shop.PENDING_TIMEOUT_SECONDS) then
       state.awaitingOwned[ammoId] = nil
     end
   end
@@ -251,7 +269,7 @@ function ammo_shop.fail_pending_send(state, kind, ammoId, reason, now)
 end
 
 function ammo_shop.request_purchase(state, ammoId, now)
-  if not valid_ammo_id(ammoId) or not m1_weapons.is_cannon_ammo(ammoId) then
+  if not is_gear(ammoId) and ammoId ~= 2 and ammoId ~= ammo_shop.DEFAULT_AMMO_ID then
     local reason = "invalid_ammo"
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "purchase_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
@@ -261,7 +279,7 @@ function ammo_shop.request_purchase(state, ammoId, now)
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "purchase_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
   end
-  if state.ownedSet[ammoId] then
+  if is_owned(state, ammoId) then
     local reason = "already_owned"
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "purchase_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
@@ -278,12 +296,13 @@ function ammo_shop.request_purchase(state, ammoId, now)
     action = "send_ship_action",
     kind = "purchase",
     ammoId = ammoId,
-    intent = { action = "purchase_ammo", ammoId = ammoId },
+    intent = is_gear(ammoId) and { action = "purchase_equipment", itemId = ammoId }
+      or { action = "purchase_ammo", ammoId = ammoId },
   }
 end
 
 function ammo_shop.request_select(state, ammoId, now)
-  if not valid_ammo_id(ammoId) or (not state.fullAmmo and not m1_weapons.is_cannon_ammo(ammoId)) then
+  if not weapons.is_cannon_ammo(ammoId) then
     local reason = "invalid_ammo"
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "select_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
@@ -353,7 +372,7 @@ function ammo_shop.apply_receipt(state, msg, now)
   if action == "shop" then
     return { action = "shop_receipt", accepted = msg.accepted == true, reason = msg.reason }
   end
-  if action ~= "purchase_ammo" and action ~= "select_ammo" then
+  if action ~= "purchase_ammo" and action ~= "purchase_equipment" and action ~= "select_ammo" then
     return { action = "unhandled" }
   end
 
@@ -365,7 +384,7 @@ function ammo_shop.apply_receipt(state, msg, now)
     return { action = "ignored_entry" }
   end
 
-  local kind = action == "purchase_ammo" and "purchase" or "select"
+  local kind = action == "select_ammo" and "select" or "purchase"
   local attempt = msg.operationId ~= nil and state.attempts[msg.operationId] or nil
   local ammoId = finite_number(msg.ammoId) and msg.ammoId or (attempt and attempt.ammoId)
   if ammoId == nil and kind == "purchase" and state.pendingPurchase then
@@ -400,14 +419,14 @@ function ammo_shop.apply_receipt(state, msg, now)
 
   local ammoName = ammo_shop.NAMES[ammoId] or tostring(ammoId or "")
   if msg.accepted == true then
-    if action == "purchase_ammo" then
+    if kind == "purchase" then
       state.lastConfirmedPurchase = {
         ammoId = ammoId,
         operationId = msg.operationId,
         snapshotVersion = msg.snapshotVersion,
         at = now,
       }
-      if ammoId and not state.ownedSet[ammoId] then
+      if ammoId and not is_owned(state, ammoId) then
         state.awaitingOwned[ammoId] = now or 0
       end
       state.notice = {
@@ -483,16 +502,24 @@ function ammo_shop.tick(state, now)
     end
   end
   for ammoId, startedAt in pairs(state.awaitingOwned) do
-    if state.ownedSet[ammoId] or now - startedAt >= ammo_shop.PENDING_TIMEOUT_SECONDS then
+    if is_owned(state, ammoId) or now - startedAt >= ammo_shop.PENDING_TIMEOUT_SECONDS then
       state.awaitingOwned[ammoId] = nil
     end
   end
 end
 
 local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
-  local price = ammo_shop.PRICES[ammoId] or 0
-  local owned = state.ownedSet[ammoId] == true
-  local available = m1_weapons.is_cannon_ammo(ammoId) or (state.fullAmmo == true and owned)
+  local price, quote = purchase_price(state, ammoId)
+  local owned = is_owned(state, ammoId)
+  local gear = is_gear(ammoId)
+  local available = owned or ammoId == 2
+  local requirement
+  if quote then
+    available = owned or quote.ok or quote.reason == "insufficient_balance"
+    if quote.reason == "hull_tier_required" then
+      requirement = string.format("需%d阶舰体", equipment.item_info(ammoId).minHullTier)
+    end
+  end
   local selected = owned and state.ammoId == ammoId
   local buyPending = state.pendingPurchase ~= nil and state.pendingPurchase.ammoId == ammoId
   local selectPending = state.pendingSelect ~= nil and state.pendingSelect.ammoId == ammoId
@@ -506,6 +533,12 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
     status, statusLabel = "checking", "核对中"
   elseif buyPending or selectPending then
     status, statusLabel = "checking", "核对中"
+  elseif requirement then
+    status, statusLabel = "locked", requirement
+  elseif gear and owned then
+    local active = equipment.effective(state.gear, state.growth.skills, state.growth.level)
+    local disabled = equipment.is_owned(active.disabled, ammoId)
+    status, statusLabel = disabled and "disabled" or "active", disabled and "已停用" or "已生效"
   elseif not available then
     status, statusLabel = "unavailable", "未开放"
   elseif selected then
@@ -519,7 +552,9 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
   end
 
   local buyLabel = "购买"
-  if not available then
+  if requirement then
+    buyLabel = "未解锁"
+  elseif not available then
     buyLabel = "未开放"
   elseif owned then
     buyLabel = "已持有"
@@ -539,7 +574,8 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
     affordable = finite_number(state.balance) and state.balance >= price,
     pending = itemPending,
     canBuy = state.hasSnapshot and available and not owned and not hasPendingPurchase and not syncingOwned,
-    canSwitch = state.hasSnapshot and available and owned and not selected and not hasPendingSelect,
+    canSwitch = not gear and state.hasSnapshot and available and owned and not selected and not hasPendingSelect,
+    gear = gear,
     buyLabel = buyLabel,
     switchLabel = switchLabel,
   }

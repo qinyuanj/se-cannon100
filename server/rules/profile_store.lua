@@ -1,6 +1,7 @@
 -- 服务端账号主档持久化、持有权租约、串行写入队列与幂等恢复规则（纯 Lua，零引擎依赖）。
 -- 不变式：转换函数只做纯计算且无外部副作用；仅在只读确认为新玩家空值时建档；旧持有者迟到写入与释放一律取消。
 local constants = require("common.m0.constants")
+local growth = require("common.m2.growth")
 local profile_schema = require("server.rules.profile_schema")
 
 local profile_store = {}
@@ -208,6 +209,11 @@ function profile_store.compute_claim_transition(currentRecord, params)
   end
 
   local lease = draft.lease
+  local progress = draft.growth
+  if not draft.pendingDeath and progress.level < growth.MAX_LEVEL
+    and progress.xpQuarters == growth.level_info(progress.level).xpToNext * 4 then
+    draft.growth = growth.grant_xp(progress, 0, params.choiceRng).growth
+  end
   if lease.ownerId == params.ownerId then
     lease.expiresAtSeconds = nowSeconds + leaseTtlSeconds
     lease.renewedAtSeconds = nowSeconds
@@ -558,8 +564,14 @@ function StoreMethods:acquire_entry(params, nowSeconds)
   end
 
   local allowCreateNew = (existingOrErr == nil)
+  -- 接管旧档可能需要补发一组候选。重试时沿用同一组随机数，按最新合法池映射。
+  local rolls = { math.random(), math.random(), math.random() }
+  local function choice_rng(first, last)
+    return first + math.floor(rolls[first] * (last - first + 1))
+  end
   local outcome = execute_update_with_retry(self, storageKey, function(currentValue)
     return profile_store.compute_claim_transition(currentValue, {
+      choiceRng = choice_rng,
       accountKey = params.accountKey,
       actorKind = actorKind,
       storageKey = storageKey,

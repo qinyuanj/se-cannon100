@@ -164,7 +164,7 @@ function session_registry.apply_profile(state, accountKey, entryId, profile)
   end
   current.bountyEarned = current.bountyEarned or 0
   session.snapshotVersion = session.snapshotVersion + 1
-  return build_snapshot_message(session), changed
+  return build_snapshot_message(session), changed, before.speed ~= after.speed and after.speed or nil
 end
 
 -- #36 服务端权威连杀、赏格、累计赏金与击沉回执投影，避免被战斗帧克隆状态覆盖。

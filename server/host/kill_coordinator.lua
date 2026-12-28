@@ -82,7 +82,7 @@ end
 
 local function write(self, runtime, flow, lease, method, complete)
   local params = write_params(flow, lease)
-  local ledger = self.progression:ledger_for(lease.profile.growth)
+  local ledger = self.progression.ledger
   flow.busy = true
   self.bridge:enqueue_write(runtime, params, function(_, fields, now)
     return ledger[method](ledger, fields, now)
@@ -255,7 +255,7 @@ local function ensure_clue(self, flow, now)
   end
   local clue = settlement.find_record(lease.profile.reconciliation.incomingKills, flow.deathId)
   if not clue then
-    local ledger = self.progression:ledger_for(lease.profile.growth)
+    local ledger = self.progression.ledger
     local result = ledger:register_kill_clue(write_params(flow, lease), now)
     if not result.ok then return { opId = flow.deathId, reason = result.reason } end
   elseif clue.status == settlement.INCOMING.CANCELLED or not settlement.same_incident(clue, flow) then
@@ -286,7 +286,7 @@ function Methods:prepare_leave(session, death)
       if failure then return failure end
     end
     if not death or death.cancelled or settlement.verify_victim_confirmation(lease.profile, death) then return end
-    local ledger = self.progression:ledger_for(lease.profile.growth)
+    local ledger = self.progression.ledger
     local result = ledger:confirm_kill_death(write_params(death, lease), now)
     if not result.ok then return { opId = death.deathId, reason = result.reason } end
   end, prerequisite

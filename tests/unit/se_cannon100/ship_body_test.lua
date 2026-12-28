@@ -156,6 +156,16 @@ describe("服务端实船扫掠", function()
     end
   end)
 
+  it("航行中前桅生效，原船沿上一次操舵方向立即提速", function()
+    local body, sender = create_body({})
+    local before = submit_and_step(body, sender, 0, 1)
+    body.hooks.onShipSpeedChanged(nil, sender, 13)
+    body:step_simulation(0.2)
+    local after = body:get_ship_pose("1")
+    assert.are.equal(before.voyageId, after.voyageId)
+    assert.is_near(2.6, after.position.z - before.position.z, 1e-6)
+  end)
+
   it("斜向撞岸后沿切线滑行", function()
     local body, sender = create_body({ plane(1, 0, 0.06) })
     local pose = submit_and_step(body, sender, 0.6, 0.8)

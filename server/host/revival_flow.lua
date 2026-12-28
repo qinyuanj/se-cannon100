@@ -98,7 +98,7 @@ function Methods:prepare_leave(session)
       if failure then return failure end
     end
     if not entry then return end
-    local ledger = self.progression:ledger_for(lease.profile.growth)
+    local ledger = self.progression.ledger
     if entry.spawn then
       if not entry.confirmAt or lease.profile.revivalSpawn.spawnedConfirmed then return end
       local result = ledger:confirm_revival_spawn({
