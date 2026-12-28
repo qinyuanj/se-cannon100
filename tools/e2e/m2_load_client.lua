@@ -15,27 +15,41 @@ local world = game:GetService("World")
 local MAX_FRAMES = 131072
 -- 旧回执的 deltaTime 多次封顶 500 ms，跨界超过该间隔时保守标缺证。
 local MAX_BOUNDARY_GAP_SECONDS = 0.5
-local frames = {}
+local trustedFrames = {}
+local lastObserved
 local clockError
-local connection = run.Heartbeat:Connect(function()
-  if #frames >= MAX_FRAMES or clockError then return end
+local function observe_clock(recordFrame)
+  if clockError then return end
   local at = world:GetServerTime()
-  if #frames > 0 and at < frames[#frames] then
+  if lastObserved ~= nil and at < lastObserved then
     clockError = "clock_reversed"
     return
   end
-  frames[#frames + 1] = at
-end)
+  lastObserved = at
+  if recordFrame and #trustedFrames < MAX_FRAMES then
+    trustedFrames[#trustedFrames + 1] = at
+  end
+end
+local connection = run.Heartbeat:Connect(function() observe_clock(true) end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
+local frozenWindows = {}
+local ERROR_PRIORITY = {
+  boundary_stall = 1,
+  uncovered = 2,
+  no_frames = 3,
+  clock_reversed = 4,
+}
 
-local function boundary_error(index, at)
-  if frames[index] == at then return end
-  if not frames[index] or not frames[index + 1] then return "uncovered" end
-  if frames[index + 1] - frames[index] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
+local function merge_error(current, candidate)
+  if not candidate then return current end
+  if not current or ERROR_PRIORITY[candidate] > ERROR_PRIORITY[current] then
+    return candidate
+  end
+  return current
 end
 
-local function last_sample_index_at_or_before(at)
+local function last_index_at_or_before(frames, at)
   local low, high = 0, #frames
   while low < high do
     local mid = math.ceil((low + high) / 2)
@@ -44,8 +58,70 @@ local function last_sample_index_at_or_before(at)
   return low
 end
 
--- 连续有效窗的内部切点允许跨帧，真实空档两侧须分别核对心跳覆盖。
-local function continuous_spans(bounds)
+local function locate_window(frames, startAt, endAt)
+  local leftIndex = last_index_at_or_before(frames, startAt)
+  local rightIndex = last_index_at_or_before(frames, endAt)
+  return leftIndex, rightIndex
+end
+
+local function left_boundary_error(frames, leftIndex, startAt)
+  if leftIndex > 0 and frames[leftIndex] == startAt then return end
+  local nextIndex = leftIndex + 1
+  if leftIndex == 0 or not frames[nextIndex] then return "uncovered" end
+  if frames[nextIndex] - frames[leftIndex] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
+end
+
+local function right_boundary_error(frames, rightIndex, endAt)
+  local nextIndex = rightIndex + 1
+  if rightIndex == 0 or not frames[nextIndex] then return "uncovered" end
+  if frames[rightIndex] == endAt then return end
+  if frames[nextIndex] - frames[rightIndex] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
+end
+
+local function evaluate_window(frames, leftIndex, rightIndex, startAt, endAt)
+  if leftIndex == rightIndex then return "no_frames" end
+  local leftError = left_boundary_error(frames, leftIndex, startAt)
+  local rightError = right_boundary_error(frames, rightIndex, endAt)
+  return merge_error(leftError, rightError)
+end
+
+local function get_frozen_window(phase, startAt, endAt)
+  local byStart = frozenWindows[phase]
+  byStart = byStart and byStart[startAt]
+  return byStart and byStart[endAt]
+end
+
+local function freeze_window(phase, startAt, endAt, count, error)
+  local byStart = frozenWindows[phase]
+  if not byStart then
+    byStart = {}
+    frozenWindows[phase] = byStart
+  end
+  local byEnd = byStart[startAt]
+  if not byEnd then
+    byEnd = {}
+    byStart[startAt] = byEnd
+  end
+  local result = { count = count, error = error }
+  byEnd[endAt] = result
+  return result
+end
+
+local function window_result(phase, startAt, endAt)
+  local frozen = get_frozen_window(phase, startAt, endAt)
+  if frozen then return frozen.count, frozen.error end
+  local leftIndex, rightIndex = locate_window(trustedFrames, startAt, endAt)
+  local count = rightIndex - leftIndex
+  if not clockError and (#trustedFrames == 0 or trustedFrames[#trustedFrames] <= endAt) then
+    return count, "uncovered"
+  end
+  local error = clockError or evaluate_window(trustedFrames, leftIndex, rightIndex, startAt, endAt)
+  frozen = freeze_window(phase, startAt, endAt, count, error)
+  return frozen.count, frozen.error
+end
+
+-- 服务端 span 逐一保留，相邻同 phase 也不能拼接，避免掩盖整窗缺帧。
+local function parse_spans(bounds)
   if type(bounds) ~= "string" or #bounds == 0 then return {} end
   local spans = {}
   for segment in bounds:gmatch("[^,]+") do
@@ -54,28 +130,23 @@ local function continuous_spans(bounds)
     local startAt, endAt = tonumber(first), tonumber(last)
     local previous = spans[#spans]
     if not startAt or not endAt or startAt >= endAt or previous and startAt < previous.endAt then return {} end
-    if previous and previous.phase == phase and previous.endAt == startAt then
-      previous.endAt = endAt
-    else
-      spans[#spans + 1] = { phase = phase, startAt = startAt, endAt = endAt }
-    end
+    spans[#spans + 1] = { phase = phase, startAt = startAt, endAt = endAt }
   end
   return spans
 end
 
 -- 由服务端给出已结束的 (start, end]，延迟读取也只统计窗内心跳。
 local function frame_report(bounds)
+  observe_clock(false)
   local phases = {}
-  for _, span in ipairs(continuous_spans(bounds)) do
+  for _, span in ipairs(parse_spans(bounds)) do
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
     local state = phases[phase] or { count = 0, seconds = 0 }
     phases[phase] = state
-    local before = last_sample_index_at_or_before(startAt)
-    local after = last_sample_index_at_or_before(endAt)
-    state.count = state.count + after - before
+    local count, error = window_result(phase, startAt, endAt)
+    state.count = state.count + count
     state.seconds = state.seconds + (endAt - startAt)
-    state.error = state.error or clockError or (before == after and "no_frames")
-      or boundary_error(before, startAt) or boundary_error(after, endAt)
+    state.error = merge_error(state.error, error)
   end
   local fields = {}
   for _, phase in ipairs({ "sailing", "volley", "autoAim" }) do
