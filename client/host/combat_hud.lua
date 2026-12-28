@@ -659,19 +659,19 @@ function Methods:_current_snapshot(runtimeInstance)
         or self.lastSnapshot
 end
 
-function Methods:_current_view(runtimeInstance)
+function Methods:_current_view(runtimeInstance, now)
     local snapshot = self:_current_snapshot(runtimeInstance)
     local pose = self:_ship_pose(snapshot)
-    return combat_view.build(snapshot, self:_now(runtimeInstance), {
+    return combat_view.build(snapshot, now or self:_now(runtimeInstance), {
         shipPosition = pose and pose.position,
     }, self.scene)
 end
 
-function Methods:render(snapshot)
+function Methods:render(snapshot, now)
     if snapshot then
         self.lastSnapshot = snapshot
     end
-    local view = self:_current_view(self.runtimeInstance)
+    local view = self:_current_view(self.runtimeInstance, now)
     self.combatState:set(view)
 end
 
@@ -999,7 +999,7 @@ end
 function Methods:_check_scope(runtimeInstance, snapshot)
     local key = self._scope_key(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
-        self.vfx:clear()
+        self:clear_effects()
         self.lastFeedback = nil
         self.lastAreaObjects = {}
         self.areaNeedsResync = false
@@ -1039,21 +1039,25 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
 end
 
 function Methods:on_area_changed(runtimeInstance, objects, hit, first, last)
-    local now = self:_now(runtimeInstance)
     if first ~= false then
+        self.areaPacketNow = self:_now(runtimeInstance)
         self.runtimeInstance = runtimeInstance
         self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
         self.areaNeedsResync = false
         self.lastAreaObjects = objects or {}
-        self.vfx:sync_salvos(self.lastAreaObjects, now)
+        self.vfx:sync_salvos(self.lastAreaObjects, self.areaPacketNow)
     end
+    local now = self.areaPacketNow or self:_now(runtimeInstance)
     if hit then
         self.vfx:impact(hit, now)
     end
     if last == false then return end
-    self.vfx:update_ships(self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now)
+    self.areaPacketNow = nil
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    self.vfx:update_ships(self.lastAreaObjects, snapshot, self.shipPresentation, now)
+    self.areaShipsAt, self.areaSnapshot = now, snapshot
     if not self.uiBuilt then self:_ensure_ui() end
-    self:_render_now()
+    self:render(snapshot, now)
 end
 
 function Methods:on_receipt(runtimeInstance, msg)
@@ -1105,6 +1109,7 @@ end
 function Methods:on_character_removing(runtimeInstance)
     self.runtimeInstance = runtimeInstance
     self.vfx:clear_presentation()
+    self.areaShipsAt, self.areaSnapshot = nil, nil
     self.lastAreaObjects = {}
     self.areaNeedsResync = true
     self.latestAim = nil
@@ -1124,6 +1129,7 @@ function Methods:play_salvo(salvo, nowSeconds)
 end
 
 function Methods:clear_effects()
+    self.areaShipsAt, self.areaSnapshot = nil, nil
     self.vfx:clear()
 end
 
@@ -1161,9 +1167,13 @@ function Methods:tick(runtimeInstance)
     self:_resume_area(runtimeInstance)
     local now = self:_now(runtimeInstance)
     if not self.uiBuilt then self:_ensure_ui() end
-    self.vfx:update_ships(self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now)
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    if self.areaShipsAt ~= now or self.areaSnapshot ~= snapshot then
+        self.vfx:update_ships(self.lastAreaObjects, snapshot, self.shipPresentation, now)
+    end
+    self.areaShipsAt, self.areaSnapshot = nil, nil
     self.vfx:update(now)
-    self:render(self:_current_snapshot(runtimeInstance))
+    self:render(snapshot, now)
     self:_render_preview(runtimeInstance)
 end
 
