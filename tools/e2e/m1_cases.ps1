@@ -1,4 +1,3 @@
-# 每项独占一次试玩。沿用隔离档时显式指定前一场，重跑失败的写入场景要换域。
 function Get-M1Cases {
   return [ordered]@{
     Duel = @{}

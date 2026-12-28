@@ -334,7 +334,6 @@ if sideServer then
     end)
   end
 
-  -- 同步读当前租约快照，逐步核对自瞄与钻石两样品是否互相串账。
   function probe.lease_view()
     local session = assert_isolated_session()
     local lease = store:get_active_lease(session.accountKey)
@@ -355,7 +354,6 @@ if sideServer then
     }, " ")
   end
 
-  -- 核对两件样品经同一 entitlementLedger:reconcile_business_item 分派并落同一 profileStore。
   function probe.ledger_route_info()
     local auto_handler = ledger.handlers and ledger.handlers[catalog.BUSINESS_IDS.AUTO_AIM]
     local diamond_handler = ledger.handlers and ledger.handlers[catalog.BUSINESS_IDS.DIAMOND_100]
@@ -365,7 +363,6 @@ if sideServer then
       tostring(same_store))
   end
 
-  -- 回报目录绑定状态；未绑定项的 rawId、productId 记为 none、commodityId 记为 none。
   function probe.catalog_status()
     local commodity_bridge = main.commodityBridge
     local env_catalog = commodity_bridge and commodity_bridge.envCatalog
@@ -396,7 +393,6 @@ if sideServer then
     return TAG .. "_ARM active=false"
   end
 
-  -- 一次性监听正式火炮意图，在随后的同一物理步提交队列前把乙移入指定射位，不绕过正式武器链路。
   function probe.arm_manual_target(x, z, heading)
     assert(runtime.remoteEvent and runtime.remoteEvent.OnServerEvent, "缺少 remoteEvent.OnServerEvent")
     probe.disarm_manual_target()
@@ -701,7 +697,6 @@ function probe.hold_shop_sync()
   return TAG .. "_HOLD holding=true held=0"
 end
 
--- 放行暂存的商店同步包，直接走注入时的原始分发链，触发 store 状态与界面重绘。
 function probe.release_shop_sync()
   local held = probe.heldShopSync
   probe.heldShopSync = {}

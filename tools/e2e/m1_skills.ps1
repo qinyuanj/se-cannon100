@@ -169,7 +169,6 @@ function Invoke-C3KillBotForXp([int]$Ordinal) {
   $receipt = Wait-C3NewReceipt "cannon" $beforeCount 6
   Assert-C3 ($receipt.accepted -eq "true") "第 $Ordinal 次击杀炮击未被服务端受理，实际 $($receipt | ConvertTo-Json -Compress)"
   $dead = Wait-C3State @{ dead = "true"; hp = "0" } "B" 6
-  # 1 级击沉得 50 经验（200 quarters）；升到 2 级清零本级经验。
   $a = Wait-C3Condition {
     $sample = Get-C3State "A"
     if ($sample.level -eq "1" -and $sample.xpQuarters -eq "200" -and
@@ -370,7 +369,6 @@ function Invoke-C3RepairProbe([int]$Skill, [double]$ExpectedHeal, [double]$Expec
     if (-not $ui.ContainsKey("repair_px")) { return $null }
     return $a
   } "损管按钮真实可用且不在冷却" 8
-  # 先到已实测可开炮的港外射位 120,60，避免港内周期回血叠加到损管恢复量。
   Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',120,60,270)" | Out-Null
   $null = Wait-C3Condition {
     $a = Get-C3State "A"
@@ -438,7 +436,6 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   $batchBefore = [int]$before.chestBatch
   $oldChestId = $before.chestId
   if ($before.chestActive -eq "true") {
-    # 开局第 1 批建档即 active=true，不经过 arm_chest；直接以真实 PC 火炮命中。
     Assert-C3 ($batchBefore -eq 1) "仅首轮宝箱可直接 active，实际 batch=$batchBefore"
   } elseif ($before.chestActive -eq "false") {
     Invoke-DuelCode server "return require('server.main').c3SkillProbe.arm_chest()" | Out-Null
@@ -453,7 +450,6 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   }
   Invoke-DuelCode server "return require('server.main').contestProbe.roll('chest',$Roll)" | Out-Null
   Invoke-DuelCode server "return require('server.main').contestProbe.island(true)" | Out-Null
-  # island(true) 把 PC 摆到海岛另一侧射位；就位、炮装填与 HUD 冷却都归零后才点真实火炮。
   $ready = Wait-C3Condition {
     $a = Get-C3State "A"
     $ui = Get-C3Client
@@ -503,7 +499,6 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
   }
   $baseTotalXp = if ($before.dbLevel -eq "2") { 100 } else { 0 }
   $expectedTotalXp = $baseTotalXp + $expectedXpQuarters / 4
-  # 同一轮客户端取样同时核对 HUD 冷却、确认播报与文案剩余时间，播报消失后不再补算通过。
   $settled = Wait-C3Condition {
     $sample = Get-C3State "A"
     $ui = Get-C3Client
@@ -540,7 +535,6 @@ function Invoke-C3ChestReward([int]$Roll, [int]$Row, [string]$Needle, [string]$T
 }
 
 function Invoke-C3BottlePickup([string]$Actor, [int]$Roll, [int]$Row) {
-  # 生效类播报带固定截止时刻；上一条未消失时排队会被直接丢弃，故先等 PC 提示区清空再触发真实接触。
   Wait-C3NoticeGone 6 | Out-Null
   $before = Get-C3State $Actor
   $beforeAt = ConvertTo-C3Number $before.pickupAt
@@ -564,7 +558,6 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     diamonds = $initial.diamonds; xp = $initial.xp; isolation = $initial.scope
   })
 
-  # 9 个宝箱行：每行用上行边界抽数，真实 PC 火炮命中；仅将已回收宝箱的 180 秒截止拨到下一帧。
   $rows = @(
     @{ Roll = 20; Row = 2; Need = "300_万贝里" }, @{ Roll = 35; Row = 3; Need = "500_万贝里" },
     @{ Roll = 50; Row = 4; Need = "700_万贝里" }, @{ Roll = 60; Row = 5; Need = "1,000_万贝里" },
@@ -588,7 +581,6 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
   $null = Invoke-DuelCode server "return require('server.main').c3SkillProbe.stock_bottles(12)"
   Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
   $null = Set-C3Arena 120 89.35 60 270
-  # bot 的朝向不用于拾瓶；拾瓶仅由船体扫过决定。
   Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('B',89.35,60,90)" | Out-Null
   Start-Sleep -Milliseconds 350
 
@@ -601,7 +593,6 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
   Assert-C3 (Test-C3ValueEqual $row12.dbBalance "2650") "漂流瓶12行后主档贝里应为2650"
   Save-C3Step "bottle_row12" ([ordered]@{ row = 12; roll = 40; wallet = $row12.dbBalance; notice = $ui12.notice })
 
-  # 用正式状态回写入口准备受伤状态。
   Invoke-DuelCode server "return require('server.main').c3SkillProbe.hp('A',300)" | Out-Null
   $hurt = Wait-C3State @{ hp = "300" } "A" 3
   $heal = Invoke-C3BottlePickup "A" 70 15
@@ -751,7 +742,6 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
   })
 }
 
-# 由 m0_smoke.ps1 在 PC 正常首选完成后点入。每局独立 Studio 隔离域，不操作编辑器或游戏进程。
 function Invoke-C3Skills {
   $expectedFirst = [string]$FirstSkill
   $targetSecond = $case.second
@@ -806,7 +796,6 @@ function Invoke-C3Skills {
       }
       "Skill19" {
         Invoke-C3CannonReloadProbe
-        # 2 级另跑两条第 9 行真开箱：每箱 150 quarters=37.5 经验，累积 300 quarters=75/150，含 1 级已升门槛共 175。
         Wait-C3BotRestored 25 | Out-Null
         $level2 = Wait-C3State @{
           dead = "false"; level = "2"; skills = "1,19"; xpQuarters = "0"; xp = "0"
