@@ -726,4 +726,114 @@ describe("M3 贯穿验收算例（32 级甲终结 11 连杀乙）与异常边界
     assert.is_false(deadTarget.ok)
     assert.are.equal("victim_already_dead", deadTarget.reason)
   end)
+
+  it("死后在途弹击沉经验在普通/立即/免惩罚复活惩罚之后才入账，不被死亡惩罚清空", function()
+    local lb = live_leaderboard.new()
+    -- Lv.2 击沉提供 killXp=75（300 quarters），Lv.10 击沉提供 killXp=275（1,100 quarters）
+    -- 1) normal 复活：Lv.8(含 100 quarters 原经验) 阵亡 -> 在途弹击沉 Lv.2(+300 quarters 挂起) -> 普通复活先降 Lv.7 且清空原经验 -> 再入账 300 quarters
+    assert.is_true(lb:enter_player({ accountKey = "p_norm", level = 8, xpQuarters = 100 }, 1).ok)
+    assert.is_true(lb:enter_player({ accountKey = "v_norm", level = 2 }, 2).ok)
+    assert.is_true(lb:record_self_death({ deathId = "sd_norm", accountKey = "p_norm", nowSeconds = 5 }).ok)
+
+    local killNorm = lb:record_kill({
+      deathId = "post_norm",
+      killerAccountKey = "p_norm",
+      victimAccountKey = "v_norm",
+      nowSeconds = 6,
+    })
+    assert.is_true(killNorm.ok)
+    assert.are.equal(0, killNorm.reward.xpQuarters)
+    assert.are.equal(300, killNorm.reward.deferredXpQuarters)
+    -- 阵亡未复活前，等级与原经验尚未变动
+    local normDead = lb:get_player_snapshot("p_norm")
+    assert.are.equal(8, normDead.level)
+    assert.are.equal(100, normDead.xpQuarters)
+
+    local revNorm = lb:revive_player({ accountKey = "p_norm", mode = "normal", nowSeconds = 20 })
+    assert.is_true(revNorm.ok)
+    assert.are.equal(7, revNorm.level)
+    assert.are.equal(300, revNorm.appliedDeferredXpQuarters)
+    assert.are.equal(300, lb:get_player_snapshot("p_norm").xpQuarters)
+
+    -- 2) instant 复活：Lv.3 阵亡 -> 在途弹击沉 Lv.10(+1,100 quarters) -> 立即复活降 Lv.2 清空原经验 -> 入账 1,100 quarters 超过 Lv.2(600 quarters) 回升 Lv.3 余 500 quarters
+    assert.is_true(lb:enter_player({ accountKey = "p_inst", level = 3, xpQuarters = 200 }, 21).ok)
+    assert.is_true(lb:enter_player({ accountKey = "v_inst", level = 10 }, 22).ok)
+    assert.is_true(lb:record_self_death({ deathId = "sd_inst", accountKey = "p_inst", nowSeconds = 25 }).ok)
+    assert.is_true(lb:record_kill({
+      deathId = "post_inst",
+      killerAccountKey = "p_inst",
+      victimAccountKey = "v_inst",
+      nowSeconds = 26,
+    }).ok)
+    local revInst = lb:revive_player({ accountKey = "p_inst", mode = "instant", nowSeconds = 30 })
+    assert.is_true(revInst.ok)
+    assert.are.equal(3, revInst.level)
+    assert.are.equal(1100, revInst.appliedDeferredXpQuarters)
+    assert.are.equal(500, lb:get_player_snapshot("p_inst").xpQuarters)
+    assert.are.equal(bounty_rules.current_bounty(3, 0), revInst.currentBounty)
+
+    -- 3) no_penalty 复活：Lv.5(xpQuarters=200) 阵亡 -> 在途弹击沉 Lv.2(+300 quarters) -> 免惩罚复活保留 Lv.5 和 200 quarters，再叠 300 quarters 共 500 quarters
+    assert.is_true(lb:enter_player({ accountKey = "p_safe", level = 5, xpQuarters = 200 }, 31).ok)
+    assert.is_true(lb:enter_player({ accountKey = "v_safe", level = 2 }, 32).ok)
+    assert.is_true(lb:record_self_death({ deathId = "sd_safe", accountKey = "p_safe", nowSeconds = 35 }).ok)
+    assert.is_true(lb:record_kill({
+      deathId = "post_safe",
+      killerAccountKey = "p_safe",
+      victimAccountKey = "v_safe",
+      nowSeconds = 36,
+    }).ok)
+    local revSafe = lb:revive_player({ accountKey = "p_safe", mode = "no_penalty", nowSeconds = 40 })
+    assert.is_true(revSafe.ok)
+    assert.are.equal(5, revSafe.level)
+    assert.are.equal(300, revSafe.appliedDeferredXpQuarters)
+    assert.are.equal(500, lb:get_player_snapshot("p_safe").xpQuarters)
+  end)
+
+  it("乱序击沉回执先于 record_kill 到达时不吞掉击沉结算，后续重放均幂等", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "k1", playerId = "K1", level = 5 }, 1).ok)
+    assert.is_true(lb:enter_player({ accountKey = "v1", playerId = "V1", level = 5 }, 2).ok)
+
+    -- 1. 回执先到（未知 deathId）：记入 pendingReceipts，不吞掉后续 record_kill
+    local earlyReceipt = lb:record_kill_receipt({ deathId = "ooo_death_1", nowSeconds = 10 })
+    assert.is_true(earlyReceipt.ok)
+    assert.is_false(earlyReceipt.duplicate)
+    assert.is_true(earlyReceipt.pending)
+    assert.are.same({}, earlyReceipt.broadcasts)
+
+    -- 重复的提前回执应幂等去重
+    local dupEarlyReceipt = lb:record_kill_receipt({ deathId = "ooo_death_1", nowSeconds = 11 })
+    assert.is_true(dupEarlyReceipt.ok)
+    assert.is_true(dupEarlyReceipt.duplicate)
+    assert.are.equal("receipt_already_processed", dupEarlyReceipt.reason)
+
+    -- 2. 真正的 record_kill 晚到：必须正常完成全量击沉结算
+    local killRes = lb:record_kill({
+      deathId = "ooo_death_1",
+      killerAccountKey = "k1",
+      victimAccountKey = "v1",
+      nowSeconds = 12,
+    })
+    assert.is_true(killRes.ok)
+    assert.is_false(killRes.duplicate)
+    assert.are.equal(bounty_rules.current_bounty(5, 0), killRes.reward.beri)
+    assert.are.equal(1, lb:get_player_snapshot("k1").kills)
+    assert.is_false(lb:get_player_snapshot("v1").alive)
+
+    -- 3. 结算后再重放 record_kill 与 record_kill_receipt 均严格幂等
+    local replayKill = lb:record_kill({
+      deathId = "ooo_death_1",
+      killerAccountKey = "k1",
+      victimAccountKey = "v1",
+      nowSeconds = 13,
+    })
+    assert.is_true(replayKill.ok)
+    assert.is_true(replayKill.duplicate)
+    assert.are.equal("death_already_processed", replayKill.reason)
+
+    local lateReceipt = lb:record_kill_receipt({ deathId = "ooo_death_1", nowSeconds = 14 })
+    assert.is_true(lateReceipt.ok)
+    assert.is_true(lateReceipt.duplicate)
+    assert.are.equal("receipt_already_processed", lateReceipt.reason)
+  end)
 end)

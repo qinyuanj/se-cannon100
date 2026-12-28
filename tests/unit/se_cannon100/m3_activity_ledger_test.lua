@@ -1,5 +1,7 @@
 local activity_catalog = require("common.m3.activity_catalog")
+local commerce_catalog = require("common.m3.commerce_catalog")
 local activity_ledger = require("server.rules.m3.activity_ledger")
+local commerce_audit = require("server.rules.m3.commerce_audit")
 
 -- 基准时刻：2026-01-01 00:00:00 UTC+8（即 2025-12-31 16:00:00 UTC = 1767196800）
 local DAY1_START_UTC8 = 1767196800
@@ -649,18 +651,27 @@ describe("M3 免费活动目录与防重领账本", function()
       assert.are.equal(1060, inv3.grantedDiamonds)
       assert.are.equal(6510, state.wallet.diamonds)
 
-      -- 购 6,800 钻石档皮肤（千里阳光号 skin_02）差 290 失败
-      local buyFailState, buyFailRes = activity_ledger.purchase_skin_with_diamonds(state, {
-        skinId = "skin_02",
-        priceDiamonds = 6800,
-        serverTimeSeconds = DAY1_START_UTC8 + 7 * SECONDS_PER_DAY,
+      -- 购 6,800 钻石档皮肤（千里阳光号 skin_02）统一经 commerce_audit 单一真源结算，差 290 失败
+      local envCatalog = commerce_catalog.build_environment_catalog("studio_test")
+      local skin02 = commerce_catalog.find_by_business_id(envCatalog, "skin_02")
+      assert.are.equal(6800, skin02.diamondPrice)
+      assert.are.equal(290, skin02.diamondPrice - state.wallet.diamonds)
+
+      local auditBefore5 = commerce_audit.new({
+        accountKey = "free_skin_acc",
+        envCatalog = envCatalog,
+        initialDiamonds = state.wallet.diamonds,
+      })
+      local buyFailRes = auditBefore5:purchase_skin_with_diamonds({
+        businessId = "skin_02",
+        opId = "free_buy_fail_1",
+        nowSeconds = DAY1_START_UTC8 + 7 * SECONDS_PER_DAY,
       })
       assert.is_false(buyFailRes.ok)
       assert.is_false(buyFailRes.mutated)
-      assert.are.equal("insufficient_diamonds", buyFailRes.reason)
-      assert.are.equal(290, buyFailRes.shortfall)
-      assert.are.equal(6510, buyFailState.wallet.diamonds)
-      assert.is_nil(buyFailState.ownedSkins.skin_02)
+      assert.are.equal("insufficient_diamonds", buyFailRes.outcome)
+      assert.are.equal(6510, auditBefore5:get_summary().diamonds)
+      assert.are.equal(0, auditBefore5:get_summary().ownedSkinCount)
 
       -- 邀至 5 人累计 2,340 至 7,790
       local inv5
@@ -673,27 +684,31 @@ describe("M3 免费活动目录与防重领账本", function()
       assert.are.equal(2340, state.invite.totalGrantedDiamonds)
       assert.are.equal(7790, state.wallet.diamonds)
 
-      -- 购 6,800 皮肤成功余 990；复购同一皮肤被拒绝不重扣
-      local buyOkRes
-      state, buyOkRes = activity_ledger.purchase_skin_with_diamonds(state, {
-        skinId = "skin_02",
-        priceDiamonds = 6800,
-        serverTimeSeconds = DAY1_START_UTC8 + 7 * SECONDS_PER_DAY + 10,
+      -- 以 7,790 免费钻石经 commerce_audit 购 6,800 皮肤成功余 990；复购同一皮肤被拒绝不重扣
+      local auditAfter5 = commerce_audit.new({
+        accountKey = "free_skin_acc",
+        envCatalog = envCatalog,
+        initialDiamonds = state.wallet.diamonds,
+      })
+      local buyOkRes = auditAfter5:purchase_skin_with_diamonds({
+        businessId = "skin_02",
+        opId = "free_buy_ok_1",
+        nowSeconds = DAY1_START_UTC8 + 7 * SECONDS_PER_DAY + 10,
       })
       assert.is_true(buyOkRes.ok)
       assert.is_true(buyOkRes.mutated)
-      assert.are.equal(6800, buyOkRes.spentDiamonds)
-      assert.are.equal(990, buyOkRes.diamondsBalance)
-      assert.are.equal(990, state.wallet.diamonds)
-      assert.is_not_nil(state.ownedSkins.skin_02)
+      assert.are.equal(6800, buyOkRes.diamondsSpent)
+      assert.are.equal(990, buyOkRes.remainingDiamonds)
+      assert.are.equal(990, auditAfter5:get_summary().diamonds)
+      assert.are.same({ "skin_02" }, auditAfter5:get_summary().ownedSkins)
 
-      local afterDupBuy, dupBuyRes = activity_ledger.purchase_skin_with_diamonds(state, {
-        skinId = "skin_02",
-        priceDiamonds = 6800,
+      local dupBuyRes = auditAfter5:purchase_skin_with_diamonds({
+        businessId = "skin_02",
+        opId = "free_buy_dup_2",
       })
       assert.is_false(dupBuyRes.ok)
-      assert.are.equal("skin_already_owned", dupBuyRes.reason)
-      assert.are.equal(990, afterDupBuy.wallet.diamonds)
+      assert.are.equal("already_owned_rejected", dupBuyRes.outcome)
+      assert.are.equal(990, auditAfter5:get_summary().diamonds)
     end)
 
     it("订阅待核实路线：购 6,800 皮肤先余 790，后续订阅核实补 200 至 990", function()
@@ -726,16 +741,21 @@ describe("M3 免费活动目录与防重领账本", function()
       })
       assert.are.equal(7590, state.wallet.diamonds)
 
-      -- 购 6,800 皮肤后先余 790
-      local buyRes
-      state, buyRes = activity_ledger.purchase_skin_with_diamonds(state, {
-        skinId = "skin_02",
-        priceDiamonds = 6800,
+      -- 经 commerce_audit 购 6,800 皮肤后先余 790
+      local envCatalog = commerce_catalog.build_environment_catalog("studio_test")
+      local audit = commerce_audit.new({
+        accountKey = "free_skin_pending_sub",
+        envCatalog = envCatalog,
+        initialDiamonds = state.wallet.diamonds,
+      })
+      local buyRes = audit:purchase_skin_with_diamonds({
+        businessId = "skin_02",
+        opId = "pending_sub_buy_1",
       })
       assert.is_true(buyRes.ok)
-      assert.are.equal(790, state.wallet.diamonds)
+      assert.are.equal(790, buyRes.remainingDiamonds)
 
-      -- 后续收到可核实的订阅事件补发 200 钻至 990
+      -- 后续收到可核实的订阅事件补发 200 钻，结合已花 6,800 钻后净余额为 990
       local verifiedSubRes
       state, verifiedSubRes = activity_ledger.sync_permanent_task(state, {
         taskId = "subscribe",
@@ -744,7 +764,8 @@ describe("M3 免费活动目录与防重领账本", function()
       })
       assert.is_true(verifiedSubRes.ok)
       assert.are.equal(200, verifiedSubRes.grantedDiamonds)
-      assert.are.equal(990, state.wallet.diamonds)
+      assert.are.equal(7790, state.wallet.diamonds)
+      assert.are.equal(990, buyRes.remainingDiamonds + verifiedSubRes.grantedDiamonds)
       assert.is_nil(state.permanentTasks.pendingVerification.subscribe)
     end)
   end)

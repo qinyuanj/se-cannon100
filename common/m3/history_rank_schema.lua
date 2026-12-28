@@ -39,16 +39,8 @@ local CONTRIBUTION_STATUS = {
   VERIFIED = "verified",
 }
 
--- 对应 EggyAPI RankService:GetEmbedRankListAsync 文档列出的 6 种平台内嵌榜类型（最大延迟约 10 分钟）。
+-- 对应 EggyAPI RankService:GetEmbedRankListAsync 文档列出的平台内嵌榜最大延迟（约 10 分钟）。
 local EMBED_RANK_MAX_DELAY_SECONDS = 600
-local SUPPORTED_EMBED_RANK_TYPES = {
-  recommend = true,
-  achievement = true,
-  archive = true,
-  fans_club_level = true,
-  paid_map = true,
-  coin = true,
-}
 
 local META_KEYS = {
   REVISION = "revision",
@@ -114,13 +106,11 @@ local history_rank_schema = {
   CONTRIBUTION_BOARD_ID = CONTRIBUTION_BOARD_ID,
   CONTRIBUTION_STATUS = CONTRIBUTION_STATUS,
   EMBED_RANK_MAX_DELAY_SECONDS = EMBED_RANK_MAX_DELAY_SECONDS,
-  SUPPORTED_EMBED_RANK_TYPES = SUPPORTED_EMBED_RANK_TYPES,
   META_KEYS = META_KEYS,
 
   BATCH_INTERVAL_SECONDS = 60,
   TARGET_WRITES_PER_MINUTE = 300,
   SCENE_WRITE_LIMIT_PER_MINUTE = 530,
-  MAP_WRITE_LIMIT_PER_MINUTE = 2250,
 }
 
 ---@param value any

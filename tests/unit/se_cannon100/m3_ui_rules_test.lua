@@ -98,13 +98,14 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
     assert.is_true(fallbackSelected.slots[2].selected)
   end)
 
-  it("在 1280x720、1920x1080、2560x1440 分辨率下展开与收起态均无任何重叠且在安全边距内", function()
-    local resolutions = {
-      { width = 1280, height = 720 },
-      { width = 1920, height = 1080 },
-      { width = 2560, height = 1440 },
-    }
-    for _, res in ipairs(resolutions) do
+  it("在 STANDARD_RESOLUTIONS 全部标准分辨率下展开与收起态均无任何重叠且在安全边距内", function()
+    assert.are.equal(3, #hud_layout.STANDARD_RESOLUTIONS)
+    assert.are.equal(20, hud_layout.SAFE_INSET_BASE)
+    assert.are.equal(256, hud_layout.TOP5_EXPANDED_HEIGHT)
+    assert.are.equal(46, hud_layout.TOP5_COLLAPSED_HEIGHT)
+    assert.are.equal(5, hud_layout.AMMO_SLOT_COUNT)
+
+    for _, res in ipairs(hud_layout.STANDARD_RESOLUTIONS) do
       for _, collapsed in ipairs({ false, true }) do
         local layout = hud_layout.compute_layout(res.width, res.height, {
           top5Collapsed = collapsed,
@@ -160,7 +161,7 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
         playerId = "p" .. index,
         displayName = "船长" .. index,
         currentBounty = index == 1 and 12100 or (1000 * (8 - index)),
-        isAlive = index ~= 4,
+        alive = index ~= 4,
       }
     end
     local panel = hud_layout.build_top5_bounty(rows, { collapsed = false, selfPlayerId = "p2" })
@@ -169,26 +170,28 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
     assert.are.equal("1.21 亿贝里", panel.rows[1].bountyText)
     assert.is_true(panel.rows[2].isSelf)
     assert.are.equal("待复活", panel.rows[4].bountyText)
-    assert.is_false(panel.rows[4].isAlive)
+    assert.is_false(panel.rows[4].alive)
   end)
 end)
 
 describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史贡献榜兜底", function()
   local stats_view = require("client.rules.m3.stats_panel_view")
 
-  it("声明实时五榜与共用九列定义", function()
+  it("声明实时五榜与共用九列定义，与 common.m3.bounty_rules 单一真源完全一致", function()
+    local bounty_rules = require("common.m3.bounty_rules")
     assert.are.equal(5, #stats_view.REALTIME_TABS)
-    assert.are.equal("bounty", stats_view.REALTIME_TABS[1].id)
+    assert.are.equal(bounty_rules.BOARDS.BOUNTY, stats_view.REALTIME_TABS[1].id)
     assert.are.equal("海贼王", stats_view.REALTIME_TABS[1].leaderTitle)
-    assert.are.equal("bounty_earned", stats_view.REALTIME_TABS[2].id)
+    assert.are.equal(bounty_rules.BOARDS.REWARD, stats_view.REALTIME_TABS[2].id)
     assert.are.equal("赏金收割王", stats_view.REALTIME_TABS[2].leaderTitle)
-    assert.are.equal("kills", stats_view.REALTIME_TABS[3].id)
+    assert.are.equal(bounty_rules.BOARDS.KILLS, stats_view.REALTIME_TABS[3].id)
     assert.are.equal("纵横四海", stats_view.REALTIME_TABS[3].leaderTitle)
-    assert.are.equal("net_kills", stats_view.REALTIME_TABS[4].id)
+    assert.are.equal(bounty_rules.BOARDS.NET_KILLS, stats_view.REALTIME_TABS[4].id)
     assert.are.equal("制霸七武海", stats_view.REALTIME_TABS[4].leaderTitle)
-    assert.are.equal("max_streak", stats_view.REALTIME_TABS[5].id)
+    assert.are.equal(bounty_rules.BOARDS.MAX_STREAK, stats_view.REALTIME_TABS[5].id)
     assert.are.equal("超神", stats_view.REALTIME_TABS[5].leaderTitle)
 
+    assert.are.equal(9, stats_view.STATS_COLUMN_COUNT)
     assert.are.equal(9, #stats_view.COLUMNS)
     local keys = {}
     for index = 1, #stats_view.COLUMNS do
@@ -196,7 +199,7 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
     end
     assert.are.same({
       "rank", "playerId", "level", "kills", "netKills",
-      "maxStreak", "deaths", "bountyEarned", "currentBounty",
+      "maxStreak", "deaths", "earnedBounty", "currentBounty",
     }, keys)
   end)
 
@@ -205,27 +208,27 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
       {
         rank = 1, playerId = "p1", displayName = "红发", level = 32,
         kills = 12, netKills = 12, maxStreak = 11, deaths = 0,
-        bountyEarned = 15000, currentBounty = 12100, isAlive = true,
+        earnedBounty = 15000, currentBounty = 12100, alive = true,
       },
       {
         rank = 2, playerId = "p2", displayName = "白胡子", level = 28,
         kills = 9, netKills = 7, maxStreak = 6, deaths = 2,
-        bountyEarned = 10000, currentBounty = 5500, isAlive = true,
+        earnedBounty = 10000, currentBounty = 5500, alive = true,
       },
       {
         rank = 3, playerId = "self_u", displayName = "本人船长", level = 20,
         kills = 5, netKills = 3, maxStreak = 5, deaths = 2,
-        bountyEarned = 10001, currentBounty = 3300, isAlive = true,
+        earnedBounty = 10001, currentBounty = 3300, alive = true,
       },
       {
         rank = 4, playerId = "p4", displayName = "黑胡子", level = 18,
         kills = 4, netKills = -1, maxStreak = 3, deaths = 5,
-        bountyEarned = 800, currentBounty = 600, isAlive = true,
+        earnedBounty = 800, currentBounty = 600, alive = true,
       },
       {
         rank = 5, playerId = "p5", displayName = "阵亡对手", level = 15,
         kills = 2, netKills = -3, maxStreak = 2, deaths = 5,
-        bountyEarned = 300, currentBounty = 0, isAlive = false,
+        earnedBounty = 300, currentBounty = nil, alive = false,
       },
     }
 
@@ -243,8 +246,9 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
     assert.are.equal("self_u", view.pinnedSelfRow.playerId)
     assert.is_true(view.pinnedSelfRow.isSelf)
     assert.is_true(view.pinnedSelfRow.pinnedBottom)
-    assert.are.equal("1.0001 亿贝里", view.pinnedSelfRow.bountyEarnedText)
-    assert.are.equal("10,001 万贝里", view.pinnedSelfRow.bountyEarnedExact)
+    assert.are.equal(10001, view.pinnedSelfRow.earnedBounty)
+    assert.are.equal("1.0001 亿贝里", view.pinnedSelfRow.earnedBountyText)
+    assert.are.equal("10,001 万贝里", view.pinnedSelfRow.earnedBountyExact)
     assert.are.equal("3,300 万贝里", view.pinnedSelfRow.currentBountyText)
 
     -- 滚动区共 4 人（移出第 3 名的本人），且名次严格保持 1, 2, 4, 5
@@ -256,10 +260,10 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
       view.scrollRows[4].rank,
     })
     assert.are.equal("1.21 亿贝里", view.scrollRows[1].currentBountyText)
-    assert.are.equal("10,000 万贝里", view.scrollRows[2].bountyEarnedText)
+    assert.are.equal("10,000 万贝里", view.scrollRows[2].earnedBountyText)
     assert.are.equal(-1, view.scrollRows[3].netKills)
     assert.are.equal("待复活", view.scrollRows[4].currentBountyText)
-    assert.is_false(view.scrollRows[4].isAlive)
+    assert.is_false(view.scrollRows[4].alive)
 
     -- 若本人排名第 1，同样移出滚动区固定于底部，滚动区从第 2 名开始
     local selfFirst = stats_view.build_realtime({
@@ -286,13 +290,13 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
     assert.are.equal(5, #absent.scrollRows)
   end)
 
-  it("历史榜在贡献榜未核实前默认兜底展示历史最大赏格并保留贡献榜待核实标记", function()
+  it("历史榜在贡献榜未核实前默认兜底展示历史最大赏格并对齐 history_rank_schema 榜单 ID", function()
     local view = stats_view.build_history({
       requestedTabId = "contribution",
       contributionVerified = false,
       selfPlayerId = "p2",
       rowsByTab = {
-        max_bounty_history = {
+        max_bounty = {
           { rank = 1, playerId = "p1", displayName = "甲", value = 12100 },
           { rank = 2, playerId = "p2", displayName = "乙", value = 5500 },
           { rank = 3, playerId = "p3", displayName = "丙", value = 1100 },
@@ -301,7 +305,7 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
     })
 
     assert.are.equal("contribution", view.requestedTabId)
-    assert.are.equal("max_bounty_history", view.effectiveTabId)
+    assert.are.equal("max_bounty", view.effectiveTabId)
     assert.is_true(view.fallbackApplied)
     assert.are.equal("pending_verification", view.contributionStatus)
     assert.are.equal("待核实", view.contributionBadgeText)
@@ -333,7 +337,7 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
     local view = activity_view.build({
       diamondBalance = 6510,
       signIn = { claimedDays = 2, claimedToday = false },
-      dailyShare = { claimedToday = true, totalDaysClaimed = 7 },
+      dailyShare = { claimedToday = true, claimedCount = 7 },
       permanentTasks = {
         like = { claimed = true },
         favorite = { claimed = true },
@@ -341,13 +345,13 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
       },
       invite = {
         shareStatsReady = false,
-        uniqueEnterCount = 0,
-        claimedTargets = { [1] = true, [3] = true },
+        highestObservedCount = 0,
+        claimedThresholds = { [1] = true, [3] = true },
       },
       fanClub = {
-        inFanClub = true,
+        isInFanClub = true,
         level = 5,
-        claimedMaxLevel = 1,
+        claimedHighestLevel = 1,
       },
     })
 
@@ -382,17 +386,49 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
     assert.is_true(view.fanClub.hasPendingVerification)
     assert.are.equal(2, view.fanClub.pendingLevelCount)
 
-    -- 红点与 6,800 钻免费购肤缺口提示（6,510 差 290）
-    assert.is_true(view.claimableCount >= 2)
+    -- 红点精确等于 2（签到 1 + 粉丝团 1），且 6,800 钻免费购肤缺口为 290
+    assert.are.equal(2, view.claimableCount)
     assert.are.equal(290, view.skinGoal.shortfallDiamonds)
     assert.is_false(view.skinGoal.canAfford)
+  end)
+
+  it("退团（isInFanClub=false）时粉丝团可领归零不亮红点，且 >30 级异常不被静默截断", function()
+    local leftClubView = activity_view.build({
+      diamondBalance = 0,
+      signIn = { claimedDays = 7, claimedToday = true },
+      dailyShare = { claimedToday = true, claimedCount = 0 },
+      permanentTasks = {},
+      invite = { shareStatsReady = true, highestObservedCount = 0, claimedThresholds = {} },
+      fanClub = { isInFanClub = false, level = 5, claimedHighestLevel = 0 },
+    })
+    assert.is_false(leftClubView.fanClub.isInFanClub)
+    assert.are.equal(0, leftClubView.fanClub.claimableVerifiedLevels)
+    assert.are.equal(0, leftClubView.fanClub.claimableBeriWan)
+    assert.are.equal(0, leftClubView.claimableCount)
+
+    -- 超过 30 级策划上限时不静默截断为 30，保留原始观测值与超限待核实警告，且已核实可领受上限保护
+    local overCapView = activity_view.build({
+      diamondBalance = 0,
+      signIn = { claimedDays = 7, claimedToday = true },
+      dailyShare = { claimedToday = true, claimedCount = 0 },
+      permanentTasks = {},
+      invite = { shareStatsReady = true, highestObservedCount = 0, claimedThresholds = {} },
+      fanClub = { isInFanClub = true, level = 35, claimedHighestLevel = 1, verifiedMaxLevel = 3 },
+    })
+    assert.are.equal(35, overCapView.fanClub.level)
+    assert.is_true(overCapView.fanClub.exceedsDesignCap)
+    assert.is_true(overCapView.fanClub.hasPendingVerification)
+    assert.are.equal(32, overCapView.fanClub.pendingLevelCount)
+    assert.are.equal(2, overCapView.fanClub.claimableVerifiedLevels)
+    assert.are.equal(200, overCapView.fanClub.claimableBeriWan)
+    assert.is_truthy(overCapView.fanClub.pendingNotice)
   end)
 
   it("邀新满 5 人并领满签到/分享/赞藏订后可购 6,800 钻皮肤并余 990 钻", function()
     local view = activity_view.build({
       diamondBalance = 7790,
       signIn = { claimedDays = 7, claimedToday = true },
-      dailyShare = { claimedToday = true, totalDaysClaimed = 7 },
+      dailyShare = { claimedToday = true, claimedCount = 7 },
       permanentTasks = {
         like = { claimed = true },
         favorite = { claimed = true },
@@ -400,10 +436,10 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
       },
       invite = {
         shareStatsReady = true,
-        uniqueEnterCount = 5,
-        claimedTargets = { [1] = true, [3] = true, [5] = true },
+        highestObservedCount = 5,
+        claimedThresholds = { [1] = true, [3] = true, [5] = true },
       },
-      fanClub = { inFanClub = false, level = 0, claimedMaxLevel = 0 },
+      fanClub = { isInFanClub = false, level = 0, claimedHighestLevel = 0 },
     })
     assert.are.equal(2340, view.invite.claimedDiamonds)
     assert.are.equal(0, view.claimableCount)
@@ -416,15 +452,20 @@ end)
 describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", function()
   local broadcast_view = require("client.rules.m3.broadcast_banner_view")
 
-  it("船顶五榜称号按固定顺序排列后再排临时称号，且严格比名字大 3 字号、红字金边", function()
+  it("船顶五榜称号按固定顺序排列后再排临时称号，且严格比名字大 3 字号、红字金边并显式区分体积与单轴缩放", function()
+    local bounty_rules = require("common.m3.bounty_rules")
+    assert.are.equal(1.5, broadcast_view.GODLIKE_VOLUME_FACTOR)
+    assert.is_near(bounty_rules.GODLIKE_AXIS_SCALE, broadcast_view.GODLIKE_AXIS_SCALE, 1e-12)
+    assert.is_nil(broadcast_view.GODLIKE_SCALE_MULTIPLIER)
+
     -- 故意乱序输入五榜称号与临时称号，验证归一化排序
     local overhead = broadcast_view.build_ship_overhead({
       displayName = "无敌舰长",
       nameFontSize = 22,
       streak = 10,
-      isAlive = true,
-      leaderboardTitles = { "max_streak", "kills", "bounty", "net_kills", "bounty_earned" },
-      hasTerminatorTitle = true,
+      alive = true,
+      leaderBoards = { "max_streak", "kills", "bounty", "net_kills", "reward" },
+      hasTerminator = true,
     })
 
     assert.are.equal(22, overhead.nameFontSize)
@@ -455,24 +496,29 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
     assert.is_true(overhead.titles[6].isTemporary)
     assert.is_true(overhead.isRedName)
     assert.is_true(overhead.isGodlikeScale)
-    assert.are.equal(1.5, overhead.scaleMultiplier)
+    assert.are.equal(1.5, overhead.volumeFactor)
+    assert.is_near(1.5 ^ (1 / 3), overhead.axisScale, 1e-9)
+    assert.is_nil(overhead.scaleMultiplier)
 
-    -- 阵亡时清除红名、临时称号与赏格榜首，但保留其余四榜称号
+    -- 阵亡时清除红名、临时称号与赏格榜首，体积与单轴缩放均回 1.0，但保留其余四榜称号
     local deadOverhead = broadcast_view.build_ship_overhead({
       displayName = "阵亡榜首",
       nameFontSize = 20,
       streak = 11,
-      isAlive = false,
-      leaderboardTitles = { "bounty", "max_streak" },
-      hasTerminatorTitle = true,
+      alive = false,
+      leaderBoards = { "bounty", "max_streak" },
+      hasTerminator = true,
     })
     assert.is_false(deadOverhead.isRedName)
     assert.is_false(deadOverhead.isGodlikeScale)
+    assert.are.equal(1.0, deadOverhead.volumeFactor)
+    assert.are.equal(1.0, deadOverhead.axisScale)
     assert.are.equal(1, #deadOverhead.titles)
     assert.are.equal("超神", deadOverhead.titles[1].label)
   end)
 
   it("32 级甲终结 11 连杀乙时先播终结广播（绿击沉者红目标）再播新连杀广播", function()
+    local bounty_rules = require("common.m3.bounty_rules")
     local banners = broadcast_view.build_kill_broadcasts({
       killerName = "甲",
       killerStreak = 5,
@@ -485,7 +531,7 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
 
     -- [1] 终结广播：绿色标击沉者、红色标目标、金色标冻结赏格
     local ended = banners[1]
-    assert.are.equal("streak_ended", ended.kind)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.SHUTDOWN, ended.type)
     assert.are.equal("1.21 亿贝里", ended.bountyText)
     assert.are.equal("12,100 万贝里", ended.bountyExact)
     assert.are.equal("甲", ended.segments[1].text)
@@ -497,8 +543,8 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
 
     -- [2] 新连杀广播：5 连杀 3 倍赏格
     local milestone = banners[2]
-    assert.are.equal("streak_milestone", milestone.kind)
-    assert.are.equal("penta_plus", milestone.template)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.STREAK, milestone.type)
+    assert.are.equal(bounty_rules.BROADCAST_TEMPLATES.STREAK_MULTIPLIER, milestone.template)
     assert.are.equal(5, milestone.streak)
     assert.are.equal(3, milestone.multiplier)
     assert.is_truthy(milestone.plainText:find("5 连杀", 1, true))
@@ -506,6 +552,7 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
   end)
 
   it("覆盖单边边界（1 杀榜首无广播、无榜首 5 杀仅终结广播、10/11 杀超神模板）与走马灯队列步进", function()
+    local bounty_rules = require("common.m3.bounty_rules")
     local noBanner = broadcast_view.build_kill_broadcasts({
       killerName = "新手",
       killerStreak = 1,
@@ -523,7 +570,7 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
       victimFrozenBountyWan = 3300,
     })
     assert.are.equal(1, #endOnly)
-    assert.are.equal("streak_ended", endOnly[1].kind)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.SHUTDOWN, endOnly[1].type)
 
     local godlike = broadcast_view.build_kill_broadcasts({
       killerName = "海皇",
@@ -533,7 +580,8 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
       victimFrozenBountyWan = 60,
     })
     assert.are.equal(1, #godlike)
-    assert.are.equal("godlike", godlike[1].template)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.STREAK, godlike[1].type)
+    assert.are.equal(bounty_rules.BROADCAST_TEMPLATES.GODLIKE, godlike[1].template)
     assert.are.equal(11, godlike[1].multiplier)
 
     -- 走马灯 FIFO 队列步进：先播终结广播，4 秒后切换为新连杀广播，再 4 秒后排空
@@ -545,12 +593,175 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
       victimFrozenStreak = 11,
       victimFrozenBountyWan = 12100,
     })
-    assert.are.equal("streak_ended", broadcast_view.current_banner(queue).kind)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.SHUTDOWN, broadcast_view.current_banner(queue).type)
     broadcast_view.step_queue(queue, 3.5)
-    assert.are.equal("streak_ended", broadcast_view.current_banner(queue).kind)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.SHUTDOWN, broadcast_view.current_banner(queue).type)
     broadcast_view.step_queue(queue, 0.5)
-    assert.are.equal("streak_milestone", broadcast_view.current_banner(queue).kind)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.STREAK, broadcast_view.current_banner(queue).type)
     broadcast_view.step_queue(queue, 4.0)
     assert.is_nil(broadcast_view.current_banner(queue))
+  end)
+end)
+
+describe("M3 前后端零契约漂移集成校验（真实服务端/公共输出直传客户端视图）", function()
+  local bounty_rules = require("common.m3.bounty_rules")
+  local history_rank_schema = require("common.m3.history_rank_schema")
+  local activity_catalog = require("common.m3.activity_catalog")
+  local live_leaderboard = require("server.rules.m3.live_leaderboard")
+  local activity_ledger = require("server.rules.m3.activity_ledger")
+  local hud_layout = require("client.rules.m3.hud_layout")
+  local stats_view = require("client.rules.m3.stats_panel_view")
+  local broadcast_view = require("client.rules.m3.broadcast_banner_view")
+  local activity_view = require("client.rules.m3.activity_panel_view")
+
+  it("live_leaderboard 真实榜单行、玩家快照与双广播载荷零转译直传三大客户端视图", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "alpha", playerId = "甲", displayName = "甲船长", level = 32, kills = 4, streak = 4, maxStreak = 4, earnedBounty = 240 }, 1).ok)
+    assert.is_true(lb:enter_player({ accountKey = "bravo", playerId = "乙", displayName = "乙船长", level = 32, kills = 11, streak = 11, maxStreak = 11, earnedBounty = 660 }, 2).ok)
+    assert.is_true(lb:enter_player({ accountKey = "charlie", playerId = "丙", displayName = "丙船长", level = 10 }, 3).ok)
+
+    local killRes = lb:record_kill({
+      deathId = "int_kill_1",
+      killerAccountKey = "alpha",
+      victimAccountKey = "bravo",
+      nowSeconds = 50,
+    })
+    assert.is_true(killRes.ok)
+
+    -- 1. live_leaderboard:get_top_bounty(5) 直传 hud_layout.build_top5_bounty
+    local top5 = hud_layout.build_top5_bounty(lb:get_top_bounty(5), { selfPlayerId = "甲" })
+    assert.are.equal(3, #top5.rows)
+    assert.are.equal("甲", top5.rows[1].playerId)
+    assert.is_true(top5.rows[1].isSelf)
+    assert.is_true(top5.rows[1].alive)
+    assert.are.equal("3,300 万贝里", top5.rows[1].bountyText)
+    -- 阵亡的乙在赏格榜末位，必须识别为 alive=false 并显示「待复活」
+    assert.are.equal("乙", top5.rows[3].playerId)
+    assert.is_false(top5.rows[3].alive)
+    assert.are.equal("待复活", top5.rows[3].bountyText)
+
+    -- 2. live_leaderboard:get_board("reward") 直传 stats_panel_view.build_realtime
+    local rewardView = stats_view.build_realtime({
+      tabId = bounty_rules.BOARDS.REWARD,
+      rows = lb:get_board(bounty_rules.BOARDS.REWARD),
+      selfPlayerId = "甲",
+    })
+    assert.are.equal("reward", rewardView.tabId)
+    assert.are.equal("赏金收割王", rewardView.leaderTitle)
+    assert.is_not_nil(rewardView.pinnedSelfRow)
+    assert.are.equal(1, rewardView.pinnedSelfRow.rank)
+    assert.are.equal(12340, rewardView.pinnedSelfRow.earnedBounty)
+    assert.are.equal("1.234 亿贝里", rewardView.pinnedSelfRow.earnedBountyText)
+    assert.are.equal(2, #rewardView.scrollRows)
+    assert.are.equal("乙", rewardView.scrollRows[1].playerId)
+    assert.is_false(rewardView.scrollRows[1].alive)
+    assert.are.equal("待复活", rewardView.scrollRows[1].currentBountyText)
+    assert.are.equal(660, rewardView.scrollRows[1].earnedBounty)
+
+    -- 3. live_leaderboard:get_player_snapshot 直传 broadcast_banner_view.build_ship_overhead
+    local alphaSnap = lb:get_player_snapshot("alpha")
+    local alphaOverhead = broadcast_view.build_ship_overhead(alphaSnap)
+    assert.is_true(alphaOverhead.isRedName)
+    assert.is_false(alphaOverhead.isGodlikeScale)
+    assert.are.equal(1.0, alphaOverhead.volumeFactor)
+    assert.are.equal(1.0, alphaOverhead.axisScale)
+    assert.are.same({ "海贼王", "赏金收割王", "称号终结者" }, {
+      alphaOverhead.titles[1].label,
+      alphaOverhead.titles[2].label,
+      alphaOverhead.titles[3].label,
+    })
+
+    -- 4. live_leaderboard:record_kill().broadcasts 直传 broadcast_banner_view.project_server_broadcasts
+    local banners = broadcast_view.project_server_broadcasts(killRes.broadcasts, {
+      alpha = "甲船长",
+      bravo = "乙船长",
+    })
+    assert.are.equal(2, #banners)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.SHUTDOWN, banners[1].type)
+    assert.are.equal("甲船长", banners[1].killerName)
+    assert.are.equal("乙船长", banners[1].victimName)
+    assert.are.equal("1.21 亿贝里", banners[1].bountyText)
+    assert.are.equal(bounty_rules.BROADCAST_TYPES.STREAK, banners[2].type)
+    assert.are.equal(bounty_rules.BROADCAST_TEMPLATES.STREAK_MULTIPLIER, banners[2].template)
+    assert.are.equal(5, banners[2].streak)
+    assert.are.equal(3, banners[2].multiplier)
+  end)
+
+  it("history_rank_schema 与 activity_ledger 真实输出零转译直传 stats_panel_view 与 activity_panel_view", function()
+    -- 1. history_rank_schema.resolve_default_history_view 直传 stats_panel_view.build_history
+    local resolved = history_rank_schema.resolve_default_history_view({
+      requestedBoardId = history_rank_schema.CONTRIBUTION_BOARD_ID,
+      contributionStatus = history_rank_schema.CONTRIBUTION_STATUS.PENDING_VERIFICATION,
+      entriesByBoard = {
+        [history_rank_schema.BOARD_IDS.MAX_BOUNTY] = {
+          { ranking = 1, accountKey = "p1", value = 12100 },
+          { ranking = 2, accountKey = "p2", value = 5500 },
+        },
+      },
+    })
+    local histView = stats_view.build_history({
+      requestedTabId = resolved.requestedBoardId,
+      contributionVerified = not resolved.pendingVerification,
+      entriesByBoard = { [resolved.activeBoardId] = resolved.entries },
+      selfPlayerId = "p2",
+    })
+    assert.are.equal(history_rank_schema.BOARD_IDS.MAX_BOUNTY, histView.effectiveTabId)
+    assert.is_true(histView.fallbackApplied)
+    assert.are.equal(2, histView.pinnedSelfRow.rank)
+    assert.are.equal("5,500 万贝里", histView.pinnedSelfRow.valueText)
+    assert.are.equal("1.21 亿贝里", histView.scrollRows[1].valueText)
+
+    -- 2. activity_ledger 真实快照直传 activity_panel_view.build
+    local day1 = 1767196800 + 3600
+    local ledgerState = activity_ledger.new_state()
+    ledgerState = activity_ledger.claim_sign_in(ledgerState, { serverTimeSeconds = day1 })
+    ledgerState = activity_ledger.record_daily_share(ledgerState, {
+      serverTimeSeconds = day1 + 10,
+      source = activity_catalog.SHARE_SOURCES.SHARE_MAP_EVENT,
+    })
+    ledgerState = activity_ledger.sync_permanent_task(ledgerState, {
+      taskId = "like",
+      isCompleted = true,
+      source = activity_catalog.PERMANENT_TASK_SOURCES.IS_MAP_LIKED,
+    })
+    ledgerState = activity_ledger.sync_permanent_task(ledgerState, {
+      taskId = "subscribe",
+      isAuthorFans = true,
+      source = activity_catalog.PERMANENT_TASK_SOURCES.IS_AUTHOR_FANS,
+    })
+    ledgerState = activity_ledger.reconcile_invite_rewards(ledgerState, {
+      isShareStatsReady = true,
+      metricSource = activity_catalog.INVITE_METRIC_SOURCES.MAP_SHARE_ENTER_COUNT,
+      mapShareEnterCount = 3,
+    })
+    ledgerState = activity_ledger.reconcile_fan_club(ledgerState, {
+      isInFanClub = true,
+      fanClubLevel = 5,
+    })
+
+    -- 直接将 ledgerState 连同运行时上下文传入 activity_panel_view.build
+    local panel = activity_view.build(ledgerState, {
+      todayDayKey = activity_catalog.utc8_day_key(day1),
+      shareStatsReady = true,
+      isInFanClub = true,
+      fanClubLevel = 5,
+    })
+    -- 100(签到1) + 100(分享1) + 100(点赞) + 1060(邀3人) = 1360 钻
+    assert.are.equal(1360, panel.skinGoal.currentDiamonds)
+    assert.are.equal(6800 - 1360, panel.skinGoal.shortfallDiamonds)
+    assert.are.equal(1, panel.signIn.claimedDays)
+    assert.is_true(panel.signIn.claimedToday)
+    assert.is_false(panel.signIn.canClaimToday)
+    assert.is_true(panel.dailyShare.claimedToday)
+    assert.are.equal(1, panel.dailyShare.totalDaysClaimed)
+    assert.are.equal("claimed", panel.permanentTasks[1].status)
+    assert.are.equal("pending_verification", panel.permanentTasks[3].status)
+    assert.are.equal(3, panel.invite.highestObservedCount)
+    assert.are.equal(1060, panel.invite.claimedDiamonds)
+    assert.are.equal(3, panel.fanClub.claimedHighestLevel)
+    assert.are.equal(0, panel.fanClub.claimableVerifiedLevels)
+    assert.is_true(panel.fanClub.hasPendingVerification)
+    assert.are.equal(2, panel.fanClub.pendingLevelCount)
+    assert.are.equal(0, panel.claimableCount)
   end)
 end)

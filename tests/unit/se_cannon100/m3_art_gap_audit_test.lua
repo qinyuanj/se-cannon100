@@ -48,10 +48,15 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       assert.is_true(info.hasAlpha)
     end)
 
-    it("正确区分无透明通道 RGB 与带 tRNS 调色板 PNG", function()
+    it("正确区分无透明通道 RGB、灰度带透明与带 tRNS 调色板 PNG", function()
       local rgbInfo = audit_mod.parse_png_header(build_png_bytes(512, 512, { colorType = 2 }))
       assert.is_true(rgbInfo.ok)
       assert.is_false(rgbInfo.hasAlpha)
+
+      local grayAlphaInfo = audit_mod.parse_png_header(build_png_bytes(512, 512, { colorType = 4 }))
+      assert.is_true(grayAlphaInfo.ok)
+      assert.are.equal(4, grayAlphaInfo.colorType)
+      assert.is_true(grayAlphaInfo.hasAlpha)
 
       local palOpaque = audit_mod.parse_png_header(build_png_bytes(512, 512, { colorType = 3 }))
       assert.is_true(palOpaque.ok)
@@ -62,7 +67,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       assert.is_true(palAlpha.hasAlpha)
     end)
 
-    it("拒绝非 PNG 数据与缺失 IEND 的截断文件", function()
+    it("拒绝非 PNG 数据、缺失 IEND 以及 chunk 长度越界截断的损坏文件", function()
       local badSig = audit_mod.parse_png_header("not a png file at all")
       assert.is_false(badSig.ok)
       assert.are.equal("invalid_png_signature", badSig.reason)
@@ -70,6 +75,13 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       local truncated = audit_mod.parse_png_header(build_png_bytes(512, 512, { omitIend = true }))
       assert.is_false(truncated.ok)
       assert.are.equal("missing_iend_chunk", truncated.reason)
+
+      -- 构造 IHDR 完整但 IDAT 声明 9999 字节却仅剩数个字节的截断块
+      local validHead = build_png_bytes(512, 512, { payloadBytes = 16 }):sub(1, 33)
+      local truncatedChunkBytes = validHead .. string.pack(">I4", 9999) .. "IDAT" .. "\0\0\0\0"
+      local chunkErr = audit_mod.parse_png_header(truncatedChunkBytes)
+      assert.is_false(chunkErr.ok)
+      assert.are.equal("truncated_png_chunk", chunkErr.reason)
     end)
   end)
 
@@ -210,9 +222,17 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         tempRoot .. "/shop/skin_07/skin_07_shop_card_512x512.png",
         string.rep("CORRUPT", 300)
       )
-      -- 6) icons_2d 下多余未登记文件 -> unexpectedFiles
+      -- 6) icons_2d 与 shop 下多余未登记文件 -> unexpectedFiles
       fs.write_file(
         tempRoot .. "/icons_2d/icon_rogue_extra_512x512.png",
+        build_png_bytes(512, 512, { colorType = 6, payloadBytes = 1500 })
+      )
+      fs.write_file(
+        tempRoot .. "/shop/skin_01/rogue_shop_extra.png",
+        build_png_bytes(512, 512, { colorType = 6, payloadBytes = 1500 })
+      )
+      fs.write_file(
+        tempRoot .. "/shop/rogue_root.png",
         build_png_bytes(512, 512, { colorType = 6, payloadBytes = 1500 })
       )
 
@@ -221,8 +241,12 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       assert.is_false(receipt.ok)
       assert.are.equal(27, receipt.summary.passedTotal)
       assert.are.equal(5, receipt.summary.failedTotal)
-      assert.are.equal(1, receipt.summary.unexpectedIconCount)
-      assert.are.same({ "icons_2d/icon_rogue_extra_512x512.png" }, receipt.unexpectedFiles)
+      assert.are.equal(3, receipt.summary.unexpectedIconCount)
+      assert.are.same({
+        "icons_2d/icon_rogue_extra_512x512.png",
+        "shop/rogue_root.png",
+        "shop/skin_01/rogue_shop_extra.png",
+      }, receipt.unexpectedFiles)
 
       local errorsByKey = {}
       for _, fail in ipairs(receipt.failures) do
@@ -267,6 +291,32 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
           "缺少占位 URI：" .. item.temporaryFallbackUri
         )
       end
+
+      -- 动态计数渲染：传入不同 summary 时，筛选按钮与标题计数须随之动态变化而非硬编码 32/22/10
+      local dynamicHtml = audit_mod.render_review_board_html({
+        schemaVersion = audit_mod.SCHEMA_VERSION,
+        catalogVersion = official_catalog.CATALOG_VERSION,
+        ok = true,
+        summary = {
+          expectedTotal = 5,
+          expectedCustom2d = 3,
+          expectedSkinPreview = 2,
+          passedTotal = 5,
+          failedTotal = 0,
+          passedCustom2d = 3,
+          passedSkinPreview = 2,
+          unexpectedIconCount = 0,
+        },
+        items = {},
+        unexpectedFiles = {},
+        failures = {},
+      })
+      assert.is_truthy(dynamicHtml:find("全部 (5)", 1, true))
+      assert.is_truthy(dynamicHtml:find("定制 2D 图标 (3)", 1, true))
+      assert.is_truthy(dynamicHtml:find("皮肤预览 (2)", 1, true))
+      assert.is_nil(dynamicHtml:find("全部 (32)", 1, true))
+      assert.is_nil(dynamicHtml:find("定制 2D 图标 (22)", 1, true))
+      assert.is_nil(dynamicHtml:find("皮肤预览 (10)", 1, true))
     end)
 
     it("CLI 入口按通过/失败/参数错误返回 0/1/2 并落盘 JSON 回执与审图板", function()

@@ -79,6 +79,15 @@ describe("M3 五岛四港坐标真源与场景适配", function()
     assert.are.equal(187.5, sea_map.get_scene().harborByDir.east.center.x)
   end)
 
+  it("提供共享点到线段平方距离计算并正确处理垂足在内、端点夹逼与退化线段", function()
+    -- 垂足在线段内部：(5, 3) 到 (0,0)-(10,0) 的距离平方为 9
+    assert.is_near(9, sea_map.point_segment_distance_squared(5, 3, 0, 0, 10, 0), 1e-9)
+    -- 垂足超出端点：(-3, 4) 到 (0,0)-(10,0) 夹逼至 (0,0)，距离平方为 25
+    assert.is_near(25, sea_map.point_segment_distance_squared(-3, 4, 0, 0, 10, 0), 1e-9)
+    -- 退化零长线段：(3, 4) 到 (0,0)-(0,0) 距离平方为 25
+    assert.is_near(25, sea_map.point_segment_distance_squared(3, 4, 0, 0, 0, 0), 1e-9)
+  end)
+
   it("生成全部 20 段港岛航线并精确匹配近岛 8 条、中岛 4 条与远岛 8 条航时", function()
     local scene = sea_map.get_scene()
     assert.are.equal(20, #scene.routes)

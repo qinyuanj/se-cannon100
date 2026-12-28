@@ -1,34 +1,8 @@
 local activity_catalog = require("common.m3.activity_catalog")
 local activity_ledger = require("server.rules.m3.activity_ledger")
+local m3_helpers = require("tests.support.m3_test_helpers")
 
--- 生成 1..n 的全部 n! 种确定性排列（不依赖 pairs 或随机数）。
-local function generate_permutations(items)
-  local result = {}
-  local current = {}
-  local n = #items
-  for i = 1, n do
-    current[i] = items[i]
-  end
-
-  local function backtrack(pos)
-    if pos > n then
-      local copy = {}
-      for i = 1, n do
-        copy[i] = current[i]
-      end
-      result[#result + 1] = copy
-      return
-    end
-    for i = pos, n do
-      current[pos], current[i] = current[i], current[pos]
-      backtrack(pos + 1)
-      current[pos], current[i] = current[i], current[pos]
-    end
-  end
-
-  backtrack(1)
-  return result
-end
+local generate_permutations = m3_helpers.generate_permutations
 
 local EXPECTED_THRESHOLDS = { 1, 3, 5, 10, 20 }
 local EXPECTED_TOTAL_DIAMONDS = 12820

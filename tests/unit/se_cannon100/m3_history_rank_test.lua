@@ -1,104 +1,8 @@
 local history_schema = require("common.m3.history_rank_schema")
 local history_sync = require("server.rules.m3.history_rank_sync")
+local m3_helpers = require("tests.support.m3_test_helpers")
 
-local function make_ordered_store_stub(boardId, sharedLog, nowRef)
-  local records = {}
-  local faults = {}
-  local store = {
-    boardId = boardId,
-    records = records,
-    updateCalls = 0,
-  }
-
-  function store:queue_fault(accountKey, message)
-    faults[accountKey] = faults[accountKey] or {}
-    local list = faults[accountKey]
-    list[#list + 1] = message or "ordered_datastore_unavailable"
-  end
-
-  function store:peek(accountKey)
-    local entry = records[accountKey]
-    if not entry then
-      return nil, nil
-    end
-    local metasCopy = {}
-    for k, v in pairs(entry.metas) do
-      metasCopy[k] = v
-    end
-    return entry.value, metasCopy
-  end
-
-  function store.update(accountKey, transformFn)
-    store.updateCalls = store.updateCalls + 1
-    if sharedLog then
-      sharedLog[#sharedLog + 1] = {
-        boardId = boardId,
-        accountKey = accountKey,
-        atSeconds = nowRef and nowRef.seconds or 0,
-      }
-    end
-    local keyFaults = faults[accountKey]
-    if keyFaults and #keyFaults > 0 then
-      local msg = table.remove(keyFaults, 1)
-      error(msg, 0)
-    end
-    local existing = records[accountKey]
-    local currentValue = existing and existing.value or nil
-    local keyInfo = nil
-    if existing then
-      local metasCopy = {}
-      for k, v in pairs(existing.metas) do
-        metasCopy[k] = v
-      end
-      keyInfo = {
-        Key = accountKey,
-        Metas = metasCopy,
-        GetMetaDatas = function()
-          local out = {}
-          for k, v in pairs(metasCopy) do
-            out[k] = v
-          end
-          return out
-        end,
-      }
-    end
-    local nextValue, setOptions = transformFn(currentValue, keyInfo)
-    if nextValue == nil then
-      return nil, keyInfo
-    end
-    assert(
-      history_schema.is_valid_integer(nextValue),
-      "OrderedDataStore 仅接受合法整数写入，实际=" .. tostring(nextValue)
-    )
-    local nextMetas = {}
-    if type(setOptions) == "table" and type(setOptions.Metas) == "table" then
-      for k, v in pairs(setOptions.Metas) do
-        nextMetas[k] = tostring(v)
-      end
-    end
-    records[accountKey] = {
-      value = math.floor(nextValue),
-      metas = nextMetas,
-    }
-    return math.floor(nextValue), {
-      Key = accountKey,
-      Metas = nextMetas,
-      GetMetaDatas = function()
-        return nextMetas
-      end,
-    }
-  end
-
-  return store
-end
-
-local function make_three_stores(sharedLog, nowRef)
-  return {
-    max_bounty = make_ordered_store_stub("max_bounty", sharedLog, nowRef),
-    net_kills = make_ordered_store_stub("net_kills", sharedLog, nowRef),
-    total_bounty = make_ordered_store_stub("total_bounty", sharedLog, nowRef),
-  }
-end
+local make_three_stores = m3_helpers.make_three_ordered_stores
 
 describe("M3 历史三榜 Schema 与主档统计规则", function()
   it("定义三项独立有序存储历史榜且均不授实时称号", function()
@@ -455,12 +359,13 @@ describe("M3 历史三榜 60 秒错峰合批与百人服限流", function()
     local mbVal, mbMeta = stores.max_bounty:peek("p_merge")
     local nkVal, nkMeta = stores.net_kills:peek("p_merge")
     local tbVal, tbMeta = stores.total_bounty:peek("p_merge")
+    -- 每榜按各自实际变更的 boardRevisions[boardId] 提交元数据修订号（第 10 轮依次为 28/29/30）
     assert.are.equal(10000, mbVal)
-    assert.are.equal("30", mbMeta.revision)
+    assert.are.equal("28", mbMeta.revision)
+    assert.are.equal(5000, tbVal)
+    assert.are.equal("29", tbMeta.revision)
     assert.are.equal(10, nkVal)
     assert.are.equal("30", nkMeta.revision)
-    assert.are.equal(5000, tbVal)
-    assert.are.equal("30", tbMeta.revision)
 
     -- 再次 tick 无新变更时不产生额外写入
     clock.seconds = 175

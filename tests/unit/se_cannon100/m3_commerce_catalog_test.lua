@@ -238,7 +238,21 @@ describe("M3-C2 common.m3.commerce_catalog 24项商品目录真源", function()
     local conflictCatalog = commerce_catalog.build_environment_catalog("studio_test", bindings)
     local checkBad = commerce_catalog.validate_unique_bindings(conflictCatalog)
     assert.is_false(checkBad.ok)
-    assert.is_true(#checkBad.conflicts >= 2)
+    assert.are.equal(2, #checkBad.conflicts)
+    assert.are.same({
+      {
+        field = "rawId",
+        value = bindings.berry_50.rawId,
+        firstBusinessId = "berry_50",
+        duplicateBusinessId = "starter_pack",
+      },
+      {
+        field = "commodityId",
+        value = bindings.berry_50.commodityId,
+        firstBusinessId = "berry_50",
+        duplicateBusinessId = "revive_safe",
+      },
+    }, checkBad.conflicts)
 
     -- resolve_delivery_target 多键指向不同商品（即使同价）必须拦截
     local cleanCatalog = commerce_catalog.build_environment_catalog("studio_test", build_full_24_bindings())

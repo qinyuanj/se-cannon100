@@ -122,6 +122,7 @@ function activity_catalog.utc8_day_index(serverTimeSeconds)
 end
 
 ---将北京时间整数自然日序号转换为公历 YYYY-MM-DD 字符串（零 os 依赖）。
+-- 算法来源：Howard Hinnant Civil-from-Days 公历换算（1970-01-01 对应 0）。
 ---@param dayIndex integer
 ---@return string
 function activity_catalog.day_index_to_date_key(dayIndex)

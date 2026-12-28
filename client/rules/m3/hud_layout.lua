@@ -1,5 +1,6 @@
 -- M3 完整主屏 HUD 响应式布局计算、五固定弹位投影与左上赏格前五视图（纯 Lua，零引擎依赖）。
--- 风格常量 STYLE 与 gitignored 预览稿 tmp/ui-preview/m3/m3-hud-mock.html 的 :root 设计变量 1:1 对齐。
+-- 风格常量 STYLE 为 M3 客户端纯 Lua 视觉真源，宿主 EUI 节点与本地离线预览按此常量表对齐。
+local bounty_rules = require("common.m3.bounty_rules")
 local currency_format = require("common.m3.currency_format")
 local official_catalog = require("common.assets.official_catalog")
 
@@ -7,11 +8,53 @@ local hud_layout = {}
 
 hud_layout.BASE_WIDTH = 1920
 hud_layout.BASE_HEIGHT = 1080
+hud_layout.SAFE_INSET_BASE = 20
+hud_layout.TOP5_EXPANDED_HEIGHT = 256
+hud_layout.TOP5_COLLAPSED_HEIGHT = 46
 
 -- 规格：五个固定弹位顺序依次为实心弹(2)、霰弹(1)、链弹(3)、爆破弹(4)、燃烧弹(5)，新档默认选中第 2 格霰弹。
 hud_layout.AMMO_SLOT_ORDER = { 2, 1, 3, 4, 5 }
+hud_layout.AMMO_SLOT_COUNT = #hud_layout.AMMO_SLOT_ORDER
 hud_layout.DEFAULT_AMMO_ID = 1
 hud_layout.DEFAULT_AMMO_SLOT_INDEX = 2
+
+local LAYOUT_BASE = {
+  MIN_SCREEN_WIDTH = 640,
+  MIN_SCREEN_HEIGHT = 360,
+  MIN_SAFE_INSET = 8,
+  TOP5_WIDTH = 340,
+  ENTRY_PAD_X = 12,
+  ENTRY_PAD_Y = 8,
+  ENTRY_GAP = 12,
+  ENTRY_BTN_W = 148,
+  ENTRY_BTN_H = 52,
+  CURRENCY_W = 380,
+  CURRENCY_H = 56,
+  MARQUEE_GAP_Y = 14,
+  MARQUEE_W = 960,
+  MARQUEE_H = 46,
+  STEER_SIZE = 248,
+  BOTTOM_PAD_X = 16,
+  BOTTOM_PAD_Y = 12,
+  SLOT_GAP = 16,
+  SLOT_W = 124,
+  SLOT_H = 96,
+  HP_H = 30,
+  XP_H = 24,
+  ROW_GAP = 10,
+  SKILL_BTN_W = 220,
+  HP_GAP = 16,
+  ACTION_PAD = 12,
+  ACTION_GAP = 18,
+  COL_LEFT_W = 104,
+  COL_MID_W = 104,
+  COL_RIGHT_W = 132,
+  CANNON_H = 132,
+  RAM_H = 80,
+  TORPEDO_H = 104,
+  AUTO_AIM_H = 56,
+  SKILL_SMALL_H = 92,
+}
 
 hud_layout.AMMO_META = {
   [1] = { name = "霰弹", iconKey = "icon_accessory_01", hotkey = "2" },
@@ -35,8 +78,7 @@ hud_layout.STANDARD_RESOLUTIONS = {
   { width = 2560, height = 1440, label = "2560x1440" },
 }
 
--- 翻译自 tmp/ui-preview/m3/m3-hud-mock.html 的 :root 设计变量（纯数据表，不引用 SE Color 全局）。
--- 宿主层创建 EUI 节点时再按 RGBA 分量转换为 Color(r, g, b, a)。
+-- M3 客户端纯数据色板（不引用 SE Color 全局）；宿主层创建 EUI 节点时按 RGBA 分量转换。
 hud_layout.STYLE = {
   BG_SEA_DEEP = "#081C2E",
   BG_PANEL = "#0F2238",
@@ -46,6 +88,8 @@ hud_layout.STYLE = {
   BORDER_STEEL = "#3B668E",
   TXT_PRIMARY = "#F4F8FF",
   TXT_SECONDARY = "#A9C2DC",
+  NAME_NORMAL = "#FFFFFF",
+  NAME_RED = "#FF4242",
   ACCENT_GOLD = "#FFD257",
   ACCENT_BLUE = "#4AA8FF",
   ACCENT_GREEN = "#4CE88A",
@@ -79,7 +123,10 @@ local function make_rect(name, x, y, width, height, extra)
   return rect
 end
 
-local function resolve_icon(iconKey)
+---从官方资产目录解析图标 URI 与开发期临时占位标记（供 M3 各客户端视图复用）。
+---@param iconKey string
+---@return string|nil, boolean
+function hud_layout.resolve_icon(iconKey)
   local entry = official_catalog.get_entry(iconKey)
   if not entry then
     return nil, true
@@ -122,7 +169,7 @@ function hud_layout.build_ammo_slots(state)
   for slotIndex = 1, #hud_layout.AMMO_SLOT_ORDER do
     local ammoId = hud_layout.AMMO_SLOT_ORDER[slotIndex]
     local meta = hud_layout.AMMO_META[ammoId]
-    local iconUri, isFallback = resolve_icon(meta.iconKey)
+    local iconUri, isFallback = hud_layout.resolve_icon(meta.iconKey)
     local isOwned = owned[ammoId] == true
     local isSelected = isOwned and ammoId == selectedAmmoId
     if isSelected then
@@ -150,7 +197,7 @@ function hud_layout.build_ammo_slots(state)
   }
 end
 
----构建左上可收起赏格前五视图模型。
+---构建左上可收起赏格前五视图模型（直接消费 live_leaderboard:get_top_bounty 真实行）。
 ---@param rows table|nil
 ---@param opts table|nil
 ---@return table
@@ -163,22 +210,24 @@ function hud_layout.build_top5_bounty(rows, opts)
   local count = math.min(5, #rows)
   for index = 1, count do
     local item = rows[index]
-    local isAlive = item.isAlive ~= false
-    local bountyText = "待复活"
+    local alive = item.alive ~= false and item.isAlive ~= false
+    local currentBounty = type(item.currentBounty) == "number" and item.currentBounty or 0
+    local bountyText = bounty_rules.PENDING_REVIVE_LABEL
     local bountyExact = nil
-    if isAlive then
-      bountyText = currency_format.format_compact(item.currentBounty or 0) or "0 万贝里"
-      bountyExact = currency_format.format_exact(item.currentBounty or 0) or "0 万贝里"
+    if alive then
+      local pair = currency_format.format_pair(currentBounty)
+      bountyText = pair and pair.compact or "0 万贝里"
+      bountyExact = pair and pair.exact or "0 万贝里"
     end
     projected[index] = {
       rank = item.rank or index,
       playerId = item.playerId or "",
       displayName = item.displayName or item.playerId or "",
-      isAlive = isAlive,
+      alive = alive,
       isSelf = selfPlayerId ~= nil and item.playerId == selfPlayerId,
       bountyText = bountyText,
       bountyExact = bountyExact,
-      currentBounty = item.currentBounty or 0,
+      currentBounty = alive and currentBounty or nil,
     }
   end
   return {
@@ -197,25 +246,27 @@ end
 ---@return table
 function hud_layout.compute_layout(screenWidth, screenHeight, opts)
   opts = type(opts) == "table" and opts or {}
-  local w = math.max(640, round_px(screenWidth or hud_layout.BASE_WIDTH))
-  local h = math.max(360, round_px(screenHeight or hud_layout.BASE_HEIGHT))
+  local w = math.max(LAYOUT_BASE.MIN_SCREEN_WIDTH, round_px(screenWidth or hud_layout.BASE_WIDTH))
+  local h = math.max(LAYOUT_BASE.MIN_SCREEN_HEIGHT, round_px(screenHeight or hud_layout.BASE_HEIGHT))
   local scale = math.min(w / hud_layout.BASE_WIDTH, h / hud_layout.BASE_HEIGHT)
-  local safeInset = math.max(8, round_px(20 * scale))
+  local safeInset = math.max(LAYOUT_BASE.MIN_SAFE_INSET, round_px(hud_layout.SAFE_INSET_BASE * scale))
   local collapsed = opts.top5Collapsed == true
 
   -- 1. 左上可收起赏格前五
-  local top5Width = round_px(340 * scale)
-  local top5Height = round_px((collapsed and 46 or 256) * scale)
+  local top5Width = round_px(LAYOUT_BASE.TOP5_WIDTH * scale)
+  local top5Height = round_px(
+    (collapsed and hud_layout.TOP5_COLLAPSED_HEIGHT or hud_layout.TOP5_EXPANDED_HEIGHT) * scale
+  )
   local top5Rect = make_rect("panel_top5Bounty", safeInset, safeInset, top5Width, top5Height, {
     collapsed = collapsed,
   })
 
   -- 2. 顶部 5 功能入口栏（水平居中）
-  local entryPadX = round_px(12 * scale)
-  local entryPadY = round_px(8 * scale)
-  local entryGap = round_px(12 * scale)
-  local entryBtnW = round_px(148 * scale)
-  local entryBtnH = round_px(52 * scale)
+  local entryPadX = round_px(LAYOUT_BASE.ENTRY_PAD_X * scale)
+  local entryPadY = round_px(LAYOUT_BASE.ENTRY_PAD_Y * scale)
+  local entryGap = round_px(LAYOUT_BASE.ENTRY_GAP * scale)
+  local entryBtnW = round_px(LAYOUT_BASE.ENTRY_BTN_W * scale)
+  local entryBtnH = round_px(LAYOUT_BASE.ENTRY_BTN_H * scale)
   local entryCount = #hud_layout.TOP_ENTRIES
   local topEntriesW = entryPadX * 2 + entryBtnW * entryCount + entryGap * (entryCount - 1)
   local topEntriesH = entryPadY * 2 + entryBtnH
@@ -236,44 +287,44 @@ function hud_layout.compute_layout(screenWidth, screenHeight, opts)
   end
 
   -- 3. 右上货币余额条（与顶部入口垂直居中）
-  local currencyW = round_px(380 * scale)
-  local currencyH = round_px(56 * scale)
+  local currencyW = round_px(LAYOUT_BASE.CURRENCY_W * scale)
+  local currencyH = round_px(LAYOUT_BASE.CURRENCY_H * scale)
   local currencyX = w - safeInset - currencyW
   local currencyY = topEntriesRect.y + round_px((topEntriesRect.height - currencyH) * 0.5)
   local currencyRect = make_rect("panel_currencyBar", currencyX, currencyY, currencyW, currencyH)
 
   -- 4. 顶部独立走马灯行（在顶部入口正下方，且左右避开赏格前五与货币条）
-  local marqueeGapY = round_px(14 * scale)
-  local marqueeW = round_px(960 * scale)
-  local marqueeH = round_px(46 * scale)
+  local marqueeGapY = round_px(LAYOUT_BASE.MARQUEE_GAP_Y * scale)
+  local marqueeW = round_px(LAYOUT_BASE.MARQUEE_W * scale)
+  local marqueeH = round_px(LAYOUT_BASE.MARQUEE_H * scale)
   local marqueeX = round_px((w - marqueeW) * 0.5)
   local marqueeY = topEntriesRect.bottom + marqueeGapY
   local marqueeRect = make_rect("panel_marqueeBar", marqueeX, marqueeY, marqueeW, marqueeH)
 
   -- 5. 左下航行摇杆 / WASD 舵控区
-  local steerSize = round_px(248 * scale)
+  local steerSize = round_px(LAYOUT_BASE.STEER_SIZE * scale)
   local steerRect = make_rect(
     "panel_steerControl", safeInset, h - safeInset - steerSize, steerSize, steerSize
   )
 
   -- 6. 下方中央核心状态与五固定弹位
-  local bottomPadX = round_px(16 * scale)
-  local bottomPadY = round_px(12 * scale)
-  local slotGap = round_px(16 * scale)
-  local slotW = round_px(124 * scale)
-  local slotH = round_px(96 * scale)
-  local innerW = slotW * 5 + slotGap * 4
-  local hpH = round_px(30 * scale)
-  local xpH = round_px(24 * scale)
-  local rowGap = round_px(10 * scale)
+  local bottomPadX = round_px(LAYOUT_BASE.BOTTOM_PAD_X * scale)
+  local bottomPadY = round_px(LAYOUT_BASE.BOTTOM_PAD_Y * scale)
+  local slotGap = round_px(LAYOUT_BASE.SLOT_GAP * scale)
+  local slotW = round_px(LAYOUT_BASE.SLOT_W * scale)
+  local slotH = round_px(LAYOUT_BASE.SLOT_H * scale)
+  local innerW = slotW * hud_layout.AMMO_SLOT_COUNT + slotGap * (hud_layout.AMMO_SLOT_COUNT - 1)
+  local hpH = round_px(LAYOUT_BASE.HP_H * scale)
+  local xpH = round_px(LAYOUT_BASE.XP_H * scale)
+  local rowGap = round_px(LAYOUT_BASE.ROW_GAP * scale)
   local bottomW = innerW + bottomPadX * 2
   local bottomH = bottomPadY * 2 + hpH + rowGap + xpH + rowGap + slotH
   local bottomX = round_px((w - bottomW) * 0.5)
   local bottomY = h - safeInset - bottomH
   local bottomCenterRect = make_rect("panel_bottomCenter", bottomX, bottomY, bottomW, bottomH)
 
-  local skillBtnW = round_px(220 * scale)
-  local hpGap = round_px(16 * scale)
+  local skillBtnW = round_px(LAYOUT_BASE.SKILL_BTN_W * scale)
+  local hpGap = round_px(LAYOUT_BASE.HP_GAP * scale)
   local hpW = innerW - skillBtnW - hpGap
   local hpRect = make_rect(
     "bar_hp",
@@ -317,16 +368,16 @@ function hud_layout.compute_layout(screenWidth, screenHeight, opts)
   end
 
   -- 7. 右下战斗动作区（开炮、鱼雷、鱼雷正上方自瞄开关、损管、冲刺、被动撞击状态）
-  local actionPad = round_px(12 * scale)
-  local actionGap = round_px(18 * scale)
-  local colLeftW = round_px(104 * scale)
-  local colMidW = round_px(104 * scale)
-  local colRightW = round_px(132 * scale)
-  local cannonH = round_px(132 * scale)
-  local ramH = round_px(80 * scale)
-  local torpedoH = round_px(104 * scale)
-  local autoAimH = round_px(56 * scale)
-  local skillSmallH = round_px(92 * scale)
+  local actionPad = round_px(LAYOUT_BASE.ACTION_PAD * scale)
+  local actionGap = round_px(LAYOUT_BASE.ACTION_GAP * scale)
+  local colLeftW = round_px(LAYOUT_BASE.COL_LEFT_W * scale)
+  local colMidW = round_px(LAYOUT_BASE.COL_MID_W * scale)
+  local colRightW = round_px(LAYOUT_BASE.COL_RIGHT_W * scale)
+  local cannonH = round_px(LAYOUT_BASE.CANNON_H * scale)
+  local ramH = round_px(LAYOUT_BASE.RAM_H * scale)
+  local torpedoH = round_px(LAYOUT_BASE.TORPEDO_H * scale)
+  local autoAimH = round_px(LAYOUT_BASE.AUTO_AIM_H * scale)
+  local skillSmallH = round_px(LAYOUT_BASE.SKILL_SMALL_H * scale)
 
   local actionW = actionPad * 2 + colLeftW + colMidW + colRightW + actionGap * 2
   local actionH = actionPad * 2 + math.max(

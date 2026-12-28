@@ -54,19 +54,43 @@ local ISLAND_SHOT_OFFSETS = {
 }
 
 local HARBOR_SPECS = {
-  { id = "harbor_north", dir = "north", name = "北避风港", gridCell = "AC4:AD5", gridX = 0, gridZ = 5 },
-  { id = "harbor_south", dir = "south", name = "南避风港", gridCell = "AC14:AD15", gridX = 0, gridZ = -5 },
-  { id = "harbor_west", dir = "west", name = "西避风港", gridCell = "X9:Y10", gridX = -5, gridZ = 0 },
-  { id = "harbor_east", dir = "east", name = "东避风港", gridCell = "AH9:AI10", gridX = 5, gridZ = 0 },
+  { id = "harbor_north", dir = "north", name = "北避风港", gridX = 0, gridZ = 5 },
+  { id = "harbor_south", dir = "south", name = "南避风港", gridX = 0, gridZ = -5 },
+  { id = "harbor_west", dir = "west", name = "西避风港", gridX = -5, gridZ = 0 },
+  { id = "harbor_east", dir = "east", name = "东避风港", gridX = 5, gridZ = 0 },
 }
 
 local ISLAND_SPECS = {
-  { id = "island_center", key = "center", name = "中央宝箱岛", gridCell = "AC9:AD10", gridX = 0, gridZ = 0 },
-  { id = "island_northwest", key = "northwest", name = "左上宝箱岛", gridCell = "Y5:Z6", gridX = -4, gridZ = 4 },
-  { id = "island_northeast", key = "northeast", name = "海岛2", gridCell = "AG5:AH6", gridX = 4, gridZ = 4 },
-  { id = "island_southwest", key = "southwest", name = "左下宝箱岛", gridCell = "Y13:Z14", gridX = -4, gridZ = -4 },
-  { id = "island_southeast", key = "southeast", name = "右下宝箱岛", gridCell = "AG13:AH14", gridX = 4, gridZ = -4 },
+  { id = "island_center", key = "center", name = "中央宝箱岛", gridX = 0, gridZ = 0 },
+  { id = "island_northwest", key = "northwest", name = "左上宝箱岛", gridX = -4, gridZ = 4 },
+  { id = "island_northeast", key = "northeast", name = "海岛2", gridX = 4, gridZ = 4 },
+  { id = "island_southwest", key = "southwest", name = "左下宝箱岛", gridX = -4, gridZ = -4 },
+  { id = "island_southeast", key = "southeast", name = "右下宝箱岛", gridX = 4, gridZ = -4 },
 }
+
+local GEOMETRY_EPSILON_SQ = 1e-18
+
+---计算二维点 (px, pz) 到线段 (ax, az)-(bx, bz) 的平方距离。
+---@param px number
+---@param pz number
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@return number
+function sea_map.point_segment_distance_squared(px, pz, ax, az, bx, bz)
+  local dx, dz = bx - ax, bz - az
+  local lengthSquared = dx * dx + dz * dz
+  if lengthSquared <= GEOMETRY_EPSILON_SQ then
+    local ox, oz = px - ax, pz - az
+    return ox * ox + oz * oz
+  end
+  local ratio = ((px - ax) * dx + (pz - az) * dz) / lengthSquared
+  ratio = math.max(0, math.min(1, ratio))
+  local cx, cz = ax + dx * ratio, az + dz * ratio
+  local ox, oz = px - cx, pz - cz
+  return ox * ox + oz * oz
+end
 
 local function offset_point(origin, dx, dz, dy)
   return {
@@ -165,9 +189,6 @@ local function normalize_harbor(harbor, index, seaY)
     id = id,
     dir = dir,
     name = harbor.name,
-    gridCell = harbor.gridCell,
-    gridCenter = type(harbor.gridCenter) == "table"
-      and { x = harbor.gridCenter.x, z = harbor.gridCenter.z } or nil,
     center = center,
     boundary = boundary,
     gates = gates,
@@ -194,9 +215,6 @@ local function normalize_island(island, index, seaY)
     id = id,
     key = key,
     name = island.name,
-    gridCell = island.gridCell,
-    gridCenter = type(island.gridCenter) == "table"
-      and { x = island.gridCenter.x, z = island.gridCenter.z } or nil,
     center = center,
     chest = chest,
     trees = copy_points(island.trees, seaY),
@@ -269,8 +287,6 @@ local function build_harbor(spec, cellSize, seaY)
     id = spec.id,
     dir = spec.dir,
     name = spec.name,
-    gridCell = spec.gridCell,
-    gridCenter = { x = spec.gridX, z = spec.gridZ },
     center = center,
     boundary = boundary,
     gates = gates,
@@ -307,8 +323,6 @@ local function build_island(spec, cellSize, seaY)
     id = spec.id,
     key = spec.key,
     name = spec.name,
-    gridCell = spec.gridCell,
-    gridCenter = { x = spec.gridX, z = spec.gridZ },
     center = center,
     chest = offset_point(center, 0, 0, sea_map.CHEST_HEIGHT),
     trees = trees,

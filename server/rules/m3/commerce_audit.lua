@@ -344,12 +344,230 @@ local function compute_allowed_units(self, item, requestedUnits)
   return math.min(requestedUnits, remaining), nil
 end
 
+local function reconcile_unique_delivery(self, item, resolvedBy, sourceKey, request, nowSeconds)
+  local basis = commerce_audit.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
+  local deliveryId = request.deliveryId
+  if not is_non_empty_string(deliveryId) then
+    append_audit(self, {
+      timestampSeconds = nowSeconds,
+      action = "reconcile_delivery",
+      businessId = item.businessId,
+      deliveryBasis = basis,
+      outcome = "invalid_delivery_id",
+    })
+    return make_result(false, false, "invalid_delivery_id", item)
+  end
+
+  local existing = self.state.deliveryTracking.processedDeliveryIds[deliveryId]
+  if existing then
+    if existing.businessId ~= item.businessId then
+      append_audit(self, {
+        timestampSeconds = nowSeconds,
+        action = "reconcile_delivery",
+        businessId = item.businessId,
+        existingBusinessId = existing.businessId,
+        deliveryId = deliveryId,
+        deliveryBasis = basis,
+        outcome = "delivery_id_business_conflict",
+      })
+      return make_result(false, false, "delivery_id_business_conflict", item, {
+        existingBusinessId = existing.businessId,
+      })
+    end
+    append_audit(self, {
+      timestampSeconds = nowSeconds,
+      action = "reconcile_delivery",
+      businessId = item.businessId,
+      deliveryId = deliveryId,
+      deliveryBasis = basis,
+      outcome = "duplicate_delivery_noop",
+    })
+    return make_result(true, false, "duplicate_delivery_noop", item, {
+      deliveryId = deliveryId,
+    })
+  end
+
+  local requestedUnits = request.units == nil and 1 or request.units
+  if not is_positive_integer(requestedUnits) then
+    return make_result(false, false, "invalid_units", item)
+  end
+
+  local grantUnits, blockOutcome = compute_allowed_units(self, item, requestedUnits)
+  if grantUnits <= 0 then
+    local isNoopOk = blockOutcome == "already_owned_noop"
+    append_audit(self, {
+      timestampSeconds = nowSeconds,
+      action = "reconcile_delivery",
+      businessId = item.businessId,
+      deliveryId = deliveryId,
+      deliveryBasis = basis,
+      outcome = blockOutcome,
+    })
+    return make_result(isNoopOk, false, blockOutcome, item, {
+      deliveryId = deliveryId,
+    })
+  end
+
+  lock_source_basis(self, sourceKey, basis)
+  local delta = apply_item_grant(self, item, grantUnits, request)
+  self.state.deliveryTracking.processedDeliveryIds[deliveryId] = {
+    deliveryId = deliveryId,
+    businessId = item.businessId,
+    units = grantUnits,
+    sourceKey = sourceKey,
+    timestampSeconds = nowSeconds,
+    refundedDiamonds = delta.refundedDiamonds,
+  }
+
+  append_audit(self, {
+    timestampSeconds = nowSeconds,
+    action = "reconcile_delivery",
+    businessId = item.businessId,
+    resolvedBy = resolvedBy,
+    deliveryId = deliveryId,
+    deliveryBasis = basis,
+    units = grantUnits,
+    deltaBerries = delta.berries,
+    deltaDiamonds = delta.diamonds,
+    refundedDiamonds = delta.refundedDiamonds,
+    outcome = delta.outcome,
+  })
+
+  return make_result(true, true, delta.outcome, item, {
+    deliveryId = deliveryId,
+    resolvedBy = resolvedBy,
+    deltaUnits = grantUnits,
+    deltaBerries = delta.berries,
+    deltaDiamonds = delta.diamonds,
+    refundedDiamonds = delta.refundedDiamonds,
+    clippedByPermanentLimit = grantUnits < requestedUnits,
+  })
+end
+
+local function reconcile_monotonic_count(self, item, sourceKey, request, nowSeconds)
+  local basis = commerce_audit.DELIVERY_BASIS.MONOTONIC_CUMULATIVE_COUNT
+  local observedCount = request.observedCount
+  if not is_non_negative_integer(observedCount) then
+    return make_result(false, false, "invalid_observed_count", item)
+  end
+
+  local versionKey = item.businessId .. ":" .. resolve_version_key(item, request)
+  local previousCredited = self.state.deliveryTracking.versionCreditedCounts[versionKey] or 0
+
+  if observedCount == previousCredited then
+    return make_result(true, false, "already_credited_noop", item)
+  end
+  if observedCount < previousCredited then
+    append_audit(self, {
+      timestampSeconds = nowSeconds,
+      action = "reconcile_delivery",
+      businessId = item.businessId,
+      deliveryBasis = basis,
+      observedCount = observedCount,
+      previousCredited = previousCredited,
+      outcome = "count_regression_noop",
+    })
+    return make_result(true, false, "count_regression_noop", item)
+  end
+
+  local requestedDelta = observedCount - previousCredited
+  local grantUnits, blockOutcome = compute_allowed_units(self, item, requestedDelta)
+  if grantUnits <= 0 then
+    local isNoopOk = blockOutcome == "already_owned_noop"
+    return make_result(isNoopOk, false, blockOutcome, item)
+  end
+
+  lock_source_basis(self, sourceKey, basis)
+  local delta = apply_item_grant(self, item, grantUnits, request)
+  self.state.deliveryTracking.versionCreditedCounts[versionKey] = previousCredited + grantUnits
+
+  append_audit(self, {
+    timestampSeconds = nowSeconds,
+    action = "reconcile_delivery",
+    businessId = item.businessId,
+    deliveryBasis = basis,
+    observedCount = observedCount,
+    units = grantUnits,
+    deltaBerries = delta.berries,
+    deltaDiamonds = delta.diamonds,
+    refundedDiamonds = delta.refundedDiamonds,
+    outcome = delta.outcome,
+  })
+
+  return make_result(true, true, delta.outcome, item, {
+    deltaUnits = grantUnits,
+    deltaBerries = delta.berries,
+    deltaDiamonds = delta.diamonds,
+    refundedDiamonds = delta.refundedDiamonds,
+    clippedByPermanentLimit = grantUnits < requestedDelta,
+  })
+end
+
+local function reconcile_mutable_inventory(self, item, sourceKey, request, nowSeconds)
+  local basis = commerce_audit.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY
+  local observedInventory = request.observedCount == nil and 0 or request.observedCount
+  if not is_non_negative_integer(observedInventory) then
+    return make_result(false, false, "invalid_observed_count", item)
+  end
+
+  local versionKey = resolve_version_key(item, request)
+  local credited = self.state.deliveryTracking.creditedCountsByBusiness[item.businessId] or 0
+  local verificationId = is_non_empty_string(request.verificationId)
+    and request.verificationId
+    or string.format("%s:pending:%s:%s:%d:%d", item.businessId, sourceKey, versionKey, observedInventory, credited)
+
+  local existingPending = self.state.deliveryTracking.pendingVerifications[verificationId]
+  if existingPending then
+    return make_result(true, false, "pending_verification_exists", item, {
+      verificationId = verificationId,
+    })
+  end
+
+  self.state.deliveryTracking.pendingVerifications[verificationId] = {
+    verificationId = verificationId,
+    businessId = item.businessId,
+    status = "pending_verification",
+    statusLabel = commerce_audit.PENDING_STATUS_LABEL,
+    sourceKey = sourceKey,
+    commodityVersion = versionKey,
+    observedInventoryCount = observedInventory,
+    creditedUnitsAtObservation = credited,
+    externalEvidence = deep_copy(request.externalEvidence or {}),
+    createdAtSeconds = nowSeconds,
+  }
+
+  append_audit(self, {
+    timestampSeconds = nowSeconds,
+    action = "reconcile_delivery",
+    businessId = item.businessId,
+    deliveryBasis = basis,
+    verificationId = verificationId,
+    observedInventoryCount = observedInventory,
+    outcome = "pending_verification_recorded",
+  })
+
+  return make_result(true, true, "pending_verification_recorded", item, {
+    verificationId = verificationId,
+  })
+end
+
+local BASIS_HANDLERS = {
+  [commerce_audit.DELIVERY_BASIS.UNIQUE_DELIVERY_ID] = reconcile_unique_delivery,
+  [commerce_audit.DELIVERY_BASIS.MONOTONIC_CUMULATIVE_COUNT] = function(self, item, _, sourceKey, request, nowSeconds)
+    return reconcile_monotonic_count(self, item, sourceKey, request, nowSeconds)
+  end,
+  [commerce_audit.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY] = function(self, item, _, sourceKey, request, nowSeconds)
+    return reconcile_mutable_inventory(self, item, sourceKey, request, nowSeconds)
+  end,
+}
+
 function AuditMethods:reconcile_delivery(request)
   assert(type(request) == "table", "request must be a table")
   local nowSeconds = request.nowSeconds or 0
   local basis = request.deliveryBasis or commerce_audit.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
 
-  if not VALID_DELIVERY_BASIS[basis] then
+  local handler = VALID_DELIVERY_BASIS[basis] and BASIS_HANDLERS[basis] or nil
+  if not handler then
     append_audit(self, {
       timestampSeconds = nowSeconds,
       action = "reconcile_delivery",
@@ -405,209 +623,7 @@ function AuditMethods:reconcile_delivery(request)
     })
   end
 
-  if basis == commerce_audit.DELIVERY_BASIS.UNIQUE_DELIVERY_ID then
-    local deliveryId = request.deliveryId
-    if not is_non_empty_string(deliveryId) then
-      append_audit(self, {
-        timestampSeconds = nowSeconds,
-        action = "reconcile_delivery",
-        businessId = item.businessId,
-        deliveryBasis = basis,
-        outcome = "invalid_delivery_id",
-      })
-      return make_result(false, false, "invalid_delivery_id", item)
-    end
-
-    local existing = self.state.deliveryTracking.processedDeliveryIds[deliveryId]
-    if existing then
-      if existing.businessId ~= item.businessId then
-        append_audit(self, {
-          timestampSeconds = nowSeconds,
-          action = "reconcile_delivery",
-          businessId = item.businessId,
-          existingBusinessId = existing.businessId,
-          deliveryId = deliveryId,
-          deliveryBasis = basis,
-          outcome = "delivery_id_business_conflict",
-        })
-        return make_result(false, false, "delivery_id_business_conflict", item, {
-          existingBusinessId = existing.businessId,
-        })
-      end
-      append_audit(self, {
-        timestampSeconds = nowSeconds,
-        action = "reconcile_delivery",
-        businessId = item.businessId,
-        deliveryId = deliveryId,
-        deliveryBasis = basis,
-        outcome = "duplicate_delivery_noop",
-      })
-      return make_result(true, false, "duplicate_delivery_noop", item, {
-        deliveryId = deliveryId,
-      })
-    end
-
-    local requestedUnits = request.units == nil and 1 or request.units
-    if not is_positive_integer(requestedUnits) then
-      return make_result(false, false, "invalid_units", item)
-    end
-
-    local grantUnits, blockOutcome = compute_allowed_units(self, item, requestedUnits)
-    if grantUnits <= 0 then
-      local isNoopOk = blockOutcome == "already_owned_noop"
-      append_audit(self, {
-        timestampSeconds = nowSeconds,
-        action = "reconcile_delivery",
-        businessId = item.businessId,
-        deliveryId = deliveryId,
-        deliveryBasis = basis,
-        outcome = blockOutcome,
-      })
-      return make_result(isNoopOk, false, blockOutcome, item, {
-        deliveryId = deliveryId,
-      })
-    end
-
-    lock_source_basis(self, sourceKey, basis)
-    local delta = apply_item_grant(self, item, grantUnits, request)
-    self.state.deliveryTracking.processedDeliveryIds[deliveryId] = {
-      deliveryId = deliveryId,
-      businessId = item.businessId,
-      units = grantUnits,
-      sourceKey = sourceKey,
-      timestampSeconds = nowSeconds,
-      refundedDiamonds = delta.refundedDiamonds,
-    }
-
-    append_audit(self, {
-      timestampSeconds = nowSeconds,
-      action = "reconcile_delivery",
-      businessId = item.businessId,
-      resolvedBy = resolvedBy,
-      deliveryId = deliveryId,
-      deliveryBasis = basis,
-      units = grantUnits,
-      deltaBerries = delta.berries,
-      deltaDiamonds = delta.diamonds,
-      refundedDiamonds = delta.refundedDiamonds,
-      outcome = delta.outcome,
-    })
-
-    return make_result(true, true, delta.outcome, item, {
-      deliveryId = deliveryId,
-      resolvedBy = resolvedBy,
-      deltaUnits = grantUnits,
-      deltaBerries = delta.berries,
-      deltaDiamonds = delta.diamonds,
-      refundedDiamonds = delta.refundedDiamonds,
-      clippedByPermanentLimit = grantUnits < requestedUnits,
-    })
-  end
-
-  if basis == commerce_audit.DELIVERY_BASIS.MONOTONIC_CUMULATIVE_COUNT then
-    local observedCount = request.observedCount
-    if not is_non_negative_integer(observedCount) then
-      return make_result(false, false, "invalid_observed_count", item)
-    end
-
-    local versionKey = item.businessId .. ":" .. resolve_version_key(item, request)
-    local previousCredited = self.state.deliveryTracking.versionCreditedCounts[versionKey] or 0
-
-    if observedCount == previousCredited then
-      return make_result(true, false, "already_credited_noop", item)
-    end
-    if observedCount < previousCredited then
-      append_audit(self, {
-        timestampSeconds = nowSeconds,
-        action = "reconcile_delivery",
-        businessId = item.businessId,
-        deliveryBasis = basis,
-        observedCount = observedCount,
-        previousCredited = previousCredited,
-        outcome = "count_regression_noop",
-      })
-      return make_result(true, false, "count_regression_noop", item)
-    end
-
-    local requestedDelta = observedCount - previousCredited
-    local grantUnits, blockOutcome = compute_allowed_units(self, item, requestedDelta)
-    if grantUnits <= 0 then
-      local isNoopOk = blockOutcome == "already_owned_noop"
-      return make_result(isNoopOk, false, blockOutcome, item)
-    end
-
-    lock_source_basis(self, sourceKey, basis)
-    local delta = apply_item_grant(self, item, grantUnits, request)
-    self.state.deliveryTracking.versionCreditedCounts[versionKey] = previousCredited + grantUnits
-
-    append_audit(self, {
-      timestampSeconds = nowSeconds,
-      action = "reconcile_delivery",
-      businessId = item.businessId,
-      deliveryBasis = basis,
-      observedCount = observedCount,
-      units = grantUnits,
-      deltaBerries = delta.berries,
-      deltaDiamonds = delta.diamonds,
-      refundedDiamonds = delta.refundedDiamonds,
-      outcome = delta.outcome,
-    })
-
-    return make_result(true, true, delta.outcome, item, {
-      deltaUnits = grantUnits,
-      deltaBerries = delta.berries,
-      deltaDiamonds = delta.diamonds,
-      refundedDiamonds = delta.refundedDiamonds,
-      clippedByPermanentLimit = grantUnits < requestedDelta,
-    })
-  end
-
-  -- MUTABLE_INVENTORY_ONLY：挂起待核对，不盲发资产。
-  local observedInventory = request.observedCount == nil and 0 or request.observedCount
-  if not is_non_negative_integer(observedInventory) then
-    return make_result(false, false, "invalid_observed_count", item)
-  end
-
-  local versionKey = resolve_version_key(item, request)
-  local credited = self.state.deliveryTracking.creditedCountsByBusiness[item.businessId] or 0
-  local verificationId = is_non_empty_string(request.verificationId)
-    and request.verificationId
-    or string.format("%s:pending:%s:%s:%d:%d", item.businessId, sourceKey, versionKey, observedInventory, credited)
-
-  local existingPending = self.state.deliveryTracking.pendingVerifications[verificationId]
-  if existingPending then
-    return make_result(true, false, "pending_verification_exists", item, {
-      verificationId = verificationId,
-    })
-  end
-
-  self.state.deliveryTracking.pendingVerifications[verificationId] = {
-    verificationId = verificationId,
-    businessId = item.businessId,
-    status = "pending_verification",
-    statusLabel = commerce_audit.PENDING_STATUS_LABEL,
-    sourceKey = sourceKey,
-    commodityVersion = versionKey,
-    observedInventoryCount = observedInventory,
-    creditedUnitsAtObservation = credited,
-    externalEvidence = deep_copy(request.externalEvidence or {}),
-    createdAtSeconds = nowSeconds,
-    resolved = false,
-  }
-
-  append_audit(self, {
-    timestampSeconds = nowSeconds,
-    action = "reconcile_delivery",
-    businessId = item.businessId,
-    deliveryBasis = basis,
-    verificationId = verificationId,
-    observedInventoryCount = observedInventory,
-    outcome = "pending_verification_recorded",
-  })
-
-  return make_result(true, true, "pending_verification_recorded", item, {
-    verificationId = verificationId,
-  })
+  return handler(self, item, resolvedBy, sourceKey, request, nowSeconds)
 end
 
 function AuditMethods:set_auto_aim_enabled(enabled)
@@ -818,10 +834,8 @@ function AuditMethods:get_summary()
   end
 
   local pendingVerificationCount = 0
-  for _, rec in pairs(self.state.deliveryTracking.pendingVerifications) do
-    if rec.resolved ~= true then
-      pendingVerificationCount = pendingVerificationCount + 1
-    end
+  for _ in pairs(self.state.deliveryTracking.pendingVerifications) do
+    pendingVerificationCount = pendingVerificationCount + 1
   end
 
   return {

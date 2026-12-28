@@ -188,6 +188,11 @@ local function ensure_account(self, accountKey, nowSeconds, opts)
       [history_schema.BOARD_IDS.NET_KILLS] = 0,
       [history_schema.BOARD_IDS.TOTAL_BOUNTY] = 0,
     },
+    boardRevisions = {
+      [history_schema.BOARD_IDS.MAX_BOUNTY] = 0,
+      [history_schema.BOARD_IDS.NET_KILLS] = 0,
+      [history_schema.BOARD_IDS.TOTAL_BOUNTY] = 0,
+    },
     dirtyBoards = {},
     syncedRevisions = {
       [history_schema.BOARD_IDS.MAX_BOUNTY] = 0,
@@ -212,7 +217,8 @@ local function flush_account_boards(self, account, nowSeconds, summary)
         remainingDirty = true
       else
         local adapter = self.stores[boardId]
-        local targetRevision = account.latestRevision
+        local boardRev = account.boardRevisions[boardId] or 0
+        local targetRevision = boardRev > 0 and boardRev or account.latestRevision
         local targetValue = account.latestValues[boardId]
         local lastDecision = nil
 
@@ -245,13 +251,15 @@ local function flush_account_boards(self, account, nowSeconds, summary)
         else
           account.lastErrorByBoard[boardId] = nil
           local status = lastDecision and lastDecision.status or "accepted"
+          local currentBoardRev = account.boardRevisions[boardId] or 0
+          local effectiveCurrentRev = currentBoardRev > 0 and currentBoardRev or account.latestRevision
           if status == "accepted" then
             summary.succeeded = summary.succeeded + 1
             self.metrics.totalSucceeded = self.metrics.totalSucceeded + 1
             if targetRevision > account.syncedRevisions[boardId] then
               account.syncedRevisions[boardId] = targetRevision
             end
-            if account.latestRevision <= targetRevision then
+            if effectiveCurrentRev <= targetRevision then
               account.dirtyBoards[boardId] = nil
             else
               remainingDirty = true
@@ -262,7 +270,7 @@ local function flush_account_boards(self, account, nowSeconds, summary)
             if targetRevision > account.syncedRevisions[boardId] then
               account.syncedRevisions[boardId] = targetRevision
             end
-            if account.latestRevision <= targetRevision then
+            if effectiveCurrentRev <= targetRevision then
               account.dirtyBoards[boardId] = nil
             else
               remainingDirty = true
@@ -274,7 +282,7 @@ local function flush_account_boards(self, account, nowSeconds, summary)
             if remoteRev > account.syncedRevisions[boardId] then
               account.syncedRevisions[boardId] = remoteRev
             end
-            if account.latestRevision <= remoteRev then
+            if effectiveCurrentRev <= remoteRev then
               account.dirtyBoards[boardId] = nil
             else
               remainingDirty = true
@@ -384,7 +392,10 @@ function SyncMethods:record_committed_profile(accountKey, historyStats, nowSecon
     account.latestValues[boardId] = values[boardId]
     local boardRev = normalized.boardRevisions[boardId]
     local effectiveRev = (boardRev and boardRev > 0) and boardRev or normalized.revision
-    if normalized.dirtyBoards[boardId] == true and effectiveRev > account.syncedRevisions[boardId] then
+    if effectiveRev > account.boardRevisions[boardId] then
+      account.boardRevisions[boardId] = effectiveRev
+    end
+    if normalized.dirtyBoards[boardId] == true and account.boardRevisions[boardId] > account.syncedRevisions[boardId] then
       account.dirtyBoards[boardId] = true
     end
   end
@@ -548,6 +559,7 @@ function SyncMethods:get_account_state(accountKey)
     staggerOffsetSeconds = account.staggerOffsetSeconds,
     nextFlushAtSeconds = account.nextFlushAtSeconds,
     latestRevision = account.latestRevision,
+    boardRevisions = clone_flat_map(account.boardRevisions),
     latestValues = clone_flat_map(account.latestValues),
     dirtyBoards = clone_flat_map(account.dirtyBoards),
     syncedRevisions = clone_flat_map(account.syncedRevisions),

@@ -85,8 +85,8 @@ describe("M3 四港均衡分流与港内多边形安全泊位", function()
     assert.are.equal(25, #byDir.west)
     assert.are.equal(25, #byDir.east)
 
-    for _, positions in pairs(byDir) do
-      assert_pairwise_separated(positions, MIN_PAIR_DISTANCE)
+    for _, dir in ipairs({ "north", "south", "west", "east" }) do
+      assert_pairwise_separated(byDir[dir], MIN_PAIR_DISTANCE)
     end
 
     local loads = harbor_router.get_harbor_loads(router)
@@ -311,5 +311,97 @@ describe("M3 四港均衡分流与港内多边形安全泊位", function()
     assert.are.equal("m1_q1", promoted[1].accountKey)
     assert.are.equal("m1_q2", promoted[2].accountKey)
     assert.are.equal(0, #harbor_router.get_wait_queue(singleRouter))
+  end)
+
+  it("已出船在港内移离原出生泊位后释放旧泊位，且排队更新出船号时同步刷新尺寸与朝向", function()
+    local m1Scene = require("common.m1.scene_config").get_scene()
+    local singleRouter = harbor_router.new(m1Scene)
+    local slots = harbor_router.compute_safe_berths(m1Scene.harbor)
+
+    -- 仅保留 slots[1] 与 slots[2] 两个可用泊位，其余用障碍堵住
+    local blockers = {}
+    for index = 3, #slots do
+      blockers[#blockers + 1] = { id = "blk_" .. tostring(index), position = slots[index], radius = HULL_RADIUS }
+    end
+    harbor_router.set_harbor_blockers(singleRouter, "east", blockers)
+
+    -- s1 拿到 slots[1] 并确认出船，然后驶移至 slots[2]
+    local r1 = harbor_router.reserve(singleRouter, { accountKey = "s1", voyageId = "v1", nowSeconds = 1 })
+    assert.are.equal("reserved", r1.status)
+    assert.are.same(slots[1], r1.reservation.position)
+    harbor_router.confirm_spawn(singleRouter, "s1", "v1", 2)
+    local moved = harbor_router.update_ship_position(singleRouter, "s1", slots[2], 90)
+    assert.are.equal("in_harbor", moved.status)
+
+    -- s1 已在港内移离 slots[1]，新船 s2 应当可以复用 slots[1]，而非被旧 berthPosition 锁死
+    local r2 = harbor_router.reserve(singleRouter, { accountKey = "s2", voyageId = "v2", nowSeconds = 3 })
+    assert.are.equal("reserved", r2.status)
+    assert.are.same(slots[1], r2.reservation.position)
+
+    -- 此时两个泊位全满，s3 入队后以新 voyageId 刷新 scale/headingDeg/hullSize
+    local q3 = harbor_router.reserve(singleRouter, {
+      accountKey = "s3",
+      voyageId = "v3_old",
+      headingDeg = 15,
+      scale = 1.0,
+      nowSeconds = 4,
+    })
+    assert.are.equal("queued", q3.status)
+    local updated = harbor_router.reserve(singleRouter, {
+      accountKey = "s3",
+      voyageId = "v3_new",
+      headingDeg = 135,
+      scale = 1.145,
+      hullSize = { x = 4.0, y = 2.0, z = 6.0 },
+      nowSeconds = 5,
+    })
+    assert.are.equal("queued", updated.status)
+    assert.is_true(updated.reused)
+    local queueSnap = harbor_router.get_wait_queue(singleRouter)
+    assert.are.equal("v3_new", queueSnap[1].voyageId)
+    assert.are.equal(135, queueSnap[1].headingDeg)
+    assert.is_near(1.145, queueSnap[1].scale, 1e-9)
+
+    -- 解除障碍并释放 s2，s3 出队后应按更新后的尺寸和朝向落位
+    harbor_router.set_harbor_blockers(singleRouter, "east", {})
+    local s3Assign = harbor_router.get_assignment(singleRouter, "s3")
+    assert.is_not_nil(s3Assign)
+    assert.are.equal("v3_new", s3Assign.voyageId)
+    assert.are.equal(135, s3Assign.headingDeg)
+    local expectedRadius = math.sqrt((2.0 * 1.145) ^ 2 + (3.0 * 1.145) ^ 2)
+    assert.is_near(expectedRadius, s3Assign.hullRadius, 1e-9)
+  end)
+
+  it("支持十杀超神缩放（scale = 1.5^(1/3)）泊位安全边界与双船防重叠约束", function()
+    local bounty_rules = require("common.m3.bounty_rules")
+    local scene = sea_map.get_scene()
+    local router = harbor_router.new(scene)
+    local godlikeScale = bounty_rules.GODLIKE_AXIS_SCALE
+    local godlikeRadius = HULL_RADIUS * godlikeScale
+    local godlikeWallClearance = godlikeRadius + harbor_router.SHORE_BUFFER_METERS
+    local godlikeGateClearance = godlikeRadius + harbor_router.GATE_BUFFER_METERS
+    local godlikeMinPair = 2 * godlikeRadius + harbor_router.SHIP_BUFFER
+
+    local byDir = { north = {}, south = {}, west = {}, east = {} }
+    for index = 1, 20 do
+      local res = harbor_router.reserve(router, {
+        accountKey = "god_" .. tostring(index),
+        voyageId = "vg_" .. tostring(index),
+        scale = godlikeScale,
+        headingDeg = (index * 37) % 360,
+        nowSeconds = index,
+      })
+      assert.are.equal("reserved", res.status)
+      local rec = res.reservation
+      assert.is_near(godlikeRadius, rec.hullRadius, 1e-9)
+      local harbor = scene.harborByDir[rec.harborDir]
+      assert_safe_in_harbor(harbor, rec.position, godlikeWallClearance, godlikeGateClearance)
+      byDir[rec.harborDir][#byDir[rec.harborDir] + 1] = rec.position
+    end
+
+    for _, dir in ipairs({ "north", "south", "west", "east" }) do
+      assert.are.equal(5, #byDir[dir])
+      assert_pairwise_separated(byDir[dir], godlikeMinPair)
+    end
   end)
 end)

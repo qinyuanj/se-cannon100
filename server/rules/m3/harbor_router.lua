@@ -13,10 +13,12 @@ local HULL = constants.SHIP_HULL_SIZE
 harbor_router.SHIP_COLLISION_RADIUS = constants.SHIP_COLLISION_RADIUS
 harbor_router.HULL_RADIUS = math.sqrt((HULL.x / 2) ^ 2 + (HULL.z / 2) ^ 2)
 harbor_router.SHIP_BUFFER = 0.2
+harbor_router.SHORE_BUFFER_METERS = 0.5
+harbor_router.GATE_BUFFER_METERS = 2.0
 harbor_router.MIN_SHIP_SPACING = 2 * harbor_router.HULL_RADIUS + harbor_router.SHIP_BUFFER
 harbor_router.BERTH_GRID_STEP = 6.7
-harbor_router.WALL_CLEARANCE = harbor_router.HULL_RADIUS + 0.5
-harbor_router.GATE_CLEARANCE = harbor_router.HULL_RADIUS + 2.0
+harbor_router.WALL_CLEARANCE = harbor_router.HULL_RADIUS + harbor_router.SHORE_BUFFER_METERS
+harbor_router.GATE_CLEARANCE = harbor_router.HULL_RADIUS + harbor_router.GATE_BUFFER_METERS
 
 local function is_finite(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -34,19 +36,7 @@ local function copy_point(point, fallbackY)
   }
 end
 
-local function point_segment_distance_squared(px, pz, ax, az, bx, bz)
-  local dx, dz = bx - ax, bz - az
-  local lengthSquared = dx * dx + dz * dz
-  if lengthSquared <= EPSILON * EPSILON then
-    local ox, oz = px - ax, pz - az
-    return ox * ox + oz * oz
-  end
-  local ratio = ((px - ax) * dx + (pz - az) * dz) / lengthSquared
-  ratio = math.max(0, math.min(1, ratio))
-  local cx, cz = ax + dx * ratio, az + dz * ratio
-  local ox, oz = px - cx, pz - cz
-  return ox * ox + oz * oz
-end
+local point_segment_distance_squared = sea_map.point_segment_distance_squared
 
 local function hull_radius_from_request(request)
   local hull = (type(request) == "table" and type(request.hullSize) == "table") and request.hullSize or HULL
@@ -111,9 +101,9 @@ function harbor_router.compute_safe_berths(harbor, opts)
   local spacing = is_finite(options.spacing) and options.spacing > 0
     and options.spacing or math.max(2 * shipRadius + harbor_router.SHIP_BUFFER, harbor_router.BERTH_GRID_STEP)
   local wallClearance = is_finite(options.wallClearance) and options.wallClearance >= 0
-    and options.wallClearance or (shipRadius + 0.5)
+    and options.wallClearance or (shipRadius + harbor_router.SHORE_BUFFER_METERS)
   local gateClearance = is_finite(options.gateClearance) and options.gateClearance >= 0
-    and options.gateClearance or (shipRadius + 2.0)
+    and options.gateClearance or (shipRadius + harbor_router.GATE_BUFFER_METERS)
 
   local minX, maxX = math.huge, -math.huge
   local minZ, maxZ = math.huge, -math.huge
@@ -182,9 +172,6 @@ local function is_slot_clear(harborState, point, shipRadius, extraShips)
     if overlaps_circle(point.x, point.z, entry.position.x, entry.position.z, minDist) then
       return false
     end
-    if entry.berthPosition and overlaps_circle(point.x, point.z, entry.berthPosition.x, entry.berthPosition.z, minDist) then
-      return false
-    end
   end
   local blockers = harborState.blockers
   for index = 1, #blockers do
@@ -211,8 +198,8 @@ end
 
 local function find_free_berth(harborState, shipRadius, halfX, halfZ, headingDeg, extraShips)
   local harbor = harborState.harbor
-  local wallClearance = shipRadius + 0.5
-  local gateClearance = shipRadius + 2.0
+  local wallClearance = shipRadius + harbor_router.SHORE_BUFFER_METERS
+  local gateClearance = shipRadius + harbor_router.GATE_BUFFER_METERS
   local slots = harborState.safeBerths
   for index = 1, #slots do
     local candidate = slots[index]
@@ -357,6 +344,18 @@ function harbor_router.reserve(router, request, extraShips)
     local queued = router.waitQueue[index]
     if queued.accountKey == request.accountKey then
       queued.voyageId = request.voyageId
+      if is_finite(request.headingDeg) then
+        queued.headingDeg = request.headingDeg
+      end
+      if type(request.hullSize) == "table" then
+        queued.hullSize = { x = request.hullSize.x, y = request.hullSize.y, z = request.hullSize.z }
+      end
+      if is_finite(request.scale) and request.scale > 0 then
+        queued.scale = request.scale
+      end
+      if is_finite(request.nowSeconds) then
+        queued.nowSeconds = request.nowSeconds
+      end
       return {
         status = "queued",
         queuePosition = index,

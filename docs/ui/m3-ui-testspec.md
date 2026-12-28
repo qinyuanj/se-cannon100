@@ -4,7 +4,7 @@
 
 | 字段 | 值 |
 |------|-----|
-| 模块路径 | `client.rules.m3.hud_layout` / `client.rules.m3.stats_panel_view` / `client.rules.m3.activity_panel_view` / `client.rules.m3.broadcast_banner_view`（由 M3-E1 宿主视图层统一装配） |
+| 模块路径 | `client.rules.m3.hud_layout` / `client.rules.m3.stats_panel_view` / `client.rules.m3.activity_panel_view` / `client.rules.m3.broadcast_banner_view`（由 M3-INT2 宿主视图层统一装配，由 M3-E1 集中集成试玩验收） |
 | 入口方法 | `M.Init()` — 显式初始化主屏 HUD 与统计/活动弹窗节点树 |
 | 挂载根节点 | `euiManager:GetRootNode()` |
 
@@ -306,8 +306,8 @@
 
 | 节点 | 属性变化 | 持续时间 |
 |------|---------|---------|
-| `panel_marqueeBar` | Visible = true | 每条 `BANNER_DURATION_SECONDS` 秒 |
-| `rtxt_marqueeBanner` | 依次展示终结广播富文本与新连杀广播富文本 | 每条 `BANNER_DURATION_SECONDS` 秒 |
+| `panel_marqueeBar` | Visible = true | 每条 `DEFAULT_BANNER_DURATION_SECONDS` 秒 |
+| `rtxt_marqueeBanner` | 依次展示终结广播富文本与新连杀广播富文本 | 每条 `DEFAULT_BANNER_DURATION_SECONDS` 秒 |
 
 **结束态：**
 
@@ -327,31 +327,33 @@
 
 | 常量名 | 值 | 用途 |
 |--------|-----|------|
-| `BASE_WIDTH` | 1920 | 响应式布局基准屏幕宽度（像素） |
-| `BASE_HEIGHT` | 1080 | 响应式布局基准屏幕高度（像素） |
-| `SAFE_INSET_BASE` | 20 | 基准分辨率下四周安全边距（像素） |
-| `TOP5_EXPANDED_HEIGHT` | 256 | 左上赏格前五展开态高度（像素） |
-| `TOP5_COLLAPSED_HEIGHT` | 46 | 左上赏格前五收起态高度（像素） |
-| `AMMO_SLOT_COUNT` | 5 | 下方中央固定弹位数量 |
-| `DEFAULT_AMMO_SLOT_INDEX` | 2 | 新档默认选中弹位序号（第 2 格霰弹） |
-| `DEFAULT_AMMO_ID` | 1 | 新档默认选中弹药业务编号（霰弹） |
-| `YI_THRESHOLD_WAN` | 10000 | 万贝里进位至亿贝里的严格阈值（大于此值才进位） |
-| `ZHAO_THRESHOLD_WAN` | 100000000 | 亿贝里进位至兆贝里的严格阈值（大于此值才进位） |
-| `STATS_COLUMN_COUNT` | 9 | 同服实时五榜共用列数 |
-| `TITLE_FONT_SIZE_DELTA` | 3 | 船顶称号相对玩家名的字号增量（比名字大 3 字号） |
-| `DEFAULT_NAME_FONT_SIZE` | 20 | 船顶玩家名默认字号 |
-| `RED_NAME_STREAK_THRESHOLD` | 5 | 触发红名与终结广播的连杀下限 |
-| `GODLIKE_STREAK_THRESHOLD` | 10 | 切换超神模板与 1.5 倍体积的连杀下限 |
-| `BANNER_DURATION_SECONDS` | 4 | 单条独立走马灯广播的展示时长（秒） |
-| `SIGN_IN_TOTAL_DIAMONDS` | 4300 | 七日签到累计总钻石数 |
-| `INVITE_TOTAL_DIAMONDS` | 12820 | 邀请首次进图五档累计总钻石数 |
-| `FAN_CLUB_MAX_LEVEL` | 30 | 粉丝团策划最高奖励等级 |
-| `FAN_CLUB_DEFAULT_VERIFIED_MAX_LEVEL` | 3 | 粉丝团平台接口已核实默认等级上限 |
-| `ENTRY_SKIN_DIAMOND_PRICE` | 6800 | 免费活动进度条对齐的入门皮肤钻石价 |
+| `hud_layout.BASE_WIDTH` | 1920 | 响应式布局基准屏幕宽度（像素） |
+| `hud_layout.BASE_HEIGHT` | 1080 | 响应式布局基准屏幕高度（像素） |
+| `hud_layout.SAFE_INSET_BASE` | 20 | 基准分辨率下四周安全边距（像素） |
+| `hud_layout.TOP5_EXPANDED_HEIGHT` | 256 | 左上赏格前五展开态高度（像素） |
+| `hud_layout.TOP5_COLLAPSED_HEIGHT` | 46 | 左上赏格前五收起态高度（像素） |
+| `hud_layout.AMMO_SLOT_COUNT` | 5 | 下方中央固定弹位数量 |
+| `hud_layout.DEFAULT_AMMO_SLOT_INDEX` | 2 | 新档默认选中弹位序号（第 2 格霰弹） |
+| `hud_layout.DEFAULT_AMMO_ID` | 1 | 新档默认选中弹药业务编号（霰弹） |
+| `currency_format.YI_THRESHOLD_WAN` | 10000 | 万贝里进位至亿贝里的严格阈值（大于此值才进位） |
+| `currency_format.ZHAO_THRESHOLD_WAN` | 100000000 | 亿贝里进位至兆贝里的严格阈值（大于此值才进位） |
+| `stats_panel_view.STATS_COLUMN_COUNT` | 9 | 同服实时五榜共用列数 |
+| `broadcast_banner_view.TITLE_FONT_SIZE_DELTA` | 3 | 船顶称号相对玩家名的字号增量（比名字大 3 字号） |
+| `broadcast_banner_view.DEFAULT_NAME_FONT_SIZE` | 20 | 船顶玩家名默认字号 |
+| `broadcast_banner_view.RED_NAME_STREAK_THRESHOLD` | 5 | 触发红名与终结广播的连杀下限（同步 `bounty_rules.RED_NAME_STREAK`） |
+| `broadcast_banner_view.GODLIKE_STREAK_THRESHOLD` | 10 | 切换超神模板与 1.5 倍体积的连杀下限（同步 `bounty_rules.GODLIKE_STREAK`） |
+| `broadcast_banner_view.GODLIKE_VOLUME_FACTOR` | 1.5 | 十杀超神船体体积倍率（同步 `bounty_rules.GODLIKE_VOLUME_FACTOR`） |
+| `broadcast_banner_view.GODLIKE_AXIS_SCALE` | 1.144714... | 十杀超神单轴线性缩放 `1.5^(1/3)`（同步 `bounty_rules.GODLIKE_AXIS_SCALE`） |
+| `broadcast_banner_view.DEFAULT_BANNER_DURATION_SECONDS` | 4 | 单条独立走马灯广播的展示时长（秒） |
+| `activity_panel_view.SIGN_IN_TOTAL_DIAMONDS` | 4300 | 七日签到累计总钻石数（同步 `activity_catalog`） |
+| `activity_panel_view.INVITE_TOTAL_DIAMONDS` | 12820 | 邀请首次进图五档累计总钻石数（同步 `activity_catalog`） |
+| `activity_panel_view.FAN_CLUB_MAX_LEVEL` | 30 | 粉丝团策划最高奖励等级（同步 `activity_catalog`） |
+| `activity_panel_view.FAN_CLUB_DEFAULT_VERIFIED_MAX_LEVEL` | 3 | 粉丝团平台接口已核实默认等级上限（同步 `activity_catalog`） |
+| `activity_panel_view.ENTRY_SKIN_DIAMOND_PRICE` | 6800 | 免费活动进度条对齐的入门皮肤钻石价（同步 `commerce_catalog`） |
 
 ## 五、设计意图
 
-本套 UI 视图规则模块覆盖《百人海战大乱斗》M3 阶段完整战斗主屏 HUD、同服实时五榜与历史三榜数据统计面板、免费活动任务面板、独立双广播走马灯以及船顶称号与红名表现。所有模块保持纯 Lua 零引擎依赖，先通过离线单测与本地 HTML 预览验证视觉布局和数学无重叠边界，再交由 M3-E1 宿主装配层统一创建运行时 EggyUI 节点并完成实机截图验收。
+本套 UI 视图规则模块覆盖《百人海战大乱斗》M3 阶段完整战斗主屏 HUD、同服实时五榜与历史三榜数据统计面板、免费活动任务面板、独立双广播走马灯以及船顶称号与红名表现。所有模块保持纯 Lua 零引擎依赖，先通过离线单测与本地 HTML 预览验证视觉布局和数学无重叠边界，再交由 M3-INT2 宿主装配层统一创建运行时 EggyUI 节点，并由 M3-E1 完成集中集成试玩与实机截图验收。
 
 主屏采用以 1920x1080 为基准的等比安全区缩放策略，确保在 1280x720、1920x1080、2560x1440 等主流 PC 分辨率下，左上可收起赏格前五、顶部五功能入口、右上货币条、顶部独立走马灯行、左下舵盘、下方中央五固定弹位以及右下战斗动作簇彼此保持明确间距且严格无重叠。其中下方五固定弹位锁定为「实心弹、霰弹、链弹、爆破弹、燃烧弹」顺序、新档默认选中第 2 格霰弹，右下自瞄开关严格锚定在鱼雷按钮正上方，避免玩家误触。
 

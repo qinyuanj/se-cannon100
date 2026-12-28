@@ -24,19 +24,7 @@ local function is_non_negative(value)
   return is_finite(value) and value >= 0
 end
 
-local function point_segment_distance_squared(px, pz, ax, az, bx, bz)
-  local dx, dz = bx - ax, bz - az
-  local lengthSquared = dx * dx + dz * dz
-  if lengthSquared <= EPSILON * EPSILON then
-    local ox, oz = px - ax, pz - az
-    return ox * ox + oz * oz
-  end
-  local ratio = ((px - ax) * dx + (pz - az) * dz) / lengthSquared
-  ratio = math.max(0, math.min(1, ratio))
-  local cx, cz = ax + dx * ratio, az + dz * ratio
-  local ox, oz = px - cx, pz - cz
-  return ox * ox + oz * oz
-end
+local point_segment_distance_squared = sea_map.point_segment_distance_squared
 
 local function inside_harbor_or_margin(harbor, x, z, margin)
   if type(harbor) ~= "table" or type(harbor.boundary) ~= "table" or #harbor.boundary < 3 then
@@ -109,19 +97,12 @@ function sea_obstacles.in_any_harbor(obstacles, position, margin)
   end
   local clearance = margin or 0
   assert(is_non_negative(clearance), "margin must be a finite non-negative number")
-  local harbors = obstacles.harbors
-  if type(harbors) == "table" and #harbors > 0 then
-    for index = 1, #harbors do
-      local harbor = harbors[index]
-      if inside_harbor_or_margin(harbor, position.x, position.z, clearance) then
-        return true, harbor
-      end
+  local harbors = obstacles.harbors or {}
+  for index = 1, #harbors do
+    local harbor = harbors[index]
+    if inside_harbor_or_margin(harbor, position.x, position.z, clearance) then
+      return true, harbor
     end
-    return false, nil
-  end
-  if type(obstacles.harbor) == "table"
-    and inside_harbor_or_margin(obstacles.harbor, position.x, position.z, clearance) then
-    return true, obstacles.harbor
   end
   return false, nil
 end

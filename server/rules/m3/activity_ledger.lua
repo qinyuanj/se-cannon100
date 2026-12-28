@@ -20,14 +20,6 @@ local function is_non_negative_integer(value)
   return type(value) == "number" and math.type(value) == "integer" and value >= 0
 end
 
-local function is_positive_integer(value)
-  return type(value) == "number" and math.type(value) == "integer" and value >= 1
-end
-
-local function is_non_empty_string(value)
-  return type(value) == "string" and #value > 0
-end
-
 local function ensure_state(state)
   if type(state) == "table" and state.schemaVersion == 1 and type(state.wallet) == "table" then
     return deep_copy(state)
@@ -111,7 +103,6 @@ function activity_ledger.new_state(seed)
           and deep_copy(srcFanClub.pendingVerification)
         or nil,
     },
-    ownedSkins = type(src.ownedSkins) == "table" and deep_copy(src.ownedSkins) or {},
   }
 end
 
@@ -614,83 +605,6 @@ function activity_ledger.reconcile_fan_club(state, req)
         and deep_copy(nextState.fanClub.pendingVerification)
       or nil,
     beriBalance = nextState.wallet.beri,
-  }
-end
-
----使用活动账本中的钻石余额购买指定皮肤（校验未拥有与余额充足，失败返回精确差额 shortfall）。
----@param state table
----@param req table
----@return table
----@return table
-function activity_ledger.purchase_skin_with_diamonds(state, req)
-  local nextState = ensure_state(state)
-  if type(req) ~= "table" then
-    return nextState, {
-      ok = false,
-      mutated = false,
-      reason = "invalid_request",
-      spentDiamonds = 0,
-      diamondsBalance = nextState.wallet.diamonds,
-    }
-  end
-
-  local skinId = req.skinId
-  local priceDiamonds = req.priceDiamonds
-  if not is_non_empty_string(skinId) then
-    return nextState, {
-      ok = false,
-      mutated = false,
-      reason = "invalid_skin_id",
-      spentDiamonds = 0,
-      diamondsBalance = nextState.wallet.diamonds,
-    }
-  end
-  if not is_positive_integer(priceDiamonds) then
-    return nextState, {
-      ok = false,
-      mutated = false,
-      reason = "invalid_price",
-      skinId = skinId,
-      spentDiamonds = 0,
-      diamondsBalance = nextState.wallet.diamonds,
-    }
-  end
-
-  if nextState.ownedSkins[skinId] ~= nil then
-    return nextState, {
-      ok = false,
-      mutated = false,
-      reason = "skin_already_owned",
-      skinId = skinId,
-      spentDiamonds = 0,
-      diamondsBalance = nextState.wallet.diamonds,
-    }
-  end
-
-  if nextState.wallet.diamonds < priceDiamonds then
-    return nextState, {
-      ok = false,
-      mutated = false,
-      reason = "insufficient_diamonds",
-      skinId = skinId,
-      shortfall = priceDiamonds - nextState.wallet.diamonds,
-      spentDiamonds = 0,
-      diamondsBalance = nextState.wallet.diamonds,
-    }
-  end
-
-  nextState.wallet.diamonds = nextState.wallet.diamonds - priceDiamonds
-  nextState.ownedSkins[skinId] = {
-    priceDiamonds = priceDiamonds,
-    purchasedAtSeconds = req.serverTimeSeconds,
-  }
-
-  return nextState, {
-    ok = true,
-    mutated = true,
-    skinId = skinId,
-    spentDiamonds = priceDiamonds,
-    diamondsBalance = nextState.wallet.diamonds,
   }
 end
 

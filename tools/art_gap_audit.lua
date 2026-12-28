@@ -149,6 +149,35 @@ local function list_dir_files(dirPath)
   return out
 end
 
+local function list_dir_files_recursive(dirPath, relPrefix, out)
+  out = out or {}
+  if lfs.attributes(dirPath, "mode") ~= "directory" then
+    return out
+  end
+  local ok, iter, state, ctrl = pcall(lfs.dir, dirPath)
+  if not ok then
+    return out
+  end
+  local names = {}
+  for name in iter, state, ctrl do
+    if name ~= "." and name ~= ".." then
+      names[#names + 1] = name
+    end
+  end
+  table.sort(names)
+  for _, name in ipairs(names) do
+    local fullPath = dirPath .. "/" .. name
+    local relPath = relPrefix and (relPrefix .. "/" .. name) or name
+    local mode = lfs.attributes(fullPath, "mode")
+    if mode == "file" then
+      out[#out + 1] = relPath
+    elseif mode == "directory" then
+      list_dir_files_recursive(fullPath, relPath, out)
+    end
+  end
+  return out
+end
+
 --- 解析 PNG 二进制头、颜色通道透明能力及 IEND 完整性。
 ---@param bytes string
 ---@return table
@@ -248,6 +277,7 @@ function M.audit(opts)
 
   local gaps = official_catalog.list_gaps()
   local expectedIconNames = {}
+  local expectedShopPaths = {}
   local items = {}
   local failures = {}
 
@@ -266,6 +296,13 @@ function M.audit(opts)
     local isSkin = entry.productionPath == M.PRODUCTION_PATHS.SKIN_PREVIEW
     if isSkin then
       summary.expectedSkinPreview = summary.expectedSkinPreview + 1
+      local skinKey = entry.key:match("^icon_goods_(skin_%d%d)$")
+      if skinKey then
+        expectedShopPaths[string.format("shop/%s/%s_shop_card_512x512.png", skinKey, skinKey)] = true
+        expectedShopPaths[string.format("shop/%s/%s_shop_hero_1024x1024.png", skinKey, skinKey)] = true
+        expectedShopPaths[string.format("shop/%s_shop_card_512x512.png", skinKey)] = true
+        expectedShopPaths[string.format("shop/%s_shop_hero_1024x1024.png", skinKey)] = true
+      end
     else
       summary.expectedCustom2d = summary.expectedCustom2d + 1
       expectedIconNames[entry.key .. "_512x512.png"] = true
@@ -355,6 +392,12 @@ function M.audit(opts)
       unexpectedFiles[#unexpectedFiles + 1] = "icons_2d/" .. fileName
     end
   end
+  for _, relShopPath in ipairs(list_dir_files_recursive(previewDir .. "/shop", "shop")) do
+    if not expectedShopPaths[relShopPath] then
+      unexpectedFiles[#unexpectedFiles + 1] = relShopPath
+    end
+  end
+  table.sort(unexpectedFiles)
   summary.unexpectedIconCount = #unexpectedFiles
 
   return {
@@ -451,13 +494,17 @@ function M.render_review_board_html(receipt)
       .. table.concat(escaped, "、") .. "</div>\n"
   end
 
+  local expectedTotal = summary.expectedTotal or #(receipt.items or {})
+  local expectedCustom2d = summary.expectedCustom2d or 0
+  local expectedSkinPreview = summary.expectedSkinPreview or 0
+
   local parts = {
     '<!doctype html>',
     '<html lang="zh-CN">',
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
-    '<title>M3 美术缺口全量审图板（32 项）</title>',
+    string.format('<title>M3 美术缺口全量审图板（%d 项）</title>', expectedTotal),
     '<style>',
     ':root {',
     '  --bg: #eef4f5;',
@@ -537,26 +584,30 @@ function M.render_review_board_html(receipt)
     '<div class="page">',
     '  <header class="hero">',
     '    <div class="hero-copy">',
-    '      <h1>M3 全量美术缺口审图板（32 项）</h1>',
-    '      <p>汇总 22 项定制 2D 图标（512×512 透明底 PNG）与 10 款战舰皮肤商店预览图，对照 <code>common/assets/official_catalog.lua</code> 临时占位 URI 供维护者离线签收。</p>',
+    string.format('      <h1>M3 全量美术缺口审图板（%d 项）</h1>', expectedTotal),
+    string.format(
+      '      <p>汇总 %d 项定制 2D 图标（512×512 透明底 PNG）与 %d 款战舰皮肤商店预览图，对照 <code>common/assets/official_catalog.lua</code> 临时占位 URI 供维护者离线签收。</p>',
+      expectedCustom2d,
+      expectedSkinPreview
+    ),
     '      <p>离线验收边界：本审图板仅读取本地预览目录，不触发云端上传，不写入宿主编辑器。</p>',
     '    </div>',
     '    <aside class="hero-status">',
     string.format('      <span class="badge %s">%s</span>', statusBadgeClass, statusBadgeText),
     string.format('      <div class="stat-line">总计通过：<strong>%d / %d</strong>（失败 %d）</div>',
-      summary.passedTotal or 0, summary.expectedTotal or 0, summary.failedTotal or 0),
+      summary.passedTotal or 0, expectedTotal, summary.failedTotal or 0),
     string.format('      <div class="stat-line">定制 2D 图标：<strong>%d / %d</strong> · 皮肤预览：<strong>%d / %d</strong></div>',
-      summary.passedCustom2d or 0, summary.expectedCustom2d or 0,
-      summary.passedSkinPreview or 0, summary.expectedSkinPreview or 0),
+      summary.passedCustom2d or 0, expectedCustom2d,
+      summary.passedSkinPreview or 0, expectedSkinPreview),
     string.format('      <div class="stat-line">目录版本：<code>%s</code> · 协议：<code>%s</code></div>',
       escape_html(receipt.catalogVersion or "-"), escape_html(receipt.schemaVersion or "-")),
     '    </aside>',
     '  </header>',
     unexpectedBanner .. '  <section class="toolbar">',
     '    <div class="btn-group" id="pathFilters">',
-    '      <button class="btn active" data-filter="all">全部 (32)</button>',
-    '      <button class="btn" data-filter="custom_2d_art_upload">定制 2D 图标 (22)</button>',
-    '      <button class="btn" data-filter="hull_migration_preview_capture">皮肤预览 (10)</button>',
+    string.format('      <button class="btn active" data-filter="all">全部 (%d)</button>', expectedTotal),
+    string.format('      <button class="btn" data-filter="custom_2d_art_upload">定制 2D 图标 (%d)</button>', expectedCustom2d),
+    string.format('      <button class="btn" data-filter="hull_migration_preview_capture">皮肤预览 (%d)</button>', expectedSkinPreview),
     '      <button class="btn" data-filter="fail">仅看异常</button>',
     '    </div>',
     '    <div class="btn-group" id="stageSwitch">',

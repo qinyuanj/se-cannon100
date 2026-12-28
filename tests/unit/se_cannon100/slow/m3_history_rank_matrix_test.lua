@@ -3,35 +3,9 @@
 -- 组 B（120 组）：跨服已有高分正值起步下 5 个净击杀修订的 5! 全排列乱序提交、旧服滞后高分写拦截与写失败重传补更。
 local history_schema = require("common.m3.history_rank_schema")
 local history_sync = require("server.rules.m3.history_rank_sync")
+local m3_helpers = require("tests.support.m3_test_helpers")
 
-local function generate_permutations(items)
-  local results = {}
-  local current = {}
-  local used = {}
-  local n = #items
-
-  local function backtrack(depth)
-    if depth > n then
-      local copy = {}
-      for i = 1, n do
-        copy[i] = current[i]
-      end
-      results[#results + 1] = copy
-      return
-    end
-    for i = 1, n do
-      if not used[i] then
-        used[i] = true
-        current[depth] = items[i]
-        backtrack(depth + 1)
-        used[i] = false
-      end
-    end
-  end
-
-  backtrack(1)
-  return results
-end
+local generate_permutations = m3_helpers.generate_permutations
 
 local function count_strict_prefix_maxima(perm, initialRevision)
   local maxRev = initialRevision
@@ -46,90 +20,9 @@ local function count_strict_prefix_maxima(perm, initialRevision)
 end
 
 local function create_net_kills_store(initialEntry)
-  local record = nil
-  if initialEntry then
-    record = {
-      value = initialEntry.value,
-      metas = {
-        revision = tostring(initialEntry.revision),
-        boardId = history_schema.BOARD_IDS.NET_KILLS,
-        accountKey = initialEntry.accountKey,
-      },
-    }
-  end
-
-  local nonIntegerWrites = 0
-  local failNext = false
-
-  local store = {}
-
-  function store:fail_next_once()
-    failNext = true
-  end
-
-  function store:peek()
-    if not record then
-      return nil, nil
-    end
-    return record.value, record.metas
-  end
-
-  function store:non_integer_write_count()
-    return nonIntegerWrites
-  end
-
-  function store.update(accountKey, transformFn)
-    if failNext then
-      failNext = false
-      error("transient_ordered_write_error", 0)
-    end
-    local currentVal = record and record.value or nil
-    local keyInfo = nil
-    if record then
-      local metasSnapshot = {}
-      for k, v in pairs(record.metas) do
-        metasSnapshot[k] = v
-      end
-      keyInfo = {
-        Key = accountKey,
-        Metas = metasSnapshot,
-        GetMetaDatas = function()
-          local out = {}
-          for k, v in pairs(metasSnapshot) do
-            out[k] = v
-          end
-          return out
-        end,
-      }
-    end
-    local nextVal, setOpts = transformFn(currentVal, keyInfo)
-    if nextVal == nil then
-      return nil, keyInfo
-    end
-    if not history_schema.is_valid_integer(nextVal) then
-      nonIntegerWrites = nonIntegerWrites + 1
-      error("non_integer_ordered_write", 0)
-    end
-    local nextMetas = {}
-    if type(setOpts) == "table" and type(setOpts.Metas) == "table" then
-      for k, v in pairs(setOpts.Metas) do
-        nextMetas[k] = tostring(v)
-      end
-    end
-    record = {
-      value = math.floor(nextVal),
-      metas = nextMetas,
-    }
-    return record.value, {
-      Key = accountKey,
-      Metas = nextMetas,
-      GetMetaDatas = function()
-        return nextMetas
-      end,
-    }
-  end
-
-  return store
+  return m3_helpers.make_ordered_store_stub(history_schema.BOARD_IDS.NET_KILLS, {
+    initialEntry = initialEntry,
+  })
 end
 
 local function submit_direct_update(store, accountKey, revision, value)
@@ -249,7 +142,7 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
       coldAcceptedTotal = coldAcceptedTotal + acceptedCount
       coldStaleRejectedTotal = coldStaleRejectedTotal + staleRejectedCount
 
-      local finalVal, finalMetas = store:peek()
+      local finalVal, finalMetas = store:peek(accountKey)
       assert.are.equal(-1, finalVal)
       assert.are.equal("5", finalMetas.revision)
       assert.are.equal(0, store:non_integer_write_count())
@@ -268,7 +161,7 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
         coldPostReplayRejected = coldPostReplayRejected + 1
       end
 
-      local afterReplayVal, afterReplayMetas = store:peek()
+      local afterReplayVal, afterReplayMetas = store:peek(accountKey)
       assert.are.equal(-1, afterReplayVal)
       assert.are.equal("5", afterReplayMetas.revision)
       passedCases = passedCases + 1
@@ -300,7 +193,7 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
       for i = 1, #perm do
         if i == 1 then
           -- 注入首笔瞬态写失败并验证重试后可正常收敛
-          store:fail_next_once()
+          store:queue_fault(accountKey, "transient_ordered_write_error")
           local okFail = submit_direct_update(store, accountKey, perm[i].revision, perm[i].value)
           assert.is_false(okFail)
           faultRecoveredCount = faultRecoveredCount + 1
@@ -332,7 +225,7 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
       resumeAcceptedTotal = resumeAcceptedTotal + acceptedCount
       resumeStaleRejectedTotal = resumeStaleRejectedTotal + staleRejectedCount
 
-      local finalVal, finalMetas = store:peek()
+      local finalVal, finalMetas = store:peek(accountKey)
       assert.are.equal(-2, finalVal)
       assert.are.equal("15", finalMetas.revision)
       assert.are.equal(0, store:non_integer_write_count())

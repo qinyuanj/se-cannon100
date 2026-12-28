@@ -761,14 +761,6 @@ function commerce_catalog.resolve_delivery_target(envCatalog, descriptor)
   return matchedItem, matchedBy
 end
 
-function commerce_catalog.is_binding_ready_for_runtime(item)
-  return type(item) == "table"
-    and is_non_empty_string(item.rawId)
-    and is_positive_integer(item.commodityId)
-    and type(item.commodityInfos) == "table"
-    and #item.commodityInfos > 0
-end
-
 function commerce_catalog.validate_unique_bindings(envCatalog)
   local conflicts = {}
   if type(envCatalog) ~= "table" or type(envCatalog.items) ~= "table" then

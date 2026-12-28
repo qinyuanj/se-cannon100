@@ -41,25 +41,12 @@ local function sort_entries_for_board(entries, boardId)
     list[index] = entries[index]
   end
   table.sort(list, function(first, second)
-    if boardId == BOARDS.BOUNTY then
-      if first.alive ~= second.alive then
-        return first.alive == true
-      end
-      if first.alive then
-        if first.liveBountyValue ~= second.liveBountyValue then
-          return first.liveBountyValue > second.liveBountyValue
-        end
-      end
-      local firstTime = first.achievedAt[boardId]
-      local secondTime = second.achievedAt[boardId]
-      if firstTime ~= secondTime then
-        return firstTime < secondTime
-      end
-      return first.accountKey < second.accountKey
-    end
     local firstScore = score_for_board(first, boardId)
     local secondScore = score_for_board(second, boardId)
-    if firstScore ~= secondScore then
+    if (firstScore ~= nil) ~= (secondScore ~= nil) then
+      return firstScore ~= nil
+    end
+    if firstScore ~= nil and firstScore ~= secondScore then
       return firstScore > secondScore
     end
     local firstTime = first.achievedAt[boardId]
@@ -105,11 +92,7 @@ local function compute_rankings(self)
     local top = sorted[1]
     if top then
       local topScore = score_for_board(top, boardId)
-      local eligible = topScore ~= nil and topScore > 0
-      if boardId == BOARDS.BOUNTY then
-        eligible = top.alive == true and eligible
-      end
-      if eligible then
+      if topScore ~= nil and topScore > 0 then
         leaders[boardId] = {
           accountKey = top.accountKey,
           playerId = top.playerId,
@@ -194,6 +177,7 @@ function live_leaderboard.new()
     _version = 0,
     _cache = nil,
     _processedDeaths = {},
+    _pendingReceipts = {},
     _broadcastQueue = {},
     _broadcastSeq = 0,
   }, Leaderboard)
@@ -250,6 +234,7 @@ function Leaderboard:enter_player(dto, nowSeconds)
     displayName = dto.displayName or dto.playerId or dto.accountKey,
     level = level,
     xpQuarters = xpQuarters,
+    pendingPosthumousXpQuarters = 0,
     kills = kills,
     deaths = deaths,
     netKills = kills - deaths,
@@ -274,7 +259,7 @@ function Leaderboard:enter_player(dto, nowSeconds)
   return { ok = true, accountKey = dto.accountKey, version = self._version }
 end
 
-function Leaderboard:leave_player(accountKey, _nowSeconds)
+function Leaderboard:leave_player(accountKey)
   local entry = self._players[accountKey]
   if not entry then
     return { ok = false, reason = "player_not_found" }
@@ -284,6 +269,7 @@ function Leaderboard:leave_player(accountKey, _nowSeconds)
     playerId = entry.playerId,
     level = entry.level,
     xpQuarters = entry.xpQuarters,
+    pendingPosthumousXpQuarters = entry.pendingPosthumousXpQuarters,
     walletBeri = entry.walletBeri,
     lifetimeEarnedBounty = entry.lifetimeEarnedBounty,
     lifetimeMaxBounty = entry.lifetimeMaxBounty,
@@ -318,6 +304,28 @@ local function apply_death_state(entry, nowSeconds)
   entry.liveBountyValue = nil
   update_achieved(entry, BOARDS.NET_KILLS, oldNetKills, entry.netKills, nowSeconds)
   update_achieved(entry, BOARDS.BOUNTY, oldLiveBounty, nil, nowSeconds)
+end
+
+local function apply_xp_quarters(entry, rawXpQuarters)
+  if rawXpQuarters <= 0 then
+    return 0
+  end
+  if entry.level >= growth.MAX_LEVEL then
+    entry.xpQuarters = 0
+    return 0
+  end
+  local granted = growth.grant_xp(
+    { level = entry.level, xpQuarters = entry.xpQuarters, skills = {}, choices = {} },
+    rawXpQuarters
+  )
+  if not granted.ok then
+    return 0
+  end
+  local beforeTotal = growth.cumulative_xp_quarters({ level = entry.level, xpQuarters = entry.xpQuarters })
+  local afterTotal = growth.cumulative_xp_quarters(granted.growth)
+  entry.level = granted.growth.level
+  entry.xpQuarters = granted.growth.xpQuarters
+  return afterTotal - beforeTotal
 end
 
 local function push_broadcast(self, broadcasts, payload)
@@ -391,20 +399,13 @@ function Leaderboard:record_kill(event)
     rawXpQuarters = growth.level_info(frozenLevel).killXp * 4
   end
   local xpGrantedQuarters = 0
-  if killer.level < growth.MAX_LEVEL then
-    local granted = growth.grant_xp(
-      { level = killer.level, xpQuarters = killer.xpQuarters, skills = {}, choices = {} },
-      rawXpQuarters
-    )
-    if granted.ok then
-      local beforeTotal = growth.cumulative_xp_quarters({ level = killer.level, xpQuarters = killer.xpQuarters })
-      local afterTotal = growth.cumulative_xp_quarters(granted.growth)
-      xpGrantedQuarters = afterTotal - beforeTotal
-      killer.level = granted.growth.level
-      killer.xpQuarters = granted.growth.xpQuarters
-    end
-  else
-    killer.xpQuarters = 0
+  local deferredXpQuarters = 0
+  if killer.alive then
+    xpGrantedQuarters = apply_xp_quarters(killer, rawXpQuarters)
+  elseif rawXpQuarters > 0 then
+    -- 阵亡后在途弹产生的经验挂起至复活惩罚后入账，避免被普通/立即复活清经验吞掉。
+    killer.pendingPosthumousXpQuarters = killer.pendingPosthumousXpQuarters + rawXpQuarters
+    deferredXpQuarters = rawXpQuarters
   end
 
   local terminatorAwarded = false
@@ -469,12 +470,14 @@ function Leaderboard:record_kill(event)
     })
   end
 
+  local alreadyReceiptConfirmed = self._pendingReceipts[event.deathId] == true
+  self._pendingReceipts[event.deathId] = nil
   self._processedDeaths[event.deathId] = {
     kind = "kill",
     killerAccountKey = killer.accountKey,
     victimAccountKey = victim.accountKey,
     frozenBounty = frozenBounty,
-    receiptConfirmed = false,
+    receiptConfirmed = alreadyReceiptConfirmed,
   }
   invalidate(self)
 
@@ -494,6 +497,7 @@ function Leaderboard:record_kill(event)
     reward = {
       beri = frozenBounty,
       xpQuarters = xpGrantedQuarters,
+      deferredXpQuarters = deferredXpQuarters,
     },
     terminatorAwarded = terminatorAwarded,
     terminatorAwardCount = terminatorAwardCount,
@@ -508,14 +512,20 @@ function Leaderboard:record_kill_receipt(event)
   end
   local existing = self._processedDeaths[event.deathId]
   if not existing then
-    self._processedDeaths[event.deathId] = {
-      kind = "receipt_only",
-      receiptConfirmed = true,
-    }
+    if self._pendingReceipts[event.deathId] then
+      return {
+        ok = true,
+        duplicate = true,
+        reason = "receipt_already_processed",
+        broadcasts = {},
+      }
+    end
+    self._pendingReceipts[event.deathId] = true
     return {
       ok = true,
-      duplicate = true,
-      reason = "receipt_unknown_noop",
+      duplicate = false,
+      pending = true,
+      deathId = event.deathId,
       broadcasts = {},
     }
   end
@@ -565,6 +575,9 @@ function Leaderboard:revive_player(event)
   if mode ~= "no_penalty" or entry.level >= growth.MAX_LEVEL then
     entry.xpQuarters = 0
   end
+  local pendingXp = entry.pendingPosthumousXpQuarters or 0
+  entry.pendingPosthumousXpQuarters = 0
+  local appliedDeferredXpQuarters = apply_xp_quarters(entry, pendingXp)
   entry.alive = true
   entry.streak = 0
   entry.isRedName = false
@@ -582,6 +595,8 @@ function Leaderboard:revive_player(event)
     accountKey = entry.accountKey,
     mode = mode,
     level = entry.level,
+    xpQuarters = entry.xpQuarters,
+    appliedDeferredXpQuarters = appliedDeferredXpQuarters,
     currentBounty = nextBounty,
     version = self._version,
   }
@@ -620,6 +635,7 @@ function Leaderboard:record_self_death(event)
   local frozenBounty = bounty_rules.current_bounty(entry.level, entry.streak)
   entry.lifetimeMaxBounty = math.max(entry.lifetimeMaxBounty, frozenBounty)
   apply_death_state(entry, now)
+  self._pendingReceipts[event.deathId] = nil
   self._processedDeaths[event.deathId] = {
     kind = "self_death",
     victimAccountKey = entry.accountKey,
@@ -719,18 +735,6 @@ function Leaderboard:get_panel_view(viewerAccountKey, boardId)
     boardId = boardId,
     rows = others,
     selfRow = selfRow,
-    version = self._version,
-  }
-end
-
-function Leaderboard:get_all_boards()
-  local boards = {}
-  for _, boardId in ipairs(BOARD_ORDER) do
-    boards[boardId] = self:get_board(boardId)
-  end
-  return {
-    boards = boards,
-    leaders = self:get_leaders(),
     version = self._version,
   }
 end
