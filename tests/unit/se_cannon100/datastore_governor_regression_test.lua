@@ -1099,4 +1099,246 @@ describe("DataStore 共享准入回归", function()
     assert.is_nil(cold.processedOps["op-b"])
     assert.is_not_nil(cold.processedOps["op-c"])
   end)
+
+  it("E UpdateAsync 回 311 时按关服写时钟起算共享退避，读写均须等到新截止点", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 105 }
+    local bridge = new_bridge(backend, clock)
+    local store = bridge.store
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    local originalUpdate = store.storage.update
+    store.storage.update = function(...)
+      local results = table.pack(pcall(originalUpdate, ...))
+      if not results[1] then bridge.closeClockFloor = 108 end
+      if not results[1] then error(results[2], 0) end
+      return table.unpack(results, 2, results.n)
+    end
+    bridge.closeDeadline = 200
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 2,
+    })
+    local calls = #backend.calls
+    local throttled = mutation(store, alpha, "update-write-clock", clock.now)
+    assert.is_true(throttled.throttled)
+    assert.are.equal(110, throttled.retryAtSeconds)
+    assert.are.equal(2, throttled.sharedRetryAfterSeconds)
+    assert.are.equal(calls + 1, #backend.calls)
+
+    clock.now = 108
+    calls = #backend.calls
+    local readDenied = store:read_account_profile({
+      accountKey = "alpha", nowSeconds = clock.now, requestId = "blocked-read",
+    })
+    assert.is_false(readDenied.ok)
+    assert.is_true(readDenied.notDispatched)
+    assert.are.equal(calls, #backend.calls)
+    local writeDenied = mutation(store, alpha, "blocked-write", clock.now)
+    assert.is_true(writeDenied.notDispatched)
+    assert.are.equal(calls, #backend.calls)
+
+    clock.now = 110
+    calls = #backend.calls
+    assert.is_true(store:read_account_profile({
+      accountKey = "alpha", nowSeconds = clock.now, requestId = "recovered-read",
+    }).ok)
+    assert.are.equal(calls + 1, #backend.calls)
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+  end)
+
+  it("B 同一 Store 换代后旧会话挂起的核对读不得交回成功回执或改动新租约", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "takeover-readback"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalGet = store.storage.get
+    local pauseNext = false
+    store.storage.get = function(...)
+      local itself, value, keyInfo = pcall(originalGet, ...)
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("old-snapshot")
+      end
+      if not itself then error(value, 0) end
+      return value, keyInfo
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "old_reply_lost" })
+    pauseNext = true
+    local oldCall = coroutine.create(function() return mutation(store, alpha, "op-old", now) end)
+    local resumed, marker = coroutine.resume(oldCall)
+    assert.is_true(resumed)
+    assert.are.equal("old-snapshot", marker)
+
+    assert.is_true(store:release_entry(release_params(alpha, "old-release"), now).ok)
+    local replacement = account("alpha", "entry-new")
+    replacement.ownerId = "owner-new-alpha"
+    local reacquired = store:acquire_entry(replacement, now)
+    assert.is_true(reacquired.ok)
+    assert.are.equal(2, reacquired.epoch)
+
+    local oldResumed, oldResult = coroutine.resume(oldCall)
+    assert.is_true(oldResumed)
+    assert.is_false(oldResult.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, oldResult.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_LOST, oldResult.reason)
+    local current = store:get_active_lease("alpha")
+    assert.are.equal("entry-new", current.entryId)
+    assert.are.equal(2, current.epoch)
+    assert.are.equal("owner-new-alpha", current.ownerId)
+    local cold = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.is_not_nil(cold.processedOps["op-old"])
+    assert.is_nil(cold.processedOps["op-new"])
+  end)
+
+  it("B 两笔在途写入都丢回包时均保留待核对，重试各自先回读且不重派 Update", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "two-unknowns"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalUpdate = store.storage.update
+    local originalGet = store.storage.get
+    local firstUpdate, failNextRead = true, false
+    store.storage.update = function(key, transform)
+      if firstUpdate then
+        firstUpdate = false
+        local committed = pcall(originalUpdate, key, transform)
+        assert.is_true(committed)
+        coroutine.yield("a-committed")
+        error({ message = "a_reply_lost" }, 0)
+      end
+      local ok, value, keyInfo = pcall(originalUpdate, key, transform)
+      if not ok then
+        failNextRead = true
+        error(value, 0)
+      end
+      return value, keyInfo
+    end
+    store.storage.get = function(...)
+      if failNextRead then
+        failNextRead = false
+        error({ message = "rejected", code = 311, retryAfterSeconds = 2 }, 0)
+      end
+      return originalGet(...)
+    end
+    local function updateCount()
+      local count = 0
+      for _, call in ipairs(backend.calls) do
+        if call.op == "update" then count = count + 1 end
+      end
+      return count
+    end
+    local baselineUpdates = updateCount()
+    local firstCall = coroutine.create(function() return mutation(store, alpha, "op-a", now) end)
+    local started, marker = coroutine.resume(firstCall)
+    assert.is_true(started)
+    assert.are.equal("a-committed", marker)
+
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "b_reply_lost" })
+    local second = mutation(store, alpha, "op-b", now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, second.status)
+    assert.is_true(second.readbackDeferred)
+    local resumed, first = coroutine.resume(firstCall)
+    assert.is_true(resumed)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+    assert.is_true(first.readbackRequired)
+    local pending = store.activeLeases["alpha"].pendingReadbacks
+    assert.are.equal("op-a", pending["op-a"].opId)
+    assert.are.equal("op-b", pending["op-b"].opId)
+    assert.are.equal(baselineUpdates + 2, updateCount())
+
+    now = 102
+    local calls = #backend.calls
+    local secondRetry = mutation(store, alpha, "op-b", now)
+    assert.is_true(secondRetry.ok)
+    assert.is_true(secondRetry.recoveredFromUnknown)
+    assert.are.equal(calls + 1, #backend.calls)
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+    assert.are.equal(baselineUpdates + 2, updateCount())
+
+    calls = #backend.calls
+    local firstRetry = mutation(store, alpha, "op-a", now)
+    assert.is_true(firstRetry.ok)
+    assert.is_true(firstRetry.recoveredFromUnknown)
+    assert.are.equal(calls + 1, #backend.calls)
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+    assert.are.equal(baselineUpdates + 2, updateCount())
+    assert.is_nil(store.activeLeases["alpha"].pendingReadback)
+  end)
+
+  it("B 首次写后回读挂起期间新操作登记未决时，旧调用凭自身已落盘证明成功且不重派 Update", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "first-readback-race"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalUpdate, originalGet = store.storage.update, store.storage.get
+    local pauseNextRead, failNextRead, firstUpdate = false, false, true
+    store.storage.update = function(...)
+      if firstUpdate then
+        firstUpdate = false
+        return originalUpdate(...)
+      end
+      local ok, value, keyInfo = pcall(originalUpdate, ...)
+      if not ok then
+        failNextRead = true
+        error(value, 0)
+      end
+      return value, keyInfo
+    end
+    store.storage.get = function(...)
+      if failNextRead then
+        failNextRead = false
+        error({ message = "rejected", code = 311, retryAfterSeconds = 2 }, 0)
+      end
+      local value, keyInfo = originalGet(...)
+      if pauseNextRead then
+        pauseNextRead = false
+        coroutine.yield("a-read-snapshot")
+      end
+      return value, keyInfo
+    end
+    local function updateCount()
+      local count = 0
+      for _, call in ipairs(backend.calls) do
+        if call.op == "update" then count = count + 1 end
+      end
+      return count
+    end
+    local baselineUpdates = updateCount()
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "a_reply_lost" })
+    pauseNextRead = true
+    local firstCall = coroutine.create(function() return mutation(store, alpha, "op-a", now) end)
+    local started, marker = coroutine.resume(firstCall)
+    assert.is_true(started)
+    assert.are.equal("a-read-snapshot", marker)
+
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "b_reply_lost" })
+    local second = mutation(store, alpha, "op-b", now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, second.status)
+    assert.is_true(second.readbackDeferred)
+    assert.are.equal(baselineUpdates + 2, updateCount())
+
+    local calls = #backend.calls
+    local resumed, first = coroutine.resume(firstCall)
+    assert.is_true(resumed)
+    assert.is_true(first.ok)
+    assert.is_true(first.recoveredFromUnknown)
+    assert.are.equal("op-a", first.opId)
+    assert.are.equal(calls, #backend.calls)
+    assert.are.equal(baselineUpdates + 2, updateCount())
+    local pending = store.activeLeases["alpha"].pendingReadbacks
+    assert.is_nil(pending["op-a"])
+    assert.are.equal("op-b", pending["op-b"].opId)
+  end)
 end)

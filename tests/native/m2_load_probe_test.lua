@@ -450,6 +450,50 @@ describe("样板负载 PC 探针", function()
       "retry-after 数值 311 不得被误认成错误码 311")
   end)
 
+  it("J Update 空回包后真实再次派发计作变更重试，回读本身不计数", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadempty"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_empty", scope, "world")
+    local rawUpdate, rawGet = storage.update, storage.get
+    local hollowNext = false
+    storage.update = function(key, transform)
+      if hollowNext then
+        hollowNext = false
+        local current = rawGet(key, { UseCache = false })
+        assert.is_not_nil(transform(current, nil))
+        return nil, nil
+      end
+      return rawUpdate(key, transform)
+    end
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "empty-a", ownerId = "owner-empty",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local baseline = bridge.readLoadStats()
+    hollowNext = true
+    local result = store:apply_account_mutation({
+      accountKey = "alpha", entryId = "empty-a", opType = "test_progress", opId = "empty-op",
+      mutator = function(draft)
+        draft.testProgress = draft.testProgress + 1
+        return true, { testProgress = draft.testProgress }
+      end,
+    }, bus.now)
+    assert.is_true(result.ok)
+    assert.is_true(result.retriedAfterReconcile)
+    local after = bridge.readLoadStats()
+    assert.equal(1, stats.empty)
+    assert.equal(1, stats.mutationRetries)
+    assert.equal(baseline.dispatches.updates + 2, after.dispatches.updates)
+    assert.equal(baseline.dispatches.reads + 1, after.dispatches.reads)
+    assert.equal(baseline.retries + 1, after.retries)
+  end)
+
   it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadacquirestats"

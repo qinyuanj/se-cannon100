@@ -306,9 +306,10 @@ return function(engine, bridge, full, persistent)
     end)
     stats.writing = stats.writing - 1
     if frame and frame.retryState and frame.requestKey then
-      if ok then
+      if ok and value ~= nil then
         frame.retryState[frame.requestKey] = nil
       else
+        -- 空回包也被存储层视为结果未知，后续真实派发属于重试。
         frame.retryState[frame.requestKey] = "update"
       end
     end

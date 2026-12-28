@@ -466,11 +466,12 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
     local transformRan = false
     -- 平台可能在同一次调用内重入转换，只有显式冲突重试才重新取时。
     local attemptNow = resolve_now(store, opts.nowSeconds)
-    if write_deadline_reached(store, opts, attemptNow) then return write_timeout() end
+    local admissionNow = write_clock_now(store, attemptNow)
+    if admissionNow >= write_deadline(store, opts) then return write_timeout() end
     local ticket, admission = store.governor:acquire({
       kind = "update",
       priority = priority,
-      nowSeconds = attemptNow,
+      nowSeconds = admissionNow,
       deadlineSeconds = write_deadline(store, opts),
     })
     if not ticket then
@@ -485,7 +486,7 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
       return nextValue
     end)
     if active then active.writesInFlight = active.writesInFlight - 1 end
-    local completionNow = resolve_now(store, opts.nowSeconds)
+    local completionNow = write_clock_now(store, resolve_now(store, opts.nowSeconds))
     local errorClass = nil
     local errorMessage = nil
     if not ok then
@@ -1876,7 +1877,8 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     local retryAfter = outcome.retryAfterSeconds
     if shared and (not retryAfter or shared > retryAfter) then retryAfter = shared end
     local resultOp = resultOpId or params.opId
-    local ownsPending = active.pendingReadback ~= nil and active.pendingReadback.opId == resultOp
+    local pendingMap = active.pendingReadbacks
+    local ownsPending = type(pendingMap) == "table" and pendingMap[resultOp] ~= nil
     local readbackRequired = outcome.readbackRequired == true or outcome.transformRan == true
       or ownsPending
     local readbackDeferred = outcome.readbackDeferred == true
@@ -1921,8 +1923,30 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     }
   end
 
-  local function reconcile_pending_readback()
-    local pending = active.pendingReadback
+  local function pending_entries()
+    if type(active.pendingReadbacks) ~= "table" then active.pendingReadbacks = {} end
+    return active.pendingReadbacks
+  end
+
+  local function drop_pending(pending)
+    local entries = pending_entries()
+    if entries[pending.opId] ~= pending then return false end
+    entries[pending.opId] = nil
+    active.pendingReadbackVersion = (active.pendingReadbackVersion or 0) + 1
+    if active.pendingReadback == pending then
+      local newest = nil
+      for _, entry in pairs(entries) do
+        if newest == nil or entry.sequence > newest.sequence then newest = entry end
+      end
+      active.pendingReadback = newest
+    end
+    return true
+  end
+
+  local function reconcile_pending_readback(pending)
+    pending = pending or active.pendingReadback
+    if pending == nil then return "none" end
+    local versionAtDispatch = active.pendingReadbackVersion or 0
     local readbackNow = resolve_now(self, nowSeconds)
     local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
       nowSeconds = readbackNow,
@@ -1931,16 +1955,35 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       priority = account_write_priority(self, params.accountKey, nil),
     })
     if not recOk then
-      if active.pendingReadback ~= pending then
-        return "stale", nil, readMetadata
-      end
+      if pending_entries()[pending.opId] ~= pending then return "stale", nil, readMetadata end
       return "deferred", nil, readMetadata
     end
-    -- 读取可能在宿主处让出；只有槽仍属于本次核对时才能更新基线和清槽。
-    if active.pendingReadback ~= pending then
+    -- 读取可能在宿主处让出；同一 Store 换代后旧会话不得提交成功回执。
+    if self.activeLeases[params.accountKey] ~= active then
+      return "lost", {
+        ok = false,
+        status = profile_schema.COMMIT_STATUS.CANCELLED,
+        reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+        recoveredOpId = pending.opId,
+        opId = params.opId,
+        attempts = pending.attempts,
+      }, readMetadata
+    end
+    local entries = pending_entries()
+    local registered = entries[pending.opId] == pending
+    local versionChanged = (active.pendingReadbackVersion or 0) ~= versionAtDispatch
+    local snapshotCommitsPending = type(latestRecord) == "table"
+      and type(latestRecord.processedOps) == "table"
+      and latestRecord.processedOps[pending.opId] ~= nil
+    -- 登记代次变化时，旧读只能证明自己那一笔已经落盘；不得清别人的槽或据此重写。
+    if versionChanged then
+      if pending.opId ~= params.opId or not snapshotCommitsPending then
+        return "stale", nil, readMetadata
+      end
+    elseif not registered then
       return "stale", nil, readMetadata
     end
-    active.pendingReadback = nil
+    if registered then drop_pending(pending) end
     local responseNow = resolve_now(self, readbackNow)
     if type(latestRecord) == "table" and type(latestRecord.processedOps) == "table" then
       local committedOp = latestRecord.processedOps[pending.opId]
@@ -1970,7 +2013,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
           active.renewedAtSeconds = recovered.lease.renewedAtSeconds
         end
-        -- 账号只有一个待核对槽；旧操作确认落盘后更新基线，但不能把它的回执交给新操作。
+        -- 旧操作确认落盘后更新基线，但不能把它的回执交给新操作。
         if pending.opId ~= params.opId then
           return "prior_recovered", nil, readMetadata
         end
@@ -1994,29 +2037,32 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
 
   local retriedAfterReconcile = false
   local function register_pending(outcome)
-    local current = active.pendingReadback
-    if current ~= nil and current.opId ~= params.opId then
-      return false
+    local entries = pending_entries()
+    local entry = entries[params.opId]
+    if entry == nil then
+      active.pendingReadbackSeq = (active.pendingReadbackSeq or 0) + 1
+      entry = { opId = params.opId, sequence = active.pendingReadbackSeq }
+      entries[params.opId] = entry
     end
-    active.pendingReadback = {
-      opId = params.opId,
-      reason = outcome.reason,
-      error = outcome.error,
-      attempts = outcome.attempts,
-    }
+    entry.reason = outcome.reason
+    entry.error = outcome.error
+    entry.attempts = outcome.attempts
+    active.pendingReadback = entry
+    active.pendingReadbackVersion = (active.pendingReadbackVersion or 0) + 1
     return true
   end
   local pendingBefore = active.pendingReadback
   if pendingBefore then
-    local status, recovered, readMetadata = reconcile_pending_readback()
-    if status == "recovered" then return recovered end
+    local target = pending_entries()[params.opId] or pendingBefore
+    local status, recovered, readMetadata = reconcile_pending_readback(target)
+    if status == "recovered" or status == "lost" then return recovered end
     if status == "prior_recovered" then
       retriedAfterReconcile = false
     elseif status == "deferred" then
       return finalize_unknown({
-        reason = pendingBefore.reason,
-        error = pendingBefore.error,
-        attempts = pendingBefore.attempts,
+        reason = target.reason,
+        error = target.error,
+        attempts = target.attempts,
         transformRan = false,
         notDispatched = true,
         queued = readMetadata and readMetadata.queued == true or false,
@@ -2029,20 +2075,18 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         retryAfterSeconds = readMetadata and readMetadata.retryAfterSeconds or nil,
         retryAtSeconds = readMetadata and readMetadata.retryAtSeconds or nil,
         retryable = true,
-      }, pendingBefore.opId)
+      }, target.opId)
     elseif status == "stale" then
-      if active.pendingReadback ~= nil then
-        return finalize_unknown({
-          reason = "readback_superseded",
-          transformRan = false,
-          notDispatched = true,
-          queued = true,
-          retryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
-          sharedRetryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
-        }, params.opId)
-      end
+      return finalize_unknown({
+        reason = "readback_superseded",
+        transformRan = false,
+        notDispatched = true,
+        queued = true,
+        retryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+        sharedRetryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+      }, params.opId)
     else
-      retriedAfterReconcile = pendingBefore.opId == params.opId
+      retriedAfterReconcile = target.opId == params.opId
     end
   end
 
@@ -2055,9 +2099,10 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     and not outcome.conflictExhausted and is_non_empty_string(params.opId) then
     local registered = register_pending(outcome)
     if registered and not is_read_cooling_down(self, resolve_now(self, nowSeconds)) then
-      local status, recoveredOrNil, readMetadata = reconcile_pending_readback()
-      if status == "recovered" then return recoveredOrNil end
-      if status == "deferred" then
+      local ownPending = pending_entries()[params.opId]
+      local status, recoveredOrNil, readMetadata = reconcile_pending_readback(ownPending)
+      if status == "recovered" or status == "lost" then return recoveredOrNil end
+      if status == "deferred" or status == "stale" then
         outcome.readbackDeferred = true
         outcome.readMetadata = readMetadata
         outcome.readThrottled = readMetadata and readMetadata.throttled == true or false
