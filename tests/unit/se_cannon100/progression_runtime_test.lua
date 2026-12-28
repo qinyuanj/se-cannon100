@@ -100,9 +100,9 @@ describe("主档与战斗的双端入口", function()
     assert.are.same({ 10 }, bus:record().growth.skills)
   end)
 
-  it("M2 存档在正式通道切换已购弹种并按发射时的链弹结算，M1 拒绝越级装配", function()
+  it("低级船也可切换已购弹种并按发射时的链弹结算，拒绝装配未购弹种", function()
     local bus, receipts = start(function(profile)
-      profile.growth = { level = 3, xpQuarters = 0, skills = { 10, 19, 27 }, choices = {} }
+      profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
       profile.equipment.owned = { 1, 3, 5, 6, 14, 20 }
       profile.equipment.ammoId = 3
     end)
@@ -132,8 +132,31 @@ describe("主档与战斗的双端入口", function()
     assert(m1.client:send_ship_action({ action = "select_ammo", ammoId = 5 }))
     m1:step(0)
     m1:drain()
-    assert.are.equal("invalid_ammo", rejected[1].reason)
+    assert.are.equal("ammo_not_owned", rejected[1].reason)
     assert.are.equal(1, m1:record().equipment.ammoId)
+  end)
+
+  it("直购 48 磅炮补齐前置，同号重发只扣一次差价", function()
+    for _, case in ipairs({
+      { owned = { 1, 6, 14, 20 }, cost = 8070 },
+      { owned = { 1, 6, 14, 15, 16, 20 }, cost = 7800 },
+    }) do
+      local bus, receipts = start(function(profile)
+        profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+        profile.equipment.owned = case.owned
+        profile.wallet.beriBalance = 9000
+      end)
+      local request = assert(bus.client:send_ship_action({ action = "purchase_equipment", itemId = 19 }))
+      bus:step(0)
+      bus:drain()
+      assert.is_true(receipts[1].accepted)
+      bus.remote:FireServer(request)
+      bus:drain()
+      local view = bus.client.syncState.currentSnapshot.combat
+      assert.are.equal(9000 - case.cost, view.growth.balance)
+      assert.are.equal(view.growth.balance, bus:record().wallet.beriBalance)
+      assert.are.same({ 6, 14, 15, 16, 17, 18, 19, 20 }, view.equipment.owned)
+    end
   end)
 
   it("正式损管请求在战斗步生效，同号仅一次并同步全部十次恢复", function()
@@ -397,6 +420,58 @@ describe("正式齐射、击沉双档与回港", function()
     bus:drain()
     bus:drain()
   end
+
+  it("续档选 27 买帆，普通复活降阶停用，重学自动恢复且只扣一次", function()
+    local stats = require("common.m2.ship_stats")
+    local bus, receipts, service, bridge = start(function(profile)
+      profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
+      profile.equipment = { ammoId = 2, owned = { 1, 2, 6, 14, 20 } }
+      profile.wallet.beriBalance = 320
+    end)
+    join_opponent(bus, service, bridge)
+    local function submit(intent)
+      local msg = assert(bus.client:send_ship_action(intent))
+      bus:step(0)
+      bus.remote:FireServer(msg)
+      bus:drain()
+      return receipts[#receipts]
+    end
+    local function learn(batch)
+      service:credit_reward(bus.server, bus:session(), {
+        eventType = "chest", businessId = batch, xpQuarters = 600,
+      })
+      bus:drain()
+      local view = bus.client.syncState.currentSnapshot.combat.growth
+      assert.are.same({ 3, 0, 1, 27 }, { view.level, view.experience, view.pendingChoices, view.choices[3] })
+      assert.is_true(submit({ action = "choose_skill", skillId = 27, choiceNumber = 3 }).accepted)
+    end
+    local function check_ship(level, speed)
+      local view = bus.client.syncState.currentSnapshot.combat
+      assert.are.same({ level, 20, 2, speed }, {
+        view.growth.level, view.growth.balance, view.ammoId, stats.resolve(view).speed,
+      })
+      local saved = bridge.store:read_account_profile({ accountKey = "alpha" }).record
+      assert.are.same({ 1, 2, 6, 7, 14, 20 }, saved.equipment.owned)
+      assert.are.equal(20, saved.wallet.beriBalance)
+      assert.are.equal(speed, stats.resolve(saved).speed)
+    end
+    local buy = { action = "purchase_equipment", itemId = 7 }
+    assert.are.equal("hull_tier_required", submit(buy).reason)
+    learn("first")
+    assert.is_true(submit(buy).accepted)
+    check_ship(3, 13)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+    bus.server:update_combat_state(bus:session(), { hp = 40, cooldowns = {} })
+    fire_back(bus, line_up(bus))
+    bus:step(1.25)
+    bus:drain()
+    revive(bus, bus:session())
+    check_ship(2, 10)
+    assert.are.same({ 10, 19 }, bus:record().growth.skills)
+    assert.are.equal(27, bus:record().deathHistory[1].removedSkill)
+    learn("again")
+    check_ship(3, 13)
+  end)
 
   it("争宝七步从双船满血到两次普通复活，实心弹、连杀和双档奖励各记一次", function()
     local draws = { 160, 70 }

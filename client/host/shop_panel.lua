@@ -511,6 +511,7 @@ function PanelMethods:_sync_death_shop_notice()
 end
 
 function PanelMethods:open_ammo_shop()
+  if not self.ammoShopState.open then self.ammoShopState.notice = nil end
   local snapshot = self:_current_snapshot()
   if snapshot then
     ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
@@ -696,7 +697,7 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
     return true
   end
 
-  if (payload.action == "purchase_ammo" or payload.action == "select_ammo")
+  if (payload.action == "purchase_ammo" or payload.action == "purchase_equipment" or payload.action == "select_ammo")
     and payload.accepted ~= nil and payload.operationId ~= nil then
     self:handle_weapon_receipt(runtimeInstance, payload)
     return true

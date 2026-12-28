@@ -337,6 +337,12 @@ function ship_body.create(options)
       end
       return true
     end,
+    onShipSpeedChanged = function(_, session, speed)
+      local ship = manager.controller.shipsByAccount[session.accountKey]
+      if ship and ship.voyageId == session.voyageId then
+        ship.baseSpeed = opts.baseSpeed or speed
+      end
+    end,
     onShipRelocated = function(runtimeInstance, session, destination)
       local ship = manager.controller.shipsByAccount[session.accountKey]
       if not ship or ship.voyageId ~= session.voyageId then return end

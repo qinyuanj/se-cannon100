@@ -100,6 +100,32 @@ local function contains(list, value)
 end
 
 describe("M2 三路复活规则与持久化边界", function()
+  it("旧档满经验且有未决阵亡时先恢复原倒计时，仅免惩罚保留的经验触发补升", function()
+    for _, route in ipairs({ "normal", "revive_safe" }) do
+      local backend = datastore_fixture.new()
+      local store = open_store(backend)
+      assert.is_true(acquire(store, "u_revive", "old", "m1", 100).ok)
+      local old = { level = 2, xpQuarters = 600, skills = { 10, 19 }, choices = {} }
+      seed_profile(store, "old", { growth = old })
+      assert.is_true(new_ledger(store):record_pending_death({
+        accountKey = "u_revive", entryId = "old", deathId = "sunk", voyageId = "ship",
+      }, 101).ok)
+      assert.is_true(store:release_entry({ accountKey = "u_revive", entryId = "old" }, 102).ok)
+      local nextStore = open_store(backend, "next")
+      local joined = acquire(nextStore, "u_revive", "new", "m2", 103).sessionProfileData
+      assert.are.same(old, joined.growth)
+      assert.are.same(old, joined.pendingDeath.growthSnapshot)
+      assert.are.equal(121, joined.pendingDeath.reviveAtSeconds)
+      local result = new_ledger(nextStore):settle_revival({
+        accountKey = "u_revive", entryId = "new", deathId = "sunk", route = route, newVoyageId = "next",
+      }, 121)
+      assert.is_true(result.ok, result.reason)
+      local expected = route == "normal" and { 1, 0, { 10 }, {} } or { 3, 0, { 10, 19 }, { 1, 2, 27 } }
+      local current = result.profile.growth
+      assert.are.same(expected, { current.level, current.xpQuarters, current.skills, current.choices })
+    end
+  end)
+
   it("8 级测试档普通与立即复活数值、免惩罚复活保留数值严格符合路线图 125", function()
     local cases = {
       { route = "normal", newCount = 1, safeCount = 1 },
@@ -609,7 +635,7 @@ describe("M2 三路复活规则与持久化边界", function()
     assert.are.equal(3, r2.profile.growth.level)
 
     local storeM1 = open_store(backend, "writer-m1")
-    local m1Ledger = growth_ledger.new({ profileStore = storeM1, rng = first_index })
+    local m1Ledger = new_ledger(storeM1, 2)
     acquire(storeM1, "u_m1", "entry-m1", "owner-m1", 100)
     assert.is_true(storeM1:apply_account_mutation({
       accountKey = "u_m1", entryId = "entry-m1", opId = "seed-m1-cap",

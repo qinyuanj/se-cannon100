@@ -396,6 +396,49 @@ describe("M1 配件商店 EUI 面板", function()
     assert.is_false(s.panel:is_ammo_shop_open())
   end)
 
+  it("按快照展示前桅购买、停用与恢复，火炮直购显示缺失前置的差价", function()
+    local s = make_scene()
+    local owned = { 6, 14, 20 }
+    local function refresh(level, skills, balance)
+      s.apply_snapshot({
+        growth = { level = level, skills = skills, balance = balance },
+        combat = { equipment = { owned = owned } },
+      })
+    end
+    refresh(2, { 10, 19 }, 320)
+    s.panel:open_ammo_shop()
+    local items = s.panel.ammoShopWidgets.items
+    assert.is_true(items[7].buyButton.Disabled)
+    assert.are.equal("需2阶舰体", items[7].statusLabel.Text)
+    assert.are.equal("48磅炮  8070万贝里", items[19].label.Text)
+    refresh(3, { 10, 19, 27 }, 320)
+    assert.are.equal("前桅横帆  300万贝里", items[7].label.Text)
+    assert.is_false(items[7].buyButton.Disabled)
+    items[7].buyButton.OnClicked:Fire()
+    assert.are.same({ action = "purchase_equipment", itemId = 7 }, s.runtime.sentActions[1])
+    assert.are.equal("核对中", items[7].statusLabel.Text)
+    s.hooks.onWeaponReceipt(s.runtime, {
+      action = "purchase_equipment", accepted = true, operationId = "op-1", snapshotVersion = 2,
+    })
+    owned = { 6, 7, 14, 20 }
+    refresh(3, { 10, 19, 27 }, 20)
+    assert.are.equal("已生效", items[7].statusLabel.Text)
+    assert.matches("购买成功", s.panel.ammoShopWidgets.statusLabel.Text, 1, true)
+    s.panel:close_ammo_shop()
+    refresh(2, { 10, 19 }, 20)
+    s.panel:open_ammo_shop()
+    assert.is_nil(s.panel.ammoShopWidgets.statusLabel.Text:find("购买成功", 1, true))
+    assert.are.equal("已停用", items[7].statusLabel.Text)
+    assert.are.equal("已持有", items[7].buyButton.ButtonText)
+    assert.is_true(items[7].buyButton.Disabled)
+    owned = { 6, 7, 14, 15, 16, 20 }
+    refresh(3, { 10, 19, 27 }, 7800)
+    assert.are.equal("已生效", items[7].statusLabel.Text)
+    assert.are.equal("48磅炮  7800万贝里", items[19].label.Text)
+    items[19].buyButton.OnClicked:Fire()
+    assert.are.same({ action = "purchase_equipment", itemId = 19 }, s.runtime.sentActions[2])
+  end)
+
   it("按 2/1/3/4/5 渲染余额不足、购买核对、到账、手动切弹与重进恢复", function()
     local s = make_scene()
     s.apply_snapshot({ balance = 99 })

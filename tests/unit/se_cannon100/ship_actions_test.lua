@@ -97,13 +97,13 @@ describe("战舰动作", function()
     assert.is_nil(bus.server.areaState.objects[player(bus).voyageId].equipment)
   end)
 
-  it("旧档的未开放弹种保留在主档，本航次仅允许已购且开放的弹种", function()
+  it("旧档恢复已购弹种和当前装配，快照排除未购的爆破弹", function()
     local bus = fixture.start({ requiresRecovery = function() return true end })
     local gear = { ammoId = 3, owned = { 1, 2, 3, 5, 6, 14, 20 } }
     bus.server:complete_recovery("alpha", { equipment = gear })
     local state = bus.client.syncState.currentSnapshot.combat
-    assert.are.equal(1, state.ammoId)
-    assert.are.same({ 1, 2 }, state.ownedAmmo)
+    assert.are.equal(3, state.ammoId)
+    assert.are.same({ 1, 2, 3, 5 }, state.ownedAmmo)
     assert.are.same({ ammoId = 3, owned = { 1, 2, 3, 5, 6, 14, 20 } }, gear)
   end)
 

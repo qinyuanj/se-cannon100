@@ -253,12 +253,14 @@ local actionFields = {
   choose_skill = { choiceNumber = skill_number, skillId = skill_number },
   select_ammo = { ammoId = ammo.is_cannon_ammo },
   purchase_ammo = { ammoId = function(id) return id == 2 end },
+  purchase_equipment = { itemId = is_gear },
   shop = { open = function(value) return type(value) == "boolean" end },
   revive = { route = function(route) return route == "revive_now" or route == "revive_safe" end },
 }
 
 function combat.can_use_while_sunk(action)
-  return action == "shop" or action == "purchase_ammo" or action == "select_ammo" or action == "revive"
+  return action == "shop" or action == "purchase_ammo" or action == "purchase_equipment"
+    or action == "select_ammo" or action == "revive"
 end
 
 local function valid_action_header(msg)

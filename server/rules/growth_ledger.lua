@@ -1,8 +1,7 @@
 local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
-local ship_stats = require("common.m1.ship_stats")
-local m1_weapons = require("common.m1.weapons")
+local weapons = require("common.m2.weapons")
 local revival_rules = require("server.rules.revival")
 local kill_settlement = require("server.rules.kill_settlement")
 
@@ -162,9 +161,9 @@ function growth_ledger.new(config)
   assert(config.is_cannon_ammo == nil or type(config.is_cannon_ammo) == "function", "is_cannon_ammo must be a function")
   return setmetatable({
     profileStore = config.profileStore,
-    maxLevel = config.maxLevel or ship_stats.M1_LEVEL_CAP,
+    maxLevel = config.maxLevel or growth.MAX_LEVEL,
     rng = config.rng,
-    is_cannon_ammo = config.is_cannon_ammo or m1_weapons.is_cannon_ammo,
+    is_cannon_ammo = config.is_cannon_ammo or weapons.is_cannon_ammo,
   }, LedgerMethods)
 end
 

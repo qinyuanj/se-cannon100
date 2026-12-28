@@ -2,9 +2,7 @@ local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
-local m1_weapons = require("common.m1.weapons")
-local m2_weapons = require("common.m2.weapons")
-local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
+local weapons = require("common.m2.weapons")
 
 local revival = {
   ROUTE = {
@@ -383,7 +381,7 @@ function revival.settle(ctx, params, nowSeconds)
     }
     local plannedGrowth, removedSkill
     if route == revival.ROUTE.REVIVE_SAFE then
-      plannedGrowth = growth.ensure_choices(baseGrowth, rng)
+      plannedGrowth = growth.grant_xp(baseGrowth, 0, rng, math.max(maxLevel, baseGrowth.level)).growth
     else
       local penalty = growth.apply_death_penalty(baseGrowth, rng)
       plannedGrowth = penalty.growth
@@ -932,7 +930,6 @@ end
 function revival.build_combat_state(profile, options)
   profile = profile or {}
   local growthData = profile.growth
-  local weapons = growthData and growthData.level > m1_level_cap and m2_weapons or m1_weapons
   local equipment = profile.equipment or equipment_rules.new()
   local ownedAmmo, gear = { 1 }, {}
   for _, id in ipairs(equipment.owned or {}) do
