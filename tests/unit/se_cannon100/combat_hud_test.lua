@@ -1152,4 +1152,102 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeProjectileCount)
     s.combatHud:stop()
   end)
+
+  it("满阶集中交火按目标汇总实际扣血，跨帧续击复用飘字，重复命中不累加", function()
+    local s = make_scene()
+    local objects = {}
+    for index = 1, 32 do
+      local id = "ship" .. index
+      objects[id] = { kind = "ship", id = id, position = vec(index, 0, 8), hp = 2000, maxHp = 2000 }
+    end
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    for shot = 1, 18 do
+      for index = 1, 32 do
+        local ship = objects["ship" .. index]
+        ship.hp = ship.hp - (index == 1 and 40 or 50)
+        local hit = {
+          salvoId = "broadside" .. index, shotIndex = shot, targetVoyageId = ship.id,
+          position = ship.position, hp = ship.hp,
+        }
+        s.hooks.onAreaChanged(s.runtime, objects, hit, index == 1, index == 32)
+        if index == 32 then s.hooks.onAreaChanged(s.runtime, objects, hit, true, true) end
+      end
+      if shot % 6 == 0 then s.tick(0.1) end
+    end
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(32, view.stats.damageTexts)
+    assert.are.equal(32, view.activeFloatCount)
+    assert.are.equal(32, view.activeEffectCount)
+    assert.are.equal(18, view.stats.duplicateHitsIgnored)
+    local damage = {}
+    for _, label in ipairs(damage_labels(s.state)) do
+      damage[label.Parent.Position.x] = label.Text
+    end
+    assert.are.equal("-720", damage[1])
+    for index = 2, 32 do assert.are.equal("-900", damage[index]) end
+    s.state.serverNow = s.state.serverNow + 1.2
+    for index = 1, 2 do
+      objects.ship1.hp = objects.ship1.hp - 40
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "next", shotIndex = index, targetVoyageId = "ship1",
+        position = objects.ship1.position, hp = objects.ship1.hp,
+      }, index == 1, index == 2)
+    end
+    s.tick(0)
+    assert.are.equal(2, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+    s.tick(1.2)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("密集落水不挤占有效命中爆炸，特效到期后可再次显示并随离场清空", function()
+    local s = make_scene()
+    local objects, hits = {}, {}
+    for index = 1, 32 do
+      local id = "ship" .. index
+      objects[id] = { kind = "ship", id = id, position = vec(index, 0, 8), hp = 500, maxHp = 500 }
+      local salvo = make_area_salvo("volley" .. index, s.state.serverNow, {})
+      salvo.voyageId = "ship" .. (index % 32 + 1)
+      salvo.hullTier = 7
+      for shot = 1, 18 do
+        salvo.inFlight[shot] = shot
+        local hit = { salvoId = salvo.id, shotIndex = shot, position = salvo.target }
+        if shot == 18 then
+          hit.targetVoyageId, hit.position, hit.hp = id, objects[id].position, 460
+        end
+        hits[#hits + 1] = hit
+      end
+      objects[salvo.id] = salvo
+    end
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(576, view.activeProjectileCount)
+    assert.are.equal(20, view.activeEffectCount)
+    for index = 1, 32 do
+      objects["volley" .. index] = nil
+      objects["ship" .. index].hp = 460
+    end
+    for i, hit in ipairs(hits) do
+      s.hooks.onAreaChanged(s.runtime, objects, hit, i == 1, i == #hits)
+    end
+    s.tick(0.1)
+    view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(0, view.activeProjectileCount)
+    assert.are.equal(32, view.activeFloatCount)
+    assert.are.equal(72, view.activeEffectCount)
+    assert.are.equal(20, view.stats.muzzleFlashes)
+    assert.are.equal(20, view.stats.waterSplashes)
+    local explosions = {}
+    for _, unit in ipairs(s.world:GetDescendants()) do
+      if unit.Name:match("^fx_vfx_hit_explosion") then explosions[unit.Position.x] = true end
+    end
+    for index = 1, 32 do assert.is_true(explosions[index]) end
+    s.tick(1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    s.hooks.onAreaChanged(s.runtime, objects, { salvoId = "next", shotIndex = 1, position = vec(1, 0, 8) }, true, true)
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    s.hooks.onCharacterRemoving(s.runtime)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+  end)
 end)
