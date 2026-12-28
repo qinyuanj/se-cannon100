@@ -155,6 +155,40 @@ describe("仓库机械契约", function()
     assert.are.same({}, hits, table.concat(hits, "\n"))
   end)
 
+  it("每个测试文件恰好由一个 AgNesse 门禁页面运行，单独列出的文件也在 inputs 中", function()
+    local owners, pages, hits = {}, {}, {}
+    walk("tools/agnesse/AgNesseRoot/Gates", pages)
+    for _, page in ipairs(pages) do
+      local body = read(page)
+      local inputs = assert(body:match("| inputs | ([^|]+) |"), page .. "：缺少 inputs")
+      local command = assert(body:match("| check | exit code of | ([^|]+) | 0 |"), page .. "：缺少命令")
+      for target in (command:match("^busted %-%-run=full (.+)$") or ""):gmatch("%S+") do
+        local files = { target }
+        if not target:match("%.lua$") then
+          files = {}
+          for _, name in ipairs(fs.list_dir(ROOT .. "/" .. target)) do
+            if name:match("_test%.lua$") then files[#files + 1] = target .. "/" .. name end
+          end
+        end
+        for _, file in ipairs(files) do
+          owners[file] = (owners[file] or 0) + 1
+          local declared = false
+          for input in inputs:gmatch("%S+") do
+            declared = declared or input == "." or file == input or file:sub(1, #input + 1) == input .. "/"
+          end
+          if not declared then hits[#hits + 1] = page .. "：inputs 未包含 " .. file end
+        end
+      end
+    end
+    local tests = {}
+    walk("tests", tests)
+    for _, path in ipairs(tests) do
+      if path:match("_test%.lua$") and owners[path] ~= 1 then
+        hits[#hits + 1] = path .. "：应归属 1 个门禁页面，实际 " .. (owners[path] or 0)
+      end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+  end)
   it("静态守卫区分注释、字符串和真正的跨层依赖或沙箱库调用", function()
     local hits = {}
     local sample = [==[

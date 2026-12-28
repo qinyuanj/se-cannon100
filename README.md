@@ -68,6 +68,10 @@ lua tools/cli.lua deploy
 ### 测试与门禁
 
 ```sh
+pwsh -NoProfile -File tools/check.ps1                    # 提交前门禁，只重跑输入有变化的页面
+pwsh -NoProfile -File tools/check.ps1 -Fresh             # CI 与 M1 验收，全部重跑
+pwsh -NoProfile -File tools/check.ps1 -All               # 加上慢页 Revive 与 Growth
+pwsh -NoProfile -File tools/check.ps1 -Page Gameplay     # 只跑一页
 lua tools/cli.lua test                        # 缺省 fast
 lua tools/cli.lua test fast --compact         # 日常玩法开发和仓库边界检查
 pwsh -NoProfile -File tools/check_gameplay.ps1 -SelfTest # TLA+ 模型和两个门禁负例
@@ -80,9 +84,12 @@ lua tools/cli.lua test fast --compact -- --filter=<用例名>
 lua tools/cli.lua emmylua
 ```
 
-- **语法**：CI 对 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的 `.lua` 逐个运行 `luac -p`。
-- **lint**：`luacheck . --no-color --codes` 零告警；配置在 `.luacheckrc`。
-- **fast** 在日常开发和 pre-commit 时运行轻量玩法用例与 [仓库契约](tests/native/repo_contracts_test.lua)，检查跨层依赖、SE 裁剪库和 spoke 门面。
+- **统一入口**：[check.ps1](tools/check.ps1) 用 [AgNesse](https://github.com/unclebob/agnesse) 并行执行 `tools/agnesse/AgNesseRoot/Gates/` 的页面，每页写明输入路径、一条命令与期望退出码。每个测试文件只归一页，由[仓库契约](tests/native/repo_contracts_test.lua)检查。在该目录加 `.md` 页面即可新增门禁。页面缺失、无断言、异常或退出码不符都算失败，日志在 `tmp/agnesse/<运行号>/`。
+- **结果复用**：页面通过后按命令、工具版本和 `inputs` 文件内容记回执，存主检出的 `.toolcache/receipts/`，全部一致时显示「未变」。失败不记回执。新页面漏写 `inputs` 会漏跑，命令读什么就列什么。Luacheck 与 TLC 另按单文件源码、模型和 Lua 导出表复用，存 `tmp/`。`-Fresh` 忽略以上全部。
+- **门禁依赖**：需要 PowerShell 7 与 PATH 中的 Python 3。AgNesse 固定到 `tools/check.ps1` 里的 master commit，首次运行时从源码构建到主检出的 `.toolcache/`，各 worktree 共用。未设 `JAVA_HOME_21_X64` 时下载并校验 Temurin JDK 21（约 205 MB）。升级时改 `agnesseCommit`。
+- **语法**：[lint_test.lua](tests/native/lint_test.lua) 编译加载 `client/`、`common/`、`server/`、`tools/`、`tests/`、`data/` 的全部 `.lua`。
+- **lint**：同一测试按 `.luacheckrc` 运行 Luacheck，要求零告警。单独排查可用 `luacheck . --no-color --codes`。
+- **fast** 在日常开发时运行轻量玩法用例与 [仓库契约](tests/native/repo_contracts_test.lua)，检查跨层依赖、SE 裁剪库和 spoke 门面。
 - **TLA+** 用 Java 21 运行 [TLC](tools/check_gameplay.ps1)，首次自动下载并校验 `tla2tools.jar`。可用 `-Java` 指向本机 Java，或把 Java 加入 PATH。单跑加 `-Model ChestRace`、`-Model CounterKill` 或 `-Model EntryFence`。反例和日志在 `tmp/tlc/<运行号>/`，按[玩法验证表](docs/playtest.md#玩法形式化验证)复跑对应 PC 场景。
 - **game** 在 `fast` 基础上加跑 `tests/unit/se_cannon100/slow/` 的机器人模拟、720 组复活重放和状态枚举。
 - **tools** 单独跑 `tests/native/` 的 CLI、探针与工程检查，以及 `tests/native/slow/` 的传输和 Git 索引测试。
@@ -90,7 +97,7 @@ lua tools/cli.lua emmylua
 - `--compact` 通过时只输出末行汇总，失败时保留完整详情。`--` 之后的参数原样追加给 busted。
 - **emmy**：`emmylua` 用 `emmylua_check` 0.25.1 扫描 `client/`、`common/`、`server/`（排除 tests 与 packages），超出 `tools/emmylua_baseline.txt` 基线的诊断即失败；`--update-baseline` 只在没有超额诊断时收窄基线。
 - **定向变异** 在临时副本中分别破坏 `ship_control` 的重复输入与过期连接守卫、`profile_store` 的账本重放守卫。三条基线必须通过，变异后每条都要触发断言失败，杀除率门槛为 100%。工具错误、语法或运行错误单独报错。
-- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）依次运行语法检查 → Luacheck → TLA+ 与负例自测 → 定向变异 → `lua tools/cli.lua test full --compact` → `lua tools/cli.lua emmylua`。
+- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）运行 `tools/check.ps1 -Fresh`。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
 
 新增测试夹具或依赖外部资料时，用 `--tracked-only` 在临时目录中测试当前 Git 索引。先暂存需要验证的修改，工作区中尚未暂存的修改和被忽略的本地资料不参与该轮检查。
@@ -140,7 +147,7 @@ lua tools/cli.lua git-hook-init
 lua tools/cli.lua worktree-init
 ```
 
-两条都幂等，安装 / 升级同一个 pre-commit：先 `lua tools/cli.lua test fast --compact`，再 `lua tools/cli.lua emmylua`；已有他人的不同 hook 时拒绝覆盖。`--root <检出根>` 可指定目标（缺省为当前仓库 / 当前目录）。
+两条都幂等，安装 / 升级同一个 pre-commit：运行 `tools/check.ps1`；已有他人的不同 hook 时拒绝覆盖。`--root <检出根>` 可指定目标（缺省为当前仓库 / 当前目录）。
 
 ## 目录
 

@@ -62,6 +62,33 @@ local function format_issue(path, issue)
     kind, tostring(issue.code or "???"), luacheck.get_message(issue))
 end
 
+-- 通过的源码按「Luacheck 版本 + 规则 + 路径 + 全文」留底，逐字节一致时不再重查。告警从不留底。
+local CLEAN_DIR = ROOT .. "/tmp/luacheck"
+
+local function clean_record(path)
+  local rules = read_text(".luacheckrc")
+  return CLEAN_DIR .. "/" .. path:gsub("/", "__"),
+    table.concat({ luacheck._VERSION, rules, path, read_text(path) }, "\0")
+end
+
+local function known_clean(path)
+  if os.getenv("SE_AGNESSE_FRESH") == "1" then return false end
+  local file, record = clean_record(path)
+  local handle = io.open(file, "rb")
+  if not handle then return false end
+  local saved = handle:read("a")
+  handle:close()
+  return saved == record
+end
+
+local function remember_clean(path)
+  local file, record = clean_record(path)
+  local handle = io.open(file, "wb")
+  if not handle then return end
+  handle:write(record)
+  handle:close()
+end
+
 describe("repo Lua syntax & Luacheck static lint", function()
   it("Lua 语法契约：全仓 Lua 源码与配置文件均通过编译加载检查", function()
     local files = { ".busted", ".luacheckrc" }
@@ -87,10 +114,15 @@ describe("repo Lua syntax & Luacheck static lint", function()
     table.sort(files)
     assert.is_true(#files >= 10, "Luacheck 扫描文件数异常偏少: " .. tostring(#files))
     local violations = {}
+    lfs.mkdir(ROOT .. "/tmp")
+    lfs.mkdir(CLEAN_DIR)
     for _, path in ipairs(files) do
-      local issues = check_source_with_stack(stack, path, read_text(path))
-      for _, issue in ipairs(issues) do
-        violations[#violations + 1] = format_issue(path, issue)
+      if not known_clean(path) then
+        local issues = check_source_with_stack(stack, path, read_text(path))
+        for _, issue in ipairs(issues) do
+          violations[#violations + 1] = format_issue(path, issue)
+        end
+        if #issues == 0 then remember_clean(path) end
       end
     end
     assert.are.same({}, violations, table.concat(violations, "\n"))

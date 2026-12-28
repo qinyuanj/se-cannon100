@@ -85,30 +85,12 @@ jobs:
           "LUA_PATH=$dest\share\lua\5.4\?.lua;$dest\share\lua\5.4\?\init.lua;.\?.lua;.\?\init.lua" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "LUA_CPATH=$dest\lib\lua\5.4\?.dll;.\?.dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: 检查 Lua 语法
+      - name: 缓存 AgNesse 与 TLC
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolcache
+          key: se-cannon100-toolcache-${{ runner.os }}-${{ hashFiles('tools/check.ps1', 'tools/agnesse/build.ps1', 'tools/check_gameplay.ps1') }}
+
+      - name: 运行 AgNesse 完整门禁
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $files = Get-ChildItem -Path client,common,server,tools,tests,data -Recurse -Filter *.lua
-          foreach ($file in $files) {
-            & luac -p $file.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Lua 语法检查失败: $($file.FullName)" }
-          }
-          Write-Host "luac -p: $($files.Count) 个文件通过"
-
-      - name: 运行 Luacheck 静态检查
-        run: luacheck . --no-color --codes
-
-      - name: 检查 TLA+ 玩法模型与 Lua 转移
-        shell: pwsh
-        run: ./tools/check_gameplay.ps1 -SelfTest
-
-      - name: 验证防重、旧包拒绝与账本重放可拦截定向变异
-        shell: pwsh
-        run: ./tools/check_mutations.ps1
-
-      - name: 运行完整测试
-        run: lua tools/cli.lua test full --compact
-
-      - name: 运行 EmmyLua 诊断门禁
-        run: lua tools/cli.lua emmylua
+        run: ./tools/check.ps1 -Fresh

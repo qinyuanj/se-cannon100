@@ -50,7 +50,7 @@ pwsh -NoProfile -File $accept -OutDir $review -VerifyOnly
 
 ## 玩法形式化验证
 
-改动玩法时先在仓库根运行 `pwsh -NoProfile -File tools/check_gameplay.ps1 -SelfTest`。需要 Java 21，首次运行下载并校验 TLC 1.8.0。自测在临时目录中先拿掉模型，再破坏重复入账守卫，分别要求缺文件和 `WalletCreditInv` 反例导致非零退出。正常模型运行产生的 Lua 转移表、日志和失败轨迹保留在 `tmp/tlc/<运行号>/`。
+改动玩法时先在仓库根运行 `pwsh -NoProfile -File tools/check.ps1 -Page Gameplay`。Java 21 由入口准备，首次运行下载并校验 TLC 1.8.0。自测在临时目录中先拿掉模型，再破坏重复入账守卫，分别要求缺文件和 `WalletCreditInv` 反例导致非零退出。正常模型运行产生的 Lua 转移表、日志和失败轨迹保留在 `tmp/tlc/<运行号>/`。
 
 | 模型 | 从生产规则读取 | 需要复验的玩家操作 |
 | --- | --- | --- |
