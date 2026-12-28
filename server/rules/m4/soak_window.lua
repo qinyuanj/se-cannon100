@@ -1,8 +1,9 @@
 -- M4-A3 百船 600 秒（60×10s）连续交火窗口纯规则计时器（零引擎依赖）。
 -- 不变式：
--- 1. 仅当全部目标席位（默认 100 名本地机器人）均已入场且出港时，才以就绪时刻作为起点启动 600 秒窗口。
+-- 1. 当已出港在线机器人数 >= 目标席位（默认 100，允许 100 主席位 + 10 候补超员）时，按字典序取前 requiredBotCount 名启动 600 秒窗口。
 -- 2. 窗口完结与 60×10s 半开区间分段严格基于起点绝对时间戳比较，禁止浮点累加判断结束。
--- 3. 窗口结束前任意席位离场或退港立即判定中断，重新满员出港后从 0 起算完整 600 秒。
+-- 3. 运行期允许十杀过门入港与阵亡复活回港（不中断窗口）；仅活跃席位离场（remove_bot）判定中断并在凑满出港席位后从 0 重算完整 600 秒。
+-- 4. 操船口径为“出港航行 + 服务端受理开火（accepted=true 且未显式 operated=false）”；舰对舰命中仅认 targetKind="ship" 且需非自伤活跃目标。
 local soak_window = {}
 
 soak_window.WINDOW_DURATION_SECONDS = 600
@@ -52,7 +53,7 @@ local function clone_interruptions(list)
       attempt = item.attempt,
       atSeconds = item.atSeconds,
       windowStartSeconds = item.windowStartSeconds,
-      elapsedBeforeInterrupt = item.elapsedBeforeInterrupt,
+      elapsedBeforeInterruptSeconds = item.elapsedBeforeInterruptSeconds,
       botId = item.botId,
       reason = item.reason,
     }
@@ -63,41 +64,46 @@ end
 local SoakWindowMethods = {}
 SoakWindowMethods.__index = SoakWindowMethods
 
-function SoakWindowMethods:_validate_timestamp(nowSeconds)
+function SoakWindowMethods:_check_timestamp(nowSeconds)
   if not is_finite_number(nowSeconds) then
     return false, "invalid_timestamp"
   end
   if self._lastTimestampSeconds ~= nil and nowSeconds < self._lastTimestampSeconds then
     return false, "timestamp_regression"
   end
-  self._lastTimestampSeconds = nowSeconds
   return true, nil
 end
 
-function SoakWindowMethods:_count_ready_bots()
-  local presentCount = 0
+-- 仅在全部入参校验通过后调用，统一推进单调时钟并处理窗口到期结算。
+function SoakWindowMethods:_commit_timestamp(nowSeconds)
+  self._lastTimestampSeconds = nowSeconds
+  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
+    self:_finalize_window()
+    return true
+  end
+  return false
+end
+
+function SoakWindowMethods:_collect_ready_bot_ids()
   local readyIds = {}
   for botId, bot in pairs(self._bots) do
-    if bot.present then
-      presentCount = presentCount + 1
-      if bot.outOfHarbor then
-        readyIds[#readyIds + 1] = botId
-      end
+    if bot.present and bot.outOfHarbor then
+      readyIds[#readyIds + 1] = botId
     end
   end
   table.sort(readyIds)
-  return presentCount, readyIds
+  return readyIds
 end
 
-function SoakWindowMethods:_start_window(nowSeconds, readyIds)
+function SoakWindowMethods:_start_window(nowSeconds, selectedIds)
   self._attemptCount = self._attemptCount + 1
   self._state = soak_window.STATES.RUNNING
   self._windowStartSeconds = nowSeconds
   self._windowEndSeconds = nowSeconds + soak_window.WINDOW_DURATION_SECONDS
   self._activeRoster = {}
-  self._activeRosterIds = copy_array(readyIds)
-  for index = 1, #readyIds do
-    self._activeRoster[readyIds[index]] = {
+  self._activeRosterIds = copy_array(selectedIds)
+  for index = 1, #selectedIds do
+    self._activeRoster[selectedIds[index]] = {
       acceptedFireCount = 0,
     }
   end
@@ -120,9 +126,13 @@ function SoakWindowMethods:_try_start_window(nowSeconds)
   if self._state ~= soak_window.STATES.WAITING_ASSEMBLY then
     return false
   end
-  local presentCount, readyIds = self:_count_ready_bots()
-  if presentCount == self._requiredBotCount and #readyIds == self._requiredBotCount then
-    self:_start_window(nowSeconds, readyIds)
+  local readyIds = self:_collect_ready_bot_ids()
+  if #readyIds >= self._requiredBotCount then
+    local selectedIds = {}
+    for index = 1, self._requiredBotCount do
+      selectedIds[index] = readyIds[index]
+    end
+    self:_start_window(nowSeconds, selectedIds)
     return true
   end
   return false
@@ -165,7 +175,7 @@ function SoakWindowMethods:_interrupt_window(botId, nowSeconds, reason)
     attempt = self._attemptCount,
     atSeconds = nowSeconds,
     windowStartSeconds = self._windowStartSeconds,
-    elapsedBeforeInterrupt = nowSeconds - self._windowStartSeconds,
+    elapsedBeforeInterruptSeconds = nowSeconds - self._windowStartSeconds,
     botId = botId,
     reason = reason or "bot_left",
   }
@@ -210,14 +220,35 @@ function SoakWindowMethods:_resolve_segment_index(nowSeconds)
   return segmentIndex
 end
 
+function SoakWindowMethods:_resolve_active_segment(botId, nowSeconds)
+  local finalized = self:_commit_timestamp(nowSeconds)
+  if finalized then
+    return nil, { ok = true, recorded = false, reason = "window_already_ended", state = self._state }
+  end
+
+  local segmentIndex = self:_resolve_segment_index(nowSeconds)
+  if not segmentIndex then
+    return nil, { ok = true, recorded = false, reason = "window_not_running", state = self._state }
+  end
+
+  local rosterEntry = self._activeRoster[botId]
+  if not rosterEntry then
+    return nil, { ok = true, recorded = false, reason = "bot_not_in_window", segmentIndex = segmentIndex }
+  end
+
+  return segmentIndex, nil, self._segments[segmentIndex], rosterEntry
+end
+
 function SoakWindowMethods:register_bot(botId, nowSeconds)
   if type(botId) ~= "string" or #botId == 0 then
     return { ok = false, reason = "invalid_bot_id" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, reason = timeReason }
   end
+
+  self:_commit_timestamp(nowSeconds)
 
   local existing = self._bots[botId]
   if not existing then
@@ -242,7 +273,7 @@ function SoakWindowMethods:set_bot_harbor_state(botId, outOfHarbor, nowSeconds)
   if type(botId) ~= "string" or #botId == 0 then
     return { ok = false, reason = "invalid_bot_id" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, reason = timeReason }
   end
@@ -252,26 +283,19 @@ function SoakWindowMethods:set_bot_harbor_state(botId, outOfHarbor, nowSeconds)
     return { ok = false, reason = "unknown_bot" }
   end
 
+  self:_commit_timestamp(nowSeconds)
+
   local isOut = outOfHarbor == true
-  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
-    self:_finalize_window()
-  end
-
   bot.outOfHarbor = isOut
-  local interrupted = false
-  local interruption = nil
-
-  if not isOut and self._state == soak_window.STATES.RUNNING and self._activeRoster[botId] then
-    interruption = self:_interrupt_window(botId, nowSeconds, "returned_to_harbor")
-    interrupted = true
-  elseif isOut then
+  -- 运行期允许十杀过门入港与阵亡复活回港，回港绝不中断已启动的 600 秒窗口。
+  if isOut then
     self:_try_start_window(nowSeconds)
   end
 
   return {
     ok = true,
-    interrupted = interrupted,
-    interruption = interruption,
+    interrupted = false,
+    interruption = nil,
     interruptionCount = #self._interruptions,
     state = self._state,
     windowStartSeconds = self._windowStartSeconds,
@@ -283,16 +307,21 @@ function SoakWindowMethods:set_bots_ready(botIds, nowSeconds)
   if type(botIds) ~= "table" then
     return { ok = false, reason = "invalid_bot_ids" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, reason = timeReason }
   end
-
   for index = 1, #botIds do
     local botId = botIds[index]
     if type(botId) ~= "string" or #botId == 0 then
       return { ok = false, reason = "invalid_bot_id" }
     end
+  end
+
+  self:_commit_timestamp(nowSeconds)
+
+  for index = 1, #botIds do
+    local botId = botIds[index]
     self._bots[botId] = {
       botId = botId,
       present = true,
@@ -313,14 +342,12 @@ function SoakWindowMethods:remove_bot(botId, nowSeconds, reason)
   if type(botId) ~= "string" or #botId == 0 then
     return { ok = false, reason = "invalid_bot_id" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, reason = timeReason }
   end
 
-  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
-    self:_finalize_window()
-  end
+  self:_commit_timestamp(nowSeconds)
 
   local bot = self._bots[botId]
   if bot then
@@ -350,44 +377,44 @@ function SoakWindowMethods:record_fire(params, nowSeconds)
   if type(params) ~= "table" or type(params.botId) ~= "string" or #params.botId == 0 then
     return { ok = false, recorded = false, reason = "invalid_fire_params" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, recorded = false, reason = timeReason }
   end
 
-  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
-    self:_finalize_window()
-    return { ok = true, recorded = false, reason = "window_already_ended", state = self._state }
-  end
-
-  local segmentIndex = self:_resolve_segment_index(nowSeconds)
+  local segmentIndex, earlyReturn, segment, rosterEntry = self:_resolve_active_segment(params.botId, nowSeconds)
   if not segmentIndex then
-    return { ok = true, recorded = false, reason = "window_not_running", state = self._state }
+    return earlyReturn
   end
 
-  local rosterEntry = self._activeRoster[params.botId]
-  if not rosterEntry then
-    return { ok = true, recorded = false, reason = "bot_not_in_window", segmentIndex = segmentIndex }
-  end
-
-  local segment = self._segments[segmentIndex]
-  if params.accepted == true then
-    segment.acceptedFires = segment.acceptedFires + 1
-    rosterEntry.acceptedFireCount = rosterEntry.acceptedFireCount + 1
+  if params.accepted ~= true then
+    segment.rejectedFires = segment.rejectedFires + 1
     return {
       ok = true,
-      recorded = true,
-      accepted = true,
+      recorded = false,
+      accepted = false,
+      reason = "fire_not_accepted",
       segmentIndex = segmentIndex,
     }
   end
 
-  segment.rejectedFires = segment.rejectedFires + 1
+  if params.operated == false then
+    segment.rejectedFires = segment.rejectedFires + 1
+    return {
+      ok = true,
+      recorded = false,
+      accepted = false,
+      reason = "bot_not_operated",
+      segmentIndex = segmentIndex,
+    }
+  end
+
+  segment.acceptedFires = segment.acceptedFires + 1
+  rosterEntry.acceptedFireCount = rosterEntry.acceptedFireCount + 1
   return {
     ok = true,
-    recorded = false,
-    accepted = false,
-    reason = "fire_not_accepted",
+    recorded = true,
+    accepted = true,
     segmentIndex = segmentIndex,
   }
 end
@@ -396,56 +423,72 @@ function SoakWindowMethods:record_hit(params, nowSeconds)
   if type(params) ~= "table" or type(params.attackerBotId) ~= "string" or #params.attackerBotId == 0 then
     return { ok = false, recorded = false, reason = "invalid_hit_params" }
   end
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, recorded = false, reason = timeReason }
   end
 
-  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
-    self:_finalize_window()
-    return { ok = true, recorded = false, reason = "window_already_ended", state = self._state }
-  end
-
-  local segmentIndex = self:_resolve_segment_index(nowSeconds)
+  local segmentIndex, earlyReturn, segment = self:_resolve_active_segment(params.attackerBotId, nowSeconds)
   if not segmentIndex then
-    return { ok = true, recorded = false, reason = "window_not_running", state = self._state }
+    return earlyReturn
   end
 
-  if not self._activeRoster[params.attackerBotId] then
-    return { ok = true, recorded = false, reason = "bot_not_in_window", segmentIndex = segmentIndex }
-  end
-
-  local segment = self._segments[segmentIndex]
-  local isShipToShip = params.targetKind == "ship" or params.shipToShip == true
-  if isShipToShip then
-    segment.shipToShipHits = segment.shipToShipHits + 1
+  if params.targetKind ~= "ship" then
+    segment.nonShipHits = segment.nonShipHits + 1
     return {
       ok = true,
-      recorded = true,
-      shipToShip = true,
+      recorded = false,
+      shipToShip = false,
+      reason = "non_ship_target",
       segmentIndex = segmentIndex,
     }
   end
 
-  segment.nonShipHits = segment.nonShipHits + 1
+  local targetBotId = params.targetBotId
+  if type(targetBotId) ~= "string" or #targetBotId == 0 then
+    return {
+      ok = true,
+      recorded = false,
+      shipToShip = false,
+      reason = "invalid_target_bot",
+      segmentIndex = segmentIndex,
+    }
+  end
+  if targetBotId == params.attackerBotId then
+    return {
+      ok = true,
+      recorded = false,
+      shipToShip = false,
+      reason = "self_hit_ignored",
+      segmentIndex = segmentIndex,
+    }
+  end
+  if not self._activeRoster[targetBotId] then
+    return {
+      ok = true,
+      recorded = false,
+      shipToShip = false,
+      reason = "target_not_in_window",
+      segmentIndex = segmentIndex,
+    }
+  end
+
+  segment.shipToShipHits = segment.shipToShipHits + 1
   return {
     ok = true,
-    recorded = false,
-    shipToShip = false,
-    reason = "non_ship_target",
+    recorded = true,
+    shipToShip = true,
     segmentIndex = segmentIndex,
   }
 end
 
 function SoakWindowMethods:evaluate(nowSeconds)
-  local validTime, timeReason = self:_validate_timestamp(nowSeconds)
+  local validTime, timeReason = self:_check_timestamp(nowSeconds)
   if not validTime then
     return { ok = false, reason = timeReason }
   end
 
-  if self._state == soak_window.STATES.RUNNING and nowSeconds >= self._windowEndSeconds then
-    self:_finalize_window()
-  end
+  self:_commit_timestamp(nowSeconds)
 
   local continuousElapsed = 0
   local remainingSeconds = soak_window.WINDOW_DURATION_SECONDS
@@ -470,6 +513,7 @@ function SoakWindowMethods:evaluate(nowSeconds)
     remainingSeconds = remainingSeconds,
     interruptionCount = #self._interruptions,
     interruptions = clone_interruptions(self._interruptions),
+    activeRosterIds = copy_array(self._activeRosterIds),
     missingFireSegments = copy_array(self._missingFireSegments),
     missingHitSegments = copy_array(self._missingHitSegments),
     inactiveBotIds = copy_array(self._inactiveBotIds),

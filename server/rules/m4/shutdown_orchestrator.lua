@@ -3,13 +3,17 @@
 -- 1. 收到 ServerRestartScheduled 或进入 BindToClose 后立即停收新操作，优先排空在途结算再错峰释放账号。
 -- 2. BindToClose 总耗时上限严格钳制在 30 秒内，超时后绝不二次同步执行已在途异步释放。
 -- 3. 关服定稿报表严格满足 totalTasks == succeeded + cancelled + timedOut + pendingReview。
+local profile_schema = require("server.rules.profile_schema")
+
 local shutdown_orchestrator = {}
 
--- EggyAPI.lua Game:BindToClose 全部绑定回调合计总上限 30 秒，超时后服务器强制关闭。
-shutdown_orchestrator.BIND_TO_CLOSE_TIMEOUT_SECONDS = 30
+-- EggyAPI.lua Game:BindToClose 全部绑定回调合计总上限 30 秒，复用 profile_schema 单一真源常量。
+shutdown_orchestrator.BIND_TO_CLOSE_TIMEOUT_SECONDS = profile_schema.DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS
 shutdown_orchestrator.DEFAULT_STAGGER_BATCH_SIZE = 10
 shutdown_orchestrator.DEFAULT_STAGGER_INTERVAL_SECONDS = 0.5
 shutdown_orchestrator.DEFAULT_CLOSE_STEP_SECONDS = 0.5
+
+local STAGGER_TIME_EPSILON_SECONDS = 1e-9
 
 shutdown_orchestrator.PHASES = {
   RUNNING = "running",
@@ -32,12 +36,22 @@ shutdown_orchestrator.TASK_STATUS = {
   PENDING_REVIEW = "pending_review",
 }
 
+local TASK_STATUS = shutdown_orchestrator.TASK_STATUS
+local COMMIT_STATUS = profile_schema.COMMIT_STATUS
+
 local TERMINAL_STATUS_SET = {
-  succeeded = true,
-  cancelled = true,
-  timed_out = true,
-  pending_review = true,
+  [TASK_STATUS.SUCCEEDED] = true,
+  [TASK_STATUS.CANCELLED] = true,
+  [TASK_STATUS.TIMED_OUT] = true,
+  [TASK_STATUS.PENDING_REVIEW] = true,
 }
+
+local CANCEL_REASON_SET = {
+  cancelled = true,
+}
+for _, cancelReason in pairs(profile_schema.CANCEL_REASON) do
+  CANCEL_REASON_SET[cancelReason] = true
+end
 
 local function is_finite_number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -70,32 +84,40 @@ end
 local function classify_outcome(outcome)
   if type(outcome) ~= "table" then
     if outcome == true then
-      return shutdown_orchestrator.TASK_STATUS.SUCCEEDED, nil
+      return TASK_STATUS.SUCCEEDED, nil
     end
-    return shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW, "invalid_outcome"
+    return TASK_STATUS.PENDING_REVIEW, "invalid_outcome"
   end
 
   local status = outcome.status
   local reason = outcome.reason
-  if status == "in_flight" then
-    return shutdown_orchestrator.TASK_STATUS.IN_FLIGHT, reason
+  -- 显式 status 优先于 reason，避免 unknown/succeeded 等显式结果被附带原因误归类。
+  if status == TASK_STATUS.IN_FLIGHT then
+    return TASK_STATUS.IN_FLIGHT, reason
   end
-  if status == "succeeded" or status == "committed" then
-    return shutdown_orchestrator.TASK_STATUS.SUCCEEDED, reason
+  if status == TASK_STATUS.SUCCEEDED or status == COMMIT_STATUS.COMMITTED then
+    return TASK_STATUS.SUCCEEDED, reason
   end
-  if status == "cancelled" or reason == "lease_lost" or reason == "epoch_mismatch" or reason == "cancelled" then
-    return shutdown_orchestrator.TASK_STATUS.CANCELLED, reason or "cancelled"
+  if status == TASK_STATUS.CANCELLED or status == COMMIT_STATUS.CANCELLED then
+    return TASK_STATUS.CANCELLED, reason or "cancelled"
   end
-  if status == "timed_out" then
-    return shutdown_orchestrator.TASK_STATUS.TIMED_OUT, reason or "timed_out"
+  if status == TASK_STATUS.TIMED_OUT then
+    return TASK_STATUS.TIMED_OUT, reason or "timed_out"
   end
-  if status == "unknown" or status == "pending_review" or status == "failed" or status == "error" then
-    return shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW, reason or status
+  if status == COMMIT_STATUS.UNKNOWN
+    or status == TASK_STATUS.PENDING_REVIEW
+    or status == "failed"
+    or status == "error" then
+    return TASK_STATUS.PENDING_REVIEW, reason or status
+  end
+
+  if type(reason) == "string" and CANCEL_REASON_SET[reason] then
+    return TASK_STATUS.CANCELLED, reason
   end
   if outcome.ok == true then
-    return shutdown_orchestrator.TASK_STATUS.SUCCEEDED, reason
+    return TASK_STATUS.SUCCEEDED, reason
   end
-  return shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW, reason or "unknown_outcome"
+  return TASK_STATUS.PENDING_REVIEW, reason or "unknown_outcome"
 end
 
 local OrchestratorMethods = {}
@@ -109,7 +131,7 @@ function OrchestratorMethods:accepting_new_operations()
   return self._phase == shutdown_orchestrator.PHASES.RUNNING
 end
 
-function OrchestratorMethods:check_operation_allowed(_operationKind)
+function OrchestratorMethods:check_operation_allowed()
   if self._phase == shutdown_orchestrator.PHASES.RUNNING then
     return true, nil
   end
@@ -119,36 +141,44 @@ function OrchestratorMethods:check_operation_allowed(_operationKind)
   return false, "server_closing"
 end
 
+function OrchestratorMethods:_register_task(taskId, kind, accountKey, params)
+  local existing = self._tasksById[taskId]
+  if existing then
+    return { ok = true, deduplicated = true, task = clone_task_view(existing) }
+  end
+
+  local initialStatus = params.inFlight == true
+    and TASK_STATUS.IN_FLIGHT
+    or TASK_STATUS.PENDING
+  local task = {
+    taskId = taskId,
+    kind = kind,
+    accountKey = accountKey,
+    entryId = params.entryId,
+    status = initialStatus,
+    reason = nil,
+    attemptCount = initialStatus == TASK_STATUS.IN_FLIGHT and 1 or 0,
+    startedAtSeconds = params.startedAtSeconds,
+    finishedAtSeconds = nil,
+  }
+  self._tasksById[taskId] = task
+  return { ok = true, deduplicated = false, task = clone_task_view(task) }
+end
+
+-- 阶段门控：仅 RUNNING 期允许登记新在途结算，进入 DRAINING/CLOSING 后立即停收新结算。
 function OrchestratorMethods:register_inflight_settlement(params)
   if type(params) ~= "table" or type(params.taskId) ~= "string" or #params.taskId == 0 then
     return { ok = false, reason = "invalid_task_id" }
   end
   if not self:accepting_new_operations() then
-    local _, reason = self:check_operation_allowed("register_settlement")
+    local _, reason = self:check_operation_allowed()
     return { ok = false, reason = reason }
   end
-  if self._tasksById[params.taskId] then
-    return { ok = true, deduplicated = true, task = clone_task_view(self._tasksById[params.taskId]) }
-  end
-
-  local initialStatus = params.inFlight == true
-    and shutdown_orchestrator.TASK_STATUS.IN_FLIGHT
-    or shutdown_orchestrator.TASK_STATUS.PENDING
-  local task = {
-    taskId = params.taskId,
-    kind = shutdown_orchestrator.TASK_KINDS.SETTLEMENT,
-    accountKey = type(params.accountKey) == "string" and params.accountKey or "",
-    entryId = params.entryId,
-    status = initialStatus,
-    reason = nil,
-    attemptCount = initialStatus == shutdown_orchestrator.TASK_STATUS.IN_FLIGHT and 1 or 0,
-    startedAtSeconds = params.startedAtSeconds,
-    finishedAtSeconds = nil,
-  }
-  self._tasksById[task.taskId] = task
-  return { ok = true, deduplicated = false, task = clone_task_view(task) }
+  local accountKey = type(params.accountKey) == "string" and params.accountKey or ""
+  return self:_register_task(params.taskId, shutdown_orchestrator.TASK_KINDS.SETTLEMENT, accountKey, params)
 end
 
+-- 阶段门控：CLOSED 前均允许补录在线账号释放任务，支持重启排空与关服前收集在服账号。
 function OrchestratorMethods:register_account_release(params)
   if type(params) ~= "table" or type(params.accountKey) ~= "string" or #params.accountKey == 0 then
     return { ok = false, reason = "invalid_account_key" }
@@ -156,31 +186,10 @@ function OrchestratorMethods:register_account_release(params)
   if self._phase == shutdown_orchestrator.PHASES.CLOSED then
     return { ok = false, reason = "server_closed" }
   end
-
   local taskId = type(params.taskId) == "string" and #params.taskId > 0
     and params.taskId
     or ("release:" .. params.accountKey)
-  local existing = self._tasksById[taskId]
-  if existing then
-    return { ok = true, deduplicated = true, task = clone_task_view(existing) }
-  end
-
-  local initialStatus = params.inFlight == true
-    and shutdown_orchestrator.TASK_STATUS.IN_FLIGHT
-    or shutdown_orchestrator.TASK_STATUS.PENDING
-  local task = {
-    taskId = taskId,
-    kind = shutdown_orchestrator.TASK_KINDS.ACCOUNT_RELEASE,
-    accountKey = params.accountKey,
-    entryId = params.entryId,
-    status = initialStatus,
-    reason = nil,
-    attemptCount = initialStatus == shutdown_orchestrator.TASK_STATUS.IN_FLIGHT and 1 or 0,
-    startedAtSeconds = params.startedAtSeconds,
-    finishedAtSeconds = nil,
-  }
-  self._tasksById[taskId] = task
-  return { ok = true, deduplicated = false, task = clone_task_view(task) }
+  return self:_register_task(taskId, shutdown_orchestrator.TASK_KINDS.ACCOUNT_RELEASE, params.accountKey, params)
 end
 
 function OrchestratorMethods:on_server_restart_scheduled(restartTime, closeReason, attributes, nowSeconds)
@@ -228,13 +237,13 @@ end
 
 local function dispatch_task(task, nowSeconds, executor)
   -- 已在途的异步任务绝不二次同步执行，只等待外部异步完成或超时收尾。
-  if task.status ~= shutdown_orchestrator.TASK_STATUS.PENDING then
+  if task.status ~= TASK_STATUS.PENDING then
     return false
   end
   task.attemptCount = task.attemptCount + 1
   task.startedAtSeconds = nowSeconds
   if type(executor) ~= "function" then
-    task.status = shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW
+    task.status = TASK_STATUS.PENDING_REVIEW
     task.reason = "missing_executor"
     task.finishedAtSeconds = nowSeconds
     return true
@@ -242,7 +251,7 @@ local function dispatch_task(task, nowSeconds, executor)
 
   local ok, result = pcall(executor, clone_task_view(task), nowSeconds)
   if not ok then
-    task.status = shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW
+    task.status = TASK_STATUS.PENDING_REVIEW
     task.reason = "executor_error:" .. tostring(result)
     task.finishedAtSeconds = nowSeconds
     return true
@@ -283,7 +292,7 @@ function OrchestratorMethods:step_drain(nowSeconds, executor)
   local settlements = self:_sorted_tasks_by_kind(shutdown_orchestrator.TASK_KINDS.SETTLEMENT)
   for index = 1, #settlements do
     local task = settlements[index]
-    if task.status == shutdown_orchestrator.TASK_STATUS.PENDING then
+    if task.status == TASK_STATUS.PENDING then
       if dispatch_task(task, now, executor) then
         dispatchedCount = dispatchedCount + 1
       end
@@ -300,8 +309,14 @@ function OrchestratorMethods:step_drain(nowSeconds, executor)
   end
 
   -- 第二阶段：全部在途结算排空后，按 accountKey 字典序错峰批次释放账号。
-  local canDispatchBatch = self._lastReleaseBatchAtSeconds == nil
-    or (now - self._lastReleaseBatchAtSeconds) >= self._staggerIntervalSeconds
+  -- 使用首批起点加整数批索引计算绝对目标时刻，消除浮点减法漂移（如 0.1/0.3/0.7s 间隔）。
+  local canDispatchBatch = self._dispatchedReleaseBatchCount == 0
+  if not canDispatchBatch then
+    local nextBatchAtSeconds = self._firstReleaseBatchAtSeconds
+      + self._dispatchedReleaseBatchCount * self._staggerIntervalSeconds
+    canDispatchBatch = (now + STAGGER_TIME_EPSILON_SECONDS) >= nextBatchAtSeconds
+  end
+
   if canDispatchBatch then
     local releases = self:_sorted_tasks_by_kind(shutdown_orchestrator.TASK_KINDS.ACCOUNT_RELEASE)
     local batchDispatched = 0
@@ -310,7 +325,7 @@ function OrchestratorMethods:step_drain(nowSeconds, executor)
         break
       end
       local task = releases[index]
-      if task.status == shutdown_orchestrator.TASK_STATUS.PENDING then
+      if task.status == TASK_STATUS.PENDING then
         if dispatch_task(task, now, executor) then
           batchDispatched = batchDispatched + 1
           dispatchedCount = dispatchedCount + 1
@@ -318,7 +333,17 @@ function OrchestratorMethods:step_drain(nowSeconds, executor)
       end
     end
     if batchDispatched > 0 then
-      self._lastReleaseBatchAtSeconds = now
+      if self._dispatchedReleaseBatchCount == 0 then
+        self._firstReleaseBatchAtSeconds = now
+        self._dispatchedReleaseBatchCount = 1
+      elseif self._staggerIntervalSeconds > 0 then
+        local elapsedBatches = math.floor(
+          (now - self._firstReleaseBatchAtSeconds + STAGGER_TIME_EPSILON_SECONDS) / self._staggerIntervalSeconds
+        )
+        self._dispatchedReleaseBatchCount = math.max(self._dispatchedReleaseBatchCount + 1, elapsedBatches + 1)
+      else
+        self._dispatchedReleaseBatchCount = self._dispatchedReleaseBatchCount + 1
+      end
     end
   end
 
@@ -340,7 +365,7 @@ function OrchestratorMethods:complete_task(taskId, outcome, nowSeconds)
   end
 
   local nextStatus, reason = classify_outcome(outcome)
-  if nextStatus == shutdown_orchestrator.TASK_STATUS.IN_FLIGHT then
+  if nextStatus == TASK_STATUS.IN_FLIGHT then
     return { updated = false, reason = "still_in_flight", status = task.status }
   end
 
@@ -355,6 +380,15 @@ function OrchestratorMethods:complete_task(taskId, outcome, nowSeconds)
 end
 
 function OrchestratorMethods:begin_bind_to_close(closeReason, nowSeconds)
+  if self._phase == shutdown_orchestrator.PHASES.CLOSED then
+    return {
+      phase = self._phase,
+      startedAtSeconds = self._closeStartedAtSeconds,
+      deadlineSeconds = self._closeStartedAtSeconds + self._maxCloseWaitSeconds,
+      maxWaitSeconds = self._maxCloseWaitSeconds,
+      acceptingNewOperations = false,
+    }
+  end
   local now = is_finite_number(nowSeconds) and nowSeconds or 0
   if closeReason ~= nil then
     self._closeReason = closeReason
@@ -362,9 +396,7 @@ function OrchestratorMethods:begin_bind_to_close(closeReason, nowSeconds)
   if self._closeStartedAtSeconds == nil then
     self._closeStartedAtSeconds = now
   end
-  if self._phase ~= shutdown_orchestrator.PHASES.CLOSED then
-    self._phase = shutdown_orchestrator.PHASES.CLOSING
-  end
+  self._phase = shutdown_orchestrator.PHASES.CLOSING
   return {
     phase = self._phase,
     startedAtSeconds = self._closeStartedAtSeconds,
@@ -375,23 +407,30 @@ function OrchestratorMethods:begin_bind_to_close(closeReason, nowSeconds)
 end
 
 function OrchestratorMethods:finalize_bind_to_close(nowSeconds)
+  -- CLOSED 态幂等返回定稿快照，绝不修改完成时刻或超时标记。
+  if self._phase == shutdown_orchestrator.PHASES.CLOSED then
+    return self:build_report(self._closeFinishedAtSeconds)
+  end
+
   local now = is_finite_number(nowSeconds) and nowSeconds or (self._closeStartedAtSeconds or 0)
   if self._closeStartedAtSeconds == nil then
     self._closeStartedAtSeconds = now
   end
 
-  local timedOutAny = false
+  local timedOutCount = 0
   for _, task in pairs(self._tasksById) do
     if not TERMINAL_STATUS_SET[task.status] then
-      task.status = shutdown_orchestrator.TASK_STATUS.TIMED_OUT
+      task.status = TASK_STATUS.TIMED_OUT
       task.reason = task.attemptCount > 0 and "bind_to_close_inflight_timeout" or "bind_to_close_budget_exhausted"
       task.finishedAtSeconds = now
-      timedOutAny = true
+      timedOutCount = timedOutCount + 1
+    elseif task.status == TASK_STATUS.TIMED_OUT then
+      timedOutCount = timedOutCount + 1
     end
   end
 
-  local rawElapsed = math.max(0, now - self._closeStartedAtSeconds)
-  if rawElapsed >= self._maxCloseWaitSeconds or timedOutAny then
+  -- 仅在实际存在超时任务时置 timedOutReached=true，全量按时完成即使耗时恰好 30.0s 也不误判。
+  if timedOutCount > 0 then
     self._timedOutReached = true
   end
   self._closeFinishedAtSeconds = now
@@ -400,6 +439,10 @@ function OrchestratorMethods:finalize_bind_to_close(nowSeconds)
 end
 
 function OrchestratorMethods:run_bind_to_close(params)
+  if self._phase == shutdown_orchestrator.PHASES.CLOSED then
+    return self:build_report(self._closeFinishedAtSeconds)
+  end
+
   local opts = type(params) == "table" and params or {}
   local startSeconds = is_finite_number(opts.startSeconds) and opts.startSeconds or 0
   local stepSeconds = is_finite_number(opts.stepSeconds) and opts.stepSeconds > 0
@@ -422,7 +465,11 @@ function OrchestratorMethods:run_bind_to_close(params)
     end
     finalNow = currentSeconds
     if onTick then
-      onTick(currentSeconds, self)
+      local okTick, errTick = pcall(onTick, currentSeconds, self)
+      if not okTick then
+        self._tickErrorCount = self._tickErrorCount + 1
+        self._lastTickError = tostring(errTick)
+      end
     end
     local stepResult = self:step_drain(currentSeconds, executor)
     if stepResult.allFinished then
@@ -451,15 +498,15 @@ function OrchestratorMethods:build_report(nowSeconds)
   for index = 1, #keys do
     local task = self._tasksById[keys[index]]
     tasks[index] = clone_task_view(task)
-    if task.status == shutdown_orchestrator.TASK_STATUS.SUCCEEDED then
+    if task.status == TASK_STATUS.SUCCEEDED then
       succeeded = succeeded + 1
-    elseif task.status == shutdown_orchestrator.TASK_STATUS.CANCELLED then
+    elseif task.status == TASK_STATUS.CANCELLED then
       cancelled = cancelled + 1
-    elseif task.status == shutdown_orchestrator.TASK_STATUS.TIMED_OUT then
+    elseif task.status == TASK_STATUS.TIMED_OUT then
       timedOut = timedOut + 1
-    elseif task.status == shutdown_orchestrator.TASK_STATUS.PENDING_REVIEW then
+    elseif task.status == TASK_STATUS.PENDING_REVIEW then
       pendingReview = pendingReview + 1
-    elseif task.status == shutdown_orchestrator.TASK_STATUS.IN_FLIGHT then
+    elseif task.status == TASK_STATUS.IN_FLIGHT then
       inFlight = inFlight + 1
     else
       pending = pending + 1
@@ -484,6 +531,8 @@ function OrchestratorMethods:build_report(nowSeconds)
     maxWaitSeconds = self._maxCloseWaitSeconds,
     elapsedSeconds = elapsedSeconds,
     timedOutReached = self._timedOutReached,
+    tickErrorCount = self._tickErrorCount,
+    lastTickError = self._lastTickError,
     totalTasks = #tasks,
     succeeded = succeeded,
     cancelled = cancelled,
@@ -521,8 +570,11 @@ function shutdown_orchestrator.new(config)
     _restartScheduledAtSeconds = nil,
     _closeStartedAtSeconds = nil,
     _closeFinishedAtSeconds = nil,
-    _lastReleaseBatchAtSeconds = nil,
+    _firstReleaseBatchAtSeconds = nil,
+    _dispatchedReleaseBatchCount = 0,
     _timedOutReached = false,
+    _tickErrorCount = 0,
+    _lastTickError = nil,
     _tasksById = {},
   }
   return setmetatable(state, OrchestratorMethods)
