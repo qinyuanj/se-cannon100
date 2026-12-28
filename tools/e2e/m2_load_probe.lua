@@ -18,11 +18,14 @@ local profile = game:GetService("ProfileService")
 local runtime, store = main.runtime, main.profileStore
 local reg = runtime.registry
 local simulate, advance = runtime.hooks.onSimulationStep, battle.advance
-local submit, update = runtime.submit_weapon_intent, store.storage.update
-local batch, started, firing, stopped, failure
-local motionMs, battleMs = {}, {}
+local submit = runtime.submit_weapon_intent
+local writes = assert(bridge.loadStats, "请重新部署负载临时入口")
+local batch, started, firing, aiming, steady, stopped, failure
+local motionMs, battleMs, steadyMs = {}, {}, {}
+local hits = {}
+local initialWrites, initialReturned, stopWrites
 local stats = {
-  cannon = 0, torpedo = 0, autoCannon = 0, autoTorpedo = 0, hits = 0, enabled = 0, writes = 0,
+  cannon = 0, torpedo = 0, autoCannon = 0, autoTorpedo = 0, hits = 0, enabled = 0,
 }
 local probe = {}
 
@@ -41,7 +44,8 @@ local function measured_step(instance, dt)
     if not ok then failure = tostring(reason) end
   end
   simulate(instance, dt)
-  motionMs[#motionMs + 1] = profile:ProfileEnd()
+  local ms = profile:ProfileEnd()
+  if not firing then motionMs[#motionMs + 1] = ms end
 end
 
 local function measured_battle(...)
@@ -50,8 +54,13 @@ local function measured_battle(...)
   local ms = profile:ProfileEnd()
   if firing then
     battleMs[#battleMs + 1] = ms
+    if steady then steadyMs[#steadyMs + 1] = ms end
     for _, impact in ipairs(frame.impacts) do
       stats.hits = stats.hits + #impact.victims
+      for _, victim in ipairs(impact.victims) do
+        local key = string.format("%s:%d:%s:%.6f", impact.shot.salvo.id, impact.index, victim.targetVoyageId, victim.hp)
+        hits[key] = true
+      end
     end
   end
   return frame
@@ -67,13 +76,16 @@ local function observe_fire(instance, sender, intent, at, options)
   return result
 end
 
-local function observe_write(...)
-  stats.writes = stats.writes + 1
-  return update(...)
+local function in_flight()
+  local count = 0
+  for _, object in pairs(runtime.areaState.objects) do
+    if object.kind == "salvo" then count = count + #object.inFlight end
+  end
+  return count
 end
 
 function probe.start(size)
-  assert(not batch, "负载已启动")
+  assert(not batch and not stopped, "负载已启动")
   local bots = runner.new(main, { testEnabled = true, logRosterOnChange = false })
   local reason
   batch, reason = fleet.start(bots, size)
@@ -83,7 +95,7 @@ function probe.start(size)
   end
   started = now()
   runtime.hooks.onSimulationStep, battle.advance = measured_step, measured_battle
-  runtime.submit_weapon_intent, store.storage.update = observe_fire, observe_write
+  runtime.submit_weapon_intent = observe_fire
   print("M2_LOAD BEGIN run=" .. runtime.banner.runId .. " size=" .. size)
   return probe.read()
 end
@@ -107,29 +119,51 @@ local function enable_aim(session)
     registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
     runtime:send_snapshot(session.accountKey)
     stats.enabled = stats.enabled + 1
+    if stats.enabled == batch.size then
+      steady, initialWrites, initialReturned = now(), writes.writes, writes.returned
+    end
   end)
 end
 
-function probe.fire()
+function probe.aim()
+  assert(firing and not aiming and not stopped and not failure)
+  aiming = now()
+  stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
+  stats.volleyMax = battleMs[#battleMs] or 0
+  for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
+  return probe.read()
+end
+
+function probe.fire(deferAim)
   assert(batch and batch.phase == "formed" and not failure)
   batch.runner:log_roster()
   firing = now()
-  for key, value in pairs(batch:fire(firing)) do stats[key] = value end
-  for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
+  profile:ProfileBegin("M2.volley")
+  local ok, totals = pcall(batch.fire, batch, firing)
+  stats.fireMs = profile:ProfileEnd()
+  if not ok then error(totals) end
+  for key, value in pairs(totals) do stats[key] = value end
+  stats.peakInFlight = in_flight()
+  if not deferAim then return probe.aim() end
   return probe.read()
 end
 
 function probe.stop()
   if batch and not stopped then
-    stopped = now()
+    stopped, stopWrites = now(), writes.writes
+    if steady then
+      stats.steadyWrites = stopWrites - initialWrites
+      stats.steadyReturned = writes.returned - initialReturned
+    end
     runtime.hooks.onSimulationStep, battle.advance = simulate, advance
-    runtime.submit_weapon_intent, store.storage.update = submit, update
+    runtime.submit_weapon_intent = submit
     batch:stop()
   end
   return probe.read()
 end
 
-function probe.read()
+function probe.read(clientHit)
+  if clientHit then stats.matched = tostring(hits[clientHit] == true) end
   local at = stopped or now()
   local ships, outside, units = main.shipBody:list_ship_poses(), 0, 0
   for _, ship in ipairs(ships) do
@@ -138,27 +172,55 @@ function probe.read()
   for _, unit in ipairs(world:GetDescendants()) do
     if type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix then units = units + 1 end
   end
+  local fullShips = 0
+  for _, session in ipairs(registry.list_active_sessions(reg)) do
+    if session.combat and session.combat.hullTier == 7 and session.shipPosition then fullShips = fullShips + 1 end
+  end
   local occupied = registry.get_occupied_capacity(reg)
+  local botLeases, listeners = 0, 0
+  if stopped then
+    for _, boat in ipairs(batch.boats) do
+      if store:get_active_lease(boat.key) then botLeases = botLeases + 1 end
+    end
+  end
+  for _ in pairs(bridge.saveCompletionListeners) do listeners = listeners + 1 end
+  local inFlight = in_flight()
   local cleaned = stopped and batch:cleared() and occupied == 1 and #ships <= 1 and units == #ships
-    and not next(bridge.saveCompletionListeners) and #store:list_pending_save_tasks() == 0
+    and botLeases == 0 and listeners == 0 and writes.writing == 0 and inFlight == 0
+    and #store:list_pending_save_tasks() == 0
     and #store:list_unresolved_saves() == 0 and not next(runtime.areaState.shotsBySalvo)
   local fields = {
     "M2_LOAD", "run=" .. runtime.banner.runId, "phase=" .. (batch and batch.phase or "idle"),
     "error=" .. tostring(failure or "none"):gsub("%s+", "_"),
     "clients=" .. #utils.iter_players_sorted(game:GetService("Players")),
     "occupied=" .. occupied, "capacity=" .. registry.get_total_capacity(reg),
-    "ships=" .. #ships, "units=" .. units, "outside=" .. outside,
+    "ships=" .. #ships, "units=" .. units, "outside=" .. outside, "fullShips=" .. fullShips,
     "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
     "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #store:list_unresolved_saves(),
     "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
-    "motionP95=" .. p95(motionMs), "battleP95=" .. p95(battleMs), "battleSteps=" .. #battleMs,
+    "botLeases=" .. (stopped and botLeases or "unsampled"), "listeners=" .. listeners, "inFlight=" .. inFlight,
+    "sailing=" .. (started and (firing or at) - started or 0),
+    "firedAt=" .. (firing or 0), "volleySeconds=" .. (firing and (aiming or at) - firing or 0),
+    "steadySeconds=" .. (steady and at - steady or 0),
+    "cleanupSeconds=" .. (stopped and now() - stopped or 0),
+    "cleanupWrites=" .. (stopped and writes.writes - stopWrites or 0),
   }
+  if steady and not stopped then
+    stats.steadyWrites = writes.writes - initialWrites
+    stats.steadyReturned = writes.returned - initialReturned
+  end
+  for name, samples in pairs({ motion = motionMs, battle = battleMs, steady = steadyMs }) do
+    stats[name .. "Steps"] = #samples
+    stats[name .. "P95"] = p95(samples)
+    stats[name .. "Max"] = samples[#samples] or 0
+  end
+  for key, value in pairs(writes) do fields[#fields + 1] = key .. "=" .. value end
   for key, value in pairs(stats) do fields[#fields + 1] = key .. "=" .. value end
   local line = table.concat(fields, " ")
   if cleaned then
     print("M2_LOAD RESULT " .. line)
     probe.read = function() return line end
-    batch = nil
+    batch, hits = nil, nil
   end
   return line
 end
