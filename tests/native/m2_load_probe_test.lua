@@ -1,7 +1,10 @@
 local fixture = require("tests.support.bot_runner_fixture")
 local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local datastore_governor = require("server.rules.datastore_governor")
 local ledger = require("server.rules.entitlement_ledger")
 local controls = require("server.rules.ship_control")
+local profile_schema = require("server.rules.profile_schema")
 local registry = require("server.rules.session_registry")
 local signal = require("tests.support.ordered_signal")
 
@@ -73,7 +76,6 @@ describe("样板负载 PC 探针", function()
 
   it("持久档分阶段统计显式读、更新内读、回读、重试与 311，并给出固定窗和滚动 60 秒峰值", function()
     local datastore = require("tests.support.datastore_fixture")
-    local constants = require("common.core.constants")
     local scope = "m1_contest_loadmetrics"
     local bus = fixture.start_bus({ scope = scope })
     local backendFixture = datastore.new()
@@ -191,7 +193,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(0, stages.settlement.explicitReads)
   end)
 
-  it("交错的账号请求和异常退出不串阶段，拒绝写槽与匿名写各按实际重试计数", function()
+  it("交错的账号请求和异常退出不串阶段，派发后失败的释放与匿名写各按实际重试计数", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadcoroutines"
     local bus = fixture.start_bus({ scope = scope })
@@ -231,27 +233,29 @@ describe("样板负载 PC 探针", function()
     assert.is_false(unnamed().ok)
     assert.is_true(unnamed().ok)
     local task = store:register_leave_save_task(beta, bus.now)
-    local reject = true
+    datastore:queue_update_fault("beta", {
+      kind = "before_transform_error", message = "412 DataStoreServiceNotReady",
+    })
+    local retries = 0
     assert.is_true(store:run_leave_save_task(task.taskKey, bus.now, nil, function()
-      reject = false
+      retries = retries + 1
       return bus.now
-    end, {
-      writeGate = { acquire = function() return not reject end, release = function() end },
-    }).ok)
+    end).ok)
+    assert.are.equal(1, retries)
     local stages = bridge.loadStageMetrics.byStage
     assert.are.equal(2, stages.forming.updateReads)
     assert.are.equal(0, stages.settlement.updateReads)
     assert.are.equal(1, stages.settlement.explicitReads)
     assert.are.equal(2, stages.departure.updateReads)
     assert.are.equal(0, stages.departure.retries)
-    assert.are.equal(1, stages.release.updateReads)
+    assert.are.equal(2, stages.release.updateReads)
     assert.are.equal(1, stages.release.retries)
     assert.are.equal(1, bridge.loadStats.releaseRetries)
     assert.is_nil(bridge.loadStats.settlementTotalReads)
     local metrics = bridge.readLoadStats()
     assert.are.equal(100, metrics.budget.limit)
     assert.are.equal(60, metrics.budget.windowSeconds)
-    assert.are.equal(8, metrics.rolling60sPeakReads)
+    assert.are.equal(9, metrics.rolling60sPeakReads)
   end)
 
   it("冷启动读峰值超额独立留档，稳态滚动窗单独判定 100 次边界", function()
@@ -286,6 +290,482 @@ describe("样板负载 PC 探针", function()
     assert.equal(101, stats.periods.steady.rolling60sPeakReads)
     assert.equal(3, stats.periods.cleanup.totalReads)
     assert.equal(stats.totalReads, stats.byStage.settlement.totalReads)
+  end)
+
+  it("J 探针区分实际派发、准入拒绝、排队等待、真实重试、311与未知回读，阶段切换保留整局滚动窗", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadadmission"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = datastore:open_handle("m2_load_stage_admission", scope, "world"),
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local stats = bridge.loadStats
+    local function mutate(opId, now)
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "a", opType = "test_progress", opId = opId,
+        mutator = function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, now)
+    end
+    local function read(requestId)
+      return store:read_account_profile({
+        accountKey = "alpha", nowSeconds = bus.now, stage = "settlement", requestId = requestId,
+      })
+    end
+    bridge.setLoadReadPhase("coldStart")
+    bus.now = 50
+    assert.is_true(store:acquire_entry({
+      accountKey = "alpha", entryId = "a", ownerId = "owner",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }, bus.now).ok)
+    local baseline = bridge.readLoadStats()
+
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", message = "311 NormalReadSpaceThrottle",
+    })
+    local throttled = mutate("j-op", bus.now)
+    assert.is_false(throttled.ok)
+    assert.is_true(throttled.throttled)
+    local afterThrottle = bridge.readLoadStats()
+    assert.equal(baseline.dispatches.actual + 1, afterThrottle.dispatches.actual)
+    assert.equal(baseline.dispatches.failed + 1, afterThrottle.dispatches.failed)
+    assert.equal(baseline.throttle311 + 1, afterThrottle.throttle311)
+    assert.equal(baseline.retries, afterThrottle.retries)
+    assert.equal(baseline.admission.notDispatched, afterThrottle.admission.notDispatched)
+
+    bus.now = 51
+    local blocked = mutate("j-op", bus.now)
+    assert.is_true(blocked.notDispatched)
+    local afterBlocked = bridge.readLoadStats()
+    assert.equal(afterThrottle.dispatches.actual, afterBlocked.dispatches.actual)
+    assert.equal(afterThrottle.admission.notDispatched + 1, afterBlocked.admission.notDispatched)
+    assert.equal(afterThrottle.admission.deniedCooldown + 1, afterBlocked.admission.deniedCooldown)
+    assert.equal(afterThrottle.retries, afterBlocked.retries, "准入拒绝不得计为真实重试")
+
+    local beforeRenewBlocked = bridge.readLoadStats()
+    local renewBlocked = store:renew_lease("alpha", "a", bus.now)
+    assert.is_false(renewBlocked.ok)
+    assert.is_true(renewBlocked.notDispatched)
+    local afterRenewBlocked = bridge.readLoadStats()
+    assert.equal(beforeRenewBlocked.dispatches.actual, afterRenewBlocked.dispatches.actual)
+    assert.equal(beforeRenewBlocked.admission.notDispatched + 1, afterRenewBlocked.admission.notDispatched)
+    assert.equal(beforeRenewBlocked.admission.deniedCooldown + 1, afterRenewBlocked.admission.deniedCooldown)
+    assert.equal(beforeRenewBlocked.retries, afterRenewBlocked.retries)
+
+    bus.now = 52
+    local resumed = mutate("j-op", bus.now)
+    assert.is_true(resumed.ok)
+    local afterResume = bridge.readLoadStats()
+    assert.equal(afterBlocked.dispatches.actual + 1, afterResume.dispatches.actual)
+    assert.equal(afterBlocked.retries + 1, afterResume.retries)
+    assert.equal(1, stats.mutationRetries)
+
+    bus.now = 53
+    local beforeStructured = bridge.readLoadStats()
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected",
+    })
+    assert.is_true(mutate("j-op-2", bus.now).throttled)
+    assert.is_true(bridge.readLoadStats().throttle311 >= beforeStructured.throttle311 + 1,
+      "结构化 311 即使消息不含数字也必须计入探针 311")
+    bus.now = 57
+    local probeTicket = assert(store.governor:acquire({
+      kind = "read", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = bus.now,
+    }))
+    local afterProbeAcquire = bridge.readLoadStats()
+    local denied = read("j-denied")
+    assert.is_false(denied.ok)
+    assert.is_true(denied.notDispatched)
+    assert.is_true(denied.queued)
+    local afterDenied = bridge.readLoadStats()
+    assert.equal(afterProbeAcquire.dispatches.actual, afterDenied.dispatches.actual)
+    assert.equal(afterProbeAcquire.admission.notDispatched + 1, afterDenied.admission.notDispatched)
+    assert.equal(afterProbeAcquire.admission.queued + 1, afterDenied.admission.queued)
+    assert.equal(afterProbeAcquire.admission.deniedProbeInProgress + 1,
+      afterDenied.admission.deniedProbeInProgress)
+    assert.equal(afterProbeAcquire.retries, afterDenied.retries)
+    store.governor:complete(probeTicket, { ok = true, nowSeconds = bus.now })
+
+    bus.now = 58
+    datastore:queue_update_fault("alpha", { kind = "unknown_not_committed", message = "reply_lost" })
+    local beforeUnknown = bridge.readLoadStats()
+    local reconciled = mutate("j-unknown", bus.now)
+    assert.is_true(reconciled.ok)
+    assert.is_true(reconciled.retriedAfterReconcile)
+    local afterUnknown = bridge.readLoadStats()
+    assert.equal(beforeUnknown.unknown.readbacks + 1, afterUnknown.unknown.readbacks)
+    assert.equal(beforeUnknown.unknownReadbacks + 1, afterUnknown.unknownReadbacks)
+    assert.equal(beforeUnknown.dispatches.updates + 2, afterUnknown.dispatches.updates)
+    assert.equal(beforeUnknown.dispatches.reads + 1, afterUnknown.dispatches.reads)
+    assert.equal(beforeUnknown.retries + 1, afterUnknown.retries)
+    assert.equal(0, afterUnknown.unknown.unresolvedSaves)
+
+    bus.now = 59
+    datastore:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "reply_lost" })
+    datastore:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 2 })
+    local lateLost = mutate("j-late-receipt", bus.now)
+    assert.equal(profile_schema.COMMIT_STATUS.UNKNOWN, lateLost.status)
+    assert.is_true(lateLost.readbackRequired)
+    local beforeReceiptRecovery = bridge.readLoadStats()
+    local mutationRetriesBefore = stats.mutationRetries
+    bus.now = 61
+    local receiptRecovered = mutate("j-late-receipt", bus.now)
+    assert.is_true(receiptRecovered.ok)
+    assert.is_true(receiptRecovered.recoveredFromUnknown)
+    local afterReceiptRecovery = bridge.readLoadStats()
+    assert.equal(beforeReceiptRecovery.dispatches.updates, afterReceiptRecovery.dispatches.updates,
+      "回读确认已落盘后不得再次派发 Update")
+    assert.equal(beforeReceiptRecovery.dispatches.reads + 1, afterReceiptRecovery.dispatches.reads)
+    assert.equal(beforeReceiptRecovery.unknown.readbacks + 1, afterReceiptRecovery.unknown.readbacks)
+    assert.equal(beforeReceiptRecovery.retries, afterReceiptRecovery.retries,
+      "后续只靠无缓存回执确认成功时不计作重试派发")
+    assert.equal(mutationRetriesBefore, stats.mutationRetries)
+
+    local beforePhase = bridge.readLoadStats()
+    bridge.setLoadReadPhase("steady")
+    bus.now = 62
+    assert.is_true(read("phase-read-1").ok)
+    assert.is_true(read("phase-read-2").ok)
+    local afterPhase = bridge.readLoadStats()
+    assert.equal(beforePhase.periods.steady.totalReads + 2, afterPhase.periods.steady.totalReads)
+    assert.equal(beforePhase.periods.cleanup.totalReads, afterPhase.periods.cleanup.totalReads)
+    assert.equal(beforePhase.totalReads + 2, afterPhase.totalReads)
+    assert.equal(beforePhase.dispatches.reads + 2, afterPhase.dispatches.reads)
+    assert.is_true(afterPhase.rolling60sPeakReads >= beforePhase.rolling60sPeakReads + 2)
+    assert.equal(2, afterPhase.periods.steady.rolling60sPeakReads)
+    assert.is_true(afterPhase.rolling60sPeakReads > afterPhase.periods.steady.rolling60sPeakReads)
+
+    local before312 = bridge.readLoadStats()
+    datastore:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 312, message = "rejected", retryAfterSeconds = 311,
+    })
+    assert.is_true(mutate("j-312", bus.now).throttled)
+    local after312 = bridge.readLoadStats()
+    assert.equal(before312.throttle311, after312.throttle311,
+      "retry-after 数值 311 不得被误认成错误码 311")
+  end)
+
+  it("J Update 空回包后真实再次派发计作变更重试，回读本身不计数", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadempty"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_empty", scope, "world")
+    local rawUpdate, rawGet = storage.update, storage.get
+    local hollowNext = false
+    storage.update = function(key, transform)
+      if hollowNext then
+        hollowNext = false
+        local current = rawGet(key, { UseCache = false })
+        assert.is_not_nil(transform(current, nil))
+        return nil, nil
+      end
+      return rawUpdate(key, transform)
+    end
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "empty-a", ownerId = "owner-empty",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local baseline = bridge.readLoadStats()
+    hollowNext = true
+    local result = store:apply_account_mutation({
+      accountKey = "alpha", entryId = "empty-a", opType = "test_progress", opId = "empty-op",
+      mutator = function(draft)
+        draft.testProgress = draft.testProgress + 1
+        return true, { testProgress = draft.testProgress }
+      end,
+    }, bus.now)
+    assert.is_true(result.ok)
+    assert.is_true(result.retriedAfterReconcile)
+    local after = bridge.readLoadStats()
+    assert.equal(1, stats.empty)
+    assert.equal(1, stats.mutationRetries)
+    assert.equal(baseline.dispatches.updates + 2, after.dispatches.updates)
+    assert.equal(baseline.dispatches.reads + 1, after.dispatches.reads)
+    assert.equal(baseline.retries + 1, after.retries)
+  end)
+
+  it("J 业务规则明确取消 Update 后同号再次提交不计作派发失败重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadcancel"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = datastore:open_handle("m2_load_stage_cancel", scope, "world"),
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "cancel-a", ownerId = "owner-cancel",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local allow = false
+    local function submit()
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "cancel-a", opType = "test_progress", opId = "cancel-op",
+        mutator = function(draft)
+          if not allow then return false, "blocked_by_rule" end
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, bus.now)
+    end
+    local first = submit()
+    assert.is_false(first.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.CANCELLED, first.status)
+    assert.equal(profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR, first.reason)
+    local baseline = bridge.readLoadStats()
+    local retriesBefore = stats.mutationRetries
+    allow = true
+    local second = submit()
+    assert.is_true(second.ok)
+    local after = bridge.readLoadStats()
+    assert.equal(retriesBefore, stats.mutationRetries)
+    assert.equal(baseline.retries, after.retries)
+    assert.equal(baseline.dispatches.failed, after.dispatches.failed)
+  end)
+
+  it("J 续租待重试导致未派发取消时保留真实失败，后续重派 Update 计作变更重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadrenewwait"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_renewwait", scope, "world")
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "renew-wait-a", ownerId = "owner-renew-wait",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local function submit()
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "renew-wait-a", opType = "test_progress", opId = "renew-wait-op",
+        mutator = function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, bus.now)
+    end
+    datastore:queue_update_fault("alpha", { kind = "before_transform_error", message = "temporary_write_error" })
+    local first = submit()
+    assert.is_false(first.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+    local active = store.activeLeases["alpha"]
+    active.renewRetry = { atSeconds = bus.now + 5, baseSeconds = 1 }
+    local waiting = submit()
+    assert.is_false(waiting.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.CANCELLED, waiting.status)
+    assert.equal(profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED, waiting.reason)
+    assert.is_true(waiting.notDispatched)
+    local retriesBefore = stats.mutationRetries
+    active.renewRetry = nil
+    local third = submit()
+    assert.is_true(third.ok)
+    assert.equal(retriesBefore + 1, stats.mutationRetries)
+    assert.is_true(stats.mutationRetries > 0)
+  end)
+
+  it("J 续租核对在途门禁计入探针未派发与排队统计，且不虚增派发或共享并发拒绝", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadreinflight"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_renewinflight", scope, "world")
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    bus.now = 100
+    local alpha = {
+      accountKey = "alpha", entryId = "renew-inflight-a", ownerId = "owner-renew-inflight",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local probeGet = storage.get
+    local pauseNext = false
+    storage.get = function(...)
+      local values = table.pack(probeGet(...))
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("probe-renew-readback")
+      end
+      return table.unpack(values, 1, values.n)
+    end
+    datastore:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    pauseNext = true
+    bus.now = 110
+    local oldRenew = coroutine.create(function() return store:renew_lease("alpha", alpha.entryId, bus.now) end)
+    local started, marker = coroutine.resume(oldRenew)
+    assert.is_true(started)
+    assert.equal("probe-renew-readback", marker)
+
+    local baseline = bridge.readLoadStats()
+    bus.now = 120
+    local blocked = store:renew_lease("alpha", alpha.entryId, bus.now)
+    assert.is_false(blocked.ok)
+    assert.is_true(blocked.notDispatched)
+    assert.is_true(blocked.queued)
+    assert.equal("renew_in_flight", blocked.admissionReason)
+    local after = bridge.readLoadStats()
+    assert.equal(baseline.dispatches.actual, after.dispatches.actual, "门禁拒绝不得产生底层派发")
+    assert.equal(baseline.admission.notDispatched + 1, after.admission.notDispatched)
+    assert.equal(baseline.admission.queued + 1, after.admission.queued)
+    assert.equal(baseline.admission.deniedRenewInFlight + 1, after.admission.deniedRenewInFlight)
+    assert.equal(baseline.admission.deniedConcurrency, after.admission.deniedConcurrency)
+
+    local resumed, oldResult = coroutine.resume(oldRenew)
+    assert.is_true(resumed)
+    assert.is_true(oldResult.ok)
+    assert.is_true(oldResult.recoveredFromUnknown)
+    assert.equal(2, oldResult.revision)
+  end)
+
+  it("J 同一请求键的迟到旧读失败不回退较新失败代次，下一次真实派发仍计为重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadstaleget"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_staleget", scope, "world")
+    local rawGet = storage.get
+    local armed, staleCalls = false, 0
+    storage.get = function(...)
+      local values = table.pack(rawGet(...))
+      if armed then
+        staleCalls = staleCalls + 1
+        if staleCalls == 1 then error({ message = "read_unavailable" }, 0) end
+        if staleCalls >= 2 and (staleCalls <= 4 or staleCalls == 6 or staleCalls == 7) then
+          local outcome = coroutine.yield("same-key-read-" .. staleCalls)
+          if outcome == "fail" then error({ message = "read_unavailable" }, 0) end
+        end
+      end
+      return table.unpack(values, 1, values.n)
+    end
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "probe-race-a", ownerId = "owner-probe-race",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local requestId = "same-key-read-retry"
+    local function read()
+      return store:read_account_profile({
+        accountKey = "alpha", entryId = alpha.entryId, requestId = requestId, nowSeconds = bus.now,
+      })
+    end
+    armed = true
+    local firstFailure = read()
+    assert.is_false(firstFailure.ok)
+    local reads = {}
+    for index = 1, 3 do
+      reads[index] = coroutine.create(read)
+      local started, marker = coroutine.resume(reads[index])
+      assert.is_true(started)
+      assert.are.equal("same-key-read-" .. (index + 1), marker)
+    end
+    local resumedC, failedC = coroutine.resume(reads[3], "fail")
+    assert.is_true(resumedC)
+    assert.is_false(failedC.ok)
+    local resumedA, failedA = coroutine.resume(reads[1], "fail")
+    assert.is_true(resumedA)
+    assert.is_false(failedA.ok)
+    local resumedB, succeededB = coroutine.resume(reads[2], "ok")
+    assert.is_true(resumedB)
+    assert.is_true(succeededB.ok)
+
+    local before = bridge.readLoadStats()
+    local readRetriesBefore = stats.readRetries
+    local nextRead = read()
+    assert.is_true(nextRead.ok, tostring(nextRead.reason) .. " notDispatched=" .. tostring(nextRead.notDispatched)
+      .. " retryAfter=" .. tostring(nextRead.retryAfterSeconds) .. " error=" .. tostring(nextRead.error))
+    local after = bridge.readLoadStats()
+    assert.equal(before.dispatches.reads + 1, after.dispatches.reads)
+    assert.equal(before.retries + 1, after.retries)
+    assert.equal(readRetriesBefore + 1, stats.readRetries)
+
+    local older = coroutine.create(read)
+    local olderStarted, olderMarker = coroutine.resume(older)
+    assert.is_true(olderStarted)
+    assert.are.equal("same-key-read-6", olderMarker)
+    local newer = coroutine.create(read)
+    local newerStarted, newerMarker = coroutine.resume(newer)
+    assert.is_true(newerStarted)
+    assert.are.equal("same-key-read-7", newerMarker)
+    local newerResumed, newerResult = coroutine.resume(newer, "ok")
+    assert.is_true(newerResumed)
+    assert.is_true(newerResult.ok)
+    local olderResumed, olderResult = coroutine.resume(older, "fail")
+    assert.is_true(olderResumed)
+    assert.is_false(olderResult.ok)
+
+    local beforeLateFailure = bridge.readLoadStats()
+    local readRetriesBeforeLateFailure = stats.readRetries
+    local afterLateFailure = read()
+    assert.is_true(afterLateFailure.ok)
+    local afterLateStats = bridge.readLoadStats()
+    assert.equal(beforeLateFailure.dispatches.reads + 1, afterLateStats.dispatches.reads)
+    assert.equal(beforeLateFailure.retries, afterLateStats.retries)
+    assert.equal(readRetriesBeforeLateFailure, stats.readRetries)
+  end)
+
+  it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadacquirestats"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_acquire", scope, "world")
+    local originalGet = storage.get
+    local getCalls = 0
+    storage.get = function(...)
+      getCalls = getCalls + 1
+      if getCalls == 2 then
+        error({ message = "rejected", code = 311, retryAfterSeconds = 2 }, 0)
+      end
+      return originalGet(...)
+    end
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = storage,
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local beta = {
+      accountKey = "beta", entryId = "b", ownerId = "owner-b", actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    bus.now = 100
+    datastore:queue_update_fault("beta", { kind = "unknown_after_commit", message = "claim_reply_lost" })
+    local first = store:acquire_entry(beta, bus.now)
+    assert.is_false(first.ok)
+    assert.is_true(first.readbackRequired)
+    assert.is_true(first.readbackDeferred)
+    local stages = bridge.loadStageMetrics.byStage
+    assert.equal(1, stages.forming.readbacks)
+    local statsBefore = bridge.readLoadStats()
+    local retriesBefore = bridge.loadStats.acquireRetries
+    bus.now = 102
+    local resumed = store:acquire_entry(beta, bus.now)
+    assert.is_true(resumed.ok)
+    assert.is_true(resumed.recoveredFromUnknown)
+    assert.is_true(resumed.createdNew)
+    assert.is_table(resumed.keyInfo)
+    assert.equal(2, stages.forming.readbacks)
+    assert.equal(1, stages.forming.explicitReads)
+    local statsAfter = bridge.readLoadStats()
+    assert.equal(statsBefore.dispatches.reads + 1, statsAfter.dispatches.reads)
+    assert.equal(statsBefore.dispatches.updates, statsAfter.dispatches.updates)
+    assert.equal(statsBefore.retries, statsAfter.retries)
+    assert.equal(retriesBefore, bridge.loadStats.acquireRetries)
   end)
 
   local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize)

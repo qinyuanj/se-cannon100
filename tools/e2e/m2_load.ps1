@@ -31,8 +31,11 @@ function Read-M2LoadStats {
   $json = Invoke-M2Query server "return require('server.main').loadProbe.readStats()"
   $readStats = $json | ConvertFrom-Json -AsHashtable
   if ($readStats.budget.clients -ne 1 -or $readStats.budget.limit -le 0 -or
-      $readStats.budget.windowSeconds -le 0 -or !$readStats.byStage -or !$readStats.periods.steady) {
-    throw "读预算回执缺少单实连预算或阶段统计"
+      $readStats.budget.windowSeconds -le 0 -or !$readStats.byStage -or !$readStats.periods.steady -or
+      !$readStats.dispatches -or !$readStats.admission -or !$readStats.unknown -or
+      $null -eq $readStats.dispatches.actual -or $null -eq $readStats.dispatches.failed -or
+      $null -eq $readStats.admission.notDispatched -or $null -eq $readStats.admission.queued) {
+    throw "读预算回执缺少单实连预算、派发准入分类或阶段统计"
   }
   $report.readStats = $readStats
 }

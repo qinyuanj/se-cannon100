@@ -2,6 +2,7 @@ local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")
+local profile_store = require("server.rules.profile_store")
 
 local revival_flow = {}
 local Methods = {}
@@ -34,7 +35,7 @@ local function waiting(session)
   }
 end
 
-local function next_retry_at(bridge, entry, operation, identity, minimumDelay)
+local function next_retry_at(bridge, entry, operation, identity, sharedRetryAfterSeconds)
   entry.retryCounts[operation] = (entry.retryCounts[operation] or 0) + 1
   local key = table.concat({
     tostring(entry.accountKey or ""),
@@ -42,7 +43,7 @@ local function next_retry_at(bridge, entry, operation, identity, minimumDelay)
     "revive",
     tostring(operation),
   }, ":")
-  return bridge:_settlement_retry_at(key, entry.retryCounts[operation], minimumDelay)
+  return bridge:_settlement_retry_at(key, entry.retryCounts[operation], sharedRetryAfterSeconds)
 end
 
 local function write_pause(self, runtime, session, entry)
@@ -64,7 +65,7 @@ local function write_pause(self, runtime, session, entry)
       if #entry.pauses > 0 then write_pause(self, runtime, session, entry) end
     else
       entry.pauseRetryAt = next_retry_at(
-        self.progression.bridge, entry, "pause", entry.deathId, result.retryAfterSeconds
+        self.progression.bridge, entry, "pause", entry.deathId, result.sharedRetryAfterSeconds
       )
     end
   end)
@@ -118,7 +119,7 @@ function Methods:prepare_leave(session)
       local result = ledger:confirm_revival_spawn({
         accountKey = session.accountKey, entryId = session.entryId, voyageId = entry.spawn.voyageId,
       }, entry.confirmAt)
-      if not result.ok then return { opId = entry.spawn.voyageId, reason = result.reason } end
+      if not result.ok then return profile_store.failure_receipt(entry.spawn.voyageId, result) end
       return
     end
     local death, source = kill_settlement.find_victim_death(lease.profile, entry.deathId)
@@ -129,12 +130,12 @@ function Methods:prepare_leave(session)
       local frozen = entry.freezeData
       frozen.accountKey, frozen.entryId = session.accountKey, session.entryId
       local result = ledger:record_pending_death(frozen, now)
-      if not result.ok then return { opId = entry.deathId, reason = result.reason } end
+      if not result.ok then return profile_store.failure_receipt(entry.deathId, result) end
     end
     local result = ledger:set_revival_pause({
       accountKey = session.accountKey, entryId = session.entryId, deathId = entry.deathId, offline = true,
     }, now)
-    if not result.ok then return { opId = entry.deathId, reason = result.reason } end
+    if not result.ok then return profile_store.failure_receipt(entry.deathId, result) end
   end, prerequisite
 end
 
@@ -148,7 +149,7 @@ local function freeze(self, runtime, session, entry, _now)
       entry.freeze = nil
       entry.retryCounts.freeze = nil
     else
-      entry.retryAt = next_retry_at(self.progression.bridge, entry, "freeze", entry.deathId, result.retryAfterSeconds)
+      entry.retryAt = next_retry_at(self.progression.bridge, entry, "freeze", entry.deathId, result.sharedRetryAfterSeconds)
     end
   end)
 end
@@ -219,7 +220,7 @@ local function settle(self, runtime, session, entry, _now)
       entry.pauseRetryAt = 0
       entry.retryCounts.settle = nil
     elseif not result.ok then
-      entry.retryAt = next_retry_at(self.progression.bridge, entry, "settle", entry.deathId, result.retryAfterSeconds)
+      entry.retryAt = next_retry_at(self.progression.bridge, entry, "settle", entry.deathId, result.sharedRetryAfterSeconds)
     end
     for _, request in ipairs(requests) do
       if result.settled and result.opResult and result.opResult.requestId == request.requestId then
@@ -246,7 +247,7 @@ local function confirm_spawn(self, runtime, session, entry, _now)
       entry.retryCounts.confirm_spawn = nil
     else
       entry.retryAt = next_retry_at(
-        self.progression.bridge, entry, "confirm_spawn", entry.spawn and entry.spawn.voyageId, result.retryAfterSeconds
+        self.progression.bridge, entry, "confirm_spawn", entry.spawn and entry.spawn.voyageId, result.sharedRetryAfterSeconds
       )
     end
   end)

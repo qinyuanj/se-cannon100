@@ -21,6 +21,7 @@ return function(engine, bridge, full, persistent)
   end
   local seed = full and full_growth()
   local schema = require("server.rules.profile_schema")
+  local profileStore = require("server.rules.profile_store")
   local storage = bridge.store.storage
   local store = bridge.store
   local update, get = storage.update, storage.get
@@ -75,24 +76,6 @@ return function(engine, bridge, full, persistent)
     }
   end
 
-  function bridge.readLoadStats()
-    local budget = window_budget(metrics)
-    budget.clients, budget.limit, budget.windowSeconds = 1, SINGLE_CLIENT_READ_LIMIT, READ_WINDOW_SECONDS
-    return {
-      budget = budget,
-      periods = {
-        coldStart = window_budget(periods.coldStart),
-        steady = window_budget(periods.steady),
-        cleanup = window_budget(periods.cleanup),
-      },
-      explicitReads = stats.explicitReads, updateReads = stats.updateReads,
-      readbacks = stats.readbacks, totalReads = stats.readBudget,
-      retries = stats.retries, throttle311 = stats.throttle311,
-      fixed60sPeakReads = stats.fixed60sPeakReads, rolling60sPeakReads = stats.rolling60sPeakReads,
-      byStage = schema.deep_copy(metrics.byStage),
-    }
-  end
-
   local function now_seconds()
     if type(store.nowClock) == "function" then
       local ok, value = pcall(store.nowClock)
@@ -104,13 +87,79 @@ return function(engine, bridge, full, persistent)
     end
     return 0
   end
+
+  function bridge.readLoadStats()
+    local budget = window_budget(metrics)
+    budget.clients, budget.limit, budget.windowSeconds = 1, SINGLE_CLIENT_READ_LIMIT, READ_WINDOW_SECONDS
+    local governor = store.governor
+    local snapshot = type(governor) == "table" and type(governor.snapshot) == "function"
+      and governor:snapshot(now_seconds()) or {}
+    local admission = type(snapshot.admission) == "table" and snapshot.admission or {}
+    local dispatches = {
+      actual = admission.actualDispatches or 0,
+      reads = admission.actualReads or 0,
+      updates = admission.actualUpdates or 0,
+      succeeded = admission.successfulDispatches or 0,
+      failed = admission.dispatchFailures or 0,
+    }
+    local admissionStats = {
+      notDispatched = admission.notDispatched or 0,
+      queued = admission.queued or 0,
+      deniedCooldown = admission.deniedCooldown or 0,
+      deniedConcurrency = admission.deniedConcurrency or 0,
+      deniedProbeInProgress = admission.deniedProbeInProgress or 0,
+      deniedRenewInFlight = admission.deniedRenewInFlight or 0,
+    }
+    stats.dispatches = dispatches.actual
+    stats.readDispatches = dispatches.reads
+    stats.updateDispatches = dispatches.updates
+    stats.dispatchFailures = dispatches.failed
+    stats.notDispatched = admissionStats.notDispatched
+    stats.queued = admissionStats.queued
+    stats.deniedCooldown = admissionStats.deniedCooldown
+    stats.deniedConcurrency = admissionStats.deniedConcurrency
+    stats.deniedProbeInProgress = admissionStats.deniedProbeInProgress
+    local unknown = {
+      readbacks = stats.readbacks,
+      unresolvedSaves = #store:list_unresolved_saves(),
+      pendingSaveTasks = #store:list_pending_save_tasks(),
+    }
+    return {
+      budget = budget,
+      periods = {
+        coldStart = window_budget(periods.coldStart),
+        steady = window_budget(periods.steady),
+        cleanup = window_budget(periods.cleanup),
+      },
+      dispatches = dispatches,
+      admission = admissionStats,
+      notDispatched = admissionStats.notDispatched,
+      queued = admissionStats.queued,
+      unknown = unknown,
+      unknownReadbacks = stats.readbacks,
+      explicitReads = stats.explicitReads, updateReads = stats.updateReads,
+      readbacks = stats.readbacks, totalReads = stats.readBudget,
+      retries = stats.retries, throttle311 = stats.throttle311,
+      fixed60sPeakReads = stats.fixed60sPeakReads, rolling60sPeakReads = stats.rolling60sPeakReads,
+      byStage = schema.deep_copy(metrics.byStage),
+    }
+  end
+
   local function request_context()
     return requestByThread[coroutine.running()]
   end
 
-  local function mentions_311(value)
-    local text = tostring(value or "")
-    return text:find("%f[%d]311%f[%D]") ~= nil
+  local function is_311(value)
+    local ok, classified = pcall(profileStore.classify_datastore_error, value)
+    return ok and type(classified) == "table" and classified.code == 311
+  end
+  local function error_text(value)
+    if type(value) == "table" then
+      for _, key in ipairs({ "message", "Message", "error", "Error" }) do
+        if type(value[key]) == "string" and #value[key] > 0 then return value[key] end
+      end
+    end
+    return tostring(value)
   end
   local function track_window(window, at)
     window.totalReads = window.totalReads + 1
@@ -167,13 +216,17 @@ return function(engine, bridge, full, persistent)
     stats.throttle311 = stats.throttle311 + 1
   end
 
-  local function try_with_stage(stage, fn, ...)
+  local function try_with_frame(frame, fn, ...)
     local thread = coroutine.running()
     local previous = requestByThread[thread]
-    requestByThread[thread] = { stage = stage }
+    requestByThread[thread] = frame
     local results = table.pack(pcall(fn, ...))
     requestByThread[thread] = previous
     return table.unpack(results, 1, results.n)
+  end
+
+  local function try_with_stage(stage, fn, ...)
+    return try_with_frame({ stage = stage }, fn, ...)
   end
 
   bridge.tryLeaveSave = function(fn, ...)
@@ -204,9 +257,36 @@ return function(engine, bridge, full, persistent)
     local at = now_seconds()
     local kind = opts.ReadKind == "unknown_readback" and "readback" or "explicit"
     record_read(stage, kind, at)
+    local prior = frame and frame.retryState and frame.requestKey
+      and frame.retryState[frame.requestKey] or nil
+    if prior == "read" then
+      stats[frame.counterField] = stats[frame.counterField] + 1
+      record_retry(stage)
+    end
     local ok, value, keyInfo = pcall(get, key, options)
+    if frame and frame.retryState and frame.requestKey then
+      local current = frame.retryState[frame.requestKey]
+      local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
+      local resolvedSeq = frame.resolvedBy and frame.resolvedBy[frame.requestKey]
+      local staleCompletion = frame.callSeq ~= nil
+        and ((failedSeq ~= nil and failedSeq > frame.callSeq)
+          or (resolvedSeq ~= nil and resolvedSeq > frame.callSeq))
+      if not ok then
+        -- 写入失败后的核对读不替代原 Update；核对失败也不得抹掉写入待核对状态。
+        if not staleCompletion then
+          if current ~= "update" then frame.retryState[frame.requestKey] = "read" end
+          if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
+        end
+      elseif not staleCompletion and current ~= "update" then
+        if current == "read" then
+          frame.retryState[frame.requestKey] = nil
+          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
+        end
+        if frame.resolvedBy then frame.resolvedBy[frame.requestKey] = frame.callSeq end
+      end
+    end
     if not ok then
-      if mentions_311(value) then record_311(stage) end
+      if is_311(value) then record_311(stage) end
       error(value, 0)
     end
     return value, keyInfo
@@ -217,8 +297,10 @@ return function(engine, bridge, full, persistent)
     stats.writing = stats.writing + 1
     local frame = request_context()
     local stage = frame and frame.stage or "other"
-    if frame and frame.failed then
-      frame.failed = false
+    local prior = frame and frame.retryState and frame.requestKey
+      and frame.retryState[frame.requestKey] or nil
+    if prior == "update" then
+      stats[frame.counterField] = stats[frame.counterField] + 1
       record_retry(stage)
     end
     record_update_read(stage, now_seconds())
@@ -237,11 +319,28 @@ return function(engine, bridge, full, persistent)
       return draft
     end)
     stats.writing = stats.writing - 1
+    if frame and frame.retryState and frame.requestKey then
+      local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
+      local resolvedSeq = frame.resolvedBy and frame.resolvedBy[frame.requestKey]
+      local staleCompletion = frame.callSeq ~= nil
+        and ((failedSeq ~= nil and failedSeq > frame.callSeq)
+          or (resolvedSeq ~= nil and resolvedSeq > frame.callSeq))
+      if ok and value ~= nil then
+        if not staleCompletion then
+          frame.retryState[frame.requestKey] = nil
+          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
+          if frame.resolvedBy then frame.resolvedBy[frame.requestKey] = frame.callSeq end
+        end
+      elseif not staleCompletion then
+        -- 空回包也被存储层视为结果未知，后续真实派发属于重试。
+        frame.retryState[frame.requestKey] = "update"
+        if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
+      end
+    end
     if not ok then
       stats.writeErrors = stats.writeErrors + 1
-      stats.lastError = tostring(value):gsub("%s+", "_"):sub(1, 180)
-      if mentions_311(value) then record_311(stage) end
-      if frame then frame.failed = true end
+      stats.lastError = error_text(value):gsub("%s+", "_"):sub(1, 180)
+      if is_311(value) then record_311(stage) end
       print("M2_LOAD_WRITE error=" .. stats.lastError .. " attempt=" .. attempt)
       error(value, 0)
     elseif value == nil then
@@ -258,20 +357,53 @@ return function(engine, bridge, full, persistent)
     local original = store[name]
     if type(original) ~= "function" then return end
     local failed = {}
+    local failedBy = {}
+    local resolvedBy = {}
+    local active = {}
+    local callSeq = 0
     store[name] = function(self, ...)
+      callSeq = callSeq + 1
+      local seq = callSeq
       local args = table.pack(...)
       local stage = stageFor(args)
       local key = keyFor(args)
-      if key and failed[key] then
-        stats[counterField] = stats[counterField] + 1
-        record_retry(stage)
-      end
+      if key ~= nil then active[key] = (active[key] or 0) + 1 end
       if name == "release_entry" then stats.releaseAttempts = stats.releaseAttempts + 1 end
-      local results = table.pack(try_with_stage(stage, original, self, ...))
-      if not results[1] then error(results[2], 0) end
+      local frame = {
+        stage = stage, retryState = failed, failedBy = failedBy, resolvedBy = resolvedBy,
+        requestKey = key, counterField = counterField, callSeq = seq,
+      }
+      local results = table.pack(try_with_frame(frame, original, self, ...))
+      local function leave()
+        if key == nil then return end
+        active[key] = active[key] - 1
+        if active[key] == 0 then
+          active[key] = nil
+          resolvedBy[key] = nil
+        end
+      end
+      if not results[1] then
+        leave()
+        error(results[2], 0)
+      end
       local first = results[2]
-      local unsuccessful = not first or first.ok ~= true
-      if key then failed[key] = unsuccessful and true or nil end
+      local unsuccessful = type(first) ~= "table" or first.ok ~= true
+      local confirmedByReadback = type(first) == "table"
+        and (first.recoveredFromUnknown == true or first.recoveredCommittedOp == true)
+      local explicitlyCancelled = type(first) == "table"
+        and first.status == schema.COMMIT_STATUS.CANCELLED
+        and first.reason == schema.CANCEL_REASON.ABORTED_BY_MUTATOR
+        and first.notDispatched ~= true
+      -- 较早调用迟到返回时不得清掉之后已登记的新失败，只有本次或更早代的失败才随之结算。
+      local newerFailure = key ~= nil and failedBy[key] ~= nil and failedBy[key] > seq
+      local olderThanSuccess = key ~= nil and resolvedBy[key] ~= nil and resolvedBy[key] > seq
+      if key and not newerFailure and not olderThanSuccess
+        and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
+        failed[key] = nil
+        failedBy[key] = nil
+        resolvedBy[key] = seq
+      end
+      leave()
       if name == "release_entry" and unsuccessful then stats.releaseFailures = stats.releaseFailures + 1 end
       return table.unpack(results, 2, results.n)
     end
