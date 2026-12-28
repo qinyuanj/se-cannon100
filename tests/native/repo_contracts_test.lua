@@ -174,7 +174,7 @@ return require -- 行注释不改变调用
 
   it("受管 Lua、文档、配置使用 LF、无 BOM，非空文件以换行结尾", function()
     local files = { ".busted", ".emmyrc.json", ".gitattributes", ".gitignore", ".luacheckrc",
-      "AGENTS.md", "CODING_STANDARD.md", "README.md", "eggy.json", "policy.edn", "uml-quality.json" }
+      "AGENTS.md", "CODING_STANDARD.md", "GLOSSARY.md", "README.md", "eggy.json", "policy.edn", "uml-quality.json" }
     if fs.exists(ROOT .. "/EggyAPI.lua") then files[#files + 1] = "EggyAPI.lua" end
     for _, dir in ipairs({ ".github", "client", "common", "server", "tools", "tests", "data", "docs" }) do
       walk(dir, files, generated)
