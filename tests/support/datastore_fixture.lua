@@ -103,6 +103,21 @@ function datastore_fixture.new(config)
       return table.remove(list, 1)
     end
 
+    local function raise_fault(fault, defaultMessage)
+      local message = fault.message or defaultMessage
+      local structured = fault.code ~= nil or fault.retryAfterSeconds ~= nil or fault.RetryAfterMs ~= nil
+      if structured then
+        error({
+          message = message,
+          code = fault.code,
+          retryAfterSeconds = fault.retryAfterSeconds,
+          RetryAfterMs = fault.RetryAfterMs,
+          response = fault.response,
+        }, 0)
+      end
+      error(message, 0)
+    end
+
     return {
       capabilities = {
         persistent = fixture.persistent,
@@ -123,7 +138,7 @@ function datastore_fixture.new(config)
 
         local fault = pop_fault(fixture.getFaults, storageKey)
         if fault then
-          error(fault.message or "datastore_get_failed", 0)
+          raise_fault(fault, "datastore_get_failed")
         end
 
         if useCache and fixture.staleCache[bKey] and fixture.staleCache[bKey][storageKey] ~= nil then
@@ -161,7 +176,7 @@ function datastore_fixture.new(config)
 
         if fault and fault.kind == "before_transform_error" then
           callRecord.outcome = "error"
-          error(fault.message or "datastore_network_error", 0)
+          raise_fault(fault, "datastore_network_error")
         end
 
         local nextValue = transformFn(currentValue, currentKeyInfo)
@@ -175,12 +190,12 @@ function datastore_fixture.new(config)
             fault.onConflictMutate(bucket, storageKey)
           end
           callRecord.outcome = "version_conflict"
-          error(fault.message or "version_conflict", 0)
+          raise_fault(fault, "version_conflict")
         end
 
         if fault and fault.kind == "unknown_not_committed" then
           callRecord.outcome = "unknown_not_committed"
-          error(fault.message or "datastore_timeout_unknown", 0)
+          raise_fault(fault, "datastore_timeout_unknown")
         end
 
         local ver = next_version()
@@ -203,7 +218,7 @@ function datastore_fixture.new(config)
 
         if fault and fault.kind == "unknown_after_commit" then
           callRecord.outcome = "unknown_after_commit"
-          error(fault.message or "datastore_timeout_after_commit", 0)
+          raise_fault(fault, "datastore_timeout_after_commit")
         end
 
         callRecord.outcome = "committed"

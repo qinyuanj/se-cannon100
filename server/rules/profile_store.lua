@@ -3,15 +3,13 @@ local constants = require("common.core.constants")
 local growth = require("common.domain.growth")
 local profile_schema = require("server.rules.profile_schema")
 local settlement = require("server.rules.kill_settlement")
+local datastore_governor = require("server.rules.datastore_governor")
 
 local profile_store = {}
 local StoreMethods = {}
 StoreMethods.__index = StoreMethods
 
 local MAX_RENEW_BASE_DELAY_SECONDS = 4
-local READ_THROTTLE_BASE_COOLDOWN_SECONDS = 1
-local READ_THROTTLE_MAX_COOLDOWN_SECONDS = 8
-local READ_THROTTLE_STREAK_RESET_SECONDS = 60
 local RETRY_STAGGER_SLOTS = 8
 local ACTIVE_LEASE_POLL_MAX_SECONDS = 5
 local STAGGER_TIME_EPSILON_SECONDS = 1e-9
@@ -68,8 +66,62 @@ local READ_THROTTLE_CODES = { 301, 305, 311, 321, 331 }
 local WRITE_THROTTLE_CODES = { 302, 306, 312, 322, 332 }
 local NOT_READY_CODES = { 412, 413, 414 }
 
+local function extract_error_message(err)
+  if type(err) == "table" then
+    local message = err.message or err.Message or err.error or err.err or err.statusMessage
+    if message ~= nil then return tostring(message) end
+  end
+  return tostring(err or "")
+end
+
+-- 宿主结构化 retry-after 优先且不截断；字段可能挂在错误表本体或嵌套响应中。
+local function extract_structured_retry_after(err)
+  local best = nil
+  local function consider(value)
+    if is_finite_number(value) and value > 0 and (best == nil or value > best) then
+      best = value
+    end
+  end
+  local function consider_seconds(value)
+    if type(value) == "string" then value = tonumber(value) end
+    consider(value)
+  end
+  local function consider_milliseconds(value)
+    if type(value) == "string" then value = tonumber(value) end
+    if is_finite_number(value) and value > 0 then consider(value / 1000) end
+  end
+  if type(err) == "table" then
+    local sources = { err }
+    for _, key in ipairs({ "response", "Response", "details", "Details", "retryAfter", "RetryAfter" }) do
+      if type(err[key]) == "table" then sources[#sources + 1] = err[key] end
+    end
+    for _, source in ipairs(sources) do
+      for _, key in ipairs({ "retryAfterSeconds", "RetryAfterSeconds", "retry_after_seconds", "retryAfter", "RetryAfter", "retry_after" }) do
+        consider_seconds(source[key])
+      end
+      for _, key in ipairs({ "RetryAfterMs", "retryAfterMs", "retry_after_ms", "retryAfterMilliseconds", "retry_after_milliseconds" }) do
+        consider_milliseconds(source[key])
+      end
+    end
+  end
+  local text = extract_error_message(err)
+  for value in text:gmatch("[Rr]etry[%-_ ]?[Aa]fter[%-_ ]?[Mm][Ss][\"']?%s*[:=]%s*[\"']?(%d+%.?%d*)") do
+    consider_milliseconds(value)
+  end
+  for value in text:gmatch("[Rr]etry[%-_ ]?[Aa]fter[%-_ ]?[Ss]econds[\"']?%s*[:=]%s*[\"']?(%d+%.?%d*)") do
+    consider_seconds(value)
+  end
+  for value in text:gmatch("retry_after_milliseconds[\"']?%s*[:=]%s*[\"']?(%d+%.?%d*)") do
+    consider_milliseconds(value)
+  end
+  for value in text:gmatch("retry_after_seconds[\"']?%s*[:=]%s*[\"']?(%d+%.?%d*)") do
+    consider_seconds(value)
+  end
+  return best
+end
+
 local function classify_datastore_error(err)
-  local msg = string.lower(tostring(err or ""))
+  local msg = string.lower(extract_error_message(err))
   local code = nil
   for _, candidate in ipairs(READ_THROTTLE_CODES) do
     if message_has_error_code(msg, candidate) then
@@ -80,7 +132,7 @@ local function classify_datastore_error(err)
   if code or msg:find("readthrottle", 1, true)
     or msg:find("read throttle", 1, true)
     or msg:find("normalreadspacethrottle", 1, true) then
-    return { kind = "read_throttle", code = code }
+    return { kind = "read_throttle", code = code, retryAfterSeconds = extract_structured_retry_after(err) }
   end
 
   for _, candidate in ipairs(WRITE_THROTTLE_CODES) do
@@ -90,7 +142,7 @@ local function classify_datastore_error(err)
     end
   end
   if code or msg:find("writethrottle", 1, true) or msg:find("write throttle", 1, true) then
-    return { kind = "write_throttle", code = code }
+    return { kind = "write_throttle", code = code, retryAfterSeconds = extract_structured_retry_after(err) }
   end
 
   for _, candidate in ipairs(NOT_READY_CODES) do
@@ -131,39 +183,34 @@ local function resolve_now(store, fallbackNow)
   return fallback or 0
 end
 
-local function read_retry_phase(key)
-  return deterministic_phase(tostring(key or "") .. ":read", RETRY_STAGGER_SLOTS) / RETRY_STAGGER_SLOTS
-end
-
-local function note_read_throttle(store, nowSeconds, key)
-  local existingUntil = store.readThrottleUntilSeconds or 0
-  if nowSeconds < existingUntil then
-    local remaining = existingUntil - nowSeconds
-    return remaining + read_retry_phase(key)
-  end
-  local last = store.lastReadThrottleAtSeconds
-  local streak = store.readThrottleStreak or 0
-  if last == nil or nowSeconds - last > READ_THROTTLE_STREAK_RESET_SECONDS then
-    streak = 0
-  end
-  streak = streak + 1
-  local cooldown = math.min(
-    READ_THROTTLE_MAX_COOLDOWN_SECONDS,
-    READ_THROTTLE_BASE_COOLDOWN_SECONDS * (2 ^ math.min(streak - 1, 3))
-  )
-  store.readThrottleStreak = streak
-  store.lastReadThrottleAtSeconds = nowSeconds
-  store.readThrottleUntilSeconds = math.max(existingUntil, nowSeconds + cooldown)
-  return cooldown + read_retry_phase(key)
-end
-
-local function cooldown_retry_after(store, nowSeconds, key)
-  local remaining = math.max(0, (store.readThrottleUntilSeconds or 0) - nowSeconds)
-  return math.max(0.1, remaining) + read_retry_phase(key)
+local function cooldown_retry_after(store, nowSeconds)
+  local remaining = store.governor:retry_after(nowSeconds)
+  if remaining > 0 then return remaining end
+  return datastore_governor.QUEUE_RETRY_AFTER_SECONDS
 end
 
 local function is_read_cooling_down(store, nowSeconds)
-  return nowSeconds < (store.readThrottleUntilSeconds or 0)
+  return store.governor:is_cooling_down(nowSeconds)
+end
+
+local function not_dispatched_update_outcome(admission)
+  return {
+    status = profile_schema.COMMIT_STATUS.UNKNOWN,
+    reason = "update_not_dispatched",
+    attempts = 0,
+    transformRan = false,
+    readbackRequired = false,
+    throttled = admission.throttled == true,
+    notDispatched = true,
+    queued = admission.queued == true,
+    admissionReason = admission.reason,
+    retryAfterSeconds = math.max(
+      admission.retryAfterSeconds or 0,
+      datastore_governor.QUEUE_RETRY_AFTER_SECONDS
+    ),
+    retryable = true,
+    conflictExhausted = false,
+  }
 end
 
 function profile_store.staggered_retry_delay(key, baseSeconds, slots)
@@ -230,11 +277,25 @@ end
 local function read_without_cache(store, storageKey, options)
   local opts = type(options) == "table" and options or {}
   local nowSeconds = resolve_now(store, opts.nowSeconds)
-  if not opts.bypassReadCooldown and is_read_cooling_down(store, nowSeconds) then
+  local ticket, admission = store.governor:acquire({
+    kind = "read",
+    priority = opts.priority or datastore_governor.PRIORITY.BUSINESS,
+    nowSeconds = nowSeconds,
+    deadlineSeconds = opts.deadlineSeconds or math.huge,
+  })
+  if not ticket then
     return false, "read_throttled_cooldown", nil, "read_failed", {
-      throttled = true,
-      cooldown = true,
-      retryAfterSeconds = cooldown_retry_after(store, nowSeconds, opts.retryKey or storageKey),
+      throttled = admission.throttled == true,
+      cooldown = admission.reason == "cooldown",
+      notDispatched = true,
+      queued = admission.queued == true,
+      admissionReason = admission.reason,
+      retryAfterSeconds = math.max(
+        admission.retryAfterSeconds or 0,
+        datastore_governor.QUEUE_RETRY_AFTER_SECONDS
+      ),
+      retryAtSeconds = admission.retryAtSeconds,
+      generation = admission.generation,
     }
   end
   local ok, recordOrErr, keyInfo = pcall(store.storage.get, storageKey, {
@@ -243,15 +304,31 @@ local function read_without_cache(store, storageKey, options)
     ReadKind = opts.readKind or "explicit",
   })
   if not ok then
-    local err = tostring(recordOrErr)
-    local errorClass = classify_datastore_error(err)
-    local metadata = { errorCode = errorClass.code }
-    if errorClass.kind == "read_throttle" then
+    local err = extract_error_message(recordOrErr)
+    local errorClass = classify_datastore_error(recordOrErr)
+    local throttled = errorClass.kind == "read_throttle"
+    local completionNow = resolve_now(store, opts.nowSeconds)
+    local completion = store.governor:complete(ticket, {
+      ok = false,
+      throttled = throttled,
+      retryAfterSeconds = errorClass.retryAfterSeconds,
+      nowSeconds = completionNow,
+    })
+    local metadata = {
+      errorCode = errorClass.code,
+      throttled = throttled,
+      notDispatched = false,
+      generation = completion and completion.generation or nil,
+      coalesced = completion and completion.coalesced == true or false,
+      cooldownUntilSeconds = throttled and completion and completion.deadlineSeconds or nil,
+    }
+    if throttled then
       metadata.throttled = true
-      metadata.retryAfterSeconds = note_read_throttle(store, nowSeconds, opts.retryKey or storageKey)
+      metadata.retryAfterSeconds = completion and completion.retryAfterSeconds or 0
     end
     return false, err, nil, "read_failed", metadata
   end
+  store.governor:complete(ticket, { ok = true, nowSeconds = resolve_now(store, opts.nowSeconds) })
   if recordOrErr ~= nil then
     local upgraded, reason = profile_schema.upgrade_profile(recordOrErr)
     if not upgraded then return false, recordOrErr, keyInfo, reason end
@@ -277,6 +354,8 @@ local function write_timeout()
     attempts = 0,
     transformRan = false,
     readbackRequired = false,
+    notDispatched = true,
+    throttled = false,
   }
 end
 
@@ -284,17 +363,38 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
   local opts = type(options) == "table" and options or {}
   local maxAttempts = store.maxConflictRetries
   local lastErr = nil
+  local priority = opts.priority or datastore_governor.PRIORITY.BUSINESS
   for attempt = 1, maxAttempts do
     local lastDecision = nil
     local transformRan = false
     local gate = opts.writeGate
-    if write_deadline_reached(store, opts, resolve_now(store, opts.nowSeconds)) then return write_timeout() end
+    local precheckNow = resolve_now(store, opts.nowSeconds)
+    if write_deadline_reached(store, opts, precheckNow) then return write_timeout() end
+    if store.governor:is_cooling_down(precheckNow) then
+      local _, admission = store.governor:acquire({
+        kind = "update",
+        priority = priority,
+        nowSeconds = precheckNow,
+        deadlineSeconds = write_deadline(store, opts),
+      })
+      return not_dispatched_update_outcome(admission)
+    end
     if gate and gate.acquire(write_deadline(store, opts)) == false then return write_timeout() end
     -- 平台可能在同一次调用内重入转换，只有显式冲突重试才重新取时。
     local attemptNow = resolve_now(store, opts.nowSeconds)
     if write_deadline_reached(store, opts, attemptNow) then
       if gate then gate.release() end
       return write_timeout()
+    end
+    local ticket, admission = store.governor:acquire({
+      kind = "update",
+      priority = priority,
+      nowSeconds = attemptNow,
+      deadlineSeconds = write_deadline(store, opts),
+    })
+    if not ticket then
+      if gate then gate.release() end
+      return not_dispatched_update_outcome(admission)
     end
     local active = store.activeLeases[opts.accountKey]
     if active then active.writesInFlight = (active.writesInFlight or 0) + 1 end
@@ -306,6 +406,20 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
     end)
     if active then active.writesInFlight = active.writesInFlight - 1 end
     if gate then gate.release() end
+    local completionNow = resolve_now(store, opts.nowSeconds)
+    local errorClass = nil
+    local errorMessage = nil
+    if not ok then
+      errorMessage = extract_error_message(updatedOrErr)
+      errorClass = classify_datastore_error(updatedOrErr)
+    end
+    local completion = store.governor:complete(ticket, {
+      ok = ok,
+      throttled = errorClass ~= nil
+        and (errorClass.kind == "read_throttle" or errorClass.kind == "write_throttle"),
+      retryAfterSeconds = errorClass and errorClass.retryAfterSeconds or nil,
+      nowSeconds = completionNow,
+    })
 
     if ok then
       if updatedOrErr == nil then
@@ -355,8 +469,7 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
       }
     end
 
-    lastErr = tostring(updatedOrErr)
-    local errorClass = classify_datastore_error(lastErr)
+    lastErr = errorMessage
     if errorClass.kind == "version_conflict" then
       if attempt >= maxAttempts then
         return {
@@ -370,16 +483,10 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
         }
       end
     else
-      local nowSeconds = resolve_now(store, opts.nowSeconds)
       local throttled = errorClass.kind == "read_throttle" or errorClass.kind == "write_throttle"
       local retryAfterSeconds = nil
-      if errorClass.kind == "read_throttle" then
-        retryAfterSeconds = note_read_throttle(store, nowSeconds, opts.retryKey or storageKey)
-      elseif throttled then
-        retryAfterSeconds = profile_store.staggered_retry_delay(
-          opts.retryKey or storageKey,
-          constants.SYNC_RETRY_INTERVAL_SECONDS
-        )
+      if throttled then
+        retryAfterSeconds = completion and completion.retryAfterSeconds or 0
       elseif not transformRan then
         retryAfterSeconds = profile_store.staggered_retry_delay(
           opts.retryKey or storageKey,
@@ -397,6 +504,11 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
         transformRan = transformRan,
         readbackRequired = transformRan,
         throttled = throttled,
+        notDispatched = false,
+        queued = false,
+        coalesced = completion and completion.coalesced == true or false,
+        cooldownUntilSeconds = throttled and completion and completion.deadlineSeconds or nil,
+        generation = completion and completion.generation or nil,
         readThrottled = errorClass.kind == "read_throttle",
         writeThrottled = errorClass.kind == "write_throttle",
         retryable = not transformRan or throttled or errorClass.kind == "service_not_ready",
@@ -782,9 +894,13 @@ function profile_store.new(config)
     unresolvedSaves = {},
     reconcileHistory = {},
     localSnapshotRepo = localSnapshotRepo,
-    readThrottleUntilSeconds = 0,
-    readThrottleStreak = 0,
-    lastReadThrottleAtSeconds = nil,
+    governor = type(config.governor) == "table" and config.governor or datastore_governor.new({
+      nowClock = type(config.nowClock) == "function" and config.nowClock or nil,
+      maxInFlight = config.maxInFlightDataStoreCalls,
+      reservedHighPrioritySlots = config.reservedHighPriorityDataStoreSlots,
+      baseBackoffSeconds = config.datastoreBackoffBaseSeconds,
+      maxBackoffSeconds = config.datastoreBackoffMaxSeconds,
+    }),
     releaseWriteGate = type(config.releaseWriteGate) == "table" and config.releaseWriteGate or nil,
   }
 
@@ -849,6 +965,8 @@ function StoreMethods:acquire_entry(params, nowSeconds)
       allowSpawn = false,
       transformRan = false,
       throttled = precheckMetadata and precheckMetadata.throttled == true or false,
+      notDispatched = precheckMetadata and precheckMetadata.notDispatched == true or false,
+      queued = precheckMetadata and precheckMetadata.queued == true or false,
       retryAfterSeconds = precheckMetadata and precheckMetadata.retryAfterSeconds or nil,
       retryable = true,
       recoverySource = recoverySource,
@@ -989,7 +1107,10 @@ function StoreMethods:acquire_entry(params, nowSeconds)
           attempts = outcome.attempts,
           allowSpawn = false,
           transformRan = outcome.transformRan,
+          notDispatched = outcome.notDispatched == true,
+          queued = outcome.queued == true,
           throttled = true,
+          readbackDeferred = true,
           retryAfterSeconds = readMetadata.retryAfterSeconds,
           retryable = true,
           recoverySource = recoverySource,
@@ -1008,10 +1129,12 @@ function StoreMethods:acquire_entry(params, nowSeconds)
       attempts = outcome.attempts,
       allowSpawn = false,
       transformRan = outcome.transformRan,
+      notDispatched = outcome.notDispatched == true,
+      queued = outcome.queued == true,
       throttled = outcome.throttled == true,
       readbackDeferred = outcome.readbackRequired == true and is_read_cooling_down(self, readbackNow),
       retryAfterSeconds = outcome.retryAfterSeconds or (is_read_cooling_down(self, readbackNow)
-        and cooldown_retry_after(self, readbackNow, params.accountKey .. ":acquire") or nil),
+        and cooldown_retry_after(self, readbackNow) or nil),
       retryable = outcome.retryable == true or outcome.transformRan == true,
       recoverySource = recoverySource,
       isLocalSnapshotFallback = not self.persistent,
@@ -1163,6 +1286,22 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     return { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
       reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED, transformRan = false }
   end
+  -- 全局冷却先于本地到期判断：冷却跨越租约到期时尚未派发，不销毁本地记录也不延长租约。
+  local sharedRetryAfter = self.governor:retry_after(currentNow)
+  if sharedRetryAfter > 0 then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+      retryAfterSeconds = sharedRetryAfter,
+      throttled = true,
+      notDispatched = true,
+      queued = self.governor.recovering and self.governor.inFlight > 0 or false,
+      transformRan = false,
+      readbackDeferred = active.renewUnconfirmedUntilSeconds ~= nil and currentNow >= active.expiresAtSeconds,
+      leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil,
+    }
+  end
   if currentNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then
     return expire()
   end
@@ -1172,6 +1311,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         nowSeconds = currentNow,
         readKind = "unknown_readback",
         retryKey = retryKey,
+        priority = datastore_governor.PRIORITY.RENEWAL,
       })
       currentNow = resolve_now(self, currentNow)
       if currentNow >= active.renewUnconfirmedUntilSeconds then return expire() end
@@ -1254,13 +1394,37 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       nowSeconds = attemptNow,
       leaseTtlSeconds = self.leaseTtlSeconds,
     })
-  end, { nowSeconds = nowSeconds, retryKey = retryKey, accountKey = accountKey })
+  end, {
+    nowSeconds = nowSeconds,
+    retryKey = retryKey,
+    accountKey = accountKey,
+    priority = datastore_governor.PRIORITY.RENEWAL,
+  })
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
     local readbackNow = resolve_now(self, nowSeconds)
     if outcome.transformRan and outcome.attemptAtSeconds then
       active.renewUnconfirmedUntilSeconds = math.max(active.renewUnconfirmedUntilSeconds or 0,
         outcome.attemptAtSeconds + self.leaseTtlSeconds)
+    end
+    if outcome.notDispatched then
+      return {
+        ok = false,
+        status = profile_schema.COMMIT_STATUS.UNKNOWN,
+        reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+        retryAfterSeconds = math.max(
+          outcome.retryAfterSeconds or 0,
+          cooldown_retry_after(self, readbackNow)
+        ),
+        error = outcome.error,
+        attempts = 0,
+        transformRan = false,
+        throttled = outcome.throttled == true,
+        notDispatched = true,
+        queued = outcome.queued == true,
+        readbackDeferred = false,
+        leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil,
+      }
     end
     if readbackNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
     if outcome.readbackRequired and not outcome.conflictExhausted
@@ -1269,6 +1433,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         nowSeconds = readbackNow,
         readKind = "unknown_readback",
         retryKey = retryKey,
+        priority = datastore_governor.PRIORITY.RENEWAL,
       })
       if recOk and latestRecord and (latestRecord.lease.ownerId ~= active.ownerId
         or latestRecord.lease.epoch ~= active.epoch) then
@@ -1302,14 +1467,43 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       end
       if not recOk and readMetadata and readMetadata.throttled then
         outcome.readThrottled = true
+        outcome.retryAfterSeconds = readMetadata.retryAfterSeconds
       end
     end
     local deferredNow = resolve_now(self, nowSeconds)
     if deferredNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
+    if outcome.throttled or outcome.readThrottled then
+      local retryAfterSeconds = cooldown_retry_after(self, deferredNow)
+      if (outcome.retryAfterSeconds or 0) > retryAfterSeconds then
+        retryAfterSeconds = outcome.retryAfterSeconds
+      end
+      local previousBase = active.renewRetry and active.renewRetry.baseSeconds
+        or constants.SYNC_RETRY_INTERVAL_SECONDS
+      active.renewRetry = {
+        atSeconds = deferredNow + retryAfterSeconds,
+        baseSeconds = previousBase,
+        shared = true,
+      }
+      return {
+        ok = false,
+        status = profile_schema.COMMIT_STATUS.UNKNOWN,
+        retryAfterSeconds = retryAfterSeconds,
+        reason = outcome.reason or profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+        error = outcome.error,
+        attempts = outcome.attempts,
+        transformRan = outcome.transformRan,
+        throttled = true,
+        notDispatched = false,
+        queued = false,
+        readbackDeferred = (outcome.readbackRequired == true or outcome.readThrottled == true)
+          and is_read_cooling_down(self, deferredNow),
+        leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil,
+      }
+    end
     local delay = defer_renewal(
       active,
       deferredNow,
-      outcome.readThrottled == true or outcome.throttled == true
+      false
     )
     return {
       ok = false,
@@ -1319,7 +1513,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       error = outcome.error,
       attempts = outcome.attempts,
       transformRan = outcome.transformRan,
-      throttled = outcome.throttled == true,
+      throttled = false,
       readbackDeferred = outcome.readbackRequired == true and is_read_cooling_down(self, deferredNow),
       leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil,
     }
@@ -1423,13 +1617,23 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     }
   end
   if active.renewRetry then
+    local retryNow = resolve_now(self, nowSeconds)
+    local retryAfterSeconds = math.max(
+      0,
+      active.renewRetry.atSeconds - retryNow,
+      self.governor:retry_after(retryNow)
+    )
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.CANCELLED,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
-      retryAfterSeconds = math.max(0, active.renewRetry.atSeconds - resolve_now(self, nowSeconds)),
+      retryAfterSeconds = retryAfterSeconds,
       attempts = 0,
       opId = params.opId,
+      transformRan = false,
+      notDispatched = true,
+      throttled = self.governor:is_cooling_down(retryNow),
+      queued = retryAfterSeconds > 0,
     }
   end
 
@@ -1446,7 +1650,12 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         mutator = params.mutator,
         renewLease = params.renewLease,
       })
-    end, { nowSeconds = nowSeconds, retryKey = retryKey, accountKey = params.accountKey })
+    end, {
+      nowSeconds = nowSeconds,
+      retryKey = retryKey,
+      accountKey = params.accountKey,
+      priority = params.priority or datastore_governor.PRIORITY.BUSINESS,
+    })
   end
 
   local outcome = run_mutation_once()
@@ -1526,11 +1735,14 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       attempts = outcome.attempts,
       opId = params.opId,
       transformRan = outcome.transformRan,
+      notDispatched = outcome.notDispatched == true,
+      queued = outcome.queued == true,
+      admissionReason = outcome.admissionReason,
       retryable = outcome.retryable == true or is_non_empty_string(params.opId),
       throttled = outcome.throttled == true or outcome.readThrottled == true,
       readbackDeferred = outcome.readbackRequired == true and is_read_cooling_down(self, deferredNow),
       retryAfterSeconds = outcome.retryAfterSeconds or (is_read_cooling_down(self, deferredNow)
-        and cooldown_retry_after(self, deferredNow, retryKey) or nil),
+        and cooldown_retry_after(self, deferredNow) or nil),
     }
   end
 
@@ -1630,6 +1842,8 @@ function StoreMethods:read_account_profile(params)
     reason = reason,
     error = readFailed and record or nil,
     throttled = metadata and metadata.throttled == true or false,
+    notDispatched = metadata and metadata.notDispatched == true or false,
+    queued = metadata and metadata.queued == true or false,
     retryAfterSeconds = metadata and metadata.retryAfterSeconds or nil,
     record = okRead and record or nil,
     rawRecord = not okRead and type(record) == "table" and profile_schema.clone_profile(record) or nil,
@@ -1705,11 +1919,18 @@ function StoreMethods:release_entry(params, nowSeconds, options)
     if not is_non_empty_string(params.ownerId) or type(params.expectedEpoch) ~= "number" then return release_lost() end
     local storageKey = profile_schema.build_storage_key(params.accountKey, params.actorKind or constants.ACTOR_KINDS.PLAYER)
     local ok, record, _, reason, metadata = read_without_cache(self, storageKey, {
-      nowSeconds = nowSeconds, readKind = "unknown_readback", retryKey = retryKey,
+      nowSeconds = nowSeconds,
+      readKind = "unknown_readback",
+      retryKey = retryKey,
+      priority = datastore_governor.PRIORITY.RELEASE,
     })
     if not ok then
       return { ok = false, status = profile_schema.COMMIT_STATUS.UNKNOWN, reason = reason,
-        throttled = metadata and metadata.throttled, retryAfterSeconds = metadata and metadata.retryAfterSeconds }
+        throttled = metadata and metadata.throttled == true or false,
+        notDispatched = metadata and metadata.notDispatched == true or false,
+        queued = metadata and metadata.queued == true or false,
+        transformRan = false,
+        retryAfterSeconds = metadata and metadata.retryAfterSeconds }
     end
     local receipt = record and matching_release_receipt(record, releaseRequest)
     return receipt and released_result(record, receipt, 0) or release_lost()
@@ -1728,6 +1949,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
     writeGate = opts.writeGate or self.releaseWriteGate,
     accountKey = params.accountKey,
     deadlineSeconds = opts.deadlineSeconds,
+    priority = datastore_governor.PRIORITY.RELEASE,
   })
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
@@ -1742,9 +1964,12 @@ function StoreMethods:release_entry(params, nowSeconds, options)
       storageKey = active.storageKey,
       attempts = outcome.attempts,
       transformRan = outcome.transformRan,
+      notDispatched = outcome.notDispatched == true,
+      queued = outcome.queued == true,
+      admissionReason = outcome.admissionReason,
       throttled = outcome.throttled == true,
       retryAfterSeconds = outcome.retryAfterSeconds or (is_read_cooling_down(self, deferredNow)
-        and cooldown_retry_after(self, deferredNow, retryKey) or nil),
+        and cooldown_retry_after(self, deferredNow) or nil),
     }
     if outcome.transformRan and opts.allowReadback ~= false
       and not is_read_cooling_down(self, deferredNow) then
@@ -1752,6 +1977,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         nowSeconds = deferredNow,
         readKind = "unknown_readback",
         retryKey = retryKey,
+        priority = datastore_governor.PRIORITY.RELEASE,
       })
       if recOk and type(record) == "table" and type(record.lease) == "table" then
         local lease = record.lease
@@ -1783,9 +2009,9 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         end
         return released_result(record, receipt, outcome.attempts, true)
       end
-      if not recOk and readMetadata and readMetadata.throttled then
-        unknownResult.throttled = true
-        unknownResult.retryAfterSeconds = readMetadata.retryAfterSeconds
+      if not recOk and readMetadata and (readMetadata.throttled or readMetadata.notDispatched) then
+        unknownResult.throttled = unknownResult.throttled or readMetadata.throttled == true
+        unknownResult.retryAfterSeconds = readMetadata.retryAfterSeconds or unknownResult.retryAfterSeconds
         unknownResult.readbackDeferred = true
       end
     end
@@ -2073,6 +2299,10 @@ function StoreMethods:run_leave_save_task(taskKey, nowSeconds, writeFailure, ret
       opId = task.opId,
       error = releaseOutcome.error,
       transformRan = releaseOutcome.transformRan,
+      notDispatched = releaseOutcome.notDispatched == true,
+      queued = releaseOutcome.queued == true,
+      admissionReason = releaseOutcome.admissionReason,
+      readbackDeferred = releaseOutcome.readbackDeferred == true,
       throttled = releaseOutcome.throttled == true,
       retryAfterSeconds = releaseOutcome.retryAfterSeconds,
       remoteReleased = releaseOutcome.ok == true,

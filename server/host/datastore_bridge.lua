@@ -158,8 +158,13 @@ function BridgeMethods:_now()
 end
 
 function BridgeMethods:_settlement_retry_at(key, attempt, minimumDelay)
+  -- 共享准入器给出的绝对截止剩余时间优先：不再按调用者本地尝试次数二次放大。
+  if type(minimumDelay) == "number" and minimumDelay == minimumDelay
+    and minimumDelay > 0 and minimumDelay ~= math.huge then
+    return self:_now() + minimumDelay
+  end
   local base = math.min(MAX_SETTLEMENT_RETRY_SECONDS, constants.SYNC_RETRY_INTERVAL_SECONDS * 2 ^ (attempt - 1))
-  return self:_now() + math.max(minimumDelay or 0, profile_store.staggered_retry_delay(key, base))
+  return self:_now() + profile_store.staggered_retry_delay(key, base)
 end
 
 function BridgeMethods:_spawn(fn)
@@ -464,6 +469,10 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
         or failed.reason == "killer_lease_changed") then return failed end
     end
     local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
+    if type(failure) == "table" and type(failure.retryAfterSeconds) == "number"
+      and failure.retryAfterSeconds > 0 then
+      interval = failure.retryAfterSeconds
+    end
     if renewing then
       local renewed = bridge.store:renew_lease(writer.accountKey, writer.entryId, bridge:_now())
       if renewed.status == profile_schema.COMMIT_STATUS.CANCELLED then
@@ -474,7 +483,7 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
       if renewing and interval <= 0 then interval = constants.SYNC_RETRY_INTERVAL_SECONDS end
     end
     remaining = math.min(remaining, time_left())
-    if remaining <= interval then return failure end
+    if remaining + 1e-9 < interval then return failure end
     if interval > 0 then
       if not bridge:_wait(interval) then return failure end
       remaining = math.min(remaining - interval, time_left())
@@ -497,13 +506,16 @@ local function release_with_retry(self, taskInfo, failure)
     local suggested = type(outcome) == "table" and type(outcome.retryAfterSeconds) == "number"
       and outcome.retryAfterSeconds > 0 and outcome.retryAfterSeconds or 0
     local delay = math.max(backoff, suggested)
+    local admissionOnly = type(outcome) == "table" and outcome.notDispatched == true
     local delaySeconds = remaining > delay and delay or 0
     print(string.format("[se-cannon100] release entry=%s error=%s retryDelay=%.2f",
       taskInfo.entryId, tostring(outcome.error or outcome.reason), delaySeconds))
     if remaining <= delay or delay <= 0 then return end
     if not self:_wait(delay) then return end
     remaining = math.max(0, math.min(remaining - delay, time_left()))
-    backoff = math.min(MAX_RELEASE_BACKOFF_SECONDS, backoff * 2)
+    if not admissionOnly then
+      backoff = math.min(MAX_RELEASE_BACKOFF_SECONDS, backoff * 2)
+    end
     local now = self:_now()
     if remaining > 0 then return now end
   end

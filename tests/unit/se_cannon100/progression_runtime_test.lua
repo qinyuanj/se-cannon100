@@ -344,7 +344,7 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(16, saved.lease.renewedAtSeconds)
   end)
 
-  it("在线续租连续限流时减少读请求，并在租约到期前留一次恢复机会", function()
+  it("在线续租连续限流时只按共享退避探测，不在冷却内追加读写且不误延长租约", function()
     local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true, leaseTtlSeconds = 30 })
     bus:drain()
     local before = #storage.calls
@@ -356,13 +356,16 @@ describe("主档与战斗的双端入口", function()
       bus.run.PreSimulation:emit(1)
       bus:drain()
     end
-    -- 变换前 311 不再触发任何回读；只有 3 次失败重试与 1 次成功续租共 4 次写。
-    assert.are.equal(4, #storage.calls - before)
-    assert.are.equal(63, bus:record().lease.expiresAtSeconds)
+    -- 变换前 311 不再触发任何回读；共享退避 2s/4s/8s 决定只在 26、28、32 秒各探测一次。
+    assert.are.equal(3, #storage.calls - before)
+    assert.are.equal(35, bridge.store:get_active_lease("alpha").expiresAtSeconds)
     bus.now = 44
     bus.run.PreSimulation:emit(10)
     bus:drain()
-    assert.are.equal(74, bridge.store:read_account_profile(bus:session()).record.lease.expiresAtSeconds)
+    -- 第三次探测后的共享截止点已越过租约到期：冷却内零派发，过期后不误续期。
+    assert.are.equal(3, #storage.calls - before)
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.are.equal(35, bridge.store:read_account_profile({ accountKey = "alpha" }).record.lease.expiresAtSeconds)
   end)
 
   it("写后丢回包的续租在本地到期遇读冷却时保留会话，冷却结束回读恢复后再续期", function()
@@ -1069,7 +1072,7 @@ describe("拾取回执与个人主档", function()
     assert.is_true(acquired.ok)
     local started = bus.now
     bus:drain()
-    assert.are.equal(started + 1, bus.now)
+    assert.are.equal(started + 2, bus.now)
     assert.are.same(acquired.profile, nextStore:read_account_profile({ accountKey = "alpha" }).record)
     assert.is_nil(store:get_active_lease("alpha"))
     local unresolved = store:list_unresolved_saves()
