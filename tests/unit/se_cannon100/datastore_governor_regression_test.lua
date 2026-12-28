@@ -944,4 +944,159 @@ describe("DataStore 共享准入回归", function()
     end
     assert.are.equal(4, updates, "建档、续租、最终补写、释放各一次")
   end)
+
+  it("D 续租统计冷却拒绝时只记账，不在边界二次准入并泄漏探测票", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-boundary"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 2,
+    })
+    assert.is_true(mutation(store, alpha, "arm-renew-boundary", now).throttled)
+    now = 101.99
+    local sampled = 0
+    store.governor.nowClock = function()
+      sampled = sampled + 1
+      return sampled == 1 and 101.99 or 102
+    end
+    local calls = #backend.calls
+    local deferred = store:renew_lease("alpha", alpha.entryId, now)
+    assert.is_true(deferred.notDispatched)
+    assert.is_true(math.abs(deferred.retryAfterSeconds - 0.01) < 1e-9)
+    assert.are.equal(1, sampled, "拒绝记账不得再次采样或领取票据")
+    assert.are.equal(calls, #backend.calls)
+    local afterDenied = store.governor:snapshot(102)
+    assert.are.equal(0, afterDenied.inFlight)
+    assert.is_true(afterDenied.probePending)
+    now = 102
+    local probe = store:read_account_profile({ accountKey = "alpha", nowSeconds = now })
+    assert.is_true(probe.ok)
+    assert.is_false(store.governor:snapshot(now).probePending)
+  end)
+
+  it("E 释放回执 Get 在途时写时钟前进，311 冷却从回包时刻起算", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 100 }
+    local bridge = new_bridge(backend, clock)
+    local store = bridge.store
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    local params = release_params(alpha, "inflight-receipt")
+    assert.is_true(store:release_entry(params, clock.now).ok)
+    clock.now = 105
+    bridge.closeDeadline = 200
+    local originalGet = store.storage.get
+    store.storage.get = function(...)
+      local ok, value = pcall(originalGet, ...)
+      if not ok then
+        bridge.closeClockFloor = 108
+        error(value, 0)
+      end
+      return
+    end
+    backend:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 2 })
+    local throttled = store:release_entry(params, clock.now)
+    assert.is_false(throttled.ok)
+    assert.is_true(throttled.throttled)
+    assert.are.equal(110, throttled.retryAtSeconds)
+    local calls = #backend.calls
+    local blocked = store:release_entry(params, clock.now)
+    assert.is_false(blocked.ok)
+    assert.is_true(blocked.notDispatched)
+    assert.are.equal(calls, #backend.calls, "回包时刻加退避前不得启动下一笔 Get")
+  end)
+
+  it("B 普通变更的待核对回执以读取完成时刻校验租约，过期不再报成功", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "mutation-read-time"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalGet = store.storage.get
+    store.storage.get = function(...)
+      local values = table.pack(originalGet(...))
+      now = 166
+      return table.unpack(values, 1, values.n)
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "reply_lost" })
+    local late = mutation(store, alpha, "late-readback", now)
+    assert.is_false(late.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, late.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_LOST, late.reason)
+    assert.is_true(late.recoveredCommittedOp)
+    assert.is_nil(store:get_active_lease("alpha"))
+    local cold = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.is_not_nil(cold.processedOps["late-readback"])
+  end)
+
+  it("B 旧回读挂起期间新操作登记未决，旧回读恢复后不得清槽或交回旧回执", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "pending-race"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalGet = store.storage.get
+    local rejectNext, skipRejectOnce, pauseNext = false, false, false
+    store.storage.get = function(...)
+      if rejectNext then
+        if skipRejectOnce then
+          skipRejectOnce = false
+        else
+          rejectNext = false
+          error({ message = "rejected", code = 311, retryAfterSeconds = 2 }, 0)
+        end
+      end
+      local ok, value, keyInfo = pcall(originalGet, ...)
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("read-complete")
+      end
+      if not ok then error(value, 0) end
+      return value, keyInfo
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "a_reply_lost" })
+    backend:queue_get_fault("alpha", { message = "transient_read_failure" })
+    local first = mutation(store, alpha, "op-a", now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+    assert.are.equal("op-a", store.activeLeases["alpha"].pendingReadback.opId)
+    pauseNext = true
+    local oldReader = coroutine.create(function() return mutation(store, alpha, "op-b", now) end)
+    local resumed, marker = coroutine.resume(oldReader)
+    assert.is_true(resumed)
+    assert.are.equal("read-complete", marker)
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "c_reply_lost" })
+    rejectNext = true
+    skipRejectOnce = true
+    local newer = mutation(store, alpha, "op-c", now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, newer.status)
+    assert.are.equal("op-c", store.activeLeases["alpha"].pendingReadback.opId)
+    local oldResumed, oldResult = coroutine.resume(oldReader)
+    assert.is_true(oldResumed)
+    assert.is_false(oldResult.ok)
+    assert.are.equal("readback_superseded", oldResult.reason)
+    assert.are.equal("op-c", store.activeLeases["alpha"].pendingReadback.opId)
+    now = 102
+    local calls = #backend.calls
+    local recovered = mutation(store, alpha, "op-c", now)
+    assert.is_true(recovered.ok)
+    assert.is_true(recovered.recoveredFromUnknown)
+    assert.are.equal("op-c", recovered.opId)
+    assert.are.equal(calls + 1, #backend.calls)
+    assert.are.equal("get", backend.calls[#backend.calls].op)
+    local cold = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.is_not_nil(cold.processedOps["op-a"])
+    assert.is_nil(cold.processedOps["op-b"])
+    assert.is_not_nil(cold.processedOps["op-c"])
+  end)
 end)

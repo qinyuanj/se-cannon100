@@ -238,6 +238,15 @@ local function is_read_cooling_down(store, nowSeconds)
   return store.governor:is_cooling_down(nowSeconds)
 end
 
+local function write_clock_now(store, baseSeconds)
+  local result = baseSeconds
+  if type(store.writeClock) == "function" then
+    local ok, value = pcall(store.writeClock)
+    if ok and is_finite_number(value) then result = math.max(result, value) end
+  end
+  return result
+end
+
 local function admission_retry(admission)
   if type(admission) ~= "table" then return 0, nil end
   local retryAfter = is_finite_number(admission.retryAfterSeconds) and admission.retryAfterSeconds or 0
@@ -350,11 +359,7 @@ end
 local function read_without_cache(store, storageKey, options)
   local opts = type(options) == "table" and options or {}
   local nowSeconds = resolve_now(store, opts.nowSeconds)
-  local dispatchNow = nowSeconds
-  if type(store.writeClock) == "function" then
-    local ok, value = pcall(store.writeClock)
-    if ok and is_finite_number(value) then dispatchNow = math.max(dispatchNow, value) end
-  end
+  local dispatchNow = write_clock_now(store, nowSeconds)
   local ticket, admission = store.governor:acquire({
     kind = "read",
     priority = opts.priority or datastore_governor.PRIORITY.BUSINESS,
@@ -384,7 +389,7 @@ local function read_without_cache(store, storageKey, options)
     local err = extract_error_message(recordOrErr)
     local errorClass = classify_datastore_error(recordOrErr)
     local throttled = errorClass.kind == "read_throttle"
-    local completionNow = resolve_now(store, dispatchNow)
+    local completionNow = write_clock_now(store, resolve_now(store, dispatchNow))
     local completion = store.governor:complete(ticket, {
       ok = false,
       throttled = throttled,
@@ -407,7 +412,8 @@ local function read_without_cache(store, storageKey, options)
     end
     return false, err, nil, "read_failed", metadata
   end
-  store.governor:complete(ticket, { ok = true, nowSeconds = resolve_now(store, dispatchNow) })
+  local completionNow = write_clock_now(store, resolve_now(store, dispatchNow))
+  store.governor:complete(ticket, { ok = true, nowSeconds = completionNow })
   if recordOrErr ~= nil then
     local upgraded, reason = profile_schema.upgrade_profile(recordOrErr)
     if not upgraded then return false, recordOrErr, keyInfo, reason end
@@ -1446,19 +1452,19 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   -- 普通冷却跨越本地到期时交点尚未派发，不销毁本地记录也不延长租约。
   local sharedRetryAfter = self.governor:retry_after(currentNow)
   if sharedRetryAfter > 0 then
-    local _, denied = self.governor:acquire({
-      kind = active.renewReadbackRequired and "read" or "update",
-      priority = datastore_governor.PRIORITY.RENEWAL,
-      nowSeconds = currentNow,
-    })
-    local deniedRetry = denied and admission_retry(denied) or sharedRetryAfter
+    local denied = self.governor:record_cooldown_denial(
+      currentNow,
+      active.renewReadbackRequired and "read" or "update",
+      datastore_governor.PRIORITY.RENEWAL,
+      sharedRetryAfter
+    )
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
-      retryAfterSeconds = deniedRetry,
-      sharedRetryAfterSeconds = deniedRetry,
-      retryAtSeconds = denied and denied.retryAtSeconds or currentNow + deniedRetry,
+      retryAfterSeconds = sharedRetryAfter,
+      sharedRetryAfterSeconds = sharedRetryAfter,
+      retryAtSeconds = denied.retryAtSeconds,
       throttled = true,
       notDispatched = true,
       admissionReason = "cooldown",
@@ -1869,10 +1875,12 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     if shared == nil and readMetadata then shared = readMetadata.sharedRetryAfterSeconds end
     local retryAfter = outcome.retryAfterSeconds
     if shared and (not retryAfter or shared > retryAfter) then retryAfter = shared end
+    local resultOp = resultOpId or params.opId
+    local ownsPending = active.pendingReadback ~= nil and active.pendingReadback.opId == resultOp
     local readbackRequired = outcome.readbackRequired == true or outcome.transformRan == true
-      or active.pendingReadback ~= nil
+      or ownsPending
     local readbackDeferred = outcome.readbackDeferred == true
-      or (active.pendingReadback ~= nil and readbackRequired)
+      or (ownsPending and readbackRequired)
     if readbackRequired and not readbackDeferred and is_read_cooling_down(self, deferredNow) then
       readbackDeferred = true
     end
@@ -1894,8 +1902,8 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       queued = outcome.queued == true or (readMetadata and readMetadata.queued == true) or false,
       admissionReason = outcome.admissionReason
         or (readMetadata and readMetadata.admissionReason) or nil,
-      retryable = outcome.retryable == true or is_non_empty_string(resultOpId or params.opId)
-        or active.pendingReadback ~= nil,
+      retryable = outcome.retryable == true or is_non_empty_string(resultOp)
+        or ownsPending,
       throttled = outcome.throttled == true or outcome.readThrottled == true
         or (readMetadata and readMetadata.throttled == true) or false,
       readThrottled = outcome.readThrottled == true,
@@ -1923,10 +1931,17 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       priority = account_write_priority(self, params.accountKey, nil),
     })
     if not recOk then
-      active.pendingReadback = pending
+      if active.pendingReadback ~= pending then
+        return "stale", nil, readMetadata
+      end
       return "deferred", nil, readMetadata
     end
+    -- 读取可能在宿主处让出；只有槽仍属于本次核对时才能更新基线和清槽。
+    if active.pendingReadback ~= pending then
+      return "stale", nil, readMetadata
+    end
     active.pendingReadback = nil
+    local responseNow = resolve_now(self, readbackNow)
     if type(latestRecord) == "table" and type(latestRecord.processedOps) == "table" then
       local committedOp = latestRecord.processedOps[pending.opId]
       if committedOp ~= nil then
@@ -1934,7 +1949,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         local leaseStillOwned = type(recovered.lease) == "table"
           and recovered.lease.ownerId == active.ownerId
           and recovered.lease.epoch == active.epoch
-          and recovered.lease.expiresAtSeconds > readbackNow
+          and recovered.lease.expiresAtSeconds > responseNow
         if not leaseStillOwned then
           if self.activeLeases[params.accountKey] == active then
             self.activeLeases[params.accountKey] = nil
@@ -1978,6 +1993,19 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
   end
 
   local retriedAfterReconcile = false
+  local function register_pending(outcome)
+    local current = active.pendingReadback
+    if current ~= nil and current.opId ~= params.opId then
+      return false
+    end
+    active.pendingReadback = {
+      opId = params.opId,
+      reason = outcome.reason,
+      error = outcome.error,
+      attempts = outcome.attempts,
+    }
+    return true
+  end
   local pendingBefore = active.pendingReadback
   if pendingBefore then
     local status, recovered, readMetadata = reconcile_pending_readback()
@@ -2002,6 +2030,17 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         retryAtSeconds = readMetadata and readMetadata.retryAtSeconds or nil,
         retryable = true,
       }, pendingBefore.opId)
+    elseif status == "stale" then
+      if active.pendingReadback ~= nil then
+        return finalize_unknown({
+          reason = "readback_superseded",
+          transformRan = false,
+          notDispatched = true,
+          queued = true,
+          retryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+          sharedRetryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+        }, params.opId)
+      end
     else
       retriedAfterReconcile = pendingBefore.opId == params.opId
     end
@@ -2014,13 +2053,8 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN and outcome.transformRan
     and not outcome.conflictExhausted and is_non_empty_string(params.opId) then
-    active.pendingReadback = {
-      opId = params.opId,
-      reason = outcome.reason,
-      error = outcome.error,
-      attempts = outcome.attempts,
-    }
-    if not is_read_cooling_down(self, resolve_now(self, nowSeconds)) then
+    local registered = register_pending(outcome)
+    if registered and not is_read_cooling_down(self, resolve_now(self, nowSeconds)) then
       local status, recoveredOrNil, readMetadata = reconcile_pending_readback()
       if status == "recovered" then return recoveredOrNil end
       if status == "deferred" then
@@ -2032,12 +2066,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         retriedAfterReconcile = true
         if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN and outcome.transformRan then
           active.profileUnconfirmed = true
-          active.pendingReadback = {
-            opId = params.opId,
-            reason = outcome.reason,
-            error = outcome.error,
-            attempts = outcome.attempts,
-          }
+          register_pending(outcome)
           outcome.readbackDeferred = true
         end
       end

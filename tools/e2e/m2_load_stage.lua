@@ -215,13 +215,17 @@ return function(engine, bridge, full, persistent)
     stats.throttle311 = stats.throttle311 + 1
   end
 
-  local function try_with_stage(stage, fn, ...)
+  local function try_with_frame(frame, fn, ...)
     local thread = coroutine.running()
     local previous = requestByThread[thread]
-    requestByThread[thread] = { stage = stage }
+    requestByThread[thread] = frame
     local results = table.pack(pcall(fn, ...))
     requestByThread[thread] = previous
     return table.unpack(results, 1, results.n)
+  end
+
+  local function try_with_stage(stage, fn, ...)
+    return try_with_frame({ stage = stage }, fn, ...)
   end
 
   bridge.tryLeaveSave = function(fn, ...)
@@ -252,7 +256,21 @@ return function(engine, bridge, full, persistent)
     local at = now_seconds()
     local kind = opts.ReadKind == "unknown_readback" and "readback" or "explicit"
     record_read(stage, kind, at)
+    local prior = frame and frame.retryState and frame.requestKey
+      and frame.retryState[frame.requestKey] or nil
+    if prior == "read" then
+      stats[frame.counterField] = stats[frame.counterField] + 1
+      record_retry(stage)
+    end
     local ok, value, keyInfo = pcall(get, key, options)
+    if frame and frame.retryState and frame.requestKey then
+      if not ok then
+        -- 写入失败后的核对读不替代原 Update；核对失败也不得抹掉写入待核对状态。
+        if prior ~= "update" then frame.retryState[frame.requestKey] = "read" end
+      elseif prior == "read" then
+        frame.retryState[frame.requestKey] = nil
+      end
+    end
     if not ok then
       if is_311(value) then record_311(stage) end
       error(value, 0)
@@ -265,8 +283,10 @@ return function(engine, bridge, full, persistent)
     stats.writing = stats.writing + 1
     local frame = request_context()
     local stage = frame and frame.stage or "other"
-    if frame and frame.failed then
-      frame.failed = false
+    local prior = frame and frame.retryState and frame.requestKey
+      and frame.retryState[frame.requestKey] or nil
+    if prior == "update" then
+      stats[frame.counterField] = stats[frame.counterField] + 1
       record_retry(stage)
     end
     record_update_read(stage, now_seconds())
@@ -285,11 +305,17 @@ return function(engine, bridge, full, persistent)
       return draft
     end)
     stats.writing = stats.writing - 1
+    if frame and frame.retryState and frame.requestKey then
+      if ok then
+        frame.retryState[frame.requestKey] = nil
+      else
+        frame.retryState[frame.requestKey] = "update"
+      end
+    end
     if not ok then
       stats.writeErrors = stats.writeErrors + 1
       stats.lastError = error_text(value):gsub("%s+", "_"):sub(1, 180)
       if is_311(value) then record_311(stage) end
-      if frame then frame.failed = true end
       print("M2_LOAD_WRITE error=" .. stats.lastError .. " attempt=" .. attempt)
       error(value, 0)
     elseif value == nil then
@@ -302,16 +328,6 @@ return function(engine, bridge, full, persistent)
     return value, keyInfo
   end
 
-  local function admission_counts()
-    local governor = store.governor
-    if type(governor) ~= "table" or type(governor.snapshot) ~= "function" then return nil, nil end
-    local ok, snapshot = pcall(governor.snapshot, governor)
-    if ok and type(snapshot) == "table" and type(snapshot.admission) == "table" then
-      return snapshot.admission.actualDispatches or 0, snapshot.admission.dispatchFailures or 0
-    end
-    return nil, nil
-  end
-
   local function wrap_failed_method(name, stageFor, keyFor, counterField)
     local original = store[name]
     if type(original) ~= "function" then return end
@@ -321,37 +337,17 @@ return function(engine, bridge, full, persistent)
       local stage = stageFor(args)
       local key = keyFor(args)
       if name == "release_entry" then stats.releaseAttempts = stats.releaseAttempts + 1 end
-      local dispatchesBefore, failuresBefore = admission_counts()
-      local results = table.pack(try_with_stage(stage, original, self, ...))
+      local frame = {
+        stage = stage, retryState = failed, requestKey = key, counterField = counterField,
+      }
+      local results = table.pack(try_with_frame(frame, original, self, ...))
       if not results[1] then error(results[2], 0) end
       local first = results[2]
-      local dispatchesAfter, failuresAfter = admission_counts()
-      local actuallyDispatched
-      if dispatchesBefore and dispatchesAfter then
-        actuallyDispatched = dispatchesAfter > dispatchesBefore
-      else
-        actuallyDispatched = type(first) == "table" and first.notDispatched ~= true
-      end
       local unsuccessful = type(first) ~= "table" or first.ok ~= true
-      local dispatchFailed = (failuresBefore and failuresAfter and failuresAfter > failuresBefore)
-        or (failuresBefore == nil and unsuccessful and actuallyDispatched)
       local confirmedByReadback = type(first) == "table"
         and (first.recoveredFromUnknown == true or first.recoveredCommittedOp == true)
-      if key and failed[key] and actuallyDispatched
-        and not confirmedByReadback then
-        -- 只有上一次确实派发失败后再次真实派发才算重试；准入拒绝与等待单列。
-        stats[counterField] = stats[counterField] + 1
-        record_retry(stage)
+      if key and (not unsuccessful or confirmedByReadback) then
         failed[key] = nil
-      end
-      if key then
-        if not unsuccessful then
-          failed[key] = nil
-        elseif dispatchFailed then
-          failed[key] = true
-        elseif confirmedByReadback then
-          failed[key] = nil
-        end
       end
       if name == "release_entry" and unsuccessful then stats.releaseFailures = stats.releaseFailures + 1 end
       return table.unpack(results, 2, results.n)

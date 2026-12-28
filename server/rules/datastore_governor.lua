@@ -305,6 +305,19 @@ function Methods:is_cooling_down(nowSeconds)
   return resolve_now(self, nowSeconds) < self.cooldownUntilSeconds
 end
 
+-- 调用方已用同一采样时刻确认未派发时，只记账，不再二次采样或领取票据。
+function Methods:record_cooldown_denial(nowSeconds, kind, priority, retryAfterSeconds)
+  local _, denied = self:_deny(
+    "cooldown",
+    nowSeconds,
+    kind == "read" and "read" or "update",
+    priority,
+    false,
+    retryAfterSeconds
+  )
+  return denied
+end
+
 function Methods:retry_after(nowSeconds)
   local now = resolve_now(self, nowSeconds)
   return math.max(0, self.cooldownUntilSeconds - now)
