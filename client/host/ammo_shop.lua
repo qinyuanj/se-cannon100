@@ -4,11 +4,16 @@ local ammo_shop_eui = {}
 
 local ROOT_NAME = "m1_ammo_shop_panel"
 local PANEL_HEIGHT = 540
-local ROW_HEIGHT = 66
-local ROW_GAP = 8
+local ROW_HEIGHT = 56
+local ROW_TOP = 354
+local ICON_SIZE = 42
+local TAB_BOTTOM = 362
+local TAB_HEIGHT = 40
+local SIDE_MARGIN = 18
 local FONT_HEADER = 24
 local FONT_BODY = 20
 local FONT_SMALL = 18
+local FONT_DETAIL = 16
 local FONT_BUTTON = 19
 local PANEL_IMAGE = "official://image/11017"
 local BUTTON_NORMAL_IMAGE = "official://image/10047"
@@ -95,14 +100,51 @@ function ammo_shop_eui.root_name()
   return ROOT_NAME
 end
 
-function ammo_shop_eui.build(panel, parentRoot, order)
+local function build_item(panel, page, panelW, index, id, isAmmo)
+  local bottom = ROW_TOP - index * ROW_HEIGHT
+  local buttonW, buttonH = 96, 44
+  local switchLeft = panelW - SIDE_MARGIN - buttonW
+  local buyLeft = isAmmo and switchLeft - 10 - buttonW or switchLeft
+  local statusW = 112
+  local statusLeft = buyLeft - 8 - statusW
+  local labelLeft = SIDE_MARGIN + ICON_SIZE + 10
+  local titleHeight = ROW_HEIGHT / 2
+  local icon = game:CreateUnit("EUIImage", {
+    Parent = page, Name = "ammo_shop_icon_" .. id,
+    Anchor = Vector2.New(0.5, 0.5),
+    Position = center_pos(SIDE_MARGIN, bottom, ICON_SIZE, ROW_HEIGHT),
+    Size = Vector2.New(ICON_SIZE, ICON_SIZE),
+    TouchEnabled = false, Visible = true,
+  })
+  panel.childNodes[#panel.childNodes + 1] = icon
+  local buttonBottom = bottom + (ROW_HEIGHT - buttonH) / 2
+  local row = {
+    page = page,
+    icon = icon,
+    label = create_label(panel, page, "ammo_shop_label_" .. id, labelLeft, bottom + ROW_HEIGHT - titleHeight,
+      statusLeft - labelLeft, titleHeight, "", FONT_BODY),
+    detailLabel = create_label(panel, page, "ammo_shop_detail_" .. id, labelLeft, bottom,
+      buyLeft - labelLeft, titleHeight, "", FONT_DETAIL),
+    statusLabel = create_label(panel, page, "ammo_shop_state_" .. id, statusLeft, bottom + titleHeight,
+      statusW, titleHeight, "核对中", FONT_SMALL, Enums.EUITextHorizontalAlignment.Center),
+    buyButton = create_button(panel, page, "ammo_shop_buy_" .. id, buyLeft, buttonBottom,
+      buttonW, buttonH, "购买", function() panel:request_purchase_ammo(id) end),
+  }
+  if isAmmo then
+    row.switchButton = create_button(panel, page, "ammo_shop_switch_" .. id, switchLeft, buttonBottom,
+      buttonW, buttonH, "切弹", function() panel:request_select_ammo(id) end)
+  end
+  return row
+end
+
+function ammo_shop_eui.build(panel, parentRoot, categories)
   if not parentRoot then
     return nil
   end
   local rootW = (parentRoot.Size and parentRoot.Size.x) or 1920
   local rootH = (parentRoot.Size and parentRoot.Size.y) or 1080
   local panelBottom = math.max(0, math.floor((rootH - PANEL_HEIGHT) / 2))
-  local panelW = math.min(680, math.max(480, math.floor(rootW * 0.45)))
+  local panelW = math.min(680, rootW)
   local leftX = math.floor((rootW - panelW) * 0.5 + 0.5)
   if rootW >= 1300 then
     leftX = math.max(600, leftX)
@@ -163,48 +205,45 @@ function ammo_shop_eui.build(panel, parentRoot, order)
     "战斗中打开商店仍可受击", FONT_SMALL, Enums.EUITextHorizontalAlignment.Left
   )
 
-  local items = {}
-  for index, ammoId in ipairs(order) do
-    local bottom = 40 + (5 - index) * (ROW_HEIGHT + ROW_GAP)
-    local switchW, buyW = 104, 104
-    local switchLeft = panelW - 18 - switchW
-    local buyLeft = switchLeft - 10 - buyW
-    local statusW = 112
-    local statusLeft = buyLeft - 8 - statusW
-    local nameW = math.max(120, statusLeft - 8 - 18)
-    local label = create_label(
-      panel, root, "ammo_shop_label_" .. ammoId, 18, bottom + 5, nameW, 56,
-      tostring(ammoId), FONT_BODY, Enums.EUITextHorizontalAlignment.Left
-    )
-    local stateLabel = create_label(
-      panel, root, "ammo_shop_state_" .. ammoId, statusLeft, bottom + 5, statusW, 56,
-      "核对中", FONT_SMALL, Enums.EUITextHorizontalAlignment.Center
-    )
-    local buyButton = create_button(
-      panel, root, "ammo_shop_buy_" .. ammoId, buyLeft, bottom + 10, buyW, 46,
-      "购买", function() panel:request_purchase_ammo(ammoId) end
-    )
-    local switchButton = create_button(
-      panel, root, "ammo_shop_switch_" .. ammoId, switchLeft, bottom + 10, switchW, 46,
-      "切弹", function() panel:request_select_ammo(ammoId) end
-    )
-    items[ammoId] = {
-      label = label,
-      statusLabel = stateLabel,
-      buyButton = buyButton,
-      switchButton = switchButton,
-    }
-  end
-
-  return {
+  local widgets = {
     entryButton = entryButton,
     root = root,
     headerLabel = headerLabel,
     statusLabel = statusLabel,
     hintLabel = hintLabel,
     closeButton = closeButton,
-    items = items,
+    items = {},
+    tabs = {},
+    pages = {},
+    category = categories[1],
   }
+  local tabStep = (panelW - 2 * SIDE_MARGIN) / #categories
+  for index, category in ipairs(categories) do
+    local key = category.key
+    local page = game:CreateUnit("EUILayout", {
+      Parent = root, Name = "ammo_shop_page_" .. key, Anchor = Vector2.New(0, 0),
+      Position = Vector2.New(0, 0), Size = Vector2.New(panelW, ROW_TOP),
+      TouchEnabled = false, Visible = index == 1,
+    })
+    panel.childNodes[#panel.childNodes + 1] = page
+    widgets.pages[key] = page
+    local tab = create_button(panel, root, "ammo_shop_tab_" .. key,
+      SIDE_MARGIN + (index - 1) * tabStep, TAB_BOTTOM, tabStep - 6, TAB_HEIGHT, category.name, function()
+        local previous = widgets.category.key
+        widgets.pages[previous].Visible = false
+        set_button_enabled(widgets.tabs[previous], true)
+        widgets.category = category
+        page.Visible = true
+        set_button_enabled(widgets.tabs[key], false)
+        panel:_render_ammo_shop()
+      end)
+    widgets.tabs[key] = tab
+    set_button_enabled(tab, index ~= 1)
+    for row, id in ipairs(category.ids) do
+      widgets.items[id] = build_item(panel, page, panelW, row, id, key == "ammo")
+    end
+  end
+  return widgets
 end
 
 function ammo_shop_eui.render(widgets, view)
@@ -226,8 +265,11 @@ function ammo_shop_eui.render(widgets, view)
   for _, item in ipairs(view.items or {}) do
     local w = widgets.items[item.ammoId]
     if w then
+      if w.icon and w.icon.Image ~= item.icon then w.icon.Image = item.icon end
+      if w.detailLabel then w.detailLabel.Text = item.detail end
       if w.label then
-        w.label.Text = string.format("%s  %d万贝里", item.name, item.price)
+        w.label.Text = item.gear and item.owned and item.name
+          or string.format("%s  %d万贝里", item.name, item.price)
       end
       if w.statusLabel then
         w.statusLabel.Text = item.statusLabel
@@ -332,9 +374,13 @@ function ammo_shop_eui.compute_positions(widgets)
   add("entry", widgets.entryButton, true)
   add("panel", widgets.root, true)
   add("close", widgets.closeButton, widgets.root.Visible == true)
+  for key, tab in pairs(widgets.tabs) do
+    add("tab_" .. key, tab, widgets.root.Visible)
+  end
   for ammoId, w in pairs(widgets.items or {}) do
-    add("buy_" .. ammoId, w.buyButton, widgets.root.Visible == true)
-    add("switch_" .. ammoId, w.switchButton, widgets.root.Visible == true)
+    local visible = widgets.root.Visible and w.page.Visible
+    add("buy_" .. ammoId, w.buyButton, visible)
+    add("switch_" .. ammoId, w.switchButton, visible)
   end
   return result
 end

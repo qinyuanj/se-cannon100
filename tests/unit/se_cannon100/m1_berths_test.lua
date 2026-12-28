@@ -45,6 +45,25 @@ local function assert_no_overlap(first, second)
 end
 
 describe("M1 双船分泊与建船失败回收", function()
+  it("出港后原泊位可复用，入场席位仍占用，返港实船仍阻挡建船", function()
+    local harbor = scene_harbor()
+    local spawns = scene_spawns(harbor)
+    spawns[1].capacity = 3
+    local reg = session_registry.new({ runId = "reuse", spawnPoints = spawns, harbor = harbor })
+    local west = register(reg, "west").session
+    local east = register(reg, "east").session
+    session_registry.update_ship_pose(reg, "west", { x = 155, y = 0, z = 32 }, 0)
+    local nextShip = register(reg, "next").session
+    assert.same(west.shipPosition, nextShip.shipPosition)
+    assert.are.equal(3, session_registry.get_occupied_capacity(reg))
+    session_registry.update_ship_pose(reg, "next", { x = 155, y = 0, z = -32 }, 0)
+    session_registry.update_ship_pose(reg, "west", west.shipPosition, 0)
+    local last = register(reg, "last").session
+    assert_no_overlap(west.shipPosition, last.shipPosition)
+    assert_no_overlap(east.shipPosition, last.shipPosition)
+    assert.are.equal("capacity_full", register(reg, "overflow").action)
+  end)
+
   it("本图双出生点保持原位、朝向、slot 与容量，前两艘分别落在 181.5 和 193.5", function()
     local harbor = scene_harbor()
     local reg = session_registry.new({

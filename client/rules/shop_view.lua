@@ -1,10 +1,9 @@
--- 客户端两件样品商品的最小状态视图投影与开窗/取消状态规则（纯 Lua，零引擎依赖）。
--- 不变式：仅面向 auto_aim 与 diamond_100 两件样品；取消购买不修改持有、钻石或限购状态。
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local sync_client = require("client.rules.sync_client")
 
+local ship_stats = require("common.m2.ship_stats")
 local shop_view = {}
 
 local STATUS_LABELS = {
@@ -25,14 +24,10 @@ local RECOVERY_LABELS = {
   [constants.RECOVERY_STATUS.FAILED] = "恢复失败",
 }
 
-local ITEM_TITLES = {
-  [catalog.BUSINESS_IDS.AUTO_AIM] = "自瞄 (20金豆)",
-  [catalog.BUSINESS_IDS.DIAMOND_100] = "100钻石 (100乐园币)",
-}
+local items = catalog.build_environment_catalog().items
 
 local function make_default_raw_item(businessId)
-  local defaultCatalog = catalog.build_environment_catalog("studio_test")
-  local cfg = catalog.find_by_business_id(defaultCatalog, businessId)
+  local cfg = items[businessId]
   return {
     businessId = businessId,
     rawId = nil,
@@ -49,10 +44,9 @@ local function make_default_raw_item(businessId)
 end
 
 local function make_default_raw_items()
-  return {
-    [catalog.BUSINESS_IDS.AUTO_AIM] = make_default_raw_item(catalog.BUSINESS_IDS.AUTO_AIM),
-    [catalog.BUSINESS_IDS.DIAMOND_100] = make_default_raw_item(catalog.BUSINESS_IDS.DIAMOND_100),
-  }
+  local result = {}
+  for _, id in ipairs(catalog.ORDERED_BUSINESS_IDS) do result[id] = make_default_raw_item(id) end
+  return result
 end
 
 -- 换入场时清空旧入场的商店投影，代次与版本都按新入场重新计数。
@@ -93,13 +87,13 @@ local function compute_item_status(state, rawItem)
   if state.reconciling or state.pendingReconcile or rawItem.queryFailed then
     return constants.SHOP_ITEM_STATUS.VERIFYING
   end
-  if rawItem.businessId == catalog.BUSINESS_IDS.AUTO_AIM and rawItem.owned then
+  if rawItem.owned then
     return constants.SHOP_ITEM_STATUS.OWNED
   end
   if rawItem.permanentLimit > 0 and rawItem.creditedCount >= rawItem.permanentLimit then
     return constants.SHOP_ITEM_STATUS.LIMIT_REACHED
   end
-  if rawItem.businessId == catalog.BUSINESS_IDS.DIAMOND_100 and rawItem.creditedCount > 0 then
+  if rawItem.creditedCount > 0 then
     return constants.SHOP_ITEM_STATUS.DELIVERED
   end
   if not rawItem.catalogValid or rawItem.rawId == nil then
@@ -118,15 +112,35 @@ local function compute_status_label(state, status)
   return STATUS_LABELS[status] or status
 end
 
+local function item_detail(item)
+  if item.pack then
+    if item.beriPerUnit then return "  " .. item.beriPerUnit .. "万贝里" end
+    return "  " .. item.diamondPerUnit .. "钻石"
+  end
+  if not item.diamondPrice then return "" end
+  local stats = ship_stats.skin_modifiers(item.businessId)
+  if stats.speed > 0 then return "  航速 +" .. stats.speed end
+  if stats.hp > 0 then return "  生命 +" .. stats.hp end
+  if stats.torpedoDamage > 0 then return "  鱼雷伤害 +" .. stats.torpedoDamage end
+  if stats.igniteTick > 0 then return "  点燃伤害 +" .. stats.igniteTick end
+  return "  实心弹伤害 +" .. stats.solidDamage
+end
+
 local function project_item_view(state, businessId)
   local raw = state.rawItems[businessId] or make_default_raw_item(businessId)
+  local item = items[businessId]
   local status = compute_item_status(state, raw)
   local isRecoveringOrVerifying = status == constants.SHOP_ITEM_STATUS.RECOVERING
     or status == constants.SHOP_ITEM_STATUS.VERIFYING
     or status == constants.SHOP_ITEM_STATUS.PENDING_VERIFICATION
     or state.recoveryStatus ~= constants.RECOVERY_STATUS.READY
   local limitReached = (raw.permanentLimit > 0 and raw.creditedCount >= raw.permanentLimit)
-    or (businessId == catalog.BUSINESS_IDS.AUTO_AIM and raw.owned)
+    or raw.owned
+  local canBuyDiamonds = item.diamondPrice ~= nil and not isRecoveringOrVerifying and not limitReached
+    and state.diamondBalance >= item.diamondPrice
+  if canBuyDiamonds and status == constants.SHOP_ITEM_STATUS.UNAVAILABLE then
+    status = constants.SHOP_ITEM_STATUS.AVAILABLE
+  end
   local canOpenPanel = (not isRecoveringOrVerifying)
     and (not limitReached)
     and raw.catalogValid == true
@@ -135,7 +149,13 @@ local function project_item_view(state, businessId)
 
   return {
     businessId = businessId,
-    title = ITEM_TITLES[businessId] or businessId,
+    title = item.name,
+    detail = item_detail(item),
+    priceLabel = item.price .. (item.currency == "GOLD" and "金豆" or "乐园币"),
+    diamondPrice = item.diamondPrice,
+    equipped = raw.equipped == true,
+    offer = raw.offer == true and not isRecoveringOrVerifying and not limitReached,
+    canBuyDiamonds = canBuyDiamonds,
     status = status,
     statusLabel = compute_status_label(state, status),
     rawId = raw.rawId,
@@ -281,6 +301,8 @@ function shop_view.apply_shop_state_sync(state, payload)
       rawId = item.rawId,
       catalogValid = item.catalogValid == true,
       owned = item.owned == true,
+      equipped = item.equipped == true,
+      offer = item.offer == true,
       autoAimEnabled = item.autoAimEnabled == true,
       creditedCount = item.creditedCount or 0,
       permanentLimit = item.permanentLimit or 0,
@@ -310,7 +332,7 @@ function shop_view.get_all_item_views(state)
   return list
 end
 
-function shop_view.request_open_panel(state, businessId)
+function shop_view.request_open_panel(state, businessId, sync)
   if not catalog.is_valid_business_id(businessId) then
     return { action = "blocked", reason = constants.REJECT_REASON.INVALID_PAYLOAD }
   end
@@ -326,10 +348,20 @@ function shop_view.request_open_panel(state, businessId)
       reason = reason,
     }
   end
+  local operationId, deathId
+  if sync then
+    local death = sync.currentSnapshot and sync.currentSnapshot.combat.death
+    deathId = death and death.id
+    operationId = sync_client.next_operation_id(sync)
+    state.activePanel = {
+      businessId = businessId, operationId = operationId, deathId = deathId, opening = true,
+    }
+  end
   return {
     action = "send_open_panel_request",
     businessId = businessId,
     message = protocol.build_shop_open_panel_request({
+      operationId = operationId, deathId = deathId,
       entryId = state.entryId,
       connectionEpoch = state.connectionEpoch,
       businessId = businessId,
@@ -352,6 +384,13 @@ function shop_view.handle_open_panel_result(state, payload)
     and payload.connectionEpoch ~= state.connectionEpoch then
     return { action = "ignored_stale_connection" }
   end
+  local pending = state.activePanel
+  if payload.operationId or catalog.REVIVE_COUNT_FIELDS[payload.businessId] or (pending and pending.opening) then
+    if not pending or not pending.opening or pending.operationId ~= payload.operationId
+      or pending.businessId ~= payload.businessId or pending.deathId ~= payload.deathId then
+      return { action = "ignored_stale_panel" }
+    end
+  end
   if payload.connectionEpoch ~= nil then state.hasExplicitShopEpoch = true end
   if not payload.allowed then
     state.lastBlockReason = payload.reason
@@ -364,6 +403,7 @@ function shop_view.handle_open_panel_result(state, payload)
   end
   state.activePanel = {
     businessId = payload.businessId,
+    deathId = payload.deathId,
     rawId = payload.rawId,
     showTimeSeconds = payload.showTimeSeconds,
   }
@@ -384,6 +424,14 @@ function shop_view.handle_panel_cancelled(state, businessId)
     businessId = businessId,
     stateChanged = false,
   }
+end
+
+function shop_view.request_action(state, sync, action, id)
+  if not state.entryId or not state.connectionEpoch or not catalog.valid_shop_action(action, id) then return end
+  return protocol.build_shop_action_request({
+    entryId = state.entryId, connectionEpoch = state.connectionEpoch,
+    businessId = id, action = action, operationId = sync_client.next_operation_id(sync),
+  })
 end
 
 function shop_view.request_toggle_auto_aim(state, enabled, syncState)

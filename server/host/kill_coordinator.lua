@@ -17,8 +17,7 @@ function Methods:find_flow(deathId)
 end
 
 local function publish(runtime, flow, fields)
-  local msg = registry.update_kill_state(runtime.registry, flow.killerAccountKey, flow.killerEntryId, fields)
-  if msg then runtime:send_message(flow.killerAccountKey, msg) end
+  runtime:update_kill_state(flow.killerAccountKey, flow.killerEntryId, fields)
 end
 
 local function receipt(flow, status)
@@ -31,17 +30,11 @@ local function credited(runtime, flow, lease)
   if lease.entryId ~= flow.killerEntryId then return end
   local session = registry.get_session(runtime.registry, flow.killerAccountKey)
   if not session or session.entryId ~= lease.entryId then return end
-  local earned = 0
-  for _, item in ipairs(lease.profile.reconciliation.incomingKills) do
-    if item.killerEntryId == session.entryId and item.status == settlement.INCOMING.CREDITED then
-      earned = earned + item.beri
-    end
-  end
   local showing = session.combat.killReward
-  local fields = { bountyEarned = earned }
+  local fields = { bountyEarned = lease.profile.statistics.entry.bountyEarned }
   if not showing or showing.deathId == flow.deathId then
     fields.killReward = receipt(flow, "confirmed")
-    if revival.xp_forfeited(lease.profile, flow.killerVoyageId, flow.hitOrder) then
+    if revival.penalty_index(lease.profile, flow.killerVoyageId, flow.hitOrder) then
       fields.killReward.xpQuarters = 0
     end
   end
@@ -82,7 +75,7 @@ end
 
 local function write(self, runtime, flow, lease, method, complete)
   local params = write_params(flow, lease)
-  local ledger = self.progression:ledger_for(lease.profile.growth)
+  local ledger = self.progression.ledger
   flow.busy = true
   self.bridge:enqueue_write(runtime, params, function(_, fields, now)
     return ledger[method](ledger, fields, now)
@@ -255,7 +248,7 @@ local function ensure_clue(self, flow, now)
   end
   local clue = settlement.find_record(lease.profile.reconciliation.incomingKills, flow.deathId)
   if not clue then
-    local ledger = self.progression:ledger_for(lease.profile.growth)
+    local ledger = self.progression.ledger
     local result = ledger:register_kill_clue(write_params(flow, lease), now)
     if not result.ok then return { opId = flow.deathId, reason = result.reason } end
   elseif clue.status == settlement.INCOMING.CANCELLED or not settlement.same_incident(clue, flow) then
@@ -286,7 +279,7 @@ function Methods:prepare_leave(session, death)
       if failure then return failure end
     end
     if not death or death.cancelled or settlement.verify_victim_confirmation(lease.profile, death) then return end
-    local ledger = self.progression:ledger_for(lease.profile.growth)
+    local ledger = self.progression.ledger
     local result = ledger:confirm_kill_death(write_params(death, lease), now)
     if not result.ok then return { opId = death.deathId, reason = result.reason } end
   end, prerequisite

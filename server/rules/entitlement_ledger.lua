@@ -5,12 +5,14 @@ local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local profile_schema = require("server.rules.profile_schema")
+local growth = require("common.m2.growth")
 local catalog_validator = require("server.rules.catalog_validator")
 
 local entitlement_ledger = {}
 local LedgerMethods = {}
 LedgerMethods.__index = LedgerMethods
 
+local STARTER_XP_QUARTERS = 175 * 4
 local AUTO_AIM_UNLOCK_OP_ID = "entitlement:auto_aim:permanent_unlock"
 
 local function is_non_empty_string(value)
@@ -23,7 +25,8 @@ local function count_pending_verifications_for(profile, businessId)
   if type(list) ~= "table" then
     return 0
   end
-  local count = 0
+  local proof = entitlements.deliveryEvidence[businessId]
+  local count = type(proof) == "table" and proof.pendingOwnership and 1 or 0
   for index = 1, #list do
     local entry = list[index]
     if type(entry) == "table" and entry.businessId == businessId and entry.resolved ~= true then
@@ -80,12 +83,34 @@ local function record_real_platform_mapping(ledger, event, businessId, mappedCol
   }
 end
 
+local function await_ownership(ctx)
+  local id = ctx.item.businessId
+  if not ctx.notified or count_pending_verifications_for(ctx.profile, id) > 0 then
+    return {
+      ok = true, mutated = false, grantOutcome = "not_owned_noop", deliveryBasis = "none",
+      profileRevision = ctx.profile.revision, profile = ctx.profile,
+    }
+  end
+  local result = ctx.store:apply_account_mutation({
+    accountKey = ctx.accountKey, entryId = ctx.entryId,
+    opId = "pending_ownership:" .. id, opType = "pending_ownership",
+    mutator = function(draft)
+      local evidence = draft.entitlements.deliveryEvidence[id] or {}
+      evidence.pendingOwnership, evidence.trigger = true, ctx.trigger
+      evidence.commodityId, evidence.createdAtSeconds = ctx.item.commodityId, ctx.nowSeconds
+      draft.entitlements.deliveryEvidence[id] = evidence
+      return true, { businessId = id }
+    end,
+  }, ctx.nowSeconds)
+  result.grantOutcome = result.ok and "pending_verification" or "mutation_failed"
+  return result
+end
+
 local function default_auto_aim_handler(ctx)
   local profile = ctx.profile
   local entitlements = type(profile) == "table" and profile.entitlements or {}
   local alreadyOwnedInProfile = entitlements.autoAimOwned == true
   local platformHasCommodity = ctx.platformQuery.hasCommodity == true
-    or (type(ctx.platformQuery.count) == "number" and ctx.platformQuery.count > 0)
 
   if alreadyOwnedInProfile then
     local basis = platformHasCommodity and "merged_permanent" or "profile_permanent_record"
@@ -99,16 +124,7 @@ local function default_auto_aim_handler(ctx)
     }
   end
 
-  if not platformHasCommodity then
-    return {
-      ok = true,
-      mutated = false,
-      grantOutcome = "not_owned_noop",
-      deliveryBasis = "none",
-      profileRevision = profile.revision,
-      profile = profile,
-    }
-  end
+  if not platformHasCommodity then return await_ownership(ctx) end
 
   local commitRes = ctx.store:apply_account_mutation({
     accountKey = ctx.accountKey,
@@ -165,6 +181,121 @@ local function default_auto_aim_handler(ctx)
   }
 end
 
+local function pack_state(profile, id)
+  return profile.entitlements.packs[id] or { shown = false, purchased = false, granted = false }
+end
+
+local function grant_skin(draft, id, autoEquip)
+  local skin = draft.entitlements.skins[id]
+  if not skin then
+    skin = { paid = 0, refunded = false }
+    draft.entitlements.skins[id] = skin
+    if autoEquip then draft.equipment.skinKey = id end
+  elseif skin.paid > 0 and not skin.refunded then
+    draft.wallet.diamondBalance = draft.wallet.diamondBalance + skin.paid
+    skin.refunded = true
+  end
+  skin.gold = true
+end
+
+local function reconcile_permanent(ctx)
+  local item = ctx.item
+  local id = item.businessId
+  local pack = item.pack and pack_state(ctx.profile, id)
+  local skin = ctx.profile.entitlements.skins[id]
+  if (pack and pack.granted) or (skin and skin.gold) then
+    return { ok = true, mutated = false, profile = ctx.profile, grantOutcome = "already_owned_noop" }
+  end
+  if ctx.platformQuery.hasCommodity ~= true and not (pack and pack.purchased) then
+    return await_ownership(ctx)
+  end
+  local result = ctx.store:apply_account_mutation({
+    accountKey = ctx.accountKey, entryId = ctx.entryId,
+    opId = "grant:" .. id, opType = "grant_permanent",
+    mutator = function(draft)
+      if item.pack then
+        local current = pack_state(draft, id)
+        if current.granted then return false, "already_granted" end
+        current.purchased, current.granted = true, true
+        draft.entitlements.packs[id] = current
+        draft.wallet.beriBalance = draft.wallet.beriBalance + (item.beriPerUnit or 0)
+        draft.wallet.diamondBalance = draft.wallet.diamondBalance + (item.diamondPerUnit or 0)
+      else
+        local autoEquip = ctx.trigger == "GoodsPurchaseCompleted"
+          or (ctx.trigger == "CommodityObtain" and not ctx.isBringInto)
+        local opened = ctx.ledger.openSkins[ctx.accountKey]
+        local initial = opened and opened[id]
+        if initial and (initial.entryId ~= ctx.entryId or initial.skin ~= draft.equipment.skinKey) then
+          autoEquip = false
+        end
+        grant_skin(draft, id, autoEquip)
+      end
+      draft.entitlements.creditedCounts[id] = 1
+      draft.entitlements.deliveryEvidence[id] = {
+        basis = "has_commodity_permanent", commodityId = item.commodityId,
+        isSimulated = ctx.platformQuery.isSimulated == true,
+      }
+      return true, { businessId = id }
+    end,
+  }, ctx.nowSeconds)
+  result.mutated = result.ok and not result.idempotentReplay
+  result.deliveryBasis = "has_commodity_permanent"
+  result.grantOutcome = result.ok and "granted" or "mutation_failed"
+  return result
+end
+
+function entitlement_ledger.starter_eligible(progress)
+  return growth.cumulative_xp_quarters(progress) >= STARTER_XP_QUARTERS
+end
+
+local function offer_pack(ledger, profile, entryId, id)
+  local checked = ledger.checkedPacks[profile.accountKey]
+  if not checked or checked[id] ~= entryId then return false end
+  local pack = pack_state(profile, id)
+  return not pack.shown and not pack.purchased
+    and (id == "ship_pack" or entitlement_ledger.starter_eligible(profile.growth))
+end
+
+function LedgerMethods:shop_action(params)
+  local active = self:_has_active_lease_for(params.accountKey, params.entryId)
+  if not active then return { ok = false, reason = constants.REJECT_REASON.STALE_ENTRY } end
+  local id = params.businessId
+  local item = catalog.find_by_business_id(self.envCatalog, id)
+  local equip = params.action == "equip_skin"
+  if not catalog.valid_shop_action(params.action, id) or not is_non_empty_string(params.operationId) then
+    return { ok = false, reason = constants.REJECT_REASON.INVALID_PAYLOAD }
+  end
+  if not equip and (self:_is_query_failed(params.accountKey, id)
+    or self:is_account_pending_reconcile(params.accountKey)
+    or count_pending_verifications_for(active.profile, id) > 0) then
+    return { ok = false, reason = constants.REJECT_REASON.SHOP_VERIFYING }
+  end
+  return self.profileStore:apply_account_mutation({
+    accountKey = params.accountKey, entryId = params.entryId,
+    opId = "shop:" .. params.entryId .. ":" .. params.operationId, opType = params.action,
+    mutator = function(draft)
+      if params.action == "show_pack" then
+        if not offer_pack(self, draft, params.entryId, id) then return false, "not_eligible" end
+        local pack = pack_state(draft, id)
+        pack.shown = true
+        draft.entitlements.packs[id] = pack
+        return true, { businessId = id }
+      end
+      if equip then
+        if id ~= "default" and not draft.entitlements.skins[id] then return false, "not_owned" end
+        draft.equipment.skinKey = id ~= "default" and id or nil
+        return true, { businessId = id }
+      end
+      if draft.entitlements.skins[id] then return false, "already_owned" end
+      if draft.wallet.diamondBalance < item.diamondPrice then return false, "insufficient_diamonds" end
+      draft.wallet.diamondBalance = draft.wallet.diamondBalance - item.diamondPrice
+      draft.entitlements.skins[id] = { paid = item.diamondPrice, gold = false, refunded = false }
+      draft.equipment.skinKey = id
+      return true, { businessId = id, paid = item.diamondPrice }
+    end,
+  }, params.nowSeconds)
+end
+
 function entitlement_ledger.new(config)
   assert(type(config) == "table", "config must be a table")
   assert(type(config.envCatalog) == "table", "envCatalog must be a table")
@@ -173,6 +304,10 @@ function entitlement_ledger.new(config)
   local handlers = {
     [catalog.BUSINESS_IDS.AUTO_AIM] = default_auto_aim_handler,
   }
+  for _, id in ipairs(config.envCatalog.orderedIds) do
+    local item = config.envCatalog.items[id]
+    if item.pack or item.diamondPrice then handlers[id] = reconcile_permanent end
+  end
   if type(config.handlers) == "table" then
     for businessId, fn in pairs(config.handlers) do
       assert(type(fn) == "function", "handler must be a function")
@@ -190,6 +325,8 @@ function entitlement_ledger.new(config)
     pendingReconcileAccounts = {},
     queryFailedByAccount = {},
     lastKnownCountsByAccount = {},
+    checkedPacks = {},
+    openSkins = {},
     platformCallbacksRegistered = false,
   }
   return setmetatable(ledger, LedgerMethods)
@@ -530,6 +667,7 @@ function LedgerMethods:reconcile_business_item(params)
       countBefore = countBefore,
       externalEvidence = params.externalEvidence,
       trigger = params.trigger or "Reconcile",
+      notified = params.trigger == "GoodsPurchaseCompleted" or params.trigger == "CommodityObtain",
       isBringInto = params.isBringInto,
       nowSeconds = params.nowSeconds or 0,
     })
@@ -564,6 +702,11 @@ function LedgerMethods:reconcile_business_item(params)
     isSimulated = params.platformQuery.isSimulated == true,
   })
 
+  if not handlerRes.ok then self:_set_query_failed(accountKey, businessId, true) end
+  if item.pack then
+    self.checkedPacks[accountKey] = self.checkedPacks[accountKey] or {}
+    self.checkedPacks[accountKey][businessId] = handlerRes.ok and active.entryId or nil
+  end
   handlerRes.auditSeq = audit.seq
   return handlerRes
 end
@@ -585,7 +728,7 @@ function LedgerMethods:reconcile_on_entry(params)
         accountKey = params.accountKey,
         entryId = params.entryId,
         businessId = businessId,
-        trigger = "EntryReconcile",
+        trigger = params.trigger or "EntryReconcile",
         isBringInto = false,
         platformQuery = query,
         nowSeconds = params.nowSeconds or 0,
@@ -600,7 +743,7 @@ function LedgerMethods:reconcile_on_entry(params)
     end
   end
 
-  if allOk and not self:_has_any_query_failed(params.accountKey) then
+  if allOk and next(itemResults) ~= nil and not self:_has_any_query_failed(params.accountKey) then
     self:clear_account_pending_reconcile(params.accountKey)
     local active = self:_has_active_lease_for(params.accountKey, params.entryId)
     if active and active.profile and active.profile.entitlements
@@ -713,6 +856,12 @@ function LedgerMethods:set_auto_aim_enabled(params)
   }
 end
 
+local function owns_item(entitlements, id)
+  if id == catalog.BUSINESS_IDS.AUTO_AIM then return entitlements.autoAimOwned == true end
+  local pack = entitlements.packs and entitlements.packs[id]
+  return (pack and pack.purchased) or (entitlements.skins and entitlements.skins[id] ~= nil) or false
+end
+
 function LedgerMethods:validate_open_panel(params)
   assert(type(params) == "table", "params must be a table")
   local active = self:_has_active_lease_for(params.accountKey, params.entryId)
@@ -722,8 +871,16 @@ function LedgerMethods:validate_open_panel(params)
   local queryFailed = self:_is_query_failed(params.accountKey, params.businessId)
   local pendingReconcile = self:is_account_pending_reconcile(params.accountKey)
   local pendingVerifications = count_pending_verifications_for(profile, params.businessId)
+  local death = profile and profile.pendingDeath
+  local revive = profile_schema.is_revive_business_id(params.businessId)
+  if (params.deathId or (revive and death)) and (not death or death.deathId ~= params.deathId) then
+    return { allowed = false, reason = "stale_death" }
+  end
+  if revive and death and (profile.reviveCounts[params.businessId] or 0) > 0 then
+    return { allowed = false, reason = "revive_count_available" }
+  end
 
-  return catalog_validator.validate_open_panel({
+  local check = catalog_validator.validate_open_panel({
     envCatalog = self.envCatalog,
     runtimeGoods = params.runtimeGoods,
     businessId = params.businessId,
@@ -732,10 +889,16 @@ function LedgerMethods:validate_open_panel(params)
       recovering = recovering,
       verifying = queryFailed or pendingReconcile or pendingVerifications > 0,
       queryFailed = queryFailed,
-      autoAimOwned = entitlements.autoAimOwned == true,
+      owned = owns_item(entitlements, params.businessId),
       creditedCount = profile_schema.get_credited_count(profile, params.businessId),
     },
   })
+  if check.allowed and self.envCatalog.items[params.businessId].diamondPrice then
+    local opened = self.openSkins[params.accountKey] or {}
+    opened[params.businessId] = { entryId = params.entryId, skin = profile.equipment.skinKey }
+    self.openSkins[params.accountKey] = opened
+  end
+  return check
 end
 
 function LedgerMethods:build_account_shop_state(params)
@@ -761,7 +924,7 @@ function LedgerMethods:build_account_shop_state(params)
     )
     local queryFailed = self:_is_query_failed(params.accountKey, businessId)
     local pendingCount = count_pending_verifications_for(profile, businessId)
-    local owned = (businessId == catalog.BUSINESS_IDS.AUTO_AIM) and (entitlements.autoAimOwned == true) or false
+    local owned = owns_item(entitlements, businessId)
     local creditedCount = profile_schema.get_credited_count(profile, businessId)
     local openCheck = catalog_validator.validate_open_panel({
       envCatalog = self.envCatalog,
@@ -772,7 +935,7 @@ function LedgerMethods:build_account_shop_state(params)
         recovering = isRecovering,
         verifying = queryFailed or pendingReconcile or pendingCount > 0,
         queryFailed = queryFailed,
-        autoAimOwned = owned,
+        owned = owned,
         creditedCount = creditedCount,
       },
     })
@@ -782,6 +945,9 @@ function LedgerMethods:build_account_shop_state(params)
       rawId = itemCfg and itemCfg.rawId or nil,
       catalogValid = runtimeCheck.ok == true,
       owned = owned,
+      equipped = profile and profile.equipment.skinKey == businessId,
+      offer = itemCfg.pack and pendingCount == 0 and not isRecovering and not queryFailed and not pendingReconcile
+        and offer_pack(self, profile, params.entryId, businessId),
       autoAimEnabled = (businessId == catalog.BUSINESS_IDS.AUTO_AIM)
         and (entitlements.autoAimEnabled == true)
         or false,

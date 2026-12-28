@@ -1,14 +1,13 @@
 -- 拾取物有效海域与迷航落点几何（纯 Lua，零引擎依赖）。
 -- 不变式：漂流瓶只落在岛礁与港口外的有效海面；迷航落点能让完整船体避开边界、岛礁、港口与其他舰船。
-local constants = require("common.m0.constants")
+local ship_stats = require("common.m2.ship_stats")
 local harbor_geometry = require("common.m1.harbor_geometry")
 
 local pickup_sea = {}
 
 local EPSILON = 1e-9
-local HULL = constants.SHIP_HULL_SIZE
 
-pickup_sea.HULL_RADIUS = math.sqrt((HULL.x / 2) ^ 2 + (HULL.z / 2) ^ 2)
+pickup_sea.HULL_RADIUS = ship_stats.hull(1).reach
 pickup_sea.DEFAULT_ISLAND_RADIUS = 24
 pickup_sea.HARBOR_BUFFER = 1
 pickup_sea.SHIP_BUFFER = 0.2
@@ -165,11 +164,12 @@ function pickup_sea.valid_bottle_position(obstacles, position, radius)
   return outside_harbor(obstacles.harbor, position.x, position.z, edge)
 end
 
-function pickup_sea.valid_drift_position(obstacles, position, others)
+function pickup_sea.valid_drift_position(obstacles, position, others, reach)
   if type(position) ~= "table" or not is_finite(position.x) or not is_finite(position.z) then
     return false
   end
-  local hull = pickup_sea.HULL_RADIUS + (pickup_sea.SHIP_BUFFER / 2)
+  reach = reach or pickup_sea.HULL_RADIUS
+  local hull = reach + (pickup_sea.SHIP_BUFFER / 2)
   if not within_sea(obstacles.sea, position.x, position.z, hull) then
     return false
   end
@@ -184,13 +184,12 @@ function pickup_sea.valid_drift_position(obstacles, position, others)
   if not outside_harbor(obstacles.harbor, position.x, position.z, harborMargin) then
     return false
   end
-  local minimum = 2 * pickup_sea.HULL_RADIUS + pickup_sea.SHIP_BUFFER
-  local minimumSquared = minimum * minimum
   for index = 1, #(others or {}) do
     local other = others[index]
     if other then
+      local minimum = reach + (other.reach or pickup_sea.HULL_RADIUS) + pickup_sea.SHIP_BUFFER
       local dx, dz = position.x - other.x, position.z - other.z
-      if dx * dx + dz * dz < minimumSquared then
+      if dx * dx + dz * dz < minimum * minimum then
         return false
       end
     end

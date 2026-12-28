@@ -138,11 +138,11 @@ function runtime.start(hooks)
         end
       elseif res.action == "area_applied" then
         if res.hits and #res.hits > 0 then
-          for _, hit in ipairs(res.hits) do
-            safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, hit)
+          for index, hit in ipairs(res.hits) do
+            safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, hit, index == 1, index == #res.hits)
           end
         else
-          safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil)
+          safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil, true, true)
         end
         for _, claim in ipairs(res.claims or {}) do
           safe_call(instance.hooks.onPickupClaim, instance, claim)

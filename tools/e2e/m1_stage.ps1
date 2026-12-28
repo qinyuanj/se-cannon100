@@ -14,7 +14,7 @@ function Confirm-M1Editor {
   return $state.map_id
 }
 
-function Set-M1Stage([string]$Stage, [string]$Scope, [bool]$Join) {
+function Set-M1Stage([string]$Stage, [string]$Scope, [bool]$Join, [switch]$FullTier, [switch]$Persistent) {
   if ($Scope -cnotmatch '^m1_contest_[a-z0-9]+$') { throw "隔离域无效 $Scope" }
   $main = [IO.File]::ReadAllText((Join-Path $repo "server/main.lua"))
   $bridge = 'local profileBridge = datastore_bridge.new()'
@@ -23,11 +23,23 @@ function Set-M1Stage([string]$Stage, [string]$Scope, [bool]$Join) {
   foreach ($anchor in $bridge, $flag, $start) {
     if (-not $main.Contains($anchor)) { throw "请核对默认入口 $anchor" }
   }
-  $main = $main.Replace($bridge, @"
+  if ($Scope -cmatch '^m1_contest_load[a-z0-9]+$') {
+    $prepare = [IO.File]::ReadAllText((Join-Path $repo "tools/e2e/m2_load_stage.lua"))
+    $main = $main.Replace($bridge, @"
+assert(game:GetService("RunService"):IsStudio())
+local profileBridge = datastore_bridge.new({ testScope = "$Scope" })
+local prepareLoad = (function()
+$prepare
+end)()
+prepareLoad(game, profileBridge, $($FullTier.ToString().ToLowerInvariant()), $($Persistent.ToString().ToLowerInvariant()))
+"@)
+  } else {
+    $main = $main.Replace($bridge, @"
 local profileBridge = datastore_bridge.new({
   testScope = game:GetService("RunService"):IsStudio() and "$Scope" or nil,
 })
 "@)
+  }
   if ($Join) {
     $main = $main.Replace($flag, 'local LOCAL_BOT_TEST_ENABLED = true')
     $beforeJoin = @'

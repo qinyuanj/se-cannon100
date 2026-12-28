@@ -1,4 +1,3 @@
--- 客户端两件样品商品最小 EUI 入口与系统购买面板装配层（不搭建 24 项完整商店）。
 -- 约束：传给 EUI 的向量与颜色统一使用 Vector2.New / Color.New；销毁节点先隐藏再移除并 Destroy。
 local catalog = require("common.m0.catalog")
 local constants = require("common.m0.constants")
@@ -7,11 +6,13 @@ local ammo_shop_rules = require("client.rules.ammo_shop")
 local ammo_shop_eui = require("client.host.ammo_shop")
 local set_button_enabled = require("client.host.set_button_enabled")
 
+local market = require("client.host.market")
 local shop_panel = {}
 local PanelMethods = {}
 PanelMethods.__index = PanelMethods
 
 local PANEL_LEFT_X = 32
+local OPEN_TIMEOUT_SECONDS = constants.SYNC_RETRY_INTERVAL_SECONDS * (constants.SYNC_MAX_RETRY_COUNT + 1)
 local PANEL_TOP_MARGIN = 196
 local PANEL_WIDTH = 560
 local PANEL_HEIGHT = 210
@@ -144,7 +145,7 @@ function PanelMethods:_create_label(parent, name, x, y, w, h, text, fontSize)
     Parent = parent,
     Name = name,
     Anchor = Vector2.New(0, 1),
-    Position = Vector2.New(x, PANEL_HEIGHT - y),
+    Position = Vector2.New(x, parent.Size.y - y),
     Size = Vector2.New(w, h),
     Text = text,
     TextColor = self.colors.white,
@@ -165,7 +166,7 @@ function PanelMethods:_create_button(parent, name, x, y, w, h, text, onClicked)
     Parent = parent,
     Name = name,
     Anchor = Vector2.New(0, 1),
-    Position = Vector2.New(x, PANEL_HEIGHT - y),
+    Position = Vector2.New(x, parent.Size.y - y),
     Size = Vector2.New(w, h),
     ButtonText = text,
     NormalImage = BUTTON_NORMAL_IMAGE,
@@ -233,7 +234,7 @@ function PanelMethods:_ensure_ui()
     HEADER_POS_Y,
     HEADER_WIDTH,
     HEADER_HEIGHT,
-    "M0 样品商店 | 进度: 0 | 钻石: 0",
+    "海战商店 | 万贝里: 0 | 钻石: 0",
     FONT_SIZE_HEADER
   )
   self.statusLabel = self:_create_label(
@@ -339,6 +340,7 @@ function PanelMethods:_ensure_ui()
     buyButton = diamondBuyBtn,
   }
 
+  self.market = market.build(self, parentRoot)
   self:_ensure_ammo_shop_ui(parentRoot)
   self.uiBuilt = true
   self:render()
@@ -352,8 +354,8 @@ function PanelMethods:render()
   local summary = shop_view.get_status_summary(self.viewState)
   if self.headerLabel then
     self.headerLabel.Text = string.format(
-      "M0 样品商店 | 进度: %d | 钻石: %d",
-      tonumber(summary.confirmedProgress) or 0,
+      "海战商店 | 万贝里: %d | 钻石: %d",
+      tonumber(self.ammoShopState.balance) or 0,
       tonumber(summary.diamondBalance) or 0
     )
   end
@@ -379,6 +381,7 @@ function PanelMethods:render()
       autoAimWidgets.label.Text = string.format("自瞄: %s", autoAimView.statusLabel)
     end
     if autoAimWidgets.buyButton then
+      autoAimWidgets.buyButton.ButtonText = autoAimView.priceLabel
       set_button_enabled(autoAimWidgets.buyButton, autoAimView.canOpenPanel)
     end
     if autoAimWidgets.toggleButton then
@@ -399,10 +402,40 @@ function PanelMethods:render()
       )
     end
     if diamondWidgets.buyButton then
+      diamondWidgets.buyButton.ButtonText = diamondView.priceLabel
       set_button_enabled(diamondWidgets.buyButton, diamondView.canOpenPanel)
     end
   end
   self:_render_ammo_shop()
+  market.render(self)
+  self:_sync_death_shop_notice()
+end
+
+function PanelMethods:send_shop_action(action, id)
+  local runtime = self.runtimeInstance
+  local message = shop_view.request_action(self.viewState, runtime.syncState, action, id)
+  if message then runtime:send_message(message) end
+end
+
+local function cancel_open_request(state)
+  if state.activePanel and state.activePanel.opening then shop_view.handle_panel_cancelled(state) end
+end
+
+function PanelMethods:open_market(tab)
+  cancel_open_request(self.viewState)
+  self.ammoShopState.open = false
+  self.market.tab, self.market.page = tab, 1
+  self:render()
+end
+
+function PanelMethods:close_market()
+  cancel_open_request(self.viewState)
+  self.market.tab = nil
+  self:render()
+end
+
+function PanelMethods:is_market_open()
+  return self.market ~= nil and (self.market.tab ~= nil or self.market.packId ~= nil)
 end
 
 function PanelMethods:_get_clock()
@@ -437,7 +470,7 @@ function PanelMethods:_ensure_ammo_shop_ui(parentRoot)
   if not rootParent then
     return false
   end
-  local ok, widgets = pcall(ammo_shop_eui.build, self, rootParent, ammo_shop_rules.ORDER)
+  local ok, widgets = pcall(ammo_shop_eui.build, self, rootParent, ammo_shop_rules.CATEGORIES)
   if not ok or not widgets then
     return false
   end
@@ -451,7 +484,7 @@ function PanelMethods:_render_ammo_shop()
     return
   end
   local view = ammo_shop_rules.project(
-    self.ammoShopState, self:_get_clock(), self:_get_server_now()
+    self.ammoShopState, self:_get_clock(), self:_get_server_now(), self.ammoShopWidgets.category.ids
   )
   ammo_shop_eui.render(self.ammoShopWidgets, view)
   return view
@@ -460,7 +493,22 @@ end
 function PanelMethods:_sync_ammo_from_snapshot()
   local snapshot = self:_current_snapshot()
   if snapshot then
+    local previousDeath = self.ammoShopState.deathId
     local applied = ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
+    local death = snapshot.combat and snapshot.combat.death
+    if death and (death.id ~= previousDeath or applied.reentered or self.shopEpoch ~= snapshot.connectionEpoch) then
+      self.ammoShopState.deathShopNotified = false
+      if death.paused then self.ammoShopState.deathShopNotified = nil end
+      self.shopOperation = nil
+    end
+    self.shopEpoch = snapshot.connectionEpoch
+    local active = self.viewState.activePanel
+    if active and active.opening and death then
+      local count = catalog.REVIVE_COUNT_FIELDS[active.businessId]
+      if death.settling or (count and (death[count] or 0) > 0) then
+        shop_view.handle_panel_cancelled(self.viewState)
+      end
+    end
     if applied.reentered and self.ammoShopState.open then
       self.ammoShopState.open = false
     end
@@ -492,30 +540,29 @@ end
 
 function PanelMethods:_sync_death_shop_notice()
   local active = self.viewState.activePanel
-  if active and active.expiresAt and self:_get_clock() >= active.expiresAt then
+  local state = self.ammoShopState
+  if active and ((active.expiresAt and self:_get_clock() >= active.expiresAt)
+    or (active.deathId and active.deathId ~= state.deathId)) then
     shop_view.handle_panel_cancelled(self.viewState, active.businessId)
   end
-  local state = self.ammoShopState
-  local shouldNotify = state.dead and (state.open or self:is_purchase_panel_open())
-  if shouldNotify and not state.deathShopNotified then
-    local sent = self:_send_ammo_ship_action({ action = "shop", open = true })
+  local shouldNotify = state.dead and (state.open or self:is_market_open() or self:is_purchase_panel_open())
+  if shouldNotify ~= state.deathShopNotified then
+    local sent, msg = self:_send_ammo_ship_action({ action = "shop", open = shouldNotify })
     if sent then
-      state.deathShopNotified = true
-    end
-  elseif not shouldNotify and state.deathShopNotified then
-    local sent = self:_send_ammo_ship_action({ action = "shop", open = false })
-    if sent then
-      state.deathShopNotified = false
+      state.deathShopNotified = shouldNotify
+      self.shopOperation = msg.operationId
     end
   end
 end
 
 function PanelMethods:open_ammo_shop()
+  if not self.ammoShopState.open then self.ammoShopState.notice = nil end
   local snapshot = self:_current_snapshot()
   if snapshot then
     ammo_shop_rules.apply_snapshot(self.ammoShopState, snapshot, self:_get_clock())
   end
   self.ammoShopState.open = true
+  if self.market then self:close_market() end
   safe_call(self.interruptInput)
   if self:_ensure_ui() then
     self:_ensure_ammo_shop_ui()
@@ -637,8 +684,13 @@ function PanelMethods:notify_panel_cancelled(businessId)
 end
 
 function PanelMethods:request_open_purchase_panel(businessId)
-  local res = shop_view.request_open_panel(self.viewState, businessId)
-  if res.action == "send_open_panel_request" and self.runtimeInstance and self.runtimeInstance.send_message then
+  if self:is_purchase_panel_open() or not self.runtimeInstance or not self.runtimeInstance.send_message then
+    return { action = "blocked" }
+  end
+  local res = shop_view.request_open_panel(self.viewState, businessId, self.runtimeInstance.syncState)
+  if res.action == "send_open_panel_request" then
+    self.viewState.activePanel.expiresAt = self:_get_clock() + OPEN_TIMEOUT_SECONDS
+    self:_sync_death_shop_notice()
     self.runtimeInstance:send_message(res.message)
   end
   self:render()
@@ -671,6 +723,7 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
   end
 
   if payload.type == constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
+    self:_sync_death_shop_notice()
     local action = shop_view.handle_open_panel_result(self.viewState, payload)
     if action.action == "show_purchase_panel" then
       safe_call(self.interruptInput)
@@ -696,7 +749,7 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
     return true
   end
 
-  if (payload.action == "purchase_ammo" or payload.action == "select_ammo")
+  if (payload.action == "purchase_ammo" or payload.action == "purchase_equipment" or payload.action == "select_ammo")
     and payload.accepted ~= nil and payload.operationId ~= nil then
     self:handle_weapon_receipt(runtimeInstance, payload)
     return true
@@ -719,6 +772,7 @@ function PanelMethods:stop()
   self.reconcileButton = nil
   self.itemWidgets = {}
   self.uiBuilt = false
+  self.market = nil
   self.ammoShopWidgets = nil
   self.ammoShopUiBuilt = false
   self.ammoShopState.open = false
@@ -738,6 +792,7 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
     safe_call(base.onPlayInput, runtimeInstance)
   end
   composed.isWeaponInputBlocked = function(point)
+    if market.contains(panel.market, point) then return true end
     local root = panel.rootNode
     if root and root.Visible then
       local ok, hit = pcall(function() return root:HitTest(point) end)
@@ -785,6 +840,11 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
 
   composed.onWeaponTimeout = function(runtimeInstance, operationId)
     panel.runtimeInstance = runtimeInstance
+    if operationId == panel.shopOperation then
+      panel.shopOperation = nil
+      panel.ammoShopState.deathShopNotified = nil
+      panel:_sync_death_shop_notice()
+    end
     if ammo_shop_rules.handle_timeout(panel.ammoShopState, operationId, panel:_get_clock()) then
       panel:_render_ammo_shop()
     end

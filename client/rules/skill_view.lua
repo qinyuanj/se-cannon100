@@ -1,5 +1,7 @@
 local constants = require("common.m0.constants")
 local official_catalog = require("common.assets.official_catalog")
+local hasAssets, assets = pcall(require, "data.CustomAsset")
+local customImages = hasAssets and assets.image
 local growth = require("common.m2.growth")
 local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
@@ -33,15 +35,7 @@ local GROUP_FIRST_IDS = {
   hull_upgrade = 27,
 }
 
-local GROUP_DESCRIPTIONS = {
-  torpedo_speed = { 2, 4, 6, 8 },
-  torpedo_reload = { 9, 8, 7, 6 },
-  repair_heal = { 15, 20, 25, 30 },
-  repair_cooldown = { 53, 46, 38, 30 },
-  cannon_reload = { 5, 4, 3, 2 },
-  hull_reinforcement = { 10, 20, 35, 50 },
-  hull_upgrade = { 2, 3, 4, 5, 6, 7 },
-}
+local defaultDescriptions = {}
 
 local REASON_TEXTS = {
   invalid_payload = "请求无效",
@@ -156,27 +150,44 @@ local function skill_rank(id, info)
   return first and (id - first + 1) or 1
 end
 
-local function skill_description(info, rank)
-  if info.group == "ram" then
-    return "造成最大生命 40% 的伤害\n自损 30%    冷却 2 秒"
-  elseif info.group == "repair" then
-    return "清除点燃和链弹，回复 10 次\n每次 10 点    冷却 60 秒"
-  elseif info.group == "torpedo_speed" then
-    return string.format("鱼雷速度 +%d", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "torpedo_reload" then
-    return string.format("鱼雷冷却降至 %d 秒", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "repair_heal" then
-    return string.format("损管每次恢复 %d 点", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "repair_cooldown" then
-    return string.format("损管冷却降至 %d 秒", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "cannon_reload" then
-    return string.format("火炮冷却降至 %d 秒", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "hull_reinforcement" then
-    return string.format("最大生命 +%d%%", GROUP_DESCRIPTIONS[info.group][rank])
-  elseif info.group == "hull_upgrade" then
-    return string.format("舰体升至 %d 阶", GROUP_DESCRIPTIONS[info.group][rank])
+local function skill_description(info, stats)
+  local group = info.group
+  if group == "ram" then
+    return string.format("伤害 %d · 自损 %d\n冷却 %d 秒", stats.ram.damage, stats.ram.selfDamage, stats.ram.cooldown)
+  elseif group == "repair" or group == "repair_heal" or group == "repair_cooldown" then
+    local repair = stats.repair
+    if not repair then return "需先学损坏管制" end
+    return string.format("清除点燃和链弹\n回复 %d×%d · 冷却 %d 秒", repair.heal, repair.ticks, repair.cooldown)
+  elseif group == "torpedo_speed" then
+    return string.format("鱼雷速度 %g 米/秒", weapons.snapshot(stats, "torpedo", 0).speed)
+  elseif group == "torpedo_reload" then
+    return string.format("鱼雷冷却 %d 秒", weapons.cooldown("torpedo", stats.level, stats.learned))
+  elseif group == "cannon_reload" then
+    return string.format("火炮冷却 %d 秒", weapons.cooldown("cannon", stats.level, stats.learned))
+  elseif group == "hull_reinforcement" then
+    return string.format("最大生命 %d\n强化加成 %d%%", stats.maxHp, stats.reinforcement)
   end
-  return string.format("最低玩家等级 %d", info.minLevel)
+  return string.format("舰体升至 %d 阶\n单舷 %d 炮 · %d 管鱼雷", stats.hullTier, stats.cannonCount, stats.torpedoCount)
+end
+
+local function preview_description(info, growthValue, combat)
+  local skills = { table.unpack(growthValue.skills) }
+  skills[#skills + 1] = info.id
+  return skill_description(info, ship_stats.resolve({
+    level = growthValue.level, skills = skills, equipment = combat.equipment, skin = combat.skin,
+  }))
+end
+
+local function default_description(info)
+  if not defaultDescriptions[info.id] then
+    local skills, id = {}, info.id
+    while id do
+      skills[#skills + 1] = id
+      id = growth.skill_info(id).prerequisite
+    end
+    defaultDescriptions[info.id] = skill_description(info, ship_stats.resolve({ level = info.minLevel, skills = skills }))
+  end
+  return defaultDescriptions[info.id]
 end
 
 function skill_view.skill_meta(skillId)
@@ -186,7 +197,8 @@ function skill_view.skill_meta(skillId)
   end
   local rank = skill_rank(skillId, info)
   local baseName = GROUP_NAMES[info.group] or ("技能 " .. tostring(skillId))
-  local entry = official_catalog.get_entry(string.format("icon_skill_%02d", skillId))
+  local key = string.format("icon_skill_%02d", skillId)
+  local entry = official_catalog.get_entry(key)
   local name = entry and type(entry.displayName) == "string" and #entry.displayName > 0
     and entry.displayName or baseName
   return {
@@ -194,8 +206,8 @@ function skill_view.skill_meta(skillId)
     group = info.group,
     rank = rank,
     name = name,
-    description = skill_description(info, rank),
-    icon = entry and (entry.assetUri or entry.temporaryFallbackUri),
+    description = default_description(info),
+    icon = official_catalog.icon_uri(key, customImages),
   }
 end
 
@@ -398,7 +410,8 @@ function skill_view.project(state, nowSeconds)
   if normalized then
     pendingCount = math.max(0, normalized.level - #normalized.skills)
     local levelInfo = growth.level_info(normalized.level)
-    experienceLabel = format_amount(normalized.experience) .. "/" .. tostring(levelInfo.xpToNext)
+    experienceLabel = normalized.level == growth.MAX_LEVEL and "满级"
+      or format_amount(normalized.experience) .. "/" .. tostring(levelInfo.xpToNext)
     for index = 1, #normalized.skills do
       local meta = skill_view.skill_meta(normalized.skills[index])
       if meta then
@@ -415,7 +428,11 @@ function skill_view.project(state, nowSeconds)
     for index = 1, #learned do
       learnedNames[index] = learned[index].name
     end
-    if #learnedNames > 0 then
+    if #learnedNames > 4 then
+      learnedLabel = string.format("已学 %d 项 · 最近学习：%s", #learnedNames, table.concat(
+        learnedNames, " → ", #learnedNames - 2
+      ))
+    elseif #learnedNames > 0 then
       learnedLabel = "已学技能：" .. table.concat(learnedNames, " → ")
     end
 
@@ -469,7 +486,7 @@ function skill_view.project(state, nowSeconds)
           name = meta.name,
           group = meta.group,
           rank = meta.rank,
-          description = meta.description,
+          description = preview_description(growth.skill_info(skillId), normalized, combat),
           enabled = ready and pendingCount > 0 and not chooseLocked,
           icon = meta.icon,
         }

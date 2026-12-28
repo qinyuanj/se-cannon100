@@ -21,8 +21,8 @@ function Start-M1Metrics {
   }
 }
 
-function Read-M1Metrics($Handle, [switch]$Stop) {
-  $method = if ($Stop) { "stop" } else { "read" }
+function Read-M1Metrics($Handle, [switch]$Stop, [switch]$Split) {
+  $method = if ($Stop) { "stop" } elseif ($Split) { "split" } else { "read" }
   $line = Invoke-DuelCode client "return require('client.main').metricsProbe.$method()"
   $fields = Read-ProbeFields $line M1_METRICS
   $proc = Get-Process -Id $Handle.processId -ErrorAction Stop
@@ -40,6 +40,10 @@ function Read-M1Metrics($Handle, [switch]$Stop) {
     private_start_bytes = $Handle.initial
     private_end_bytes = $proc.PrivateMemorySize64
     missing_fields = @()
+  }
+  if ($Split) {
+    if ($Handle.windowStart) { $metrics.private_start_bytes = $Handle.windowStart }
+    $Handle.windowStart = $metrics.private_end_bytes
   }
   foreach ($key in "duration_s","sample_count","frame_time_s","avg_fps","low1_fps","max_frame_ms",
       "over_50ms_count","render_samples","render_fps_avg","render_fps_min","lua_start_kib","lua_end_kib") {

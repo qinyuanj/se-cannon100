@@ -136,6 +136,7 @@ function bot_runner.new(deps, config)
     commodityBridge = deps.commodityBridge,
     state = state,
     enabled = local_bot.can_spawn(state),
+    logRosterOnChange = cfg.logRosterOnChange ~= false,
     gateReason = state.gateReason,
     autoDrill = cfg.autoDrill == true,
     autoAutonomous = cfg.autoAutonomous == true and cfg.autoDrill ~= true,
@@ -262,7 +263,7 @@ function RunnerMethods:spawn_bot(botId, options)
   end
 
   self:_sync_bot_phase_from_runtime(accountKey, now)
-  self:log_roster()
+  if self.logRosterOnChange then self:log_roster() end
   return {
     ok = true,
     identity = identity,
@@ -1118,7 +1119,7 @@ function RunnerMethods:destroy_bot(botId, onComplete)
         tostring(done.residual ~= nil and done.residual.isClean == true)
       ))
     end
-    self:log_roster()
+    if self.logRosterOnChange then self:log_roster() end
     safe_call(onComplete, done)
     return done
   end

@@ -7,11 +7,12 @@ local backend = require("tests.support.datastore_fixture")
 
 local scopeSeq = 0
 
-local function start_two(seedProfile)
+local function start_two(seedProfile, previous, now)
   scopeSeq = scopeSeq + 1
   local dataStoreName = "se_cannon100_m1_kill_it"
-  local testScope = "m1_kill_it_scope_" .. scopeSeq
-  local backendFixture = backend.new()
+  local testScope = previous and previous.bridge.isolation.testScope or "m1_kill_it_scope_" .. scopeSeq
+  local backendFixture = previous and previous.backendFixture or backend.new()
+  local run = "kill" .. scopeSeq .. "-"
   local bus
   local tasks = {}
   local guidSeq = 0
@@ -23,16 +24,17 @@ local function start_two(seedProfile)
   local env = setmetatable({
     game = {
       GetService = function(_, name) return services[name] end,
+      BindToClose = function(_, callback) bus.shutdown = callback end,
       GenerateGUID = function()
         guidSeq = guidSeq + 1
-        return "kill-it-guid-" .. guidSeq
+        return run .. guidSeq
       end,
     },
     print = function() end,
   }, { __index = _G })
   local datastore_bridge = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
   local bridge = datastore_bridge.new({
-    storage = backendFixture:open_handle(dataStoreName, testScope, "world"),
+    storage = backendFixture:open_handle(dataStoreName, testScope, run),
     mapId = "m1_kill_it_map",
     environment = "studio_test",
     dataStoreName = dataStoreName,
@@ -46,7 +48,9 @@ local function start_two(seedProfile)
     progression = service,
     requiresRecovery = function() return true end,
   }
-  bus = fixture.start(hooks, {})
+  if previous then hooks = datastore_bridge.create_runtime_hooks(bridge, hooks) end
+  bus = fixture.start(hooks, {}, nil, run)
+  bus.now = now or bus.now
 
   function bus:session(accountKey)
     return registry.get_session(self.server.registry, accountKey or "alpha")
@@ -84,8 +88,23 @@ local function start_two(seedProfile)
     return predicate()
   end
 
+  function bus:close()
+    bridge:bind_to_close(self.server)
+    bridge.taskService.Wait = function(_, seconds)
+      self.now = self.now + seconds
+      if tasks[1] then table.remove(tasks, 1)() end
+    end
+    self.shutdown("test")
+  end
+
   function bus:drop_pending_tasks()
     while #tasks > 0 do table.remove(tasks, 1) end
+  end
+
+  bus.bridge, bus.service, bus.backendFixture = bridge, service, backendFixture
+  if previous then
+    bus:drain()
+    return bus
   end
 
   local function recover(accountKey, entryId, actorKind)
@@ -113,7 +132,6 @@ local function start_two(seedProfile)
   recover("bravo", bus:session("bravo").entryId, constants.ACTOR_KINDS.LOCAL_BOT)
   bus:drain()
 
-  bus.bridge, bus.service, bus.backendFixture = bridge, service, backendFixture
   bus.saveOnCleanup = datastore_bridge.create_runtime_hooks(bridge).onSessionCleanup
   return bus
 end

@@ -3,65 +3,46 @@ local catalog_validator = require("server.rules.catalog_validator")
 
 describe("common.m0.catalog 与 server.rules.catalog_validator", function()
   local function build_bound_catalog()
-    return catalog.build_environment_catalog("studio_test", {
-      auto_aim = {
-        rawId = "raw_auto_aim_001",
-        productId = nil,
-        commodityId = 10001,
-        commodityInfos = {
-          { commodityId = 10001, commodityNum = 1 },
-        },
-      },
-      diamond_100 = {
-        rawId = "raw_diamond_100_001",
-        productId = nil,
-        commodityId = 10002,
-        commodityInfos = {
-          { commodityId = 10002, commodityNum = 1 },
-        },
-      },
-    })
+    local bindings = require("tests.support.commodity_fixture").shop_catalog()
+    bindings.auto_aim.productId = nil
+    bindings.diamond_100.productId = nil
+    return catalog.build_environment_catalog("studio_test", bindings)
   end
 
   local function build_valid_runtime_goods()
-    return {
-      raw_auto_aim_001 = {
-        RawId = "raw_auto_aim_001",
-        ProductId = "",
-        Name = "自动瞄准（展示名可变）",
-        Price = { [catalog.CURRENCY_TYPES.GOLD] = 20 },
-        CommodityInfos = {
-          { CommodityId = 10001, CommodityNum = 1 },
-        },
-        Visible = true,
-        ShowInMall = true,
-        IsForSale = true,
-        Status = catalog.GOODS_STATUS.Normal,
-        PurchaseLimit = 1,
-        BatchLimit = 1,
-      },
-      raw_diamond_100_001 = {
-        RawId = "raw_diamond_100_001",
-        ProductId = "",
-        Name = "100 钻石（展示名可变）",
-        Price = { [catalog.CURRENCY_TYPES.GALLERY] = 100 },
-        CommodityInfos = {
-          { CommodityId = 10002, CommodityNum = 1 },
-        },
-        Visible = true,
-        ShowInMall = true,
-        IsForSale = true,
-        Status = catalog.GOODS_STATUS.Normal,
-        PurchaseLimit = 5,
-        PurchaseLimitType = 1,
-        BatchLimit = 1,
-      },
-    }
+    local _, goods = require("tests.support.commodity_fixture").shop_catalog()
+    goods.raw_auto_aim_001.Name = "自动瞄准（展示名可变）"
+    goods.raw_auto_aim_001.ProductId = ""
+    goods.raw_diamond_100_001.ProductId = ""
+    goods.raw_diamond_100_001.PurchaseLimitType = 1
+    return goods
   end
 
-  it("默认配置按业务编号登记两件样品且未分配的正式编号保持 nil 待核", function()
+  it("默认配置按业务编号登记商品且未分配的正式编号保持 nil 待核", function()
     local envCatalog = catalog.build_environment_catalog("studio_test")
-    assert.are.same({ "auto_aim", "diamond_100" }, catalog.ORDERED_BUSINESS_IDS)
+    assert.are.same({
+      "auto_aim", "diamond_100", "starter_pack", "ship_pack",
+      "berry_50", "berry_200", "berry_600", "berry_2000",
+      "diamond_200", "diamond_500", "diamond_1500", "diamond_3000",
+      "revive_now", "revive_safe",
+      "skin_01", "skin_02", "skin_03", "skin_04", "skin_05",
+      "skin_06", "skin_07", "skin_08", "skin_09", "skin_10",
+    }, envCatalog.orderedIds)
+    assert.are.same(envCatalog.orderedIds, catalog.ORDERED_BUSINESS_IDS)
+    local gold, gallery, diamonds = 0, 0, 0
+    for _, id in ipairs(envCatalog.orderedIds) do
+      local item = envCatalog.items[id]
+      assert.is_nil(item.rawId)
+      assert.is_nil(item.commodityId)
+      if item.currency == "GOLD" then gold = gold + item.price else gallery = gallery + item.price end
+      diamonds = diamonds + (item.diamondPrice or 0)
+    end
+    assert.are.equal(2961, gold)
+    assert.are.equal(200, gallery)
+    assert.are.equal(83000, diamonds)
+    assert.are.equal(88, envCatalog.items.diamond_3000.price)
+    assert.are.equal(120, envCatalog.items.ship_pack.price)
+    assert.are.equal(198, envCatalog.items.skin_01.price)
 
     local autoAim = catalog.find_by_business_id(envCatalog, "auto_aim")
     assert.is_table(autoAim)
@@ -291,6 +272,12 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
         ConsumptionMode = catalog.CONSUMPTION_MODES.AMOUNT,
       },
     }
+
+    for index = 3, #envCatalog.orderedIds do
+      local item = envCatalog.items[envCatalog.orderedIds[index]]
+      editorGoodsList[index] = runtimeGoods[item.rawId]
+      editorCommodityList[index] = { CommodityId = item.commodityId, ConsumptionMode = item.consumptionMode }
+    end
 
     local cleanReport = catalog_validator.cross_check_editor_snapshot({
       envCatalog = envCatalog,

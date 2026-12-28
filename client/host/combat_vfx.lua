@@ -2,7 +2,6 @@ local ship_presentation = require("client.host.ship_presentation")
 local combat_protocol = require("common.m1.combat_protocol")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
-local combat_view = require("client.rules.combat_view")
 local salvo_replay = require("client.rules.salvo_replay")
 
 local combat_vfx = {}
@@ -15,6 +14,19 @@ local HP_BAR_OFFSET_Y = 3.1
 local MAX_HP_DISTANCE = 105
 local FLOAT_DURATION = 1.1
 local FLOAT_WIDTH, FLOAT_HEIGHT = 80, 32
+local INDIVIDUAL_FLOAT_LIMIT = 20
+local FLOAT_MERGE_SECONDS = FLOAT_DURATION / 2
+local EFFECT_LIMITS = {
+    vfx_muzzle_flash = 20,
+    vfx_water_splash = 20,
+    vfx_hit_explosion = 32,
+    shieldRipple = 8,
+    sinkSplash = 8,
+}
+
+-- #62 百艘满阶舰一轮齐射的闲置上限，仅约束已离场的实例。
+local IDLE_LIMIT = { cannon = 1800, torpedo = 200 }
+local IDLE_SECONDS = 10
 
 local PROJECTILE_ASSET_KEY = {
     cannon = "projectile_normal",
@@ -80,32 +92,27 @@ end
 local function follow_remote_ship(visual, hull, pivot, object)
     local baseKey = "ship_lv" .. tostring(object.hullTier or 1)
     local key = object.skin or baseKey
-    if visual.hull ~= hull or visual.appearanceKey ~= key then
+    if visual.hull ~= hull or visual.appearanceKey ~= key or visual.tenKillScaled ~= object.tenKillScaled then
         detach_ship(visual)
         local adapter = ship_presentation.create_manifest_appearance_adapter({
-            shipKey = key, fallbackShipKey = baseKey,
+            shipKey = key, fallbackShipKey = baseKey, tenKillScaled = object.tenKillScaled,
         })
         visual.hull, visual.adapter, visual.appearanceKey = hull, adapter, key
+        visual.tenKillScaled = object.tenKillScaled
         visual.handle = adapter.attach(hull, { voyageId = visual.voyageId })
     elseif visual.handle and visual.adapter.follow then
         visual.adapter.follow(visual.handle, pivot)
     end
 end
 
-local function orientation_cframe(position, direction)
-    if type(CFrame) ~= "table" then
-        return nil
-    end
+local function pivot_projectile(root, position, direction, up)
     local p = vector3(position)
-    local d = vector3(direction or { x = 0, y = 0, z = 1 })
-    if d.Magnitude ~= nil and d.Magnitude < 0.001 then
-        d = Vector3.New(0, 0, 1)
-    end
-    local ok, cf = pcall(CFrame.LookAlong, p, d, Vector3.New(0, 1, 0))
-    if ok then
-        return cf
-    end
-    return CFrame.New(p)
+    local ok, cf = pcall(CFrame.LookAlong, p, direction, up)
+    root:PivotTo(ok and cf or CFrame.New(p))
+end
+
+local function move_trail(trail, point)
+    trail.Position = vector3(point)
 end
 
 local function disable_collision_tree(root)
@@ -137,7 +144,23 @@ local function create_eui(world, kind, props)
     end)
 end
 
+local function detach_projectile(root)
+    root.Parent = nil
+    return root.Parent == nil
+end
+
+local function take_idle(pool)
+    local item = pool[pool.head]
+    if item then
+        pool[pool.head] = nil
+        pool.head = pool.head + 1
+    end
+    return item
+end
+
 function combat_vfx.new(deps)
+    local up = Vector3.New(0, 1, 0)
+    local idle = { cannon = { head = 1, tail = 0 }, torpedo = { head = 1, tail = 0 } }
     local instance = {
         world = assert(deps.world, "world required"),
         sceneGui = deps.sceneGui or safe_call(function()
@@ -153,6 +176,7 @@ function combat_vfx.new(deps)
         projectiles = {},
         shipVisuals = {},
         effects = {},
+        effectCounts = {},
         floats = {},
         pendingDamage = {},
         pendingTargets = {},
@@ -187,12 +211,12 @@ function combat_vfx.new(deps)
 
     local function play_sound(key, volume)
         local now = instance.currentNow or 0
-        local uri = uri_for(key)
-        if not uri or not instance.soundService then
-            return
-        end
         local minGap = key == "sfx_cannon_hit" and 0.05 or 0.08
         if instance.lastSoundAt[key] and now - instance.lastSoundAt[key] < minGap then
+            return
+        end
+        local uri = uri_for(key)
+        if not uri or not instance.soundService then
             return
         end
         instance.lastSoundAt[key] = now
@@ -201,7 +225,12 @@ function combat_vfx.new(deps)
         end)
     end
 
-    local function spawn_effect(key, position, scale, duration, yawRad)
+    local function spawn_effect(key, position, scale, duration, group)
+        group = group or key
+        local count = instance.effectCounts[group] or 0
+        if EFFECT_LIMITS[group] and count >= EFFECT_LIMITS[group] then
+            return nil
+        end
         local uri = uri_for(key)
         if not uri then
             return nil
@@ -220,27 +249,20 @@ function combat_vfx.new(deps)
         safe_call(function()
             fx.Scale = Vector3.New(scale or 1, scale or 1, scale or 1)
             fx.Parent = instance.world
-            local q = rawget(_G, "Quaternion")
-            if yawRad and q and q.FromEulerAngles then
-                fx.Rotation = q.FromEulerAngles(0, yawRad, 0)
-            end
         end)
-        instance.effects[#instance.effects + 1] = {
-            unit = fx,
+        instance.effectCounts[group] = count + 1
+        instance.effects[fx] = {
+            group = group,
             expiresAt = duration and (instance.currentNow or 0) + duration or nil,
         }
         return fx
     end
 
     local function destroy_tracked_effect(unit)
-        if not unit then
-            return
-        end
-        for index = #instance.effects, 1, -1 do
-            if instance.effects[index].unit == unit then
-                table.remove(instance.effects, index)
-            end
-        end
+        local entry = instance.effects[unit]
+        if not entry then return end
+        instance.effects[unit] = nil
+        instance.effectCounts[entry.group] = instance.effectCounts[entry.group] - 1
         destroy_unit(unit)
     end
 
@@ -404,12 +426,7 @@ function combat_vfx.new(deps)
         return nil
     end
 
-    local function create_projectile(action)
-        local salvo = action.salvo
-        local key = action.salvoId .. ":" .. tostring(action.index)
-        if instance.projectiles[key] then
-            return
-        end
+    local function new_projectile_root(salvo, position)
         local template = template_for(salvo.weapon)
         local root
         if template then
@@ -432,53 +449,97 @@ function combat_vfx.new(deps)
             root = create_eui(instance.world, "RenderUnit", {
                 Name = next_name("projectile"),
                 RenderMeshId = FALLBACK_MESH[salvo.weapon] or FALLBACK_MESH.cannon,
-                Position = vector3(action.position),
+                Position = vector3(position),
             })
         end
-        if not root then
-            return
-        end
         disable_collision_tree(root)
-        root.Name = "弹体_" .. salvo.weapon .. "_" .. action.index
+        return root
+    end
+
+    local function activate(root, action, direction)
+        root.Name = "弹体_" .. action.salvo.weapon .. "_" .. action.index
         root.Parent = instance.world
-        root:PivotTo(orientation_cframe(action.position, action.direction))
-        local trail = nil
-        if salvo.weapon == "torpedo" then
-            trail = spawn_effect("vfx_torpedo_trail", action.position, 0.9, nil)
+        pivot_projectile(root, action.position, direction, up)
+        return true
+    end
+
+    local function create_projectile(action, direction)
+        local salvo = action.salvo
+        local key = action.salvoId .. ":" .. tostring(action.index)
+        if instance.projectiles[key] then return end
+
+        local item = take_idle(idle[salvo.weapon])
+        if item and not safe_call(activate, item.root, action, direction) then
+            destroy_unit(item.root)
+            item = nil
         end
-        instance.projectiles[key] = {
-            root = root,
-            trail = trail,
-            salvo = salvo,
-            index = action.index,
-            position = action.position,
-        }
+        if not item then
+            local root = new_projectile_root(salvo, action.position)
+            if not root then return end
+            if not safe_call(activate, root, action, direction) then
+                destroy_unit(root)
+                return
+            end
+            item = { root = root }
+        end
+        item.salvo, item.index = salvo, action.index
+        item.offset, item.position = action.offset, action.position
+        item.expiresAt = nil
+        item.movedAt = action.now
+        if salvo.weapon == "torpedo" then
+            item.trail = spawn_effect("vfx_torpedo_trail", action.position, 0.9, nil)
+        end
+        instance.projectiles[key] = item
         instance.stats.spawnedProjectiles = instance.stats.spawnedProjectiles + 1
     end
 
-    local function remove_projectile(salvoId, index)
+    local function remove_projectile(salvoId, index, clearing)
         local key = tostring(salvoId) .. ":" .. tostring(index)
         local item = instance.projectiles[key]
         if not item then
             return false
         end
-        destroy_unit(item.root)
         destroy_tracked_effect(item.trail)
+        local weapon = item.salvo.weapon
+        local pool = idle[weapon]
+        if not clearing and pool.tail - pool.head + 1 < IDLE_LIMIT[weapon]
+            and safe_call(detach_projectile, item.root) then
+            item.salvo, item.offset, item.position, item.trail = nil, nil, nil, nil
+            item.expiresAt = instance.currentNow + IDLE_SECONDS
+            pool.tail = pool.tail + 1
+            pool[pool.tail] = item
+        else
+            destroy_unit(item.root)
+        end
         instance.projectiles[key] = nil
         instance.stats.removedProjectiles = instance.stats.removedProjectiles + 1
         return true
     end
 
+    local function release_idle(now)
+        for _, pool in pairs(idle) do
+            while pool[pool.head] and pool[pool.head].expiresAt <= now do
+                destroy_unit(take_idle(pool).root)
+            end
+        end
+    end
+
     local function apply_actions(actions)
+        local lastDirection, direction
         for _, action in ipairs(actions or {}) do
             if action.type == "spawn_projectile" then
-                create_projectile(action)
+                if lastDirection ~= action.direction then
+                    lastDirection = action.direction
+                    direction = vector3(lastDirection)
+                end
+                create_projectile(action, direction)
             elseif action.type == "remove_projectile" then
                 remove_projectile(action.salvoId, action.index)
             elseif action.type == "muzzle" then
-                spawn_effect("vfx_muzzle_flash", action.position, 1.5, 0.35)
+                if spawn_effect("vfx_muzzle_flash", action.position, 1.5, 0.35) then
+                    instance.stats.muzzleFlashes = instance.stats.muzzleFlashes + 1
+                end
                 play_sound("sfx_cannon_fire", 55)
-                instance.stats.muzzleFlashes = instance.stats.muzzleFlashes + 1
             elseif action.type == "impact" then
                 local hit = action.hit
                 local pos = hit.position or { x = 0, y = 0, z = 0 }
@@ -488,16 +549,18 @@ function combat_vfx.new(deps)
                     shielded = true
                 end
                 if shielded then
-                    spawn_effect("vfx_shield", pos, 1.6, 0.5)
-                    instance.stats.shieldRipples = instance.stats.shieldRipples + 1
+                    if spawn_effect("vfx_shield", pos, 1.6, 0.5, "shieldRipple") then
+                        instance.stats.shieldRipples = instance.stats.shieldRipples + 1
+                    end
                 elseif targetId ~= nil then
                     spawn_effect("vfx_hit_explosion", pos, 0.3, 0.8)
                     play_sound("sfx_cannon_hit", 48)
                     instance.stats.impacts = instance.stats.impacts + 1
                 else
-                    spawn_effect("vfx_water_splash", pos, 0.6, 0.9)
+                    if spawn_effect("vfx_water_splash", pos, 0.6, 0.9) then
+                        instance.stats.waterSplashes = instance.stats.waterSplashes + 1
+                    end
                     play_sound("sfx_cannon_hit", 32)
-                    instance.stats.waterSplashes = instance.stats.waterSplashes + 1
                 end
             elseif action.type == "damage_feedback" then
                 local damageTarget = action.hit.targetVoyageId
@@ -507,25 +570,33 @@ function combat_vfx.new(deps)
                 end
             elseif action.type == "sink" then
                 play_sound("sfx_ship_sink", 65)
-                spawn_effect("vfx_water_splash", action.hit.position, 2.4, 1.4)
+                spawn_effect("vfx_water_splash", action.hit.position, 2.4, 1.4, "sinkSplash")
                 instance.stats.sinkSounds = instance.stats.sinkSounds + 1
             end
         end
     end
 
-    function instance:_spawn_damage_text(hit, damage)
+    function instance:_show_damage(hit, damage, previous)
         local visual = self.shipVisuals[hit.targetVoyageId]
         local position = visual and visual.lastPos or hit.position
+        local anchor = { x = position.x, y = position.y + HP_BAR_OFFSET_Y, z = position.z }
+        local total = damage + (previous and previous.damage or 0)
+        local text = string.format("-%d", math.floor(total + 0.5))
+        if previous then
+            previous.damage = total
+            previous.label.Text = text
+            previous.node.Position = vector3(anchor)
+            return
+        end
         local node = create_scene_node(
-            { x = position.x, y = position.y + HP_BAR_OFFSET_Y, z = position.z },
-            next_name("float_damage"), SCENE_NODE_WIDTH + 2 * FLOAT_WIDTH, FLOAT_HEIGHT
+            anchor, next_name("float_damage"), SCENE_NODE_WIDTH + 2 * FLOAT_WIDTH, FLOAT_HEIGHT
         )
         if not node then
             return
         end
         local label = create_eui(self.world, "EUITextLabel", {
             Name = "label_伤害飘字",
-            Text = string.format("-%d", math.floor(damage + 0.5)),
+            Text = text,
             FontSize = 24,
             TextColor = Color.New(255, 220, 90, 255),
             OutlineEnabled = true, OutlineWidth = 2, OutlineColor = Color.New(8, 16, 28, 230),
@@ -542,6 +613,7 @@ function combat_vfx.new(deps)
             node = node,
             label = label,
             targetId = hit.targetVoyageId,
+            damage = total,
             startAt = self.currentNow or 0,
         }
         self.stats.damageTexts = self.stats.damageTexts + 1
@@ -748,73 +820,100 @@ function combat_vfx.new(deps)
         instance.floats = alive
     end
 
-    function instance:update(serverNow)
-        if self.destroyed then
-            return
+    local function flush_damage(self, serverNow)
+        if #self.pendingDamage == 0 then return end
+        local recent, liveCount = {}, 0
+        for _, item in ipairs(self.floats) do
+            local age = serverNow - item.startAt
+            if age >= 0 and age < FLOAT_DURATION then
+                liveCount = liveCount + 1
+                if age < FLOAT_MERGE_SECONDS then recent[item.targetId] = item end
+            end
         end
-        self.currentNow = serverNow
+        local crowded = #self.pendingDamage + liveCount > INDIVIDUAL_FLOAT_LIMIT
+        local totals, targets = {}, {}
         for _, hit in ipairs(self.pendingDamage) do
             local targetId = hit.targetVoyageId
             local hpBefore = targetId and self.lastHp[targetId] or nil
             local hpAfter = type(hit.hp) == "number" and hit.hp or nil
             if targetId and hpBefore and hpAfter and hpAfter < hpBefore then
-                self:_spawn_damage_text(hit, hpBefore - hpAfter)
+                local damage = hpBefore - hpAfter
+                if crowded then
+                    if not totals[targetId] then
+                        totals[targetId] = { damage = 0 }
+                        targets[#targets + 1] = targetId
+                    end
+                    local total = totals[targetId]
+                    total.hit = hit
+                    total.damage = total.damage + damage
+                else
+                    self:_show_damage(hit, damage)
+                end
             end
             if targetId and hpAfter then
                 self.lastHp[targetId] = hpAfter
             end
+        end
+        for _, targetId in ipairs(targets) do
+            local total = totals[targetId]
+            self:_show_damage(total.hit, total.damage, recent[targetId])
         end
         for targetId in pairs(self.pendingTargets) do
             if not self.shipVisuals[targetId] then self.lastHp[targetId] = nil end
         end
         self.pendingDamage = {}
         self.pendingTargets = {}
+    end
+
+    function instance:update(serverNow)
+        if self.destroyed then
+            return
+        end
+        self.currentNow = serverNow
+        release_idle(serverNow)
+        flush_damage(self, serverNow)
         apply_actions(self.replay:tick(serverNow))
+        local samples = {}
         for _, item in pairs(self.projectiles) do
-            local point = combat_view.projectile_pose(item.salvo, item.index, serverNow)
-            if point then
-                item.position = point
-                local before = combat_view.projectile_pose(
-                    item.salvo, item.index, math.max(item.salvo.firedAt, serverNow - 0.05)
-                )
-                local dir = { x = point.x - before.x, y = point.y - before.y, z = point.z - before.z }
-                safe_call(function()
-                    local cf = orientation_cframe(point, dir)
-                    if cf then
-                        item.root:PivotTo(cf)
-                    end
-                end)
-                if item.trail then
-                    safe_call(function()
-                        item.trail.Position = vector3(point)
-                    end)
+            if item.movedAt ~= serverNow then
+                local salvo = item.salvo
+                local sample = samples[salvo]
+                if not sample then
+                    local point, direction = salvo_replay.sample_motion(salvo, serverNow)
+                    sample = { point = point, direction = vector3(direction) }
+                    samples[salvo] = sample
                 end
+                local point, offset = item.position, item.offset
+                point.x = sample.point.x + offset.x
+                point.y = sample.point.y + offset.y
+                point.z = sample.point.z + offset.z
+                safe_call(pivot_projectile, item.root, point, sample.direction, up)
+                if item.trail then
+                    safe_call(move_trail, item.trail, point)
+                end
+                item.movedAt = serverNow
             end
         end
 
-        local aliveEffects = {}
-        for _, entry in ipairs(self.effects) do
+        for unit, entry in pairs(self.effects) do
             if entry.expiresAt and serverNow >= entry.expiresAt then
-                destroy_unit(entry.unit)
-            else
-                aliveEffects[#aliveEffects + 1] = entry
+                destroy_tracked_effect(unit)
             end
         end
-        self.effects = aliveEffects
 
         update_damage_texts(serverNow)
     end
 
     function instance:clear_presentation()
         for key in pairs(self.projectiles) do
-            remove_projectile(self.projectiles[key].salvo.id, self.projectiles[key].index)
+            remove_projectile(self.projectiles[key].salvo.id, self.projectiles[key].index, true)
         end
+        release_idle(math.huge)
         for key in pairs(self.shipVisuals) do remove_ship_visual(key) end
         self.shieldUntilById = {}
-        for _, entry in ipairs(self.effects) do
-            destroy_unit(entry.unit)
+        for unit in pairs(self.effects) do
+            destroy_tracked_effect(unit)
         end
-        self.effects = {}
         for _, item in ipairs(self.floats) do
             destroy_scene_node(item.node)
         end
@@ -855,6 +954,8 @@ function combat_vfx.new(deps)
             }
         end
         local barCount = 0
+        local effectCount = 0
+        for _, count in pairs(self.effectCounts) do effectCount = effectCount + count end
         local shieldCount, wakeCount = 0, 0
         for _, visual in pairs(self.shipVisuals) do
             if visual.barNode then
@@ -864,6 +965,8 @@ function combat_vfx.new(deps)
             if visual.wakeFx then wakeCount = wakeCount + 1 end
         end
         return {
+            idleCannon = idle.cannon.tail - idle.cannon.head + 1,
+            idleTorpedo = idle.torpedo.tail - idle.torpedo.head + 1,
             activeProjectileCount = (function()
                 local count = 0
                 for _ in pairs(projectiles) do
@@ -875,7 +978,7 @@ function combat_vfx.new(deps)
             nearbyHpBars = barCount,
             shieldEffectCount = shieldCount,
             wakeEffectCount = wakeCount,
-            activeEffectCount = #self.effects,
+            activeEffectCount = effectCount,
             activeFloatCount = #self.floats,
             stats = self.stats,
         }

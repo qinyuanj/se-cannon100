@@ -760,7 +760,7 @@ local function choice_labels_key(view)
   local parts = {}
   for index = 1, MAX_CHOICES do
     local choice = view.choices[index]
-    parts[index] = choice and (tostring(choice.enabled) .. ":" .. choice.skillId) or "-"
+    parts[index] = choice and table.concat({ tostring(choice.enabled), choice.skillId, choice.description }, ":") or "-"
   end
   return table.concat(parts, "|")
 end
@@ -854,8 +854,8 @@ function PanelMethods:_render(view)
     if widget and widget.button and widget.label then
       widget.button.Visible = visible
       widget.label.Visible = visible
+      set_button_enabled(widget.button, visible and choice.enabled)
       if choice then
-        set_button_enabled(widget.button, choice.enabled)
         widget.button.ButtonNormalColor = choice.enabled and self.colors.button or self.colors.buttonDisabled
         widget.icon.Image = choice.icon
         widget.label.Text = choice.name

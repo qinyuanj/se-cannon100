@@ -1,10 +1,42 @@
 local constants = require("common.m0.constants")
+local manifest = require("common.assets.migrated_manifest")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
 
 local ship_stats = { MAX_LEVEL = growth.MAX_LEVEL, level_info = growth.level_info }
 local columns = { 3, 4, 4, 5, 5, 6, 6 }
 local decks = { 1, 1, 2, 2, 2, 2, 3 }
+-- Lv1 右舷前后炮端面实测 z 为 0.548、-0.546 米。层距为联调初值，单位米。
+ship_stats.GUN_SPACING = 0.547
+ship_stats.DECK_SPACING = 0.5
+
+local normalHulls, enlargedHulls = {}, {}
+local function hull(tier, scale)
+  local base = constants.SHIP_HULL_SIZE
+  local length = base.z + (columns[tier] - columns[1]) * ship_stats.GUN_SPACING
+  return {
+    reach = math.sqrt(base.x ^ 2 + length ^ 2) * scale / 2,
+    size = {
+      x = base.x * scale,
+      y = (base.y + (decks[tier] - 1) * ship_stats.DECK_SPACING) * scale,
+      z = length * scale,
+    },
+    radius = constants.SHIP_COLLISION_RADIUS * scale,
+    scale = scale,
+  }
+end
+
+for tier = 1, #columns do
+  normalHulls[tier] = hull(tier, 1)
+  enlargedHulls[tier] = hull(tier, manifest.TEN_KILL_LINEAR_SCALE)
+end
+
+-- 按阶共用只读碰撞尺寸，换肤不改变受击盒。
+function ship_stats.hull(tier, streak)
+  local hulls = manifest.ten_kill_scaled(streak) and enlargedHulls or normalHulls
+  return hulls[tier or 1]
+end
+
 local reinforcementPercents = { 10, 20, 35, 50 }
 local skinModifiers = {
   skin_01 = { speed = 1 },
@@ -130,6 +162,7 @@ function ship_stats.resolve(profile)
     ammoId = ammoId,
     baseHp = baseHp,
     hullTier = tier,
+    scale = ship_stats.hull(tier, profile.streak).scale,
     reinforcement = bonus,
     skinKey = skinKey,
     skinHp = skin.hp,

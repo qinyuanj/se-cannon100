@@ -301,10 +301,17 @@ function protocol.validate_control_input(payload, authorityAccountKey, authority
   return true, nil
 end
 
+local function valid_panel_context(payload)
+  return (payload.operationId == nil or combat.valid_identifier(payload.operationId))
+    and (payload.deathId == nil or (is_non_empty_string(payload.deathId) and payload.operationId ~= nil))
+end
+
 function protocol.build_shop_open_panel_request(fields)
   assert(type(fields) == "table", "fields must be a table")
   return {
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST,
+    operationId = fields.operationId,
+    deathId = fields.deathId,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     connectionEpoch = fields.connectionEpoch or 1,
@@ -316,7 +323,7 @@ function protocol.validate_shop_open_panel_request(payload, authorityAccountKey,
   if type(payload) ~= "table" then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST then
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST or not valid_panel_context(payload) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
@@ -337,6 +344,8 @@ function protocol.build_shop_open_panel_result(fields)
   assert(type(fields) == "table", "fields must be a table")
   return {
     type = constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT,
+    operationId = fields.operationId,
+    deathId = fields.deathId,
     protocolVersion = constants.PROTOCOL_VERSION,
     entryId = fields.entryId,
     connectionEpoch = fields.connectionEpoch,
@@ -354,7 +363,7 @@ function protocol.validate_shop_open_panel_result(payload)
   if type(payload) ~= "table" then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
-  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT then
+  if payload.type ~= constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_RESULT or not valid_panel_context(payload) then
     return false, constants.REJECT_REASON.INVALID_PAYLOAD
   end
   if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
@@ -445,12 +454,31 @@ function protocol.validate_auto_aim_toggle_request(payload, authorityAccountKey,
   return true, nil
 end
 
+function protocol.build_shop_action_request(fields)
+  return {
+    type = constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST, protocolVersion = constants.PROTOCOL_VERSION,
+    entryId = fields.entryId, connectionEpoch = fields.connectionEpoch, operationId = fields.operationId,
+    action = fields.action, businessId = fields.businessId,
+  }
+end
+
+function protocol.validate_shop_action_request(payload, accountKey, actorKind)
+  return type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST
+    and payload.protocolVersion == constants.PROTOCOL_VERSION
+    and is_non_empty_string(accountKey) and check_spoofed_identity(payload, accountKey, actorKind)
+    and is_non_empty_string(payload.entryId) and is_positive_integer(payload.connectionEpoch)
+    and combat.valid_identifier(payload.operationId)
+    and catalog.valid_shop_action(payload.action, payload.businessId)
+end
+
 local function clone_shop_item_state(item)
   return {
     businessId = item.businessId,
     rawId = is_non_empty_string(item.rawId) and item.rawId or nil,
     catalogValid = item.catalogValid == true,
     owned = item.owned == true,
+    equipped = item.equipped == true,
+    offer = item.offer == true,
     autoAimEnabled = item.autoAimEnabled == true,
     creditedCount = item.creditedCount or 0,
     permanentLimit = item.permanentLimit or 0,
@@ -492,6 +520,8 @@ local function is_valid_shop_item_state(item)
     return false
   end
   return type(item.catalogValid) == "boolean"
+    and (item.offer == nil or type(item.offer) == "boolean")
+    and (item.equipped == nil or type(item.equipped) == "boolean")
     and type(item.owned) == "boolean"
     and type(item.autoAimEnabled) == "boolean"
     and is_non_negative_integer(item.creditedCount)

@@ -5,6 +5,8 @@ local growth_rules = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
 
+local settlement = require("server.rules.kill_settlement")
+
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
   SCHEMA_VERSION = 2,
@@ -230,6 +232,8 @@ local function default_entitlements()
   return {
     autoAimOwned = false,
     autoAimEnabled = false,
+    packs = {},
+    skins = {},
     creditedCounts = {},
     deliveryEvidence = {},
     pendingVerifications = {},
@@ -344,8 +348,10 @@ local function validate_growth_fields(growth)
     and is_positive_integer(growth.level)
     and growth.level <= profile_schema.MAX_LEVEL
     and is_non_negative_integer(growth.xpQuarters)
+    and growth.xpQuarters <= growth_rules.level_info(growth.level).xpToNext * 4
     and is_unique_positive_integer_sequence(growth.skills)
     and is_unique_positive_integer_sequence(growth.choices)
+    and growth_rules.valid_selection(growth)
 end
 
 local function validate_post_death_rewards(rewards)
@@ -376,11 +382,7 @@ local function validate_pending_death(pending)
   return type(pending) == "table"
     and combat_protocol.valid_identifier(pending.deathId)
     and pending.status == "pending"
-    and is_positive_integer(pending.level)
-    and pending.level <= profile_schema.MAX_LEVEL
-    and is_non_negative_integer(pending.xpQuarters)
-    and is_unique_positive_integer_sequence(pending.skills)
-    and is_unique_positive_integer_sequence(pending.choices)
+    and validate_growth_fields(pending)
     and (pending.growthSnapshot == nil or validate_growth_fields(pending.growthSnapshot))
     and (pending.postDeathRewards == nil or validate_post_death_rewards(pending.postDeathRewards))
     and (pending.reviveAtSeconds == nil or is_finite_number(pending.reviveAtSeconds))
@@ -409,13 +411,20 @@ local function validate_death_history(history)
       and (entry.settledAtSeconds == nil or is_finite_number(entry.settledAtSeconds))
       and (entry.receiveSeq == nil or is_non_negative_integer(entry.receiveSeq))
       and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
+      and (entry.beforePenalty == nil or (type(entry.beforePenalty) == "table"
+        and is_positive_integer(entry.beforePenalty.level) and entry.beforePenalty.level <= profile_schema.MAX_LEVEL
+        and (entry.beforePenalty.retainedSkill == nil or (entry.beforePenalty.level == 1
+          and is_positive_integer(entry.beforePenalty.retainedSkill)
+          and growth_rules.is_legal(math.floor(entry.beforePenalty.retainedSkill), {}, 1)))
+        and is_non_negative_integer(entry.beforePenalty.xpQuarters)
+        and entry.beforePenalty.xpQuarters <= growth_rules.level_info(entry.beforePenalty.level).xpToNext * 4))
       and (entry.removedSkill == nil or is_positive_integer(entry.removedSkill))
       and (entry.spentReviveCount == nil or is_non_negative_integer(entry.spentReviveCount))
   end)
 end
 
 function profile_schema.is_revive_business_id(value)
-  return value == "revive_now" or value == "revive_safe"
+  return catalog.REVIVE_COUNT_FIELDS[value] ~= nil
 end
 
 local function validate_revive_counts(value)
@@ -430,6 +439,7 @@ local function validate_revival_spawn(value)
     and combat_protocol.valid_identifier(value.voyageId)
     and is_non_empty_string(value.settlementMode)
     and type(value.spawnedConfirmed) == "boolean"
+    and (value.voyageEnded == nil or type(value.voyageEnded) == "boolean")
     and is_finite_number(value.committedAtSeconds)
     and (value.shieldDurationSeconds == nil or is_non_negative_number(value.shieldDurationSeconds))
     and (value.firstSpawnAtSeconds == nil or is_finite_number(value.firstSpawnAtSeconds))
@@ -454,10 +464,12 @@ local function validate_reconciliation_records(records)
       and (entry.killerActorKind == nil or is_non_empty_string(entry.killerActorKind))
       and (entry.victimEpoch == nil or is_non_negative_integer(entry.victimEpoch))
       and (entry.killerEpoch == nil or is_non_negative_integer(entry.killerEpoch))
+      and (entry.killerLevel == nil or (is_positive_integer(entry.killerLevel) and entry.killerLevel <= profile_schema.MAX_LEVEL))
       and (entry.victimLevel == nil or is_positive_integer(entry.victimLevel))
       and (entry.victimStreak == nil or is_non_negative_integer(entry.victimStreak))
       and (entry.frozenBounty == nil or is_non_negative_integer(entry.frozenBounty))
       and (entry.reviveAtSeconds == nil or is_finite_number(entry.reviveAtSeconds))
+      and (entry.bountyPending == nil or type(entry.bountyPending) == "boolean")
       and (entry.deferredUntilRevival == nil or type(entry.deferredUntilRevival) == "boolean")
       and (entry.cancelReason == nil or is_non_empty_string(entry.cancelReason))
       and (entry.confirmedAtSeconds == nil or is_finite_number(entry.confirmedAtSeconds))
@@ -489,7 +501,36 @@ local function is_product_count_key(key)
     return false
   end
   local baseId = key:match("^[^:]+")
-  return catalog.is_valid_business_id(baseId) or baseId == "revive_now" or baseId == "revive_safe"
+  return catalog.is_valid_business_id(baseId)
+end
+
+local function valid_shop_records(entitlements)
+  if entitlements.packs ~= nil then
+    if type(entitlements.packs) ~= "table" then return false end
+    for id, pack in pairs(entitlements.packs) do
+      local item = catalog.get_default_item(id)
+      if not item or not item.pack or type(pack) ~= "table"
+        or type(pack.shown) ~= "boolean" or type(pack.purchased) ~= "boolean"
+        or type(pack.granted) ~= "boolean" or (pack.granted and not pack.purchased) then return false end
+    end
+  end
+  if entitlements.skins ~= nil then
+    if type(entitlements.skins) ~= "table" then return false end
+    for id, skin in pairs(entitlements.skins) do
+      local item = catalog.get_default_item(id)
+      if not item or not item.diamondPrice or type(skin) ~= "table"
+        or not is_non_negative_integer(skin.paid) or type(skin.gold) ~= "boolean"
+        or type(skin.refunded) ~= "boolean" or (skin.refunded and not skin.gold)
+        or (not skin.gold and skin.paid == 0) then return false end
+    end
+  end
+  return true
+end
+
+local function valid_stats(stats)
+  return type(stats) == "table" and is_non_negative_integer(stats.kills)
+    and is_non_negative_integer(stats.deaths) and is_non_negative_integer(stats.bestStreak)
+    and is_non_negative_integer(stats.maxBounty) and is_non_negative_integer(stats.bountyEarned)
 end
 
 function profile_schema.validate_profile(record)
@@ -521,6 +562,12 @@ function profile_schema.validate_profile(record)
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.processedOps) ~= "table" then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+
+  local stats = record.statistics
+  if stats ~= nil and (type(stats) ~= "table" or not valid_stats(stats.entry) or not valid_stats(stats.history)
+    or (record.lease.entryId ~= nil and not is_non_empty_string(record.lease.entryId))) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
 
@@ -588,6 +635,7 @@ function profile_schema.validate_profile(record)
   local entitlements = record.entitlements
   if type(entitlements.autoAimOwned) ~= "boolean"
     or type(entitlements.autoAimEnabled) ~= "boolean"
+    or not valid_shop_records(entitlements)
     or type(entitlements.creditedCounts) ~= "table"
     or type(entitlements.deliveryEvidence) ~= "table"
     or not is_dense_sequence(entitlements.pendingVerifications)
@@ -642,6 +690,10 @@ function profile_schema.upgrade_profile(record)
 
   if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then
     fill_missing(draft, "wallet", profile_schema.default_wallet())
+    local progress = draft.growth
+    if progress and type(progress.skills) == "table" and #progress.skills > 0 and progress.choices == nil then
+      progress.choices = {}
+    end
     fill_missing(draft, "growth", growth_rules.new())
     fill_missing(draft, "equipment", equipment_rules.new())
     fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
@@ -661,6 +713,9 @@ function profile_schema.upgrade_profile(record)
   if draft.revivalSpawn and draft.revivalSpawn.shieldDurationSeconds == nil then
     draft.revivalSpawn.shieldDurationSeconds = 5
   end
+  ensure_table_field(draft.entitlements, "packs")
+  ensure_table_field(draft.entitlements, "skins")
+  for _, skin in pairs(draft.entitlements.skins) do skin.paid = math.floor(skin.paid) end
   normalize_growth(draft.growth)
   draft.testProgress = math.floor(draft.testProgress)
   draft.wallet.diamondBalance = math.floor(draft.wallet.diamondBalance)
@@ -684,6 +739,10 @@ function profile_schema.upgrade_profile(record)
     end
   end
   for _, death in ipairs(draft.deathHistory) do
+    if death.beforePenalty then
+      death.beforePenalty.level = math.floor(death.beforePenalty.level)
+      death.beforePenalty.xpQuarters = math.floor(death.beforePenalty.xpQuarters)
+    end
     if death.hitOrder then death.hitOrder = math.floor(death.hitOrder) end
   end
   for _, field in ipairs({ "incomingKills", "outgoingDeaths" }) do
@@ -696,6 +755,7 @@ function profile_schema.upgrade_profile(record)
       end
     end
   end
+  if not draft.statistics then settlement.restore_statistics(draft, profile_schema.make_event_op_id) end
   local finalValid, finalReason = profile_schema.validate_profile(draft)
   if not finalValid then return nil, finalReason end
   return draft, nil

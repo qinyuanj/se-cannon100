@@ -162,6 +162,25 @@ describe("齐射回放状态机", function()
     assert.are.equal(1, replay:count_active())
   end)
 
+  it("高密度交火挤出命中缓存后，重复区域包仍只保留未终止弹，原地更新和到期各移除一次", function()
+    local replay = salvo_replay.new()
+    local salvo = make_salvo("busy")
+    local objects = { busy = salvo }
+    replay:reconcile_area(objects, 5)
+    replay:impact({ salvoId = "busy", shotIndex = 2 }, 5.1)
+    for index = 1, 4096 do
+      replay:impact({ salvoId = "other" .. index, shotIndex = 1 }, 5.2)
+    end
+    assert.are.same({}, replay:reconcile_area(objects, 5.3))
+    assert.are.equal(2, replay:count_active())
+    salvo.inFlight[1] = 3
+    salvo.inFlight[2], salvo.inFlight[3] = nil, nil
+    assert.are.same({ "remove_projectile:1" }, action_types(replay:reconcile_area(objects, 5.4)))
+    assert.are.same({ "remove_projectile:3" }, action_types(replay:reconcile_area(objects, 6.25)))
+    assert.are.same({}, replay:tick(6.25))
+    assert.are.equal(0, replay:count_active())
+  end)
+
   it("先见在飞 2、3 后，晚到的个人旧回执不复活已结束的 1", function()
     local replay = salvo_replay.new()
     local area = make_salvo("late-receipt", { 2, 3 }, 5)

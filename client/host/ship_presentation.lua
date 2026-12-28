@@ -2,6 +2,7 @@
 -- 不变式：客户端仅观察服务端权威船体位姿，不修改权威船体；外观与权威碰撞完全解耦；
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
 local constants = require("common.m0.constants")
+local manifest = require("common.assets.migrated_manifest")
 local combat_protocol = require("common.m1.combat_protocol")
 local input_mapper = require("client.rules.input_mapper")
 -- 上游镜像由仓库清单校验，EmmyLua 工作区忽略了整个 common/packages。
@@ -108,10 +109,7 @@ function ship_presentation.find_authoritative_ship(world, voyageId)
   end
   local targetName = constants.SHIP_UNIT_NAME_PREFIX .. voyageId
   if world.FindFirstChild then
-    local direct = world:FindFirstChild(targetName)
-    if direct then
-      return direct
-    end
+    return world:FindFirstChild(targetName, true)
   end
   if world.GetDescendants then
     local descendants = world:GetDescendants() or {}
@@ -436,8 +434,11 @@ function ship_presentation.create(options)
     if not shipKey then
       return
     end
+    local scaled = manifest.ten_kill_scaled(snapshot.combat.streak)
+    local scaleChanged = scaled ~= (state.tenKillScaled == true)
+    state.tenKillScaled = scaled
     local adapter = create_snapshot_adapter(shipKey, baseKey)
-    if state.appearanceAdapter and state.appearanceAdapter.id == adapter.id then
+    if not scaleChanged and state.appearanceAdapter and state.appearanceAdapter.id == adapter.id then
       return
     end
 

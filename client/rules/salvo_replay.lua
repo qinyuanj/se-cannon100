@@ -7,6 +7,8 @@ local salvo_replay = {}
 local RETAIN_SECONDS = 30
 local MAX_RETAINED_KEYS = 4096
 local FRESH_MUZZLE_SECONDS = 0.2
+local DIRECTION_INTERVAL_SECONDS = 0.05
+local MIN_DIRECTION_LENGTH = 1e-6
 
 local function finite_number(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -133,6 +135,22 @@ local function new_retention()
     return retained
 end
 
+-- 同轮弹体平行飞行，调用方按原弹序叠加偏移，共享的方向只读。
+function salvo_replay.sample_motion(salvo, now)
+    local point = ballistics.sample(salvo, 1, now)
+    local before = ballistics.sample(salvo, 1, math.max(salvo.firedAt, now - DIRECTION_INTERVAL_SECONDS))
+    local dx, dy, dz = point.x - before.x, point.y - before.y, point.z - before.z
+    local length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length <= MIN_DIRECTION_LENGTH then
+        dx, dy, dz = salvo.target.x - salvo.origin.x, 0, salvo.target.z - salvo.origin.z
+        length = math.sqrt(dx * dx + dz * dz)
+        if length == 0 then
+            return point, { x = 0, y = 0, z = 1 }
+        end
+    end
+    return point, { x = dx / length, y = dy / length, z = dz / length }
+end
+
 function salvo_replay.new()
     local finishedCache = new_retention()
     local impactedCache = new_retention()
@@ -155,30 +173,17 @@ function salvo_replay.new()
         sinkCache:prune(now)
     end
 
-    local function spawn_action(entry, index, now)
+    local function spawn_action(entry, index, now, sample, direction, progress)
         local salvo = entry.salvo
-        local sample = ballistics.sample(salvo, index, now)
-        local elapsed = math.max(0, now - salvo.firedAt)
-        local progress = math.min(1, elapsed / salvo.duration)
         local ox, oy, oz = ballistics.projectile_offset(salvo, index)
-        local before = ballistics.sample(salvo, index, math.max(salvo.firedAt, now - 0.05))
-        local dx, dy, dz = sample.x - before.x, sample.y - before.y, sample.z - before.z
-        local directionLength = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if directionLength > 1e-6 then
-            dx, dy, dz = dx / directionLength, dy / directionLength, dz / directionLength
-        else
-            local tx, tz = salvo.target.x - salvo.origin.x, salvo.target.z - salvo.origin.z
-            local horizontal = math.sqrt(tx * tx + tz * tz)
-            dx, dy, dz = horizontal > 0 and tx / horizontal or 0, 0, horizontal > 0 and tz / horizontal or 1
-        end
         entry.shots[index] = true
         return {
             type = "spawn_projectile",
             salvo = salvo,
             salvoId = salvo.id,
             index = index,
-            position = { x = sample.x, y = sample.y, z = sample.z },
-            direction = { x = dx, y = dy, z = dz },
+            position = { x = sample.x + ox, y = sample.y + oy, z = sample.z + oz },
+            direction = direction,
             progress = progress,
             offset = { x = ox, y = oy, z = oz },
             now = now,
@@ -203,55 +208,56 @@ function salvo_replay.new()
         }
     end
 
-    local function drop_entry(salvoId, now, markRemainingFinished)
-        local entry = instance.entries[salvoId]
-        if not entry then
-            return {}
-        end
-        instance.entries[salvoId] = nil
-        local actions = {}
-        local indices = {}
-        for index in pairs(entry.shots) do
-            indices[#indices + 1] = index
-        end
-        table.sort(indices)
-        for _, index in ipairs(indices) do
-            local action = remove_shot(entry, index, now, markRemainingFinished)
-            if action then
-                actions[#actions + 1] = action
+    local function remove_remaining(entry, now, finished, actions)
+        for index = 1, entry.shotCount do
+            if entry.shots[index] then
+                actions[#actions + 1] = remove_shot(entry, index, now, finished)
             end
         end
-        return actions
     end
 
-    local function reconcile_flight_indices(entry, inFlight, now, actions)
+    local function unchanged(entry, inFlight, now)
+        if not entry or not entry.seenInArea or type(inFlight) ~= "table" then
+            return false
+        end
+        local salvo = entry.salvo
+        if now >= salvo.firedAt + salvo.duration then
+            return next(entry.shots) == nil
+        end
+        local previous = salvo.inFlight
+        if #previous ~= #inFlight then return false end
+        for i = 1, #previous do
+            if previous[i] ~= inFlight[i] then return false end
+        end
+        return true
+    end
+
+    local function reconcile_flight_indices(entry, inFlight, now, actions, initial)
         local flightSet = {}
         for _, index in ipairs(inFlight) do
             flightSet[index] = true
         end
         local salvo = entry.salvo
         local deadline = salvo.firedAt + salvo.duration
-        local nextFlight = {}
+        local nextFlight = initial and salvo.inFlight or {}
         for index = 1, entry.shotCount do
             if not flightSet[index] or now >= deadline then
                 local action = remove_shot(entry, index, now, true)
                 if action then
                     actions[#actions + 1] = action
                 end
-            elseif not finishedCache.values[shot_key(salvo.id, index)] then
+            elseif entry.shots[index] or (initial and not finishedCache.values[shot_key(salvo.id, index)]) then
                 nextFlight[#nextFlight + 1] = index
             end
         end
         salvo.inFlight = nextFlight
     end
 
-    local function observe(salvo, now, fromArea)
-        if not valid_salvo(salvo) then
-            return {}
-        end
-        local actions = {}
+    local function observe(salvo, now, fromArea, actions)
+        if not valid_salvo(salvo) then return end
         local entry = instance.entries[salvo.id]
-        if entry == nil then
+        local initial = entry == nil
+        if initial then
             entry = {
                 salvo = copy_salvo(salvo),
                 shots = {},
@@ -272,54 +278,53 @@ function salvo_replay.new()
             entry.seenInArea = true
         end
 
-        reconcile_flight_indices(entry, salvo.inFlight, now, actions)
+        reconcile_flight_indices(entry, salvo.inFlight, now, actions, initial)
+        if not initial then return end
+        if #entry.salvo.inFlight == 0 then return end
+        local point, direction = salvo_replay.sample_motion(entry.salvo, now)
+        local progress = math.min(1, math.max(0, now - salvo.firedAt) / salvo.duration)
         for _, index in ipairs(entry.salvo.inFlight) do
-            if not entry.shots[index] then
-                actions[#actions + 1] = spawn_action(entry, index, now)
-            end
+            actions[#actions + 1] = spawn_action(entry, index, now, point, direction, progress)
         end
-        return actions
     end
 
     function instance:observe_salvo(salvo, now, fromArea)
         local _ = self
-        return observe(salvo, now, fromArea)
+        local actions = {}
+        observe(salvo, now, fromArea, actions)
+        return actions
     end
 
     function instance:reconcile_area(objects, now)
         local actions = {}
-        local present = {}
         local salvosById = {}
-        local salvoIds = {}
         for _, object in pairs(objects or {}) do
             if type(object) == "table" and object.kind == "salvo" and type(object.id) == "string" then
-                present[object.id] = true
-                if not salvosById[object.id] then
-                    salvoIds[#salvoIds + 1] = object.id
-                end
                 salvosById[object.id] = object
             end
         end
-        table.sort(salvoIds)
-        for _, id in ipairs(salvoIds) do
-            local observed = observe(salvosById[id], now, true)
-            for _, action in ipairs(observed) do
-                actions[#actions + 1] = action
+        local changedIds = {}
+        for id, salvo in pairs(salvosById) do
+            if not unchanged(self.entries[id], salvo.inFlight, now) then
+                changedIds[#changedIds + 1] = id
             end
         end
-        local existingIds = {}
+        table.sort(changedIds)
+        for _, id in ipairs(changedIds) do
+            observe(salvosById[id], now, true, actions)
+        end
+        local removedIds = {}
         for id, entry in pairs(self.entries) do
-            if entry.seenInArea and not present[id] then
-                existingIds[#existingIds + 1] = id
+            if entry.seenInArea and not salvosById[id] then
+                removedIds[#removedIds + 1] = id
             end
         end
-        table.sort(existingIds)
-        for _, id in ipairs(existingIds) do
+        table.sort(removedIds)
+        for _, id in ipairs(removedIds) do
             local entry = self.entries[id]
             local expired = now >= entry.salvo.firedAt + entry.salvo.duration
-            for _, action in ipairs(drop_entry(id, now, expired)) do
-                actions[#actions + 1] = action
-            end
+            remove_remaining(entry, now, expired, actions)
+            self.entries[id] = nil
         end
         return actions
     end
@@ -372,27 +377,19 @@ function salvo_replay.new()
         prune(now)
         local actions = {}
         local ids = {}
-        for id in pairs(self.entries) do
-            ids[#ids + 1] = id
+        for id, entry in pairs(self.entries) do
+            if now >= entry.salvo.firedAt + entry.salvo.duration then
+                ids[#ids + 1] = id
+            end
         end
         table.sort(ids)
         for _, id in ipairs(ids) do
             local entry = instance.entries[id]
             local deadline = entry.salvo.firedAt + entry.salvo.duration
-            local indices = {}
-            for index in pairs(entry.shots) do
-                indices[#indices + 1] = index
+            if next(entry.shots) then
+                remove_remaining(entry, now, true, actions)
             end
-            table.sort(indices)
-            for _, index in ipairs(indices) do
-                if now >= deadline then
-                    local action = remove_shot(entry, index, now, true)
-                    if action then
-                        actions[#actions + 1] = action
-                    end
-                end
-            end
-            if next(entry.shots) == nil and now >= deadline + 0.5 then
+            if now >= deadline + 0.5 then
                 self.entries[id] = nil
             end
         end

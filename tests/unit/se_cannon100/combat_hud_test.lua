@@ -380,6 +380,16 @@ local function find_scene_node(state, name)
   return nil
 end
 
+local function damage_labels(state)
+  local labels = {}
+  for _, node in ipairs(state.sceneNodes) do
+    if not node._destroyed and node.Name:match("^float_damage") then
+      labels[#labels + 1] = node:FindFirstChild("label_伤害飘字")
+    end
+  end
+  return labels
+end
+
 local function make_area_salvo(id, firedAt, inFlight)
   return {
     kind = "salvo", id = id, voyageId = "v1", firedAt = firedAt, duration = 1.25,
@@ -643,6 +653,41 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
   end)
 
+  it("远船实体晚于区域包时按名递归查找，不逐船生成全场后代列表", function()
+    local s = make_scene()
+    local scans = 0
+    function s.world:GetDescendants()
+      scans = scans + 1
+      return {}
+    end
+    local lateHull
+    function s.world:FindFirstChild(name, recursive)
+      if recursive and name == constants.SHIP_UNIT_NAME_PREFIX .. "late" then return lateHull end
+    end
+    local area = { late = { kind = "ship", id = "late", position = vec(1, 0, 1), hp = 300 } }
+    s.hooks.onAreaChanged(s.runtime, area, nil)
+    s.tick(0.1)
+    assert.equal(0, scans)
+    lateHull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "late", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    lateHull.Parent = s.worldRoot
+    s.tick(0.1)
+    assert.equal(lateHull, s.combatHud.vfx.shipVisuals.late.hull)
+    assert.equal(0, scans)
+  end)
+
+  it("区域包与心跳同刻刷新时保留本帧船尾迹，下一帧停船收回", function()
+    local s = make_scene()
+    s.hull:PivotTo(ship_fixture.cframe(51, 0, 50, 0))
+    s.state.serverNow = s.state.serverNow + 0.1
+    s.hooks.onAreaChanged(s.runtime, {}, nil, true, true)
+    s.tick(0)
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+    s.tick(0.1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+  end)
+
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {
@@ -747,6 +792,105 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_false(s.combatHud:get_debug_snapshot().previewSubscriptionActive)
   end)
 
+  it("同轮中炮被树干截断，客户端先收回第 2 发，再按第 1、3 发对靶船的实际扣血飘字", function()
+    local registry = require("server.rules.session_registry")
+    local s = make_scene()
+    local treeX, targetX = 10, 25
+    local function sweep(a, b, radius)
+      if math.abs(a.z) <= radius and a.x < treeX and b.x >= treeX then
+        return (treeX - a.x) / (b.x - a.x), "树干"
+      end
+    end
+    local bus = require("tests.support.combat_runtime_fixture").start({
+      combat = { scene = require("common.m1.scene_config").get_scene(), sweep = sweep },
+    }, s.hooks)
+    s.world.GetServerTime = function() return bus.now end
+    local target = assert(bus.server:register_bot({ accountKey = "target" }).session)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0, z = 0 }, 0)
+    bus.server:update_ship_pose("target", { x = targetX, y = 0, z = 0 }, 0)
+    bus:step(0)
+    local request = assert(bus.client:send_weapon_intent({
+      weapon = "cannon", aimMode = "drag", direction = { x = 1, z = 0 }, rangeFraction = 1,
+    }))
+    bus:step(0)
+    local salvo
+    for _, msg in ipairs(bus.received) do
+      if msg.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT and msg.operationId == request.operationId then
+        salvo = assert(msg.salvo, msg.reason)
+      end
+    end
+    local area = bus.client.syncState.area.objects
+    local id = assert(salvo).id
+    assert.are.same({ 1, 2, 3 }, area[id].inFlight)
+    local flying = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(3, flying.activeProjectileCount)
+    assert.is_true(flying.projectiles[id .. ":2"].position.x < treeX)
+
+    local halfway = salvo.duration / 2
+    bus:step(halfway)
+    assert.are.same({ 1, 3 }, area[id].inFlight)
+    local partial = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(2, partial.activeProjectileCount)
+    assert.is_nil(partial.projectiles[id .. ":2"])
+    for _, index in ipairs({ 1, 3 }) do
+      local pose = partial.projectiles[id .. ":" .. index].position
+      assert.is_near(13.6, pose.x, 1e-6)
+      assert.is_near(index == 1 and 0.547 or -0.547, pose.z, 1e-6)
+    end
+    assert.are.equal(500, registry.get_session(bus.server.registry, "target").combat.hp)
+    assert.are.equal(500, area[target.voyageId].hp)
+    assert.are.equal(0, partial.stats.damageTexts)
+    assert.are.equal(1, partial.stats.waterSplashes)
+    assert.are.equal(0, partial.stats.impacts)
+
+    local beforeExpiry = 1.2
+    bus:step(beforeExpiry - halfway)
+    local hits = {}
+    for _, msg in ipairs(bus.received) do
+      if msg.type == constants.MESSAGE_TYPES.AREA_DELTA then
+        for _, hit in ipairs(msg.hits or {}) do hits[#hits + 1] = hit end
+      end
+    end
+    assert.are.equal(3, #hits)
+    local blocked = hits[1]
+    assert.are.same({ id, 2, 3 }, { blocked.salvoId, blocked.shotIndex, blocked.radius })
+    assert.is_near(treeX, blocked.position.x, 1e-6)
+    assert.is_near(0, blocked.position.z, 1e-6)
+    assert.is_nil(blocked.targetVoyageId)
+    assert.is_nil(blocked.hp)
+    local function check_hit(hit, index, z, hp)
+      assert.are.same({ id, index, target.voyageId, hp }, {
+        hit.salvoId, hit.shotIndex, hit.targetVoyageId, hit.hp,
+      })
+      assert.is_near(z, hit.position.z, 1e-6)
+      assert.is_true(hit.position.x > targetX - constants.SHIP_HULL_SIZE.x / 2 and hit.position.x < targetX)
+    end
+    check_hit(hits[2], 1, 0.547, 460)
+    check_hit(hits[3], 3, -0.547, 420)
+    assert.are.equal(420, registry.get_session(bus.server.registry, "target").combat.hp)
+    assert.are.equal(420, area[target.voyageId].hp)
+    assert.is_nil(area[id])
+    local final = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(0, final.activeProjectileCount)
+    assert.are.equal(2, final.stats.impacts)
+    local labels = damage_labels(s.state)
+    assert.are.equal(2, #labels)
+    assert.are.same({ "-40", "-40" }, { labels[1].Text, labels[2].Text })
+    local bar = find_scene_node(s.state, "hud_舰船血条")
+    assert.are.equal("420 / 500", bar:FindFirstChild("label_生命").Text)
+    for _, hit in ipairs(hits) do
+      local effect = hit.targetVoyageId and "^fx_vfx_hit_explosion" or "^fx_vfx_water_splash"
+      local pos = hit.position
+      local matches = 0
+      for _, node in ipairs(s.world:GetDescendants()) do
+        if node.Name:match(effect) and (node.Position - vec(pos.x, pos.y, pos.z)).Magnitude < 1e-6 then
+          matches = matches + 1
+        end
+      end
+      assert.are.equal(1, matches)
+    end
+  end)
+
   it("迟到补现、三发平行轨迹与鱼雷尾迹、命中/护盾/门线与飘字去重和清理", function()
     local s = make_scene()
     local late = make_area_salvo("late", 99.5, { 2, 3 })
@@ -810,12 +954,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(2, d.vfx.stats.impacts)
     assert.are.equal(2, d.vfx.activeFloatCount)
     assert.are.equal(1, d.vfx.stats.duplicateHitsIgnored)
-    local labels = {}
-    for _, node in ipairs(s.state.sceneNodes) do
-      if not node._destroyed and node.Name:match("^float_damage") then
-        labels[#labels + 1] = node:FindFirstChild("label_伤害飘字")
-      end
-    end
+    local labels = damage_labels(s.state)
     assert.are.equal(2, #labels)
     assert.are.equal("-40", labels[1].Text)
     assert.are.equal("-40", labels[2].Text)
@@ -862,6 +1001,151 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.hooks.onCharacterRemoving(s.runtime)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("出视后炮弹和鱼雷按武器复用，闲置超时和停局均释放脱离场景的弹体", function()
+    local s = make_scene()
+    local function fire(id, weapon, x)
+      local salvo = make_area_salvo(id, s.state.serverNow, { 1 })
+      salvo.weapon = weapon
+      salvo.origin.x, salvo.target.x = x, x
+      s.hooks.onAreaChanged(s.runtime, { [id] = salvo })
+      local root = assert(s.world:FindFirstChild("弹体_" .. weapon .. "_1"))
+      assert.is_true(root.Parent == s.world)
+      assert.is_near(x, root:GetPivot().Position.x, 1e-6)
+      return root
+    end
+    local cannon = fire("a", "cannon", 10)
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_nil(cannon.Parent)
+    local torpedo = fire("b", "torpedo", 20)
+    s.tick(1.3)
+    assert.is_nil(torpedo.Parent)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    assert.is_true(cannon == fire("c", "cannon", 30))
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_true(torpedo == fire("d", "torpedo", 40))
+    assert.is_true(s.combatHud:get_debug_snapshot().vfx.projectiles["d:1"].hasTrail)
+    s.tick(1.3)
+    s.tick(15)
+    assert.is_true(cannon._destroyed)
+    assert.is_true(torpedo._destroyed)
+
+    local idle = fire("e", "cannon", 50)
+    s.hooks.onAreaChanged(s.runtime, {})
+    local live = fire("f", "torpedo", 60)
+    s.combatHud:stop()
+    assert.is_true(idle._destroyed)
+    assert.is_true(live._destroyed)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 6, 6, 0, 0 }, {
+      view.stats.spawnedProjectiles, view.stats.removedProjectiles, view.activeProjectileCount, view.activeEffectCount,
+    })
+  end)
+
+  it("同包命中共用包首时刻判断护盾，跨过失效时刻的下一包正常爆炸", function()
+    local s = make_scene()
+    local now = s.state.serverNow
+    local enemy = { kind = "ship", id = "enemy", position = vec(10, 0, 8), hp = 500, shieldUntil = now + 0.05 }
+    local objects = { enemy = enemy }
+    s.hooks.onAreaChanged(s.runtime, objects)
+    s.world.GetServerTime = function()
+      local time = now
+      now = now + 0.1
+      return time
+    end
+    for index = 1, 3 do
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "shield", shotIndex = index, position = enemy.position, targetVoyageId = "enemy",
+      }, index ~= 2, index ~= 1)
+    end
+    local stats = s.combatHud:get_debug_snapshot().vfx.stats
+    assert.are.same({ 2, 1 }, { stats.shieldRipples, stats.impacts })
+  end)
+
+  it("压测回收必须等闲置炮弹和鱼雷全部释放", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local cannon = make_area_salvo("c", s.state.serverNow, { 1 })
+    local torpedo = make_area_salvo("t", s.state.serverNow, { 1 })
+    torpedo.weapon = "torpedo"
+    s.hooks.onAreaChanged(s.runtime, { c = cannon, t = torpedo })
+    s.hooks.onAreaChanged(s.runtime, {})
+    s.tick(3)
+    local waiting = s.loadView.read()
+    assert.matches("cleaned=false", waiting)
+    assert.matches("idleCannon=1 idleTorpedo=1", waiting)
+    s.tick(8)
+    local closed = s.loadView.stop()
+    assert.matches("idleCannon=0 idleTorpedo=0", closed)
+    assert.matches("cleaned=true", closed)
+  end)
+
+  it("样板负载客户端记录同包受击、飘字和回收前后的实例数", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local target = { kind = "ship", id = "front", position = vec(0, 0, 8), hp = 500, maxHp = 500 }
+    local objects = { front = target }
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    for index = 1, 2 do
+      target.hp = target.hp - 40
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "dual", shotIndex = index, targetVoyageId = "front", position = target.position, hp = target.hp,
+      }, index == 1, index == 2)
+    end
+    s.tick(0.05)
+    local line = s.loadView.read()
+    assert.matches("maxPacketHits=2", line)
+    assert.matches("sample=dual:1:front:460", line)
+    assert.matches("latest=dual:2:front:420", line)
+    assert.matches("damageTexts=2", line)
+    assert.matches("cleaned=false", line)
+    s.hooks.onAreaChanged(s.runtime, {}, nil, true, true)
+    s.tick(3)
+    assert.matches("cleaned=true", s.loadView.stop())
+  end)
+
+  it("同包双雷波及两船，逐目标飘字、逐弹爆炸，重复致死消息只播一次沉船", function()
+    local s = make_scene()
+    local objects = {}
+    for _, id in ipairs({ "front", "wing" }) do
+      local position = { x = id == "front" and 0 or 3, y = 0, z = 8 }
+      objects[id] = { kind = "ship", id = id, position = position, hp = 500, maxHp = 500 }
+    end
+    local now = s.state.serverNow
+    objects.dual = {
+      kind = "salvo", id = "dual", voyageId = "v1", firedAt = now, duration = 3,
+      weapon = "torpedo", ammo = "salted_fish", side = "bow", hullTier = 7, scale = 1, shipHeadingDeg = 0,
+      origin = { x = 0.5, y = -0.5, z = 0 }, target = { x = 0.5, y = -0.5, z = 60 },
+      inFlight = { 1, 2 }, radius = 2.5,
+    }
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.2)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.is_near(0.5, view.projectiles["dual:1"].position.x, 1e-6)
+    assert.is_near(-0.5, view.projectiles["dual:2"].position.x, 1e-6)
+    assert.is_near(4, view.projectiles["dual:2"].position.z, 1e-6)
+    objects.dual = nil
+    objects.front.hp, objects.wing.hp = 0, 180
+    local function hit(index, id, hp, first, last)
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "dual", shotIndex = index, targetVoyageId = id, position = objects[id].position,
+        hp = hp, deathId = hp == 0 and "sunk" or nil,
+      }, first, last)
+    end
+    hit(1, "front", 180, true, false)
+    hit(1, "wing", 180, false, false)
+    hit(2, "front", 0, false, true)
+    hit(2, "front", 0, true, true)
+    s.tick(0.05)
+    view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 0, 2, 3, 1, 1 }, {
+      view.activeProjectileCount, view.stats.impacts, view.activeFloatCount,
+      view.stats.sinkSounds, view.stats.duplicateHitsIgnored,
+    })
   end)
 
   it("角色晚到或重建保留同一航次区域，重建后恢复剩余在飞弹与附近舰船表现", function()
@@ -981,5 +1265,103 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are_not.equal(s.hull, s.shipPresentation:get_bound_ship_unit())
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeProjectileCount)
     s.combatHud:stop()
+  end)
+
+  it("满阶集中交火按目标汇总实际扣血，跨帧续击复用飘字，重复命中不累加", function()
+    local s = make_scene()
+    local objects = {}
+    for index = 1, 32 do
+      local id = "ship" .. index
+      objects[id] = { kind = "ship", id = id, position = vec(index, 0, 8), hp = 2000, maxHp = 2000 }
+    end
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    for shot = 1, 18 do
+      for index = 1, 32 do
+        local ship = objects["ship" .. index]
+        ship.hp = ship.hp - (index == 1 and 40 or 50)
+        local hit = {
+          salvoId = "broadside" .. index, shotIndex = shot, targetVoyageId = ship.id,
+          position = ship.position, hp = ship.hp,
+        }
+        s.hooks.onAreaChanged(s.runtime, objects, hit, index == 1, index == 32)
+        if index == 32 then s.hooks.onAreaChanged(s.runtime, objects, hit, true, true) end
+      end
+      if shot % 6 == 0 then s.tick(0.1) end
+    end
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(32, view.stats.damageTexts)
+    assert.are.equal(32, view.activeFloatCount)
+    assert.are.equal(32, view.activeEffectCount)
+    assert.are.equal(18, view.stats.duplicateHitsIgnored)
+    local damage = {}
+    for _, label in ipairs(damage_labels(s.state)) do
+      damage[label.Parent.Position.x] = label.Text
+    end
+    assert.are.equal("-720", damage[1])
+    for index = 2, 32 do assert.are.equal("-900", damage[index]) end
+    s.state.serverNow = s.state.serverNow + 1.2
+    for index = 1, 2 do
+      objects.ship1.hp = objects.ship1.hp - 40
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "next", shotIndex = index, targetVoyageId = "ship1",
+        position = objects.ship1.position, hp = objects.ship1.hp,
+      }, index == 1, index == 2)
+    end
+    s.tick(0)
+    assert.are.equal(2, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+    s.tick(1.2)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("密集落水不挤占有效命中爆炸，特效到期后可再次显示并随离场清空", function()
+    local s = make_scene()
+    local objects, hits = {}, {}
+    for index = 1, 32 do
+      local id = "ship" .. index
+      objects[id] = { kind = "ship", id = id, position = vec(index, 0, 8), hp = 500, maxHp = 500 }
+      local salvo = make_area_salvo("volley" .. index, s.state.serverNow, {})
+      salvo.voyageId = "ship" .. (index % 32 + 1)
+      salvo.hullTier = 7
+      for shot = 1, 18 do
+        salvo.inFlight[shot] = shot
+        local hit = { salvoId = salvo.id, shotIndex = shot, position = salvo.target }
+        if shot == 18 then
+          hit.targetVoyageId, hit.position, hit.hp = id, objects[id].position, 460
+        end
+        hits[#hits + 1] = hit
+      end
+      objects[salvo.id] = salvo
+    end
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.1)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(576, view.activeProjectileCount)
+    assert.are.equal(20, view.activeEffectCount)
+    for index = 1, 32 do
+      objects["volley" .. index] = nil
+      objects["ship" .. index].hp = 460
+    end
+    for i, hit in ipairs(hits) do
+      s.hooks.onAreaChanged(s.runtime, objects, hit, i == 1, i == #hits)
+    end
+    s.tick(0.1)
+    view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(0, view.activeProjectileCount)
+    assert.are.equal(32, view.activeFloatCount)
+    assert.are.equal(72, view.activeEffectCount)
+    assert.are.equal(20, view.stats.muzzleFlashes)
+    assert.are.equal(20, view.stats.waterSplashes)
+    local explosions = {}
+    for _, unit in ipairs(s.world:GetDescendants()) do
+      if unit.Name:match("^fx_vfx_hit_explosion") then explosions[unit.Position.x] = true end
+    end
+    for index = 1, 32 do assert.is_true(explosions[index]) end
+    s.tick(1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    s.hooks.onAreaChanged(s.runtime, objects, { salvoId = "next", shotIndex = 1, position = vec(1, 0, 8) }, true, true)
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    s.hooks.onCharacterRemoving(s.runtime)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
   end)
 end)

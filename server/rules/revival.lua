@@ -1,10 +1,11 @@
 local profile_schema = require("server.rules.profile_schema")
+local settlement = require("server.rules.kill_settlement")
+local catalog = require("common.m0.catalog")
+local diamond_ledger = require("server.rules.diamond_ledger")
 local growth = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
-local m1_weapons = require("common.m1.weapons")
-local m2_weapons = require("common.m2.weapons")
-local m1_level_cap = require("common.m1.ship_stats").M1_LEVEL_CAP
+local weapons = require("common.m2.weapons")
 
 local revival = {
   ROUTE = {
@@ -38,18 +39,22 @@ local PAUSE_FIELD_TO_REASON = {
   offline = "offline",
 }
 
--- 存档回读可能跨过整次复活。只用同一旧船的致死顺序判断迟到经验是否已随惩罚清零。
-function revival.xp_forfeited(profile, voyageId, hitOrder)
-  if not voyageId or not hitOrder then return false end
+-- ADR 0004：同一出船按命中顺序定位，阵亡后收益从下一次惩罚开始补算。
+function revival.penalty_index(profile, voyageId, hitOrder)
+  if not voyageId or not hitOrder then return nil end
   for index = #profile.deathHistory, 1, -1 do
     local death = profile.deathHistory[index]
     if death.previousVoyageId == voyageId then
-      local route = death.settlementMode or death.route
-      return (route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW)
-        and death.hitOrder ~= nil and hitOrder < death.hitOrder
+      local first = death.hitOrder and hitOrder < death.hitOrder and index or index + 1
+      for i = first, #profile.deathHistory do
+        local entry = profile.deathHistory[i]
+        local route = entry.settlementMode or entry.route
+        if route == revival.ROUTE.NORMAL or route == revival.ROUTE.REVIVE_NOW then return i end
+      end
+      break
     end
   end
-  return false
+  return nil
 end
 
 local function is_non_empty_string(value)
@@ -383,7 +388,7 @@ function revival.settle(ctx, params, nowSeconds)
     }
     local plannedGrowth, removedSkill
     if route == revival.ROUTE.REVIVE_SAFE then
-      plannedGrowth = growth.ensure_choices(baseGrowth, rng)
+      plannedGrowth = growth.grant_xp(baseGrowth, 0, rng, math.max(maxLevel, baseGrowth.level)).growth
     else
       local penalty = growth.apply_death_penalty(baseGrowth, rng)
       plannedGrowth = penalty.growth
@@ -449,6 +454,7 @@ function revival.settle(ctx, params, nowSeconds)
         end
         draft.growth = deep_copy(plannedGrowth)
         draft.wallet.beriBalance = beriAfter
+        for _, reward in ipairs(orderedRewards) do settlement.pay_deferred_bounty(draft, reward) end
         draft.pendingDeath = nil
         draft.deathHistory[#draft.deathHistory + 1] = {
           deathId = params.deathId,
@@ -459,6 +465,10 @@ function revival.settle(ctx, params, nowSeconds)
           entryId = params.entryId,
           receiveSeq = receiveSeq or 0,
           hitOrder = currentPending.hitOrder,
+          beforePenalty = route ~= revival.ROUTE.REVIVE_SAFE and {
+            level = baseGrowth.level, xpQuarters = baseGrowth.xpQuarters,
+            retainedSkill = baseGrowth.level == 1 and baseGrowth.skills[1] or nil,
+          } or nil,
           previousVoyageId = currentPending.voyageId,
           newVoyageId = newVoyageId,
           settledAtSeconds = nowSeconds,
@@ -783,16 +793,14 @@ function revival.credit_count(ctx, params, nowSeconds)
   if deliveryId ~= nil and not is_non_empty_string(deliveryId) then
     return fail_without_write(store, params.accountKey, "invalid_delivery_id", { businessId = businessId })
   end
-  local localOpId = params.operationId or params.requestId
-  if deliveryId == nil and not is_non_empty_string(localOpId) then
+  if deliveryId == nil then
     return fail_without_write(store, params.accountKey, "delivery_id_required", { businessId = businessId })
   end
   if params.deathId ~= nil and not is_non_empty_string(params.deathId) then
     return fail_without_write(store, params.accountKey, "invalid_death_id", { businessId = businessId })
   end
 
-  local opId = deliveryId and (revival.EVENT_TYPE.CREDIT .. ":delivery:" .. deliveryId)
-    or profile_schema.make_event_op_id(revival.EVENT_TYPE.CREDIT, localOpId)
+  local opId = revival.EVENT_TYPE.CREDIT .. ":" .. businessId .. ":delivery:" .. deliveryId
   local lease, leaseReason = check_lease_entry(store, params.accountKey, params.entryId)
   if not lease then
     return fail_without_write(store, params.accountKey, leaseReason)
@@ -804,21 +812,10 @@ function revival.credit_count(ctx, params, nowSeconds)
     opId = opId,
     opType = revival.EVENT_TYPE.CREDIT,
     mutator = function(draft)
-      if not draft.reviveCounts then draft.reviveCounts = profile_schema.default_revive_counts() end
-      local currentAvailable = draft.reviveCounts[businessId] or 0
-      local newAvailable = currentAvailable + units
-      if newAvailable > profile_schema.MAX_SAFE_INTEGER then
-        return false, "count_overflow"
-      end
-      draft.reviveCounts[businessId] = newAvailable
-      local credited = draft.entitlements.creditedCounts
-      local totalCredited = (tonumber(credited[businessId]) or 0) + units
-      credited[businessId] = totalCredited
-      draft.entitlements.deliveryEvidence[businessId] = {
-        deliveryId = deliveryId,
-        units = units,
-        updatedAtSeconds = nowSeconds,
-      }
+      local credit = diamond_ledger.apply_unique_delivery(draft, catalog.get_default_item(businessId), {
+        deliveryId = deliveryId, units = units,
+      }, nil, nowSeconds)
+      if not credit.applied then return false, credit.reason end
       local pending = draft.pendingDeath
       local pendingDeathId = (type(pending) == "table") and pending.deathId or nil
       local lateForDeath = params.deathId ~= nil and pendingDeathId ~= params.deathId
@@ -826,8 +823,8 @@ function revival.credit_count(ctx, params, nowSeconds)
         businessId = businessId,
         route = businessId,
         creditedUnits = units,
-        availableCount = newAvailable,
-        totalCredited = totalCredited,
+        availableCount = draft.reviveCounts[businessId],
+        totalCredited = credit.totalCredited,
         reviveCounts = deep_copy(draft.reviveCounts),
         deliveryId = deliveryId,
         targetDeathId = params.deathId,
@@ -842,11 +839,14 @@ function revival.credit_count(ctx, params, nowSeconds)
   }, nowSeconds)
 
   local result = normalize_store_mutation(store, params.accountKey, rawResult)
+  if result.reason == "duplicate_delivery_noop" then
+    result.ok, result.idempotentReplay, result.reason = true, true, nil
+  end
   if result.ok then
     local opResult = result.opResult or {}
     result.creditedUnits = result.idempotentReplay and 0 or (opResult.creditedUnits or 0)
     result.businessId = businessId
-    result.reviveCounts = deep_copy(opResult.reviveCounts or (result.profile and result.profile.reviveCounts))
+    result.reviveCounts = deep_copy(result.profile.reviveCounts)
     result.notice = opResult.notice
     result.noticeCode = opResult.noticeCode
     result.lateForDeath = opResult.lateForDeath == true
@@ -932,12 +932,10 @@ end
 function revival.build_combat_state(profile, options)
   profile = profile or {}
   local growthData = profile.growth
-  local weapons = growthData and growthData.level > m1_level_cap and m2_weapons or m1_weapons
   local equipment = profile.equipment or equipment_rules.new()
   local ownedAmmo, gear = { 1 }, {}
   for _, id in ipairs(equipment.owned or {}) do
-    local item = equipment_rules.item_info(id)
-    if item and item.category ~= "ammo" then
+    if equipment_rules.is_gear(id) then
       gear[#gear + 1] = id
     elseif id ~= 1 and weapons.is_cannon_ammo(id) then
       ownedAmmo[#ownedAmmo + 1] = id

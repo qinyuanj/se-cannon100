@@ -1,9 +1,10 @@
-local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
 local combat_protocol = require("common.m1.combat_protocol")
-local ship_stats = require("common.m1.ship_stats")
+local growth = require("common.m2.growth")
+local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
 local geometry = require("server.rules.combat_geometry")
+local ship_grid = require("server.rules.ship_grid")
 local area = require("server.rules.area_sync")
 local projectile = require("server.rules.projectile")
 local continuous_effects = require("server.rules.continuous_effects")
@@ -12,10 +13,10 @@ local pickups = require("server.rules.pickups")
 
 local battle = {}
 local sprint = ship_stats.resolve({}).sprint
-local HULL_SIZE = constants.SHIP_HULL_SIZE
 local BOTTLE_RADIUS = pickups.BOTTLE_RADIUS
 
 local TIME_EPSILON = 1e-9
+local EFFECT_ORDER_STRIDE = 1000000
 local EVENT_RANK = {
   boundary = 1,
   repair_action = 2,
@@ -108,6 +109,7 @@ function battle.new(options)
   local state = {
     scene = options.scene,
     sweep = options.sweep,
+    nearTerrain = options.nearTerrain,
     sequence = 0,
     previous = {},
     lastTime = nil,
@@ -470,9 +472,11 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
   local pose = { position = session.shipPosition, headingDeg = session.shipHeadingDeg }
   local from = previous and previous.pose or pose
   local a, b = from.position, pose.position
+  local hull = ship_stats.hull(session.combat.hullTier, session.combat.streak)
   local ship = {
     index = #frame.ships + 1,
     session = session,
+    hull = hull,
     from = from,
     to = pose,
     initialHp = session.combat.hp,
@@ -480,6 +484,8 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
     effects = effect_bucket(frame.state, session),
     minX = math.min(a.x, b.x),
     maxX = math.max(a.x, b.x),
+    minY = math.min(a.y, b.y) - hull.size.y / 2,
+    maxY = math.max(a.y, b.y) + hull.size.y / 2,
     minZ = math.min(a.z, b.z),
     maxZ = math.max(a.z, b.z),
     generation = 0,
@@ -545,16 +551,16 @@ end
 local function swept_bottle_ratio(ship, position, radius)
   local driftRatio = ship.driftRatio
   if not ship.driftPose or not driftRatio then
-    return geometry.hull_contact(position, position, ship.from, ship.to, HULL_SIZE, radius)
+    return geometry.hull_contact(position, position, ship.from, ship.to, ship.hull.size, radius)
   end
   if driftRatio > TIME_EPSILON then
     local atDrift = original_pose(ship, driftRatio)
-    local first = geometry.hull_contact(position, position, ship.from, atDrift, HULL_SIZE, radius)
+    local first = geometry.hull_contact(position, position, ship.from, atDrift, ship.hull.size, radius)
     if first then
       return first * driftRatio
     end
   end
-  if geometry.hull_distance_squared(position, ship.driftPose, HULL_SIZE)
+  if geometry.hull_distance_squared(position, ship.driftPose, ship.hull.size)
       <= radius * radius + TIME_EPSILON then
     return driftRatio
   end
@@ -570,7 +576,7 @@ local function bottle_contact_time(frame, ship, object, notBefore)
   if notBefore and contactTime < notBefore - TIME_EPSILON then
     local spawnRatio = frame_ratio(frame, notBefore)
     local pose = runtime_pose(ship, spawnRatio)
-    if geometry.hull_distance_squared(object.position, pose, HULL_SIZE)
+    if geometry.hull_distance_squared(object.position, pose, ship.hull.size)
       <= BOTTLE_RADIUS * BOTTLE_RADIUS + TIME_EPSILON then
       return notBefore, spawnRatio
     end
@@ -634,7 +640,9 @@ local function ram_contact_between(firstShip, secondShip)
       else
         secondStart, secondEnd = original_pose(secondShip, fromRatio), original_pose(secondShip, toRatio)
       end
-      local localRatio = ram_rules.first_contact_ratio(firstStart, firstEnd, secondStart, secondEnd)
+      local localRatio = ram_rules.first_contact_ratio(
+        firstStart, firstEnd, secondStart, secondEnd, firstShip.hull.radius + secondShip.hull.radius
+      )
       if localRatio then
         local ratio = fromRatio + (toRatio - fromRatio) * localRatio
         return ratio,
@@ -655,7 +663,7 @@ local function schedule_ram_pair(state, frame, heap, ramProcessed, first, second
     or combat_protocol.is_sunk(second.session.combat) then
     return
   end
-  local clearSquared = ram_rules.CLEAR_RADIUS ^ 2
+  local clearSquared = ram_rules.clear_distance_squared(first.hull.radius, second.hull.radius)
   local startDistance = ram_rules.pose_distance_squared(first.from, second.from)
   local latch = state.ramContacts[key]
   if latch and startDistance > clearSquared then
@@ -697,8 +705,9 @@ local function sink_ship(frame, ship, time, attribution, eventOrder)
   combat.hp = 0
   local level = combat.growth and combat.growth.level or 1
   local deathId = session.voyageId .. ":death"
-  combat.death = { id = deathId, reviveAt = time + 10 + 5 * level }
+  combat.death = { id = deathId, reviveAt = time + growth.revive_delay_seconds(level) }
   continuous_effects.clear_all(ship.effects)
+  ship.nextEffect = nil
   local record = {
     victim = session,
     attacker = attribution and attribution.attacker or nil,
@@ -729,25 +738,55 @@ local function shot_source(shot, shotIndex)
   }
 end
 
-local function apply_projectile_effect(ship, event, source)
+local function candidate_before(first, second)
+  if first.time < second.time - TIME_EPSILON then
+    return true
+  end
+  if second.time < first.time - TIME_EPSILON then
+    return false
+  end
+  local firstRank, secondRank = EVENT_RANK[first.kind], EVENT_RANK[second.kind]
+  if firstRank ~= secondRank then
+    return firstRank < secondRank
+  end
+  return (first.order or 0) < (second.order or 0)
+end
+
+-- 每船只排入本步最早的持续事件。入港、损管或沉没使旧候选失效，出堆时按引用核对。
+local function schedule_effect(frame, ship)
+  local bucket = ship.effects
+  local earliest
+  local function consider(time, kind, order, layer)
+    if not time or time > frame.now + TIME_EPSILON then return end
+    local candidate = { time = time, kind = kind, order = order, target = ship, layer = layer }
+    if not earliest or candidate_before(candidate, earliest) then earliest = candidate end
+  end
+  local tickTime, layer = continuous_effects.next_ignite_tick(bucket)
+  consider(continuous_effects.next_repair_tick(bucket), "repair_tick", ship.index)
+  local order = ship.index * EFFECT_ORDER_STRIDE
+  consider(continuous_effects.next_chain_expiry(bucket), "chain_expire", order)
+  if layer then consider(tickTime, "ignite_tick", order + layer.order, layer) end
+  ship.nextEffect = earliest
+  if earliest then heap_push(frame.effectHeap, earliest, candidate_before) end
+end
+
+local function apply_projectile_effect(frame, ship, event)
   local combat = ship.session.combat
   if combat_protocol.is_sunk(combat) then
     return
   end
   local bucket = ship.effects
+  local added
   if event.shot.ammo == "chain" then
-    local added = continuous_effects.add_chain(bucket, source, event.time)
-    if added then
-      bucket.manageCombatFields = true
-      sync_effect_fields(ship.session, bucket)
-    end
+    added = continuous_effects.add_chain(bucket, shot_source(event.shot, event.index), event.time)
   elseif event.shot.ammo == "incendiary" then
     local tickDamage = weapons.ignite_tick_damage(event.shot.skinKey)
-    local added = continuous_effects.add_ignite(bucket, source, event.time, tickDamage)
-    if added then
-      bucket.manageCombatFields = true
-      sync_effect_fields(ship.session, bucket)
-    end
+    added = continuous_effects.add_ignite(bucket, shot_source(event.shot, event.index), event.time, tickDamage)
+  end
+  if added then
+    bucket.manageCombatFields = true
+    sync_effect_fields(ship.session, bucket)
+    schedule_effect(frame, ship)
   end
 end
 
@@ -764,7 +803,7 @@ local function projectile_damage(frame, event, ship, eventOrder)
     return nil
   end
   if ship ~= event.target
-    and geometry.hull_distance_squared(event.position, pose, HULL_SIZE) > shot.radius ^ 2 then
+    and geometry.hull_distance_squared(event.position, pose, ship.hull.size) > shot.radius ^ 2 then
     return nil
   end
 
@@ -779,7 +818,7 @@ local function projectile_damage(frame, event, ship, eventOrder)
       cause = "projectile",
     }, eventOrder)
   else
-    apply_projectile_effect(ship, event, shot_source(shot, event.index))
+    apply_projectile_effect(frame, ship, event)
   end
   return {
     targetVoyageId = session.voyageId,
@@ -794,7 +833,9 @@ local function resolve_projectile(frame, event, eventOrder)
   event.radius = explosive and event.shot.radius or 0
   event.victims = {}
   if explosive then
-    for _, ship in ipairs(frame.ships) do
+    local point = event.position
+    local nearby = ship_grid.query(frame.grid, point.x, point.x, point.z, point.z, event.radius)
+    for _, ship in ipairs(nearby) do
       local result = projectile_damage(frame, event, ship, eventOrder)
       if result then
         if ship == event.target then
@@ -982,20 +1023,6 @@ local function resolve_ram(state, frame, candidate, rammedThisFrame, eventOrder)
   }
 end
 
-local function candidate_before(first, second)
-  if first.time < second.time - TIME_EPSILON then
-    return true
-  end
-  if second.time < first.time - TIME_EPSILON then
-    return false
-  end
-  local firstRank, secondRank = EVENT_RANK[first.kind], EVENT_RANK[second.kind]
-  if firstRank ~= secondRank then
-    return firstRank < secondRank
-  end
-  return (first.order or 0) < (second.order or 0)
-end
-
 local function put_repair_result(frame, accountKey, operationId, result)
   local byAccount = frame.repairs[accountKey]
   if not byAccount then
@@ -1022,6 +1049,7 @@ function battle.advance(state, sessions, field, now, repairs)
     sunk = {},
     changes = {},
     repairs = {},
+    effectHeap = {},
     ticks = {},
     rams = {},
   }
@@ -1078,8 +1106,10 @@ function battle.advance(state, sessions, field, now, repairs)
   end
 
   local shotHeap = {}
+  frame.grid = ship_grid.new(frame.ships)
   local function refresh_shots()
     shotHeap = {}
+    frame.paths = {}
     for _, shotState in ipairs(shotStates) do
       if not shotState.resolved then
         shotState.event = projectile.trace(frame, shotState.shot, shotState.index, shotState.ignoreChests)
@@ -1105,11 +1135,12 @@ function battle.advance(state, sessions, field, now, repairs)
       end
     end
   end
-  for firstIndex = 1, #frame.ships - 1 do
-    for secondIndex = firstIndex + 1, #frame.ships do
-      schedule_ram_pair(
-        state, frame, ramEvents, ramProcessed, frame.ships[firstIndex], frame.ships[secondIndex]
-      )
+  for _, first in ipairs(frame.ships) do
+    local nearby = ship_grid.query(frame.grid, first.minX, first.maxX, first.minZ, first.maxZ, first.hull.reach)
+    for _, second in ipairs(nearby) do
+      if first.index < second.index then
+        schedule_ram_pair(state, frame, ramEvents, ramProcessed, first, second)
+      end
     end
   end
 
@@ -1124,6 +1155,7 @@ function battle.advance(state, sessions, field, now, repairs)
   end
   for _, ship in ipairs(frame.ships) do
     schedule_bottles_for_ship(ship, nil)
+    schedule_effect(frame, ship)
   end
 
   local function peek_ram()
@@ -1167,6 +1199,8 @@ function battle.advance(state, sessions, field, now, repairs)
     ship.drifted = true
     ship.minX = math.min(ship.minX, destination.x)
     ship.maxX = math.max(ship.maxX, destination.x)
+    ship.minY = math.min(ship.minY, destination.y - ship.hull.size.y / 2)
+    ship.maxY = math.max(ship.maxY, destination.y + ship.hull.size.y / 2)
     ship.minZ = math.min(ship.minZ, destination.z)
     ship.maxZ = math.max(ship.maxZ, destination.z)
     ship.session.shipPosition = copy_position(destination)
@@ -1175,6 +1209,7 @@ function battle.advance(state, sessions, field, now, repairs)
       entry.pose = ship.driftPose
       entry.repairSince = nil
     end
+    frame.grid = ship_grid.new(frame.ships)
     refresh_shots()
     reschedule_ram_for_ship(ship)
     schedule_bottles_for_ship(ship, nil)
@@ -1362,10 +1397,10 @@ function battle.advance(state, sessions, field, now, repairs)
       for _, otherShip in ipairs(frame.ships) do
         if otherShip ~= ship and not combat_protocol.is_sunk(otherShip.session.combat) then
           local pose = runtime_pose(otherShip, winner.ratio)
-          others[#others + 1] = { x = pose.position.x, z = pose.position.z }
+          others[#others + 1] = { x = pose.position.x, z = pose.position.z, reach = otherShip.hull.reach }
         end
       end
-      local destination = pickups.drift_destination(state.pickups, others)
+      local destination = pickups.drift_destination(state.pickups, others, ship.hull.reach)
       if destination then
         pickupEvent.destination = destination
         apply_drift(ship, winner.ratio, destination)
@@ -1430,39 +1465,12 @@ function battle.advance(state, sessions, field, now, repairs)
       end
     end
 
-    for _, ship in ipairs(frame.ships) do
-      if not combat_protocol.is_sunk(ship.session.combat) then
-        local bucket = ship.effects
-        local repairTime = continuous_effects.next_repair_tick(bucket)
-        if repairTime then
-          offer({
-            time = repairTime,
-            kind = "repair_tick",
-            order = ship.index,
-            target = ship,
-          }, "repair_tick")
-        end
-        local chainTime = continuous_effects.next_chain_expiry(bucket)
-        if chainTime then
-          offer({
-            time = chainTime,
-            kind = "chain_expire",
-            order = ship.index * 1000000,
-            target = ship,
-          }, "chain_expire")
-        end
-        local tickTime, tickLayer = continuous_effects.next_ignite_tick(bucket)
-        if tickTime then
-          offer({
-            time = tickTime,
-            kind = "ignite_tick",
-            order = ship.index * 1000000 + (tickLayer.order or 0),
-            target = ship,
-            layer = tickLayer,
-          }, "ignite_tick")
-        end
-      end
+    local effect = frame.effectHeap[1]
+    while effect and effect.target.nextEffect ~= effect do
+      heap_pop(frame.effectHeap, candidate_before)
+      effect = frame.effectHeap[1]
     end
+    offer(effect, "effect")
 
     if not chosen then
       break
@@ -1479,6 +1487,8 @@ function battle.advance(state, sessions, field, now, repairs)
       heap_pop(ramEvents, ram_candidate_less)
     elseif source == "bottle" then
       heap_pop(bottleHeap, bottle_candidate_less)
+    elseif source == "effect" then
+      heap_pop(frame.effectHeap, candidate_before)
     end
 
     frame.events[#frame.events + 1] = chosen
@@ -1486,12 +1496,14 @@ function battle.advance(state, sessions, field, now, repairs)
 
     if chosen.kind == "boundary" then
       clear_harbor_effects(chosen.target)
+      schedule_effect(frame, chosen.target)
     elseif chosen.kind == "repair_action" then
       local request = chosen.request or {}
       local accountKey = request.accountKey
       local ship = accountKey and shipByAccount[accountKey] or nil
       local operationId = request.operationId or ("repair:" .. tostring(chosen.order))
       local result = ship and accept_repair(state, ship.session, chosen.time) or deny("dead")
+      if result.accepted then schedule_effect(frame, ship) end
       put_repair_result(frame, accountKey or "unknown", operationId, result)
     elseif chosen.kind == "repair_tick" then
       local tick = continuous_effects.consume_repair_tick(chosen.target.effects)
@@ -1539,6 +1551,7 @@ function battle.advance(state, sessions, field, now, repairs)
     elseif chosen.kind == "bottle_pickup" then
       resolve_bottle_pickup(chosen, eventOrder)
     end
+    if source == "effect" then schedule_effect(frame, chosen.target) end
   end
 
   for _, ship in ipairs(frame.ships) do
@@ -1551,12 +1564,12 @@ function battle.advance(state, sessions, field, now, repairs)
       liveVoyages[ship.session.voyageId] = ship
     end
   end
-  local clearSquared = ram_rules.CLEAR_RADIUS ^ 2
   for key, latch in pairs(state.ramContacts) do
     local first = liveVoyages[latch.firstVoyage]
     local second = liveVoyages[latch.secondVoyage]
     if not first or not second
-      or ram_rules.pose_distance_squared(runtime_pose(first, 1), runtime_pose(second, 1)) > clearSquared then
+      or ram_rules.pose_distance_squared(runtime_pose(first, 1), runtime_pose(second, 1))
+        > ram_rules.clear_distance_squared(first.hull.radius, second.hull.radius) then
       state.ramContacts[key] = nil
     end
   end

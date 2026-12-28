@@ -100,6 +100,32 @@ local function contains(list, value)
 end
 
 describe("M2 三路复活规则与持久化边界", function()
+  it("旧档满经验且有未决阵亡时先恢复原倒计时，仅免惩罚保留的经验触发补升", function()
+    for _, route in ipairs({ "normal", "revive_safe" }) do
+      local backend = datastore_fixture.new()
+      local store = open_store(backend)
+      assert.is_true(acquire(store, "u_revive", "old", "m1", 100).ok)
+      local old = { level = 2, xpQuarters = 600, skills = { 10, 19 }, choices = {} }
+      seed_profile(store, "old", { growth = old })
+      assert.is_true(new_ledger(store):record_pending_death({
+        accountKey = "u_revive", entryId = "old", deathId = "sunk", voyageId = "ship",
+      }, 101).ok)
+      assert.is_true(store:release_entry({ accountKey = "u_revive", entryId = "old" }, 102).ok)
+      local nextStore = open_store(backend, "next")
+      local joined = acquire(nextStore, "u_revive", "new", "m2", 103).sessionProfileData
+      assert.are.same(old, joined.growth)
+      assert.are.same(old, joined.pendingDeath.growthSnapshot)
+      assert.are.equal(121, joined.pendingDeath.reviveAtSeconds)
+      local result = new_ledger(nextStore):settle_revival({
+        accountKey = "u_revive", entryId = "new", deathId = "sunk", route = route, newVoyageId = "next",
+      }, 121)
+      assert.is_true(result.ok, result.reason)
+      local expected = route == "normal" and { 1, 0, { 10 }, {} } or { 3, 0, { 10, 19 }, { 1, 2, 27 } }
+      local current = result.profile.growth
+      assert.are.same(expected, { current.level, current.xpQuarters, current.skills, current.choices })
+    end
+  end)
+
   it("8 级测试档普通与立即复活数值、免惩罚复活保留数值严格符合路线图 125", function()
     local cases = {
       { route = "normal", newCount = 1, safeCount = 1 },
@@ -532,6 +558,13 @@ describe("M2 三路复活规则与持久化边界", function()
     assert.is_false(ledger:credit_revive_count({
       accountKey = "u_revive", entryId = "entry-1", businessId = "revive_now",
     }, 153).ok)
+    local unverified = ledger:credit_revive_count({
+      accountKey = "u_revive", entryId = "entry-1", businessId = "revive_safe",
+      operationId = "client-op", requestId = "client-request",
+    }, 153)
+    assert.is_false(unverified.ok)
+    assert.are.equal("delivery_id_required", unverified.reason)
+    assert.are.equal(0, unverified.profile.reviveCounts.revive_safe)
 
     local d2Freeze = ledger:record_pending_death({
       accountKey = "u_revive", entryId = "entry-1", deathId = "death-d2", voyageId = "reg-d1-ship",
@@ -567,6 +600,14 @@ describe("M2 三路复活规则与持久化边界", function()
     local creditAfterUse = ledger:credit_revive_count(creditParams, 163)
     assert.is_true(creditAfterUse.ok and creditAfterUse.idempotentReplay)
     assert.are.equal(0, creditAfterUse.profile.reviveCounts.revive_now)
+    assert.are.equal(0, creditAfterUse.reviveCounts.revive_now)
+    local overflow = ledger:credit_revive_count({
+      accountKey = "u_revive", entryId = "entry-1", businessId = "revive_now",
+      deliveryId = "overflow", units = profile_schema.MAX_SAFE_INTEGER,
+    }, 164)
+    assert.is_false(overflow.ok)
+    assert.are.equal("count_overflow", overflow.reason)
+    assert.are.equal(0, overflow.profile.reviveCounts.revive_now)
   end)
 
   it("首次成长与技能回退：1 级只清经验保技能，按学习顺序回退最后学会项，M1 上限 2 与 8 级兼容", function()
@@ -594,7 +635,7 @@ describe("M2 三路复活规则与持久化边界", function()
     seed_profile(ledger2Store, "entry-2", {
       seedId = "2",
       accountKey = "u_revive_second",
-      growth = { level = 4, xpQuarters = 80, skills = { 10, 27, 19 }, choices = { 6, 23 } },
+      growth = { level = 4, xpQuarters = 80, skills = { 10, 1, 27, 19 }, choices = {} },
     })
     assert.is_true(ledger2:record_pending_death({
       accountKey = "u_revive_second", entryId = "entry-2", deathId = "death-order-2",
@@ -605,11 +646,11 @@ describe("M2 三路复活规则与持久化边界", function()
     }, 251)
     assert.is_true(r2.ok and r2.settled)
     assert.are.equal(19, r2.opResult.removedSkill)
-    assert.are.same({ 10, 27 }, r2.profile.growth.skills)
+    assert.are.same({ 10, 1, 27 }, r2.profile.growth.skills)
     assert.are.equal(3, r2.profile.growth.level)
 
     local storeM1 = open_store(backend, "writer-m1")
-    local m1Ledger = growth_ledger.new({ profileStore = storeM1, rng = first_index })
+    local m1Ledger = new_ledger(storeM1, 2)
     acquire(storeM1, "u_m1", "entry-m1", "owner-m1", 100)
     assert.is_true(storeM1:apply_account_mutation({
       accountKey = "u_m1", entryId = "entry-m1", opId = "seed-m1-cap",

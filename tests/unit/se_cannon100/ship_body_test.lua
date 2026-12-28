@@ -51,28 +51,48 @@ describe("服务端实船扫掠", function()
     }
   end
 
-  local function create_body(planes)
+  local function create_body(planes, expectedRadius)
     local character = {}
     local player = { UserId = 1, Character = character }
-    local hull = {}
-    function hull:PivotTo(pivot) self.pivot = pivot end
-    function hull:GetPivot() return self.pivot end
+    local hull
+    local function create_unit(_, _, props)
+      local fields = { Scale = props.Scale, PhysicsMeshId = props.PhysicsMeshId }
+      hull = setmetatable({}, {
+        __index = fields,
+        __newindex = function(self, key, value)
+          if key == "Scale" then
+            fields.Scale = fields.PhysicsMeshId and value or vector(value.x, value.x, value.x)
+          else
+            rawset(self, key, value)
+          end
+        end,
+      })
+      function hull:PivotTo(pivot) self.pivot = pivot end
+      function hull:GetPivot() return self.pivot end
+      function hull:Destroy() self.destroyed = true end
+      return hull
+    end
+    create_unit(nil, nil, {})
     local services = {
-      World = { GetServerTime = function() return 1 end, CreateUnit = function() return hull end },
+      World = { GetServerTime = function() return 1 end, CreateUnit = create_unit },
       Players = { GetPlayers = function() return { player } end },
       PhysicsService = {},
     }
 
     function services.PhysicsService:Spherecast(from, radius, direction, params)
       assert.are.same({ hull, character }, params.FilterDescendantsInstances)
-      assert.is_near(constants.SHIP_COLLISION_RADIUS, radius, 1e-6)
+      if expectedRadius and radius == expectedRadius then
+        services.PhysicsService.scaledSweep = true
+      else
+        assert.is_near(constants.SHIP_COLLISION_RADIUS, radius, 1e-6)
+      end
       return spherecast_planes(from, radius, direction, planes)
     end
 
     local env = setmetatable({
       game = { GetService = function(_, name) return services[name] end },
       Vector3 = { New = vector },
-      CFrame = { LookAlong = function(pos, look) return { Position = pos, LookVector = look } end },
+      CFrame = { New = vector, LookAlong = function(pos, look) return { Position = pos, LookVector = look } end },
       RaycastParams = { New = function() return {} end },
       Enums = { RaycastFilterType = { Exclude = 0 }, BodyType = { Kinematic = 1 } },
       type = function(value)
@@ -89,7 +109,7 @@ describe("服务端实船扫掠", function()
     local sender = { accountKey = "1", actorKind = "player", entryId = "e1", voyageId = "v1" }
     ship_control.register_ship(body.controller, sender, 1)
     body.unitsByAccount["1"] = hull
-    return body, sender
+    return body, sender, services.PhysicsService
   end
 
   local function submit_and_step(body, sender, dirX, dirZ)
@@ -129,6 +149,51 @@ describe("服务端实船扫掠", function()
     assert.is_near(-1 / 6, body:get_ship_pose("1").position.z, 1e-6)
   end
 
+  it("同船升阶换肤后第十杀等比扩大实船、扫岸和站位，复活复原", function()
+    local scale = 1.5 ^ (1 / 3)
+    local body, sender, physics = create_body({}, 2.5 * scale)
+    sender.shipPosition = vector(0, 0, 0)
+    sender.combat = { hullTier = 1 }
+    local _, hull = body:spawn_for_session(sender)
+    assert.are.equal("official://mesh/59268", hull.PhysicsMeshId)
+    assert.is_near(0.7, hull.PivotOffset.y, 1e-6)
+    local function update(tier, skin, streak)
+      body.hooks.onShipAppearanceChanged(nil, "1", "v1", { hullTier = tier, skin = skin, streak = streak })
+    end
+    update(7, nil, 9)
+    local size = hull.Scale
+    assert.is_true(size.z > 5.6)
+    assert.is_near(1.65, body.deckOffsets["1"].y, 1e-6)
+    update(7, "skin_01", 9)
+    assert.are.equal(hull, body:get_ship_unit("1"))
+    assert.are.same(size, hull.Scale)
+    update(7, "skin_01", 10)
+    assert.are.equal(hull, body:get_ship_unit("1"))
+    assert.is_near(hull.Scale.y / 2, hull.PivotOffset.y, 1e-6)
+    assert.are.equal("v1", body:get_ship_pose("1").voyageId)
+    for _, axis in ipairs({ "x", "y", "z" }) do
+      assert.is_near(scale, hull.Scale[axis] / size[axis], 1e-6)
+    end
+    assert.is_near(1.2 * scale, body.deckOffsets["1"].y, 1e-6)
+    assert.is_near(2.5 * scale, submit_and_step(body, sender, 0, 1).radius, 1e-6)
+    assert.is_true(physics.scaledSweep)
+    sender.voyageId = "v2"
+    local revived = body:spawn_for_session(sender)
+    assert.are.equal(2.5, revived.radius)
+    update(7, "skin_01", 11)
+    assert.are.equal(2.5, body:get_ship_pose("1").radius)
+  end)
+
+  it("贴岸触发十杀时向原侧退让并保留岸边余量", function()
+    local body, sender = create_body({ plane(0, 1, 0.08) })
+    sender.shipPosition = vector(0, 0, 0)
+    body:spawn_for_session(sender)
+    body.hooks.onShipAppearanceChanged(nil, "1", "v1", { hullTier = 1, streak = 10 })
+    local pose = body:get_ship_pose("1")
+    assert.is_near(2.5 - 2.5 * 1.5 ^ (1 / 3), pose.position.z, 1e-6)
+    assert.is_near(0, pose.position.x, 1e-6)
+  end)
+
   it("同一连接物理步间收到的转向保留到下一步", function()
     check_turn_after_prediction(1, 2)
   end)
@@ -154,6 +219,16 @@ describe("服务端实船扫掠", function()
       assert.are.equal(speed, ship.baseSpeed)
       assert.is_near(speed / 60, submit_and_step(body, sender, 0, 1).position.z, 1e-6)
     end
+  end)
+
+  it("航行中前桅生效，原船沿上一次操舵方向立即提速", function()
+    local body, sender = create_body({})
+    local before = submit_and_step(body, sender, 0, 1)
+    body.hooks.onShipSpeedChanged(nil, sender, 13)
+    body:step_simulation(0.2)
+    local after = body:get_ship_pose("1")
+    assert.are.equal(before.voyageId, after.voyageId)
+    assert.is_near(2.6, after.position.z - before.position.z, 1e-6)
   end)
 
   it("斜向撞岸后沿切线滑行", function()

@@ -58,7 +58,7 @@ local function start_bus(options)
   function playersService:GetPlayers() return {} end
   function playersService:GetPlayerByUserId() return nil end
   local runService = {
-    IsStudio = function() return true end,
+    IsStudio = function() return opts.studio ~= false end,
     IsServer = function() return true end,
     PreSimulation = signal(),
     PostSimulation = signal(),
@@ -81,6 +81,7 @@ local function start_bus(options)
     Wait = function() end,
   }
   local services = {
+    ProfileService = opts.profileService,
     RunService = runService,
     Players = playersService,
     ReplicatedStorage = {
@@ -110,7 +111,7 @@ local function start_bus(options)
   bus.run = runService
   bus.world = world
 
-  local profileBridge = modules.datastore_bridge.new({})
+  local profileBridge = modules.datastore_bridge.new({ testScope = opts.scope })
   local routeTracker = modules.route_tracker.new({ profileBridge = profileBridge })
   local controller = ship_control.new({ seaBounds = scene.sea })
   local shipBody = {
@@ -187,7 +188,7 @@ local function start_bus(options)
     self.run.Heartbeat:emit(dt)
     self:flush_tasks()
   end
-  function bus:register_player()
+  function bus:register_player(position)
     local registered = session_registry.register_player(runtime.registry, {
       accountKey = PLAYER_KEY,
       displayName = PLAYER_NAME,
@@ -196,6 +197,10 @@ local function start_bus(options)
       requiresRecovery = false,
     }, self.now)
     assert(registered.action == "spawned", "测试玩家未成功入场")
+    if position then
+      runtime:update_ship_pose(PLAYER_KEY, position, 0)
+      registered.session = session_registry.get_session(runtime.registry, PLAYER_KEY)
+    end
     assert(composed.onSessionSpawned(runtime, registered.session, nil) ~= false, "测试玩家入场回调失败")
     self.playerVoyageId = registered.session.voyageId
     return registered.session

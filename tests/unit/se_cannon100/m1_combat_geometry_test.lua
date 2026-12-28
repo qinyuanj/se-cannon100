@@ -222,3 +222,17 @@ describe("M1 长方体船身扫掠与溅射距离", function()
     near(0, geometry.hull_distance_squared(cornerTarget, geometry.interpolate_pose(turn90Start, turn90End, cornerT), SIZE), 1e-5)
   end)
 end)
+
+describe("战斗步空间筛选", function()
+  it("跨格移动和十杀舰体擦边各入选一次，按原船序返回，远船排除", function()
+    local grid = require("server.rules.ship_grid")
+    local stats = require("common.m2.ship_stats")
+    local moving = { index = 1, minX = -40, maxX = 40, minZ = 0, maxZ = 0, hull = stats.hull(1) }
+    local large = { index = 2, minX = -10, maxX = -10, minZ = 4, maxZ = 4, hull = stats.hull(7, 10) }
+    local far = { index = 3, minX = -10, maxX = -10, minZ = 20, maxZ = 20, hull = stats.hull(1) }
+    local ships = grid.new({ moving, large, far })
+    assert.are.same({ moving, large }, grid.query(ships, -25, 20, 0, 0, 0.1))
+    assert.are.same({ moving }, grid.query(ships, 0, 0, 0, 0, 0.1))
+    assert.are.same({ large }, grid.query(ships, -10, -10, 9, 9, 2.5))
+  end)
+end)

@@ -1,8 +1,7 @@
 local profile_schema = require("server.rules.profile_schema")
 local growth = require("common.m2.growth")
 local equipment = require("common.m2.equipment")
-local ship_stats = require("common.m1.ship_stats")
-local m1_weapons = require("common.m1.weapons")
+local weapons = require("common.m2.weapons")
 local revival_rules = require("server.rules.revival")
 local kill_settlement = require("server.rules.kill_settlement")
 
@@ -162,9 +161,9 @@ function growth_ledger.new(config)
   assert(config.is_cannon_ammo == nil or type(config.is_cannon_ammo) == "function", "is_cannon_ammo must be a function")
   return setmetatable({
     profileStore = config.profileStore,
-    maxLevel = config.maxLevel or ship_stats.M1_LEVEL_CAP,
+    maxLevel = config.maxLevel or growth.MAX_LEVEL,
     rng = config.rng,
-    is_cannon_ammo = config.is_cannon_ammo or m1_weapons.is_cannon_ammo,
+    is_cannon_ammo = config.is_cannon_ammo or weapons.is_cannon_ammo,
   }, LedgerMethods)
 end
 
@@ -187,6 +186,18 @@ local function apply_growth(draft, plan)
   end
   local result = plan.result
   if not result.ok then return false, result.reason end
+  for _, change in ipairs(result.penalties or {}) do
+    local death = draft.deathHistory[change.index]
+    if not death or death.deathId ~= change.deathId or not death.beforePenalty
+      or death.beforePenalty.level ~= change.before.level
+      or death.beforePenalty.xpQuarters ~= change.before.xpQuarters
+      or death.beforePenalty.retainedSkill ~= change.before.retainedSkill
+      or death.removedSkill ~= change.previousRemoved then
+      return false, "growth_changed"
+    end
+    death.removedSkill = change.removedSkill
+    death.beforePenalty = profile_schema.deep_copy(change.after)
+  end
   current.level, current.xpQuarters = result.growth.level, result.growth.xpQuarters
   current.skills = profile_schema.deep_copy(result.growth.skills)
   current.choices = profile_schema.deep_copy(result.growth.choices)
@@ -211,11 +222,60 @@ function LedgerMethods:choose_skill(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
+local function rebuild_after_removal(value, missingSkill)
+  if not missingSkill or value.skills[1] ~= missingSkill then return value end
+  local skills = {}
+  for position = 2, #value.skills do
+    local id = value.skills[position]
+    if growth.is_legal(id, skills, #skills + 1) then skills[#skills + 1] = id end
+  end
+  return { level = value.level, xpQuarters = value.xpQuarters, skills = skills, choices = {} }
+end
+
+-- ADR 0004：一级补升会把原本保留的首选提前扣除，直到原扣除点为止，之后重学的同名技能归玩家。
+local function replay_penalties(ledger, profile, index, quarters)
+  local changes = {}
+  local missingSkill
+  for i = index, #profile.deathHistory do
+    local death = profile.deathHistory[i]
+    local before = death.beforePenalty
+    if before then
+      local after = { level = before.level, xpQuarters = before.xpQuarters }
+      if quarters > 0 then
+        after, quarters = growth.replay_penalty_xp(before, quarters, math.max(ledger.maxLevel, before.level))
+      end
+      local removed = death.removedSkill
+      if missingSkill and removed == missingSkill then
+        removed, missingSkill = nil, nil
+      elseif not missingSkill and before.retainedSkill then
+        if after.level == 1 then
+          after.retainedSkill = before.retainedSkill
+        else
+          removed, missingSkill = before.retainedSkill, before.retainedSkill
+        end
+      end
+      changes[#changes + 1] = {
+        index = i, deathId = death.deathId, before = before, after = after,
+        previousRemoved = death.removedSkill, removedSkill = removed,
+      }
+      if quarters == 0 and not missingSkill then break end
+    elseif (death.settlementMode or death.route) ~= revival_rules.ROUTE.REVIVE_SAFE then
+      quarters = 0
+      break
+    end
+  end
+  local value = rebuild_after_removal(profile.growth, missingSkill)
+  local result = growth.grant_xp(value, quarters, ledger.rng, math.max(ledger.maxLevel, value.level))
+  result.penalties = changes
+  return result
+end
+
 local function plan_reward(ledger, params, eventType, xpQuarters)
   if xpQuarters <= 0 then return nil end
   return plan_growth(ledger, params, eventType, function(value, profile)
     local voyage = params.killerVoyageId or params.voyageId
-    if revival_rules.xp_forfeited(profile, voyage, params.hitOrder) then return nil end
+    local index = revival_rules.penalty_index(profile, voyage, params.hitOrder)
+    if index then return replay_penalties(ledger, profile, index, math.floor(xpQuarters)) end
     return growth.grant_xp(value, math.floor(xpQuarters), ledger.rng, math.max(ledger.maxLevel, value.level))
   end)
 end
@@ -243,7 +303,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
     eventType = params.eventType,
     businessId = params.businessId,
     mutator = function(draft)
-      local forfeited = revival_rules.xp_forfeited(draft, params.voyageId, params.hitOrder)
+      local forfeited = revival_rules.penalty_index(draft, params.voyageId, params.hitOrder)
       local creditedXp = forfeited and 0 or xpQuarters
       if not forfeited and should_defer_during_death(draft.pendingDeath, params) then
         append_deferred_reward(draft.pendingDeath, {
@@ -271,7 +331,7 @@ function LedgerMethods:credit_reward(params, nowSeconds)
       if not beriAfter then
         return false, "balance_overflow"
       end
-      if creditedXp > 0 then
+      if xpQuarters > 0 then
         local ok, reason = apply_growth(draft, plan)
         if not ok then return false, reason end
       end
@@ -364,7 +424,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
       end
       if entry.status ~= kill_settlement.INCOMING.CLUE_PENDING then return false, "clue_cancelled" end
 
-      local forfeited = revival_rules.xp_forfeited(draft, entry.killerVoyageId, entry.hitOrder)
+      local forfeited = revival_rules.penalty_index(draft, entry.killerVoyageId, entry.hitOrder)
       local creditedXp = forfeited and 0 or xpQuarters
       local deferred = not forfeited and should_defer_during_death(draft.pendingDeath, params)
       local beriBefore, beriAfter = draft.wallet.beriBalance, draft.wallet.beriBalance
@@ -378,7 +438,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
         if not beriAfter then
           return false, "balance_overflow"
         end
-        if creditedXp > 0 then
+        if xpQuarters > 0 then
           local ok, reason = apply_growth(draft, plan)
           if not ok then return false, reason end
         end
@@ -387,6 +447,8 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
       end
 
       entry.status = kill_settlement.INCOMING.CREDITED
+      if deferred then entry.bountyPending = true end
+      kill_settlement.count_credit(draft, entry)
       entry.creditedAtSeconds = nowSeconds
       entry.deferredUntilRevival = deferred
       return true, {
@@ -523,8 +585,12 @@ function LedgerMethods:equip_ammo(params, nowSeconds)
 end
 
 local function freeze_death(draft, params, nowSeconds)
-  local delaySeconds = params.reviveDelaySeconds or (10 + 5 * draft.growth.level)
+  local delaySeconds = params.reviveDelaySeconds or growth.revive_delay_seconds(draft.growth.level)
   local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
+  local stats = draft.statistics
+  stats.history.deaths = stats.history.deaths + 1
+  stats.entry.deaths = stats.entry.deaths + 1
+  if params.frozenBounty then kill_settlement.track_bounty(draft, params.frozenBounty) end
   draft.pendingDeath = {
     deathId = params.deathId,
     status = growth_ledger.DEATH_STATUS.PENDING,

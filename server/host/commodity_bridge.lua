@@ -6,6 +6,7 @@ local constants = require("common.m0.constants")
 local protocol = require("common.m0.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
+local profile_schema = require("server.rules.profile_schema")
 local catalog_validator = require("server.rules.catalog_validator")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
 local diamond_ledger = require("server.rules.diamond_ledger")
@@ -44,11 +45,12 @@ function commodity_bridge.new(profileBridge, config)
     entitlementLedger = ledger,
     defaultBasis = cfg.diamondDeliveryBasis,
   })
-  if type(cfg.handlers) ~= "table" or cfg.handlers[catalog.BUSINESS_IDS.DIAMOND_100] == nil then
-    ledger:register_reconcile_handler(
-      catalog.BUSINESS_IDS.DIAMOND_100,
-      diamondLedger:create_reconcile_handler()
-    )
+  local quantityHandler = diamondLedger:create_reconcile_handler()
+  for _, id in ipairs(envCatalog.orderedIds) do
+    if envCatalog.items[id].consumptionMode == catalog.CONSUMPTION_MODES.AMOUNT
+      and not (cfg.handlers and cfg.handlers[id]) then
+      ledger:register_reconcile_handler(id, quantityHandler)
+    end
   end
 
   local bridge = {
@@ -128,6 +130,7 @@ function BridgeMethods:_query_platform_commodity(player, accountKey, actorKind, 
         ok = botRes.ok ~= false,
         hasCommodity = botRes.hasCommodity == true,
         count = tonumber(botRes.count) or 0,
+        countSemantics = botRes.countSemantics or "mutable_inventory",
         error = botRes.error,
         isSimulated = true,
         providerKind = "local_bot_mock",
@@ -178,6 +181,7 @@ function BridgeMethods:_query_platform_commodity(player, accountKey, actorKind, 
     ok = true,
     hasCommodity = hasOrErr == true,
     count = tonumber(countOrErr) or 0,
+    countSemantics = "mutable_inventory",
     isSimulated = false,
   }
 end
@@ -215,6 +219,14 @@ local function active_connection(runtimeInstance, accountKey, entryId, epoch)
     and current.state == constants.SESSION_STATE.ACTIVE then return current end
 end
 
+local function publish_profile(runtime, session, profile)
+  session_registry.update_progress_and_entitlements(
+    runtime.registry, session.accountKey, profile.confirmedProgress, profile.entitlements
+  )
+  runtime:apply_profile(session, profile)
+  runtime:send_snapshot(session.accountKey)
+end
+
 function BridgeMethods:_enqueue_reconcile(
   runtimeInstance, player, accountKey, entryId, businessId, trigger, isBringInto, expectedConnectionEpoch
 )
@@ -227,45 +239,43 @@ function BridgeMethods:_enqueue_reconcile(
     local function stale_report()
       return expectedConnectionEpoch and not active_connection(runtimeInstance, accountKey, entryId, expectedConnectionEpoch)
     end
-    if stale_report() then return end
+    if stale_report() or not store:verify_async_guard(guard, accountKey, entryId) then return end
     local targetIds = businessId and { businessId } or catalog.ORDERED_BUSINESS_IDS
-    local latestSessionProfile = nil
-    local queryPlayer = runtimeInstance and runtimeInstance.playersByAccount
-      and runtimeInstance.playersByAccount[accountKey] or player
-
-    for _, bizId in ipairs(targetIds) do
-      local item = catalog.find_by_business_id(self.envCatalog, bizId)
-      if item and catalog.is_binding_ready_for_runtime(item) then
-        local queryRes = self:_query_platform_commodity(queryPlayer, accountKey, actorKind, item)
+    local queryPlayer = runtimeInstance.playersByAccount and runtimeInstance.playersByAccount[accountKey] or player
+    local queries = {}
+    for _, id in ipairs(targetIds) do
+      local item = catalog.find_by_business_id(self.envCatalog, id)
+      if catalog.is_binding_ready_for_runtime(item) then
+        queries[id] = self:_query_platform_commodity(queryPlayer, accountKey, actorKind, item)
         if stale_report() then return end
-        local recRes = self.ledger:reconcile_business_item({
-          accountKey = accountKey,
-          entryId = entryId,
-          businessId = bizId,
-          trigger = trigger,
-          isBringInto = isBringInto,
-          platformQuery = queryRes,
-          nowSeconds = self:_now(),
-        })
-        if recRes.sessionProfileData ~= nil then
-          latestSessionProfile = recRes.sessionProfileData
-        end
       end
+    end
+
+    local result
+    if not businessId then
+      result = self.ledger:reconcile_on_entry({
+        accountKey = accountKey, entryId = entryId, trigger = trigger,
+        queryByBusinessId = queries, nowSeconds = self:_now(),
+      })
+    elseif queries[businessId] then
+      result = self.ledger:reconcile_business_item({
+        accountKey = accountKey, entryId = entryId, businessId = businessId,
+        trigger = trigger, isBringInto = isBringInto, platformQuery = queries[businessId], nowSeconds = self:_now(),
+      })
     end
 
     local validGuard = store:verify_async_guard(guard, accountKey, entryId)
     local currentSession = runtimeInstance and session_registry.get_session(runtimeInstance.registry, accountKey) or nil
     if validGuard and currentSession and currentSession.entryId == entryId
       and (expectedConnectionEpoch == nil or currentSession.connectionEpoch == expectedConnectionEpoch) then
-      if latestSessionProfile then
-        session_registry.update_progress_and_entitlements(
-          runtimeInstance.registry,
-          accountKey,
-          latestSessionProfile.confirmedProgress,
-          latestSessionProfile.entitlements
-        )
-        runtimeInstance:send_snapshot(accountKey)
+      local profile = result and result.sessionProfileData
+      local countField = catalog.REVIVE_COUNT_FIELDS[businessId]
+      local death = currentSession.combat and currentSession.combat.death
+      if countField and death and result and result.ok and result.profile
+        and death[countField] ~= result.profile.reviveCounts[businessId] then
+        profile = profile_schema.to_session_profile_data(result.profile)
       end
+      if profile then publish_profile(runtimeInstance, currentSession, profile) end
       self:push_shop_state(runtimeInstance, accountKey, entryId, currentSession.recoveryStatus, false)
     end
   end)
@@ -274,50 +284,24 @@ function BridgeMethods:_enqueue_reconcile(
 end
 
 function BridgeMethods:reconcile_on_entry(runtimeInstance, player, session)
-  if not runtimeInstance or not session then
-    return
+  if not runtimeInstance or not session then return end
+  self:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, true)
+  self:_enqueue_reconcile(runtimeInstance, player, session.accountKey, session.entryId, nil, "EntryReconcile")
+end
+
+local function handle_notice(bridge, runtime, player, session, rec, trigger)
+  if not rec.businessId then return end
+  local accountKey = tostring(player.UserId)
+  local lease = bridge.profileBridge.store:get_active_lease(accountKey)
+  if not session or not lease or lease.entryId ~= session.entryId or lease.expiresAtSeconds <= bridge:_now() then
+    bridge.profileBridge:_spawn(function()
+      bridge.profileBridge:notify_holder(accountKey, {
+        businessId = rec.businessId, trigger = trigger, isBringInto = rec.isBringInto,
+      })
+    end)
+  elseif rec.action == "trigger_reconcile" then
+    bridge:_enqueue_reconcile(runtime, player, accountKey, session.entryId, rec.businessId, trigger, rec.isBringInto)
   end
-  local accountKey = session.accountKey
-  local entryId = session.entryId
-  local actorKind = session.actorKind or constants.ACTOR_KINDS.PLAYER
-  local store = self.profileBridge.store
-  local guard = store:create_async_guard(accountKey, entryId)
-
-  store:enqueue_account_task(accountKey, entryId, nil, function()
-    local queryByBusinessId = {}
-    local queryPlayer = runtimeInstance and runtimeInstance.playersByAccount
-      and runtimeInstance.playersByAccount[accountKey] or player
-    for _, businessId in ipairs(catalog.ORDERED_BUSINESS_IDS) do
-      local item = catalog.find_by_business_id(self.envCatalog, businessId)
-      if item and catalog.is_binding_ready_for_runtime(item) then
-        queryByBusinessId[businessId] = self:_query_platform_commodity(queryPlayer, accountKey, actorKind, item)
-      end
-    end
-
-    local res = self.ledger:reconcile_on_entry({
-      accountKey = accountKey,
-      entryId = entryId,
-      queryByBusinessId = queryByBusinessId,
-      nowSeconds = self:_now(),
-    })
-
-    local validGuard = store:verify_async_guard(guard, accountKey, entryId)
-    local currentSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-    if validGuard and currentSession and currentSession.entryId == entryId then
-      if res.sessionProfileData then
-        session_registry.update_progress_and_entitlements(
-          runtimeInstance.registry,
-          accountKey,
-          res.sessionProfileData.confirmedProgress,
-          res.sessionProfileData.entitlements
-        )
-        runtimeInstance:send_snapshot(accountKey)
-      end
-      self:push_shop_state(runtimeInstance, accountKey, entryId, currentSession.recoveryStatus, false)
-    end
-  end)
-
-  self.profileBridge:_pump_account_queue(accountKey)
 end
 
 function BridgeMethods:register_platform_callbacks(runtimeInstance)
@@ -345,17 +329,7 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
             isSimulated = false,
             nowSeconds = self:_now(),
           })
-          if rec.action == "trigger_reconcile" and rec.businessId and entryId then
-            self:_enqueue_reconcile(
-              runtimeInstance,
-              player,
-              accountKey,
-              entryId,
-              rec.businessId,
-              "GoodsPurchaseCompleted",
-              nil
-            )
-          end
+          handle_notice(self, runtimeInstance, player, session, rec, "GoodsPurchaseCompleted")
         end
       )
     end
@@ -378,17 +352,7 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
             isSimulated = false,
             nowSeconds = self:_now(),
           })
-          if rec.action == "trigger_reconcile" and rec.businessId and entryId then
-            self:_enqueue_reconcile(
-              runtimeInstance,
-              consumePlayer,
-              accountKey,
-              entryId,
-              rec.businessId,
-              "CommodityObtain",
-              isBringInto == true
-            )
-          end
+          handle_notice(self, runtimeInstance, consumePlayer, session, rec, "CommodityObtain")
         end
       )
     end
@@ -396,6 +360,7 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
 end
 
 local shopRequests = {
+  [constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST] = protocol.validate_shop_action_request,
   [constants.MESSAGE_TYPES.SHOP_OPEN_PANEL_REQUEST] = protocol.validate_shop_open_panel_request,
   [constants.MESSAGE_TYPES.SHOP_RECONCILE_REQUEST] = protocol.validate_shop_reconcile_request,
   [constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST] = protocol.validate_auto_aim_toggle_request,
@@ -405,6 +370,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
   local msgType = type(payload) == "table" and payload.type
   local validate = shopRequests[msgType]
   if not validate then return false end
+  if runtimeInstance.closing then return true end
   local accountKey = sender.accountKey
   if not validate(payload, accountKey, sender.actorKind) then return true end
   local session = active_connection(runtimeInstance, accountKey, payload.entryId, payload.connectionEpoch)
@@ -416,6 +382,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     local check = self.ledger:validate_open_panel({
       accountKey = accountKey,
       entryId = session.entryId,
+      deathId = payload.deathId,
       businessId = payload.businessId,
       runtimeGoods = runtimeGoods,
       recovering = session.recoveryStatus ~= constants.RECOVERY_STATUS.READY,
@@ -424,6 +391,8 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     runtimeInstance:send_message(accountKey, protocol.build_shop_open_panel_result({
       entryId = session.entryId,
       connectionEpoch = session.connectionEpoch,
+      operationId = payload.operationId,
+      deathId = payload.deathId,
       businessId = payload.businessId,
       allowed = check.allowed == true,
       rawId = check.rawId,
@@ -456,33 +425,33 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     return true
   end
 
-  if msgType == constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST then
+  if msgType == constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST or msgType == constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST then
     local store = self.profileBridge.store
     local expectedEpoch = session.connectionEpoch
     local guard = store:create_async_guard(accountKey, entryId)
     store:enqueue_account_task(accountKey, entryId, payload.operationId, function()
-      if not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
-      local res = self.ledger:set_auto_aim_enabled({
-        accountKey = accountKey,
-        entryId = entryId,
-        enabled = payload.enabled == true,
-        opId = payload.operationId,
-        nowSeconds = self:_now(),
-      })
-      local validGuard = store:verify_async_guard(guard, accountKey, entryId)
-      local latestSession = active_connection(runtimeInstance, accountKey, entryId, expectedEpoch)
-      if validGuard and latestSession then
-        if res.ok and res.sessionProfileData then
-          session_registry.update_progress_and_entitlements(
-            runtimeInstance.registry,
-            accountKey,
-            res.sessionProfileData.confirmedProgress,
-            res.sessionProfileData.entitlements
-          )
-          runtimeInstance:send_snapshot(accountKey)
-        end
-        self:push_shop_state(runtimeInstance, accountKey, entryId, latestSession.recoveryStatus, false)
+      if not store:verify_async_guard(guard, accountKey, entryId) then return end
+      local shown = msgType == constants.MESSAGE_TYPES.SHOP_ACTION_REQUEST and payload.action == "show_pack"
+      if not shown and not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
+      local params = {
+        accountKey = accountKey, entryId = entryId, nowSeconds = self:_now(),
+        action = payload.action, businessId = payload.businessId, operationId = payload.operationId,
+      }
+      local res
+      if msgType == constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST then
+        params.enabled, params.opId = payload.enabled, payload.operationId
+        res = self.ledger:set_auto_aim_enabled(params)
+      else
+        res = self.ledger:shop_action(params)
       end
+      if not store:verify_async_guard(guard, accountKey, entryId) then return end
+      local lease = store:get_active_lease(accountKey)
+      local current = session_registry.get_session(runtimeInstance.registry, accountKey)
+      if not current or current.entryId ~= entryId or lease.expiresAtSeconds <= self:_now() then return end
+      if res.ok and res.sessionProfileData then
+        publish_profile(runtimeInstance, current, profile_schema.to_session_profile_data(lease.profile))
+      end
+      self:push_shop_state(runtimeInstance, accountKey, entryId, current.recoveryStatus, false)
     end)
     self.profileBridge:_pump_account_queue(accountKey)
     return true
@@ -499,6 +468,19 @@ function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
   local composed = host_utils.shallow_copy_hooks(base)
 
+  composed.onShutdown = function(runtimeInstance)
+    bridge:stop()
+    safe_call(base.onShutdown, runtimeInstance)
+  end
+
+  composed.onDeliveryNotice = function(runtimeInstance, lease, businessId, trigger, isBringInto)
+    local player = runtimeInstance.playersByAccount[lease.accountKey]
+    if player and catalog.find_by_business_id(bridge.envCatalog, businessId) then
+      bridge:_enqueue_reconcile(runtimeInstance, player, lease.accountKey, lease.entryId, businessId,
+        trigger or "GoodsPurchaseCompleted", isBringInto)
+    end
+  end
+
   composed.onRegisterPlatformCallbacks = function(runtimeInstance)
     bridge:register_platform_callbacks(runtimeInstance)
     safe_call(base.onRegisterPlatformCallbacks, runtimeInstance)
@@ -509,6 +491,16 @@ function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
     if session then
       bridge:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, false)
     end
+  end
+
+  composed.onGrowthApplied = function(runtimeInstance, session, progress)
+    local before = session.combat and session.combat.growth
+    if entitlement_ledger.starter_eligible(progress) and (not before or not entitlement_ledger.starter_eligible({
+      level = before.level, xpQuarters = before.experience * 4,
+    })) then
+      bridge:push_shop_state(runtimeInstance, session.accountKey, session.entryId, session.recoveryStatus, false)
+    end
+    safe_call(base.onGrowthApplied, runtimeInstance, session, progress)
   end
 
   composed.onDiamondBalanceChanged = function(runtimeInstance, session)

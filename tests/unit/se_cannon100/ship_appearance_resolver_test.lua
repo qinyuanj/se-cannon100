@@ -284,6 +284,32 @@ describe("client.rules.ship_appearance_resolver", function()
       end
     end
 
+    it("同船第十杀放大甲板，十一杀不重挂，复活回到原尺寸", function()
+      local presentation = require("client.host.ship_presentation")
+      local first, nextShip = make_hull_unit("v1"), make_hull_unit("v2")
+      local roots = {}
+      local uri = migrated_manifest.get_entry("skin_01").prefabUri
+      install_host_stub({
+        ships = { [first.Name] = first, [nextShip.Name] = nextShip },
+        loadedUnits = { [uri] = make_root_factory(roots) },
+      })
+      local pres = presentation.create()
+      local runtime = { elapsedSeconds = 0 }
+      local function sync(voyage, streak)
+        local snap = { entryId = "e", voyageId = voyage, combat = { hullTier = 7, skin = "skin_01", streak = streak } }
+        pres.hooks.onSnapshotApplied(runtime, snap)
+        pres.hooks.onBindPresentation(runtime, snap, {})
+        return pres:get_appearance_adapter().deckOffset.y
+      end
+      local normal = sync("v1", 9)
+      assert.is_near(1.5, (sync("v1", 10) / normal) ^ 3, 1e-6)
+      assert.is_true(roots[1].destroyed)
+      assert.is_near(1.5, (sync("v1", 11) / normal) ^ 3, 1e-6)
+      assert.are.equal(2, #roots)
+      assert.are.equal(normal, sync("v2", 0))
+      assert.is_true(roots[2].destroyed)
+    end)
+
     it("本人重进与升阶换肤按快照切换预设，并清理旧航次外观", function()
       local presentation = require("client.host.ship_presentation")
       local manifest = migrated_manifest.get_manifest()

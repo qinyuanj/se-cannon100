@@ -1,7 +1,5 @@
 local combat = require("common.m1.combat_protocol")
 local growth_ledger = require("server.rules.growth_ledger")
-local growth = require("common.m2.growth")
-local weapons = require("common.m2.weapons")
 local revival_flow = require("server.host.revival_flow")
 
 local progression = {}
@@ -12,17 +10,19 @@ function progression.new(bridge)
   local service = setmetatable({
     bridge = bridge,
     ledger = growth_ledger.new({ profileStore = bridge.store }),
-    fullLedger = growth_ledger.new({
-      profileStore = bridge.store, maxLevel = growth.MAX_LEVEL, is_cannon_ammo = weapons.is_cannon_ammo,
-    }),
   }, Methods)
   service.revival = revival_flow.new(service)
   return service
 end
 
+local function purchase(ledger, params, now)
+  return ledger:purchase(params, now)
+end
+
 local profileActions = {
   choose_skill = function(ledger, params, now) return ledger:choose_skill(params, now) end,
-  purchase_ammo = function(ledger, params, now) return ledger:purchase(params, now) end,
+  purchase_ammo = purchase,
+  purchase_equipment = purchase,
   select_ammo = function(ledger, params, now) return ledger:equip_ammo(params, now) end,
 }
 
@@ -30,15 +30,10 @@ function Methods.handles(action)
   return profileActions[action] ~= nil or action == "shop" or action == "revive"
 end
 
-function Methods:ledger_for(current)
-  return current and current.level > self.ledger.maxLevel and self.fullLedger or self.ledger
-end
-
 function Methods:write(runtime, session, method, params, callback)
   params.accountKey, params.entryId = session.accountKey, session.entryId
-  local ledger = self:ledger_for(session.combat.growth)
   self.bridge:enqueue_write(runtime, params, function(_, fields, now)
-    return method(ledger, fields, now)
+    return method(self.ledger, fields, now)
   end, function(result, valid)
     if not valid then return end
     if result.ok and result.sessionProfileData then
@@ -79,7 +74,8 @@ function Methods:submit(runtime, session, intent, complete)
   if not method then return complete({ accepted = false, reason = "invalid_action" }) end
   self:write(runtime, session, method, {
     businessId = session.entryId .. ":" .. intent.operationId,
-    choiceNumber = intent.choiceNumber, skillId = intent.skillId, itemId = intent.ammoId, ammoId = intent.ammoId,
+    choiceNumber = intent.choiceNumber, skillId = intent.skillId,
+    itemId = intent.itemId or intent.ammoId, ammoId = intent.ammoId,
   }, function(result)
     if not result.ok then
       complete({ accepted = false, reason = result.reason or "write_failed" })

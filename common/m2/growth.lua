@@ -1,8 +1,16 @@
 local growth = {
   MAX_LEVEL = 32,
   SKILL_COUNT = 32,
+  CHOICE_SLOTS = 3,
   HULL_SKILL_IDS = { 27, 28, 29, 30, 31, 32 },
 }
+
+local REVIVE_BASE_SECONDS = 10
+local REVIVE_SECONDS_PER_LEVEL = 5
+
+function growth.revive_delay_seconds(level)
+  return REVIVE_BASE_SECONDS + REVIVE_SECONDS_PER_LEVEL * level
+end
 
 local levelStartXp = {
   0, 100, 250, 450, 700, 1000, 1350, 1750,
@@ -133,6 +141,30 @@ function growth.is_legal(skillId, skills, dealLevel)
   return math.type(skillId) == "integer" and legal_with_set(skillId, learned_map(skills), dealLevel)
 end
 
+function growth.valid_selection(value)
+  local skills, choices = value.skills, value.choices
+  if #skills > value.level or #choices > growth.CHOICE_SLOTS then return false end
+  local learned = {}
+  for level, id in ipairs(skills) do
+    if not legal_with_set(id, learned, level) then return false end
+    learned[id] = true
+  end
+  if #choices == 0 then return true end
+  if growth.pending_count(value) == 0 then return false end
+  local dealLevel = #skills + 1
+  local offered = {}
+  for _, id in ipairs(choices) do
+    if offered[id] or not legal_with_set(id, learned, dealLevel) then return false end
+    offered[id] = true
+  end
+  for _, id in ipairs(growth.HULL_SKILL_IDS) do
+    if skillRows[id].mustOffer and not offered[id] and legal_with_set(id, learned, dealLevel) then
+      return false
+    end
+  end
+  return true
+end
+
 function growth.legal_skills(skills, dealLevel)
   local learned = learned_map(skills)
   local result = {}
@@ -153,7 +185,7 @@ function growth.deal(value, rng)
   local random = rng or math.random
   local dealLevel = #skills + 1
   local legal = growth.legal_skills(skills, dealLevel)
-  if #legal <= 3 then
+  if #legal <= growth.CHOICE_SLOTS then
     return legal
   end
   local must, pool = {}, {}
@@ -164,8 +196,8 @@ function growth.deal(value, rng)
       pool[#pool + 1] = id
     end
   end
-  assert(#must <= 3, "必出技能超过卡槽上限")
-  local fillCount = 3 - #must
+  assert(#must <= growth.CHOICE_SLOTS, "必出技能超过卡槽上限")
+  local fillCount = growth.CHOICE_SLOTS - #must
   for index = 1, fillCount do
     local swapIndex = random(index, #pool)
     pool[index], pool[swapIndex] = pool[swapIndex], pool[index]
@@ -181,14 +213,17 @@ function growth.deal(value, rng)
   return result
 end
 
-function growth.ensure_choices(value, rng)
-  local result = copy_growth(value)
+local function fill_choices(result, rng)
   if growth.pending_count(result) == 0 then
     result.choices = {}
   elseif #result.choices == 0 then
     result.choices = growth.deal(result, rng)
   end
   return result
+end
+
+function growth.ensure_choices(value, rng)
+  return fill_choices(copy_growth(value), rng)
 end
 
 function growth.choose(value, skillId, rng)
@@ -226,7 +261,7 @@ function growth.cumulative_xp_quarters(value)
   return info.totalXp * 4 + xpQuarters
 end
 
-function growth.grant_xp(value, quarters, rng, maxLevel)
+local function advance_xp(value, quarters, maxLevel)
   local level = value and value.level or 1
   local currentQuarters = value and value.xpQuarters or 0
   local targetMax = maxLevel or growth.MAX_LEVEL
@@ -256,12 +291,13 @@ function growth.grant_xp(value, quarters, rng, maxLevel)
     local capQuarters = growth.level_info(result.level).xpToNext * 4
     result.xpQuarters = math.min(result.xpQuarters, capQuarters)
   end
-  if growth.pending_count(result) == 0 then
-    result.choices = {}
-  elseif #result.choices == 0 then
-    result.choices = growth.deal(result, rng)
-  end
   return { ok = true, growth = result, levelsGained = levelsGained }
+end
+
+function growth.grant_xp(value, quarters, rng, maxLevel)
+  local result = advance_xp(value, quarters, maxLevel)
+  if result.ok then fill_choices(result.growth, rng) end
+  return result
 end
 
 function growth.grant_xp_fraction(value, numerator, denominator, rng, maxLevel)
@@ -279,11 +315,23 @@ function growth.grant_xp_fraction(value, numerator, denominator, rng, maxLevel)
   return growth.grant_xp(value, quarters, rng, maxLevel)
 end
 
+local function penalized_level(level)
+  return math.max(1, level - 1)
+end
+
+-- 补发只重算惩罚后保留的累计经验差，不能重新抽取已经发过的候选。
+function growth.replay_penalty_xp(before, quarters, maxLevel)
+  local after = advance_xp(before, quarters, maxLevel).growth
+  local original = growth.cumulative_xp_quarters({ level = penalized_level(before.level) })
+  local corrected = growth.cumulative_xp_quarters({ level = penalized_level(after.level) })
+  return { level = after.level, xpQuarters = after.xpQuarters }, corrected - original
+end
+
 function growth.apply_death_penalty(value, rng)
   local result = copy_growth(value)
   local removedSkill
   if result.level > 1 then
-    result.level = result.level - 1
+    result.level = penalized_level(result.level)
     removedSkill = table.remove(result.skills)
   end
   result.xpQuarters = 0

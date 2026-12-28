@@ -1,0 +1,261 @@
+local fixture = require("tests.support.bot_runner_fixture")
+local catalog = require("common.m0.catalog")
+local ledger = require("server.rules.entitlement_ledger")
+local controls = require("server.rules.ship_control")
+local registry = require("server.rules.session_registry")
+local signal = require("tests.support.ordered_signal")
+
+describe("样板负载 PC 探针", function()
+  it("分段帧率与长帧按客户端真实经过时间重置，全程指标继续累计", function()
+    local heartbeat = signal()
+    local at = 0
+    local run = { Heartbeat = heartbeat, IsStudio = function() return true end, IsClient = function() return true end }
+    local world = { GetServerTime = function() return at end }
+    local services = { RunService = run, World = world, ProfileService = {} }
+    local main = { runtime = { banner = { runId = "client" } } }
+    local env = setmetatable({
+      game = { GetService = function(_, name) return services[name] end },
+      require = function() return main end,
+    }, { __index = _G })
+    assert(loadfile("tools/e2e/m1_metrics_probe.lua", "t", env))()
+    local probe = main.metricsProbe
+    at = 0.1
+    heartbeat:emit(0.1)
+    assert.matches("over_50ms_count=1%.", probe.split())
+    at = 0.12
+    heartbeat:emit(0.02)
+    local second = probe.split()
+    assert.matches("duration_s=0%.020000", second)
+    assert.matches("avg_fps=50%.", second)
+    assert.matches("over_50ms_count=0%.", second)
+    assert.matches("sample_count=2%.", probe.stop())
+  end)
+
+  it("持久档释放拒写后保留错误码，按同一入场重试并确认租约回收", function()
+    local scope = "m1_contest_loadretry"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = bus.profileBridge.store.storage
+    local reject = false
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = {
+        get = storage.get,
+        update = function(key, transform)
+          if reject then error("412 DataStoreServiceNotReady", 0) end
+          return storage.update(key, transform)
+        end,
+      },
+    })
+    local prepare = dofile("tools/e2e/m2_load_stage.lua")
+    prepare(bus.gameObject, bridge, true, true)
+    local player = bus:register_player()
+    local request = {
+      accountKey = player.accountKey, actorKind = player.actorKind, entryId = player.entryId, ownerId = "owner",
+    }
+    local acquired = bridge.store:acquire_entry(request, bus.now)
+    assert.is_true(acquired.ok)
+    assert.is_false(acquired.isLocalSnapshotFallback)
+    reject = true
+    assert.is_false(bridge.store:release_entry(request, bus.now).ok)
+    reject = false
+    assert.is_true(bridge.store:release_entry(request, bus.now).ok)
+    assert.is_nil(bridge.store:get_active_lease(player.accountKey))
+    local stats = bridge.loadStats
+    assert.equal(3, stats.writes)
+    assert.equal(2, stats.returned)
+    assert.equal(1, stats.writeErrors)
+    assert.equal("412_DataStoreServiceNotReady", stats.lastError)
+    assert.equal(2, stats.releaseAttempts)
+    assert.equal(1, stats.releaseRetries)
+    assert.equal(1, stats.releaseFailures)
+    assert.equal(0, stats.writing)
+  end)
+
+  local function exercise(full, returnToBattle, disconnected)
+    local bus = fixture.start_bus({
+      scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
+      profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
+    })
+    local player = bus:register_player({ x = 123.5, y = 0, z = 64 })
+    local prepare = dofile("tools/e2e/m2_load_stage.lua")
+    if full then
+      assert.has_error(function() prepare(bus.gameObject, bus.profileBridge, true, true) end,
+        "持久隔离档不可用")
+    end
+    prepare(bus.gameObject, bus.profileBridge, full, false)
+    local store = bus.profileBridge.store
+    local acquired = store:acquire_entry({
+      accountKey = player.accountKey, actorKind = player.actorKind, entryId = player.entryId, ownerId = "owner",
+    }, bus.now)
+    assert.is_true(acquired.ok)
+    if full then
+      registry.apply_profile(bus.runtime.registry, player.accountKey, player.entryId, acquired.profile)
+    end
+    local main = {
+      runtime = bus.runtime, profileBridge = bus.profileBridge, profileStore = store,
+      shipBody = bus.shipBody, routeTracker = bus.routeTracker,
+      entitlementLedger = ledger.new({ envCatalog = catalog.build_environment_catalog("studio_test"), profileStore = store }),
+    }
+    function bus.shipBody:list_ship_poses() return controls.list_ships(bus.controller) end
+    local original = bus.world.GetDescendants
+    local orphan = false
+    function bus.world:GetDescendants()
+      local units = original(self)
+      for _, ship in ipairs(bus.shipBody:list_ship_poses()) do
+        units[#units + 1] = { Name = "m0_ship_" .. ship.voyageId }
+      end
+      if orphan then units[#units + 1] = { Name = "m0_ship_orphan" } end
+      return units
+    end
+    local env = setmetatable({
+      game = bus.gameObject, print = function() end,
+      require = function(name)
+        if name == "server.main" then return main end
+        if name == "server.host.bot_runner" then return bus.modules.bot_runner end
+        return require(name)
+      end,
+    }, { __index = _G })
+    local inject = assert(loadfile("tools/e2e/m2_load_probe.lua", "t", env))
+    inject()
+    local probe = main.loadProbe
+    local function read()
+      local fields = {}
+      for k, v in probe.read():gmatch("([%w_]+)=([^%s]+)") do fields[k] = tonumber(v) or v end
+      return fields
+    end
+    probe.start(8)
+    for _ = 1, 400 do
+      bus:frame(0.1)
+      if read().phase == "formed" then break end
+    end
+    local formed = read()
+    assert.equal("formed", formed.phase, probe.read())
+    assert.equal(123.5, formed.playerX)
+    assert.equal(64, formed.playerZ)
+    probe.fire(full)
+    if full then
+      for _ = 1, 30 do bus:frame(0.1) end
+      local volley = read()
+      assert.equal(160, volley.peakInFlight)
+      assert.equal(0, volley.enabled)
+      assert.equal(0, volley.autoCannon)
+      assert.equal(0, volley.autoHits)
+      assert.is_true(volley.volleyHits > 0)
+      assert.equal(30, volley.battleSteps)
+      assert.equal(1.5, volley.battleMax)
+      if disconnected ~= "volley" then probe.aim(returnToBattle) end
+    end
+    if disconnected then
+      for _ = 1, 750 do bus:frame(0.1) end
+      local closed = read()
+      assert.equal("stopped", closed.phase)
+      assert.equal("true", closed.cleaned)
+      assert.equal(7, closed.releaseAttempts)
+      assert.equal("true", probe.stop():match("cleaned=(%w+)"))
+      assert.matches("matched=false", probe.read("unknown"))
+      assert.matches("autoMatched=false", probe.firing())
+      return formed, probe.firing(), closed
+    end
+    for _ = 1, 110 do bus:frame(0.1) end
+    local fired = read()
+    assert.is_true(fired.autoHits > 0)
+    assert.equal(fired.hits, fired.autoHits + fired.volleyHits)
+    if returnToBattle then
+      for _ = 1, 1400 do
+        bus:frame(0.1)
+        if read().steadySeconds >= 60 then break end
+      end
+      fired = read()
+      assert.is_true(fired.steadySeconds >= 60, probe.read())
+      assert.is_true(fired.respawns > 0 and fired.redepartures > 0)
+      assert.equal(fired.alive, fired.fullShips)
+    elseif full then
+      for _ = 1, 500 do bus:frame(0.1) end
+      local idle = read()
+      assert.equal(0, idle.alive)
+      assert.equal(0, idle.fullShips)
+      assert.equal(0, idle.targetShips)
+      assert.equal(0, idle.windowShots)
+      assert.is_true(idle.idleSeconds > 30 and idle.steadySeconds < 20)
+      assert.is_true(idle.steadySteps < idle.battleSteps / 2)
+      assert.is_true(idle.steadyWrites < idle.writes)
+      fired = idle
+    end
+    probe.stop()
+    bus:flush_tasks()
+    orphan = true
+    assert.equal("false", read().cleaned)
+    local unresolved = store.list_unresolved_saves
+    function store:list_unresolved_saves()
+      return { { reason = "lease_lost" }, { reason = "含账号的异常信息" }, { reason = "lease_lost" } }
+    end
+    assert.equal("lease_lost:2,other:1", read().unresolvedReasons)
+    store.list_unresolved_saves = unresolved
+    orphan = false
+    local closed = read()
+    return formed, fired, closed
+  end
+
+  it("隔离档实发计数、自瞄命中与清场回执来自同一轮运行", function()
+    local formed, fired, closed = exercise(false)
+    assert.equal("formed", formed.phase)
+    assert.equal(8, formed.outside)
+    assert.equal(24, fired.cannon)
+    assert.equal(8, fired.torpedo)
+    assert.equal(8, fired.volleyShips)
+    assert.equal(1, fired.volleyPlayers)
+    assert.equal(8, fired.enabled)
+    assert.is_true(fired.autoCannon > 0 and fired.autoTorpedo > 0 and fired.hits > 0)
+    assert.equal(1.5, fired.battleP95)
+    assert.equal("true", closed.cleaned)
+    assert.equal(1, closed.occupied)
+    assert.equal(1, closed.ships)
+  end)
+
+  it("满阶机器人阵亡后使用隔离档免惩罚次数再次出港，累计满一分钟有效交火后清场", function()
+    local _, fired, closed = exercise(true, true)
+    assert.equal(160, fired.peakInFlight)
+    assert.is_true(fired.autoHits > 0 and fired.steadyWrites > 0)
+    assert.equal("true", closed.cleaned)
+  end)
+
+  it("客户端失联后服务端自主停火清场，保留停测前的满阶持续交火回执", function()
+    local _, firing, closed = exercise(true, true, "aim")
+    assert.equal("complete", closed.stopReason)
+    assert.is_true(closed.steadySeconds >= 60 and closed.steadySeconds < 65)
+    assert.matches("phase=firing", firing)
+    assert.matches("enabled=8 ", firing)
+    assert.matches("peakInFlight=160 ", firing)
+    assert.equal(0, closed.botLeases)
+    assert.equal(0, closed.inFlight)
+  end)
+
+  it("首轮齐射后客户端未再启动自瞄也能超时清场", function()
+    local _, _, closed = exercise(true, true, "volley")
+    assert.equal("volley_timeout", closed.stopReason)
+    assert.equal(0, closed.autoCannon)
+    assert.equal(0, closed.steadySeconds)
+  end)
+
+  it("满阶隔离新档让实连船与七艘机器人都以七阶出港并在同刻实发", function()
+    local formed, fired, closed = exercise(true)
+    assert.equal(8, formed.fullShips)
+    assert.equal(8, fired.volleyShips)
+    assert.equal(1, fired.volleyPlayers)
+    assert.equal(144, fired.cannon)
+    assert.equal(16, fired.torpedo)
+    assert.equal(8, fired.created)
+    assert.equal(8, fired.aimWrites)
+    assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds < 20)
+    assert.is_true(fired.steadyWrites > 0)
+    assert.equal(fired.steadyWrites, closed.steadyWrites)
+    assert.equal(fired.battleSteps, closed.battleSteps)
+    assert.equal(7, closed.releaseAttempts)
+    assert.equal(0, closed.botLeases)
+    assert.equal(0, closed.listeners)
+    assert.equal(0, closed.inFlight)
+    assert.is_true(closed.cleanupWrites >= 7)
+    assert.is_true(fired.autoCannon > 0 and fired.autoTorpedo > 0 and fired.hits > 0)
+    assert.equal("true", closed.cleaned)
+  end)
+end)

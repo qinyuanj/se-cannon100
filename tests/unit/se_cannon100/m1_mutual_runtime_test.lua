@@ -143,6 +143,9 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     assert.are.equal(0, bravoProfile.growth.xpQuarters)
     assert.are.equal(1, #bravoProfile.pendingDeath.postDeathRewards)
     assert.are.equal(60, bravoProfile.pendingDeath.postDeathRewards[1].beri)
+    assert.are.equal(0, bravoProfile.statistics.entry.bountyEarned)
+    assert.are.equal(0, bravoProfile.statistics.history.bountyEarned)
+    assert.are.equal(0, bus:session("bravo").combat.bountyEarned)
     assert.is_true(bravoProfile.pendingDeath.hitOrder < alphaProfile.pendingDeath.hitOrder)
     assert.are.equal(bravoProfile.pendingDeath.hitOrder,
       alphaProfile.reconciliation.incomingKills[1].hitOrder)
@@ -165,6 +168,9 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     })
     assert.are.equal(1, #alphaProfile.deathHistory)
     assert.are.equal(1, #bravoProfile.deathHistory)
+    assert.are.equal(60, bravoProfile.statistics.entry.bountyEarned)
+    assert.are.equal(60, bravoProfile.statistics.history.bountyEarned)
+    assert.are.equal(60, bus:session("bravo").combat.bountyEarned)
     assert.are.equal(alphaDeath.id, alphaProfile.deathHistory[1].deathId)
     assert.are.equal(bravoDeath.id, bravoProfile.deathHistory[1].deathId)
   end)
@@ -193,6 +199,132 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     revive_both(bus)
     assert.are.equal(0, bus:profile("alpha").growth.xpQuarters)
     assert.are.equal(200, bus:profile("bravo").growth.xpQuarters)
+  end)
+
+  it("失联接回只占原泊位，正式离场换服另起航次、沿用护盾截止并拒绝旧输入", function()
+    local registry = require("server.rules.session_registry")
+    local bus = start_mutual()
+    local first = bus:session("alpha")
+    local _, salvo = exchange(bus)
+    assert.is_truthy(salvo)
+    bus.player.LoseClient:emit()
+    bus.player.OnRelay:emit()
+    local connected = bus:session("alpha")
+    assert.are.same({ first.entryId, first.voyageId, 1, 2 }, {
+      connected.entryId, connected.voyageId, connected.combat.streak,
+      registry.get_occupied_capacity(bus.server.registry),
+    })
+    bus.player.LoseClient:emit()
+    bus:step(0.2)
+    bus:drain()
+    local death = bus:session("alpha").combat.death
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.equal(death.id, bus.client.syncState.currentSnapshot.combat.death.id)
+    revive_both(bus)
+    local old = bus:session("alpha")
+    local deadline = old.combat.shieldUntil
+    bus.player.LoseClient:emit()
+    bus.player.OnRelay:emit()
+    bus:drain()
+    assert.are.equal(old.voyageId, bus:session("alpha").voyageId)
+    assert.are.equal(deadline, bus:session("alpha").combat.shieldUntil)
+    local request = assert(combat.build_weapon_intent(old.entryId, old.voyageId, "late", {
+      weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1,
+    }, old.connectionEpoch))
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local nextBus = start_two(nil, bus, bus.now + 1)
+    local snapshot = nextBus.client.syncState.currentSnapshot
+    assert.are_not.equal(old.entryId, snapshot.entryId)
+    assert.are_not.equal(old.voyageId, snapshot.voyageId)
+    assert.are.same({ deadline, 1, 0 }, {
+      snapshot.combat.shieldUntil,
+      registry.get_occupied_capacity(nextBus.server.registry), snapshot.combat.streak,
+    })
+    nextBus.remote:FireServer(request)
+    nextBus:step(0)
+    assert.is_nil(nextBus:session("alpha").combat.cooldowns.cannon)
+    assert.are.equal(1, #nextBus:profile("alpha").deathHistory)
+  end)
+
+  it("确认待发后立即关服，跨账号回读、入账与回执均在双方释放前完成", function()
+    local bus = start_mutual()
+    fire(bus, "alpha")
+    bus:step(1.25)
+    local death = bus:session("bravo").combat.death
+    assert.is_true(bus:drain_until(function()
+      return bus:profile("bravo").pendingDeath ~= nil
+    end))
+    assert.are.equal(0, bus:profile("alpha").wallet.beriBalance)
+    bus:close()
+    local store = bus.bridge.store
+    local killer = store:read_account_profile(bus:session("alpha")).record
+    local victim = store:read_account_profile(bus:session("bravo")).record
+    assert.are.same({ 60, 200 }, { killer.wallet.beriBalance, killer.growth.xpQuarters })
+    assert.are.equal(death.id, victim.pendingDeath.deathId)
+    assert.are.equal("confirmed", victim.reconciliation.outgoingDeaths[1].status)
+    assert.is_nil(killer.lease.ownerId)
+    assert.is_nil(victim.lease.ownerId)
+    assert.are.equal(0, #store:list_unresolved_saves())
+  end)
+
+  it("五断点丢弃旧服与全部消息，甲独自换服三次只凭乙的确认领一次，乙后上线补回执", function()
+    for cut = 0, 4 do
+      local bus = start_mutual()
+      fire(bus, "alpha")
+      bus:step(1.25)
+      local id = bus:session("bravo").combat.death.id
+      local original = bus:session("alpha").entryId
+      local function stage()
+        local incoming = bus:profile("alpha").reconciliation.incomingKills[1]
+        local outgoing = bus:profile("bravo").reconciliation.outgoingDeaths[1]
+        if outgoing and outgoing.status == "confirmed" then return 4 end
+        if incoming and incoming.status == "credited" then return 3 end
+        if outgoing then return 2 end
+        if incoming then return 1 end
+        return 0
+      end
+      assert.is_true(bus:drain_until(function() return stage() == cut end), tostring(cut))
+      bus:drop_pending_tasks()
+      local confirmed = cut >= 2
+      for _ = 1, 3 do
+        bus = start_two(nil, bus, bus.now + 301)
+        local account = bus:session("alpha")
+        assert.are_not.equal(original, account.entryId)
+        local record = bus.bridge.store:read_account_profile(account).record
+        local view = bus.client.syncState.currentSnapshot.combat
+        assert.are.same({ confirmed and 200 or 0, confirmed and 60 or 0, 0, 0 }, {
+          record.growth.xpQuarters, record.wallet.beriBalance, view.streak, view.bountyEarned,
+        })
+        assert.are.same({ confirmed and 50 or 0, confirmed and 60 or 0 }, {
+          view.growth.experience, view.growth.balance,
+        })
+        assert.are.equal(2, view.ammoId)
+        assert.are.equal(confirmed and 1 or 0, record.statistics.history.kills)
+        assert.are.equal(confirmed and 60 or 0, record.statistics.history.bountyEarned)
+        assert.are.equal(0, record.statistics.entry.kills)
+        assert.are.equal(confirmed and 1 or 0, record.statistics.history.bestStreak)
+      end
+      local victim = bus.server:register_bot({ accountKey = "bravo", requiresRecovery = true }).session
+      bus.bridge:start_recovery(bus.server, nil, victim)
+      bus:drain()
+      local saved = bus.bridge.store:read_account_profile(victim).record
+      assert.are.equal(confirmed and 1 or 0, saved.statistics.history.deaths)
+      assert.are.equal(confirmed and 1 or 0, #saved.reconciliation.outgoingDeaths)
+      if confirmed then
+        local outgoing = saved.reconciliation.outgoingDeaths[1]
+        assert.are.same({ id, "confirmed" }, { outgoing.deathId, outgoing.status })
+        assert.are.equal(id, (saved.pendingDeath or saved.deathHistory[1]).deathId)
+        bus:step(16)
+        bus:drain()
+        local restored = bus.bridge.store:read_account_profile(victim).record
+        assert.are.equal(1, #restored.deathHistory)
+        assert.are.equal(1, restored.statistics.history.deaths)
+        assert.are.equal(0, restored.statistics.entry.deaths)
+        assert.are.equal(60, restored.statistics.entry.maxBounty)
+      end
+    end
   end)
 
   it("任一提交后中断时，单侧重新核对可以补齐回执，重复交付保持幂等", function()
@@ -266,6 +398,29 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     assert.are.equal(first.id, saved.reconciliation.outgoingDeaths[1].deathId)
     assert.are.equal(60, bus:profile("alpha").wallet.beriBalance)
     assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
+  end)
+
+  it("击沉方续租限流，阵亡方立即离场仍由击沉方补登记并只领一次", function()
+    local bus = start_mutual()
+    local store = bus.bridge.store
+    bus.now = bus.now + 10
+    bus.backendFixture:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    bus.backendFixture:queue_get_fault("alpha", { message = "311" })
+    assert.is_false(store:renew_lease("alpha", bus:session("alpha").entryId, bus.now).ok)
+    local death = exchange(bus)
+    local departed = bus:session("bravo")
+    bus.server:remove_bot("bravo")
+    bus:drain()
+    bus:step(1.5)
+    bus:drain()
+    local saved = store:read_account_profile(departed).record
+    assert.is_nil(saved.lease.ownerId)
+    assert.are.equal(death.id, saved.reconciliation.outgoingDeaths[1].deathId)
+    local incoming = bus:profile("alpha").reconciliation.incomingKills
+    assert.are.equal(1, #incoming)
+    assert.are.equal(death.id, incoming[1].deathId)
+    assert.are.equal(60, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(0, #store:list_unresolved_saves())
   end)
 
   it("实船创建后的确认首次失败，离场补写沿用首次建船时刻和护盾截止", function()

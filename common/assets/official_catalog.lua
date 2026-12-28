@@ -1,7 +1,7 @@
 -- 不变式：严禁按显示名猜拼 official:// URI，两代编号（data/OfficialAsset.lua 与 .teamai CSV）不混用；
 -- 缺口条目 assetUri 恒为 nil 并显式标明最晚交付里程碑（最晚 M3 前）；全部查询接口返回独立深拷贝。
 local official_catalog = {
-  CATALOG_VERSION = "2026-12-25.v1",
+  CATALOG_VERSION = "2026-12-28.v1",
 }
 
 official_catalog.CATEGORIES = {
@@ -43,6 +43,7 @@ official_catalog.SOURCES = {
   OFFICIAL_ASSET_LUA = "official_asset_lua",
   OFFICIAL_ASSET_LUA_DUP_COMMENT = "official_asset_lua_dup_comment",
   ASSET_DOCSET_PRESET = "asset_docset_preset",
+  CUSTOM_IMAGE = "custom_image",
   PENDING_ART_GAP = "pending_art_gap",
 }
 
@@ -71,7 +72,7 @@ local VALID_ASSET_TYPES = {
   preset = true,
 }
 
-local VALID_SELECTED_SOURCES = {
+local OFFICIAL_SOURCES = {
   official_asset_lua = true,
   official_asset_lua_dup_comment = true,
   asset_docset_preset = true,
@@ -112,6 +113,10 @@ local function is_valid_official_uri(uri, expectedType)
   return true
 end
 
+local function is_custom_uri(uri)
+  return type(uri) == "string" and uri:match("^custom://[%w_-]+$") ~= nil
+end
+
 local function selected_entry(spec)
   return {
     key = spec.key,
@@ -125,8 +130,16 @@ local function selected_entry(spec)
     csvRef = spec.csvRef,
     candidates = spec.candidates,
     tierBadge = spec.tierBadge,
+    productionPath = spec.productionPath,
     notes = spec.notes,
   }
+end
+
+local function custom_image(spec)
+  spec.source = SRC.CUSTOM_IMAGE
+  spec.assetType = T.IMAGE
+  spec.productionPath = spec.productionPath or "custom_2d_art_upload"
+  return selected_entry(spec)
 end
 
 local function gap_entry(spec)
@@ -145,8 +158,6 @@ local function gap_entry(spec)
     notes = spec.notes,
   }
 end
-
-local SKIN_PREVIEW_GAP = "已按迁入船体生成商店预览图，待上传并登记平台返回的图片 URI。"
 
 local ENTRIES = {
   selected_entry({
@@ -612,45 +623,35 @@ local ENTRIES = {
     csvRef = { file = "image.csv", id = "12007", name = "下船" },
     notes = "image.csv 核实外观为双桅木帆船侧影，精准匹配 2 阶升阶。",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_skill_28",
     category = C.UI_ICON_SKILL,
     displayName = "双层甲板",
-    gapReason = "官方图片库缺少 3 阶双层甲板专属战舰升阶图标，建议由已迁入战舰Lv3 截图或定制 2D 图标补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956LeFk6ujISitN",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_skill_29",
     category = C.UI_ICON_SKILL,
     displayName = "三桅帆船",
-    gapReason = "官方图片库缺少 4 阶三桅帆船专属升阶图标，建议由已迁入战舰Lv4 截图或定制 2D 图标补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956cPuNoLx0Bti2",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_skill_30",
     category = C.UI_ICON_SKILL,
     displayName = "双管鱼雷",
-    gapReason = "官方图片库缺少 5 阶双管鱼雷专属图标，开发期暂用双联装火箭筒剪影占位。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14116",
+    assetUri = "custom://0h956cukmW36o5uMM",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_skill_31",
     category = C.UI_ICON_SKILL,
     displayName = "四桅帆船",
-    gapReason = "官方图片库缺少 6 阶四桅帆船专属升阶图标，建议由已迁入战舰Lv6 截图或定制 2D 图标补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956d830Cd4Q7CuJ",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_skill_32",
     category = C.UI_ICON_SKILL,
     displayName = "三层甲板",
-    gapReason = "官方图片库缺少 7 阶三层甲板专属升阶图标，建议由已迁入战舰Lv7 截图或定制 2D 图标补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956dkkBVNUEJKwj",
   }),
 
   selected_entry({
@@ -672,13 +673,11 @@ local ENTRIES = {
     source = SRC.OFFICIAL_ASSET_LUA_DUP_COMMENT,
     csvRef = { file = "image.csv", id = "14155", name = "飞弹" },
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_03",
     category = C.UI_ICON_ACCESSORY,
     displayName = "链弹",
-    gapReason = "官方图片库缺少海战双球铁链弹专属图标（12002 外观为手铐断链），须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12002",
+    assetUri = "custom://0h956eH2XvysX804N",
   }),
   selected_entry({
     key = "icon_accessory_04",
@@ -700,37 +699,29 @@ local ENTRIES = {
     source = SRC.OFFICIAL_ASSET_LUA_DUP_COMMENT,
     csvRef = { file = "image.csv", id = "14181", name = "引爆" },
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_06",
     category = C.UI_ICON_ACCESSORY,
     displayName = "主桅横帆",
-    gapReason = "官方图片库未收录独立船帆 2D 图标，须最晚 M2 前补齐 4 档帆形区分图标。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956eqpc6aoOviS0",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_07",
     category = C.UI_ICON_ACCESSORY,
     displayName = "前桅横帆",
-    gapReason = "官方图片库未收录独立船帆 2D 图标，须最晚 M2 前补齐 4 档帆形区分图标。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956fHU5NtpSIjcS",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_08",
     category = C.UI_ICON_ACCESSORY,
     displayName = "后桅三角帆",
-    gapReason = "官方图片库未收录独立船帆 2D 图标，须最晚 M2 前补齐 4 档帆形区分图标。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956ftZzSUhx7dpJ",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_09",
     category = C.UI_ICON_ACCESSORY,
     displayName = "次桅横帆",
-    gapReason = "官方图片库未收录独立船帆 2D 图标，须最晚 M2 前补齐 4 档帆形区分图标。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956gbXM1ek9SCvq",
   }),
   selected_entry({
     key = "icon_accessory_10",
@@ -779,45 +770,35 @@ local ENTRIES = {
     csvRef = { file = "image.csv", id = "14009", name = "望远镜" },
     notes = "image.csv 核实 14009 实际外观为大口径喇叭炮口卡通火炮。",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_15",
     category = C.UI_ICON_ACCESSORY,
     displayName = "12磅炮",
-    gapReason = "官方图片库缺少 6 档口径递进火炮 2D 图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14009",
+    assetUri = "custom://0h956h53MRmziBczN",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_16",
     category = C.UI_ICON_ACCESSORY,
     displayName = "18磅炮",
-    gapReason = "官方图片库缺少 6 档口径递进火炮 2D 图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14009",
+    assetUri = "custom://0h956hhrRYUd80zQR",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_17",
     category = C.UI_ICON_ACCESSORY,
     displayName = "24磅炮",
-    gapReason = "官方图片库缺少 6 档口径递进火炮 2D 图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14009",
+    assetUri = "custom://0h956hpMbKsok5N7p",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_18",
     category = C.UI_ICON_ACCESSORY,
     displayName = "32磅炮",
-    gapReason = "官方图片库缺少 6 档口径递进火炮 2D 图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14116",
+    assetUri = "custom://0h956iU6CngPPlPLZ",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_19",
     category = C.UI_ICON_ACCESSORY,
     displayName = "48磅炮",
-    gapReason = "官方图片库缺少 6 档口径递进火炮 2D 图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14116",
+    assetUri = "custom://0h956isojAn6UXG0o",
   }),
   selected_entry({
     key = "icon_accessory_20",
@@ -857,45 +838,35 @@ local ENTRIES = {
     csvRef = { file = "image.csv", id = "14127", name = "超级火箭" },
     notes = "image.csv 核实外观为背负尾推火箭的机械鲨鱼。",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_24",
     category = C.UI_ICON_ACCESSORY,
     displayName = "虎鲸鱼雷",
-    gapReason = "官方图片库缺少虎鲸造型鱼雷图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14127",
+    assetUri = "custom://0h956jjPuvny2W3P5",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_25",
     category = C.UI_ICON_ACCESSORY,
     displayName = "硬木撞角",
-    gapReason = "官方图片库缺少 4 档船首撞角专属图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14015",
+    assetUri = "custom://0h956kEZRb3OHNIiW",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_26",
     category = C.UI_ICON_ACCESSORY,
     displayName = "青铜撞角",
-    gapReason = "官方图片库缺少 4 档船首撞角专属图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14015",
+    assetUri = "custom://0h956lCH7QG6ukYti",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_27",
     category = C.UI_ICON_ACCESSORY,
     displayName = "钢质撞角",
-    gapReason = "官方图片库缺少 4 档船首撞角专属图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/15482",
+    assetUri = "custom://0h956ls7wn0kAziRG",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_accessory_28",
     category = C.UI_ICON_ACCESSORY,
     displayName = "爆破撞角",
-    gapReason = "官方图片库缺少 4 档船首撞角专属图标，须最晚 M2 前补齐。",
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/14180",
+    assetUri = "custom://0h956mMAOexUm4LcZ",
   }),
 
   selected_entry({
@@ -1028,94 +999,74 @@ local ENTRIES = {
     officialName = "森之庇佑",
     csvRef = { file = "image.csv", id = "15112", name = "森之庇佑" },
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_01",
     category = C.UI_ICON_GOODS,
     displayName = "前进梅丽号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956nAm9zHdEFzSd",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_02",
     category = C.UI_ICON_GOODS,
     displayName = "千里阳光号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956oHz0S4wm7sys",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_03",
     category = C.UI_ICON_GOODS,
     displayName = "奥罗·杰克逊号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956pEBcpOx3ahN4",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_04",
     category = C.UI_ICON_GOODS,
     displayName = "莫比迪克号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956q9cus7xR52jb",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_05",
     category = C.UI_ICON_GOODS,
     displayName = "红色势力号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956qIpjYYgDaO1U",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_06",
     category = C.UI_ICON_GOODS,
     displayName = "黑珍珠号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956r6VmyDihVlXc",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_07",
     category = C.UI_ICON_GOODS,
     displayName = "飞翔的荷兰人号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M1,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956rZXe0S1pkAwe",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_08",
     category = C.UI_ICON_GOODS,
     displayName = "安妮女王复仇号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956s5Ec4d47x192",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_09",
     category = C.UI_ICON_GOODS,
     displayName = "沉默玛丽号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M3,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956sNPkSAGwgDyK",
     productionPath = "hull_migration_preview_capture",
   }),
-  gap_entry({
+  custom_image({
     key = "icon_goods_skin_10",
     category = C.UI_ICON_GOODS,
     displayName = "努力号（皮肤预览图）",
-    gapReason = SKIN_PREVIEW_GAP,
-    latestMilestone = M.M2,
-    temporaryFallbackUri = "official://image/12007",
+    assetUri = "custom://0h956tCPko9vv4nr2",
     productionPath = "hull_migration_preview_capture",
   }),
 
@@ -1293,13 +1244,18 @@ function official_catalog.validate_catalog(catalogTable)
     end
 
     if entry.status == S.SELECTED then
-      if not VALID_SELECTED_SOURCES[entry.source] then
+      if entry.source == SRC.CUSTOM_IMAGE then
+        local registered = ENTRIES_BY_KEY[entry.key]
+        if entry.assetType ~= T.IMAGE or not is_custom_uri(entry.assetUri)
+          or not registered or registered.category ~= entry.category or registered.assetUri ~= entry.assetUri
+        then
+          return false, "invalid_asset_uri", entry.key
+        end
+      elseif not OFFICIAL_SOURCES[entry.source] then
         return false, "invalid_source", entry.key
-      end
-      if not is_valid_official_uri(entry.assetUri, entry.assetType) then
+      elseif not is_valid_official_uri(entry.assetUri, entry.assetType) then
         return false, "invalid_asset_uri", entry.key
-      end
-      if not is_non_empty_string(entry.officialName) then
+      elseif not is_non_empty_string(entry.officialName) then
         return false, "missing_official_name", entry.key
       end
       if entry.gapReason ~= nil or entry.latestMilestone ~= nil then
@@ -1356,6 +1312,15 @@ function official_catalog.get_catalog()
     categories = deep_copy(official_catalog.ORDERED_CATEGORIES),
     entries = deep_copy(ENTRIES),
   }
+end
+
+-- imageAliases 只接受本图 CustomAsset 的 image 分类，不能从 custom:// 自身推断资源类型。
+function official_catalog.icon_uri(key, imageAliases)
+  local entry = ENTRIES_BY_KEY[key]
+  if not entry or entry.assetType ~= T.IMAGE then return nil end
+  local image = imageAliases and imageAliases[key]
+  if is_custom_uri(image) then return image end
+  return entry.assetUri or entry.temporaryFallbackUri
 end
 
 function official_catalog.get_entry(key)

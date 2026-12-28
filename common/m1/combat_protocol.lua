@@ -71,11 +71,6 @@ local function valid_indices(values, limit, accepts)
   return true
 end
 
-local function is_gear(id)
-  local item = equipment.item_info(id)
-  return item ~= nil and item.category ~= "ammo"
-end
-
 local salvoFields = {
   kind = true, id = true, voyageId = true, firedAt = true, weapon = true, ammo = true, side = true,
   shipPosition = true, shipHeadingDeg = true, hullTier = true, scale = true, origin = true, target = true,
@@ -170,7 +165,7 @@ function combat.valid_state(value)
     and (value.chainStacks == nil or (integer(value.chainStacks) and value.chainStacks <= 3))
     and (value.igniteStacks == nil or (integer(value.igniteStacks) and value.igniteStacks <= 10))
     and (value.equipment == nil or (only_fields(value.equipment, { owned = true })
-      and valid_indices(value.equipment.owned, nil, is_gear)))
+      and valid_indices(value.equipment.owned, nil, equipment.is_gear)))
     and (value.sprintUntil == nil or finite(value.sprintUntil))
     and (value.streak == nil or integer(value.streak))
     and (value.bounty == nil or integer(value.bounty))
@@ -252,13 +247,15 @@ local actionFields = {
   repair = {},
   choose_skill = { choiceNumber = skill_number, skillId = skill_number },
   select_ammo = { ammoId = ammo.is_cannon_ammo },
-  purchase_ammo = { ammoId = function(id) return id == 2 end },
+  purchase_ammo = { ammoId = function(id) return ammo.is_cannon_ammo(id) and id ~= 1 end },
+  purchase_equipment = { itemId = equipment.is_gear },
   shop = { open = function(value) return type(value) == "boolean" end },
   revive = { route = function(route) return route == "revive_now" or route == "revive_safe" end },
 }
 
 function combat.can_use_while_sunk(action)
-  return action == "shop" or action == "purchase_ammo" or action == "select_ammo" or action == "revive"
+  return action == "shop" or action == "purchase_ammo" or action == "purchase_equipment"
+    or action == "select_ammo" or action == "revive"
 end
 
 local function valid_action_header(msg)
@@ -350,7 +347,9 @@ function combat.valid_object(obj)
   if obj.kind == "ship" then
     return only_fields(obj, {
       kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
+      tenKillScaled = true,
     })
+      and (obj.tenKillScaled == nil or type(obj.tenKillScaled) == "boolean")
       and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })

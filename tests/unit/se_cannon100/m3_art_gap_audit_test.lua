@@ -2,6 +2,45 @@ local json = require("dkjson")
 local fs = require("tests.support.fs_fixture")
 local official_catalog = require("common.assets.official_catalog")
 
+-- b19d773 的历史缺口样例，保留 #64 交付前的业务键和占位 URI。
+local historicalCatalog = { version = "2026-12-25.v1", gaps = {} }
+
+local function add_gap(category, suffix, fallbackId)
+  local key = "icon_" .. category .. "_" .. suffix
+  table.insert(historicalCatalog.gaps, {
+    key = key,
+    displayName = key,
+    category = "ui_icon_" .. category,
+    temporaryFallbackUri = "official://image/" .. fallbackId,
+    productionPath = category == "goods" and "hull_migration_preview_capture" or "custom_2d_art_upload",
+  })
+end
+
+add_gap("skill", "28", 12007)
+add_gap("skill", "29", 12007)
+add_gap("skill", "30", 14116)
+add_gap("skill", "31", 12007)
+add_gap("skill", "32", 12007)
+add_gap("accessory", "03", 12002)
+for id = 6, 9 do
+  add_gap("accessory", string.format("%02d", id), 12007)
+end
+for id = 15, 17 do
+  add_gap("accessory", tostring(id), 14009)
+end
+add_gap("accessory", "18", 14116)
+add_gap("accessory", "19", 14116)
+add_gap("accessory", "24", 14127)
+add_gap("accessory", "25", 14015)
+add_gap("accessory", "26", 14015)
+add_gap("accessory", "27", 15482)
+add_gap("accessory", "28", 14180)
+for id = 1, 10 do
+  add_gap("goods", string.format("skin_%02d", id), 12007)
+end
+add_gap("activity", "sign_in_7d", 31004)
+add_gap("activity", "subscribe", 11041)
+
 -- 构造最小合法 PNG 字节流，便于离线单测校验头解析、透明度与体积边界。
 local function build_png_bytes(width, height, opts)
   opts = opts or {}
@@ -85,18 +124,17 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
     end)
   end)
 
-  it("目录基线确认存在 32 项缺口（22 定制 2D + 10 皮肤预览）", function()
-    local gaps = official_catalog.list_gaps()
-    assert.are.equal(32, #gaps)
+  it("历史样例包含 32 项缺口（22 定制 2D + 10 皮肤预览）", function()
+    assert.are.equal(32, #historicalCatalog.gaps)
   end)
 
-  describe("全量 32 项缺口盘点 (audit)", function()
+  describe("缺口盘点 (audit)", function()
     local tempRoot
 
     -- 在合成临时目录下写出完整的 32 项合法 PNG 夹具（10 皮肤默认按子目录存放）。
     local function populate_full_fixture(rootDir, opts)
       opts = opts or {}
-      local gaps = official_catalog.list_gaps()
+      local gaps = historicalCatalog.gaps
       local iconPng = build_png_bytes(512, 512, { colorType = 6, payloadBytes = 1500 })
       local skinPng = build_png_bytes(512, 512, { colorType = opts.skinColorType or 6, payloadBytes = 2000 })
 
@@ -126,14 +164,29 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       tempRoot = nil
     end)
 
+    it("CLI 默认只盘点当前 M3 的七日签到和订阅图标", function()
+      local png = build_png_bytes(512, 512)
+      fs.write_file(tempRoot .. "/icons_2d/icon_activity_sign_in_7d_512x512.png", png)
+      fs.write_file(tempRoot .. "/icons_2d/icon_activity_subscribe_512x512.png", png)
+      local path = tempRoot .. "/receipt.json"
+      assert.are.equal(0, audit_mod.main({ "--preview-dir", tempRoot, "--receipt", path, "--quiet" }))
+      local receipt = assert(json.decode(assert(fs.slurp(path))))
+      assert.are.equal(official_catalog.CATALOG_VERSION, receipt.catalogVersion)
+      assert.are.equal(2, receipt.summary.expectedTotal)
+      assert.are.equal(2, receipt.summary.passedCustom2d)
+      assert.are.equal(0, receipt.summary.expectedSkinPreview)
+      assert.are.equal("icon_activity_sign_in_7d", receipt.items[1].key)
+      assert.are.equal("icon_activity_subscribe", receipt.items[2].key)
+    end)
+
     it("32/32 合法夹具全部通过并输出严格一一对应的无本机路径回执", function()
       populate_full_fixture(tempRoot)
 
-      local receipt = audit_mod.audit({ previewDir = tempRoot })
+      local receipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog })
 
       assert.is_true(receipt.ok)
       assert.are.equal("m3-art-gap-audit.v1", receipt.schemaVersion)
-      assert.are.equal(official_catalog.CATALOG_VERSION, receipt.catalogVersion)
+      assert.are.equal(historicalCatalog.version, receipt.catalogVersion)
       assert.are.same({
         expectedTotal = 32,
         expectedCustom2d = 22,
@@ -168,7 +221,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
 
     it("兼容平铺皮肤路径并在双路径并存时优先采用子目录路径", function()
       populate_full_fixture(tempRoot, { skinLayout = "flat", skinColorType = 2 })
-      local flatReceipt = audit_mod.audit({ previewDir = tempRoot })
+      local flatReceipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog })
       assert.is_true(flatReceipt.ok)
 
       local skin01Flat
@@ -185,7 +238,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         tempRoot .. "/shop/skin_01/skin_01_shop_card_512x512.png",
         build_png_bytes(512, 512, { colorType = 6, payloadBytes = 2500 })
       )
-      local mixedReceipt = audit_mod.audit({ previewDir = tempRoot })
+      local mixedReceipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog })
       assert.is_true(mixedReceipt.ok)
       local skin01Mixed
       for _, item in ipairs(mixedReceipt.items) do
@@ -236,7 +289,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         build_png_bytes(512, 512, { colorType = 6, payloadBytes = 1500 })
       )
 
-      local receipt = audit_mod.audit({ previewDir = tempRoot })
+      local receipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog })
 
       assert.is_false(receipt.ok)
       assert.are.equal(27, receipt.summary.passedTotal)
@@ -266,7 +319,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         build_png_bytes(512, 512, { colorType = 6, payloadBytes = 4096 })
       )
 
-      local receipt = audit_mod.audit({ previewDir = tempRoot, maxBytes = 3000 })
+      local receipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog, maxBytes = 3000 })
       assert.is_false(receipt.ok)
       assert.are.equal(1, receipt.summary.failedTotal)
       assert.are.same({ "file_too_large" }, receipt.failures[1].errors)
@@ -275,7 +328,8 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
 
     it("生成单页离线 HTML 审图板并完整覆盖 32 项成图与占位 URI 对照", function()
       populate_full_fixture(tempRoot)
-      local receipt = audit_mod.audit({ previewDir = tempRoot })
+      local receipt = audit_mod.audit({ previewDir = tempRoot, catalog = historicalCatalog })
+      assert.are.equal(32, #receipt.items)
 
       local html = audit_mod.render_review_board_html(receipt)
       assert.is_truthy(html:find("<!doctype html>", 1, true))
@@ -329,7 +383,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         "--receipt", receiptPath,
         "--html", htmlPath,
         "--quiet",
-      })
+      }, historicalCatalog)
       assert.are.equal(0, okCode)
 
       local decoded = assert(json.decode(assert(fs.slurp(receiptPath))))
@@ -348,7 +402,7 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
         "--preview-dir", tempRoot,
         "--receipt", receiptPath,
         "--quiet",
-      })
+      }, historicalCatalog)
       assert.are.equal(1, failCode)
       local failedDecoded = assert(json.decode(assert(fs.slurp(receiptPath))))
       assert.is_false(failedDecoded.ok)

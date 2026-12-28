@@ -1,4 +1,3 @@
--- M0 两件样品商品的业务目录配置（纯 Lua，零引擎依赖）。
 -- 不变式：严禁按展示名匹配商品；未分配的正式编号（rawId/productId/commodityId）保持 nil 待核，绝不猜测占位。
 local catalog = {}
 
@@ -7,10 +6,8 @@ catalog.BUSINESS_IDS = {
   DIAMOND_100 = "diamond_100",
 }
 
-catalog.ORDERED_BUSINESS_IDS = {
-  catalog.BUSINESS_IDS.AUTO_AIM,
-  catalog.BUSINESS_IDS.DIAMOND_100,
-}
+catalog.ORDERED_BUSINESS_IDS = {}
+catalog.REVIVE_COUNT_FIELDS = { revive_now = "reviveNow", revive_safe = "reviveSafe" }
 
 -- 数值与 EggyAPI Enums.CurrencyType / Enums.ConsumptionMode / Enums.GoodsStatus 对齐，纯规则层不直接引用引擎全局。
 catalog.CURRENCY_TYPES = {
@@ -40,57 +37,51 @@ catalog.GOODS_STATUS = {
   Offshelf = 7,
 }
 
-local DEFAULT_ITEMS = {
-  [catalog.BUSINESS_IDS.AUTO_AIM] = {
-    businessId = catalog.BUSINESS_IDS.AUTO_AIM,
-    currency = "GOLD",
-    currencyCode = catalog.CURRENCY_TYPES.GOLD,
-    price = 20,
-    consumptionMode = catalog.CONSUMPTION_MODES.PERMANENT,
-    permanentLimit = 1,
-    purchaseLimitType = nil,
-    batchLimit = 1,
-    quantity = 1,
-    visible = true,
-    rawId = nil,
-    productId = nil,
-    commodityId = nil,
-    commodityInfos = {},
-  },
-  [catalog.BUSINESS_IDS.DIAMOND_100] = {
-    businessId = catalog.BUSINESS_IDS.DIAMOND_100,
-    currency = "GALLERY",
-    currencyCode = catalog.CURRENCY_TYPES.GALLERY,
-    price = 100,
-    diamondPerUnit = 100,
-    consumptionMode = catalog.CONSUMPTION_MODES.AMOUNT,
-    permanentLimit = 5,
-    purchaseLimitType = nil,
-    batchLimit = 1,
-    quantity = 1,
-    visible = true,
-    rawId = nil,
-    productId = nil,
-    commodityId = nil,
-    commodityInfos = {},
-  },
-}
+local DEFAULT_ITEMS = {}
 
--- 按环境登记的本图绑定表；正式编号未分配前显式留 nil 待核。
-catalog.ENVIRONMENT_BINDINGS = {
-  studio_test = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-  },
-  server_test = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-  },
-  production = {
-    auto_aim = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-    diamond_100 = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} },
-  },
+local function register(id, name, price, limit, options)
+  local item = options or {}
+  item.businessId = id
+  item.name = name
+  item.currency = item.currency or "GOLD"
+  item.currencyCode = catalog.CURRENCY_TYPES[item.currency]
+  item.price = price
+  item.permanentLimit = limit
+  item.consumptionMode = limit == 1 and catalog.CONSUMPTION_MODES.PERMANENT or catalog.CONSUMPTION_MODES.AMOUNT
+  item.batchLimit = 1
+  item.quantity = 1
+  item.visible = true
+  DEFAULT_ITEMS[id] = item
+  catalog.ORDERED_BUSINESS_IDS[#catalog.ORDERED_BUSINESS_IDS + 1] = id
+end
+
+register("auto_aim", "自瞄", 20, 1)
+register("diamond_100", "100钻石", 100, 5, { currency = "GALLERY", diamondPerUnit = 100 })
+register("starter_pack", "新手礼包", 5, 1, { pack = true, beriPerUnit = 150 })
+register("ship_pack", "钻石战舰礼包", 120, 1, { pack = true, diamondPerUnit = 6800 })
+register("berry_50", "50万贝里", 5, 999, { beriPerUnit = 50 })
+register("berry_200", "200万贝里", 18, 999, { beriPerUnit = 200 })
+register("berry_600", "600万贝里", 48, 999, { beriPerUnit = 600 })
+register("berry_2000", "2000万贝里", 96, 999, { beriPerUnit = 2000 })
+register("diamond_200", "200钻石", 10, 99, { diamondPerUnit = 200 })
+register("diamond_500", "500钻石", 18, 99, { diamondPerUnit = 500 })
+register("diamond_1500", "1500钻石", 48, 99, { diamondPerUnit = 1500 })
+register("diamond_3000", "3000钻石", 88, 99, { diamondPerUnit = 3000 })
+register("revive_now", "立即复活", 100, 0, { currency = "GALLERY" })
+register("revive_safe", "免惩罚复活", 5, 0)
+
+local skinNames = {
+  "前进梅丽号", "千里阳光号", "奥罗·杰克逊号", "莫比迪克号", "红色势力号",
+  "黑珍珠号", "飞翔的荷兰人号", "安妮女王复仇号", "沉默玛丽号", "努力号",
 }
+for index, name in ipairs(skinNames) do
+  local premium = index > 5
+  register(string.format("skin_%02d", index), name, premium and 298 or 198, 1, {
+    diamondPrice = premium and 9800 or 6800,
+  })
+end
+
+catalog.ENVIRONMENT_BINDINGS = { studio_test = {}, server_test = {}, production = {} }
 
 local function is_non_empty_string(value)
   return type(value) == "string" and #value > 0
@@ -131,6 +122,10 @@ end
 local function clone_item(base, envBinding, overrideBinding)
   local merged = {
     businessId = base.businessId,
+    name = base.name,
+    pack = base.pack,
+    diamondPrice = base.diamondPrice,
+    beriPerUnit = base.beriPerUnit,
     currency = base.currency,
     currencyCode = base.currencyCode,
     price = base.price,
@@ -186,6 +181,13 @@ local function clone_item(base, envBinding, overrideBinding)
   return merged
 end
 
+function catalog.valid_shop_action(action, id)
+  local item = DEFAULT_ITEMS[id]
+  if action == "show_pack" then return item ~= nil and item.pack == true end
+  if id == "default" then return action == "equip_skin" end
+  return item ~= nil and item.diamondPrice ~= nil and (action == "buy_skin" or action == "equip_skin")
+end
+
 function catalog.is_valid_business_id(businessId)
   return DEFAULT_ITEMS[businessId] ~= nil
 end
@@ -211,7 +213,7 @@ function catalog.build_environment_catalog(environment, overrideBindings)
 
   return {
     environment = envName,
-    orderedIds = { catalog.BUSINESS_IDS.AUTO_AIM, catalog.BUSINESS_IDS.DIAMOND_100 },
+    orderedIds = { table.unpack(catalog.ORDERED_BUSINESS_IDS) },
     items = items,
   }
 end

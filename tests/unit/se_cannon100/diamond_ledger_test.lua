@@ -41,9 +41,13 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
       envCatalog = envCatalog,
       profileStore = store,
       entitlementLedger = ledger,
-      defaultBasis = opts.defaultBasis,
+      defaultBasis = opts.defaultBasis or diamond_ledger.DELIVERY_BASIS.MONOTONIC_CUMULATIVE_COUNT,
     })
-    ledger:register_reconcile_handler(catalog.BUSINESS_IDS.DIAMOND_100, dLedger:create_reconcile_handler())
+    for _, id in ipairs(envCatalog.orderedIds) do
+      if envCatalog.items[id].consumptionMode == catalog.CONSUMPTION_MODES.AMOUNT then
+        ledger:register_reconcile_handler(id, dLedger:create_reconcile_handler())
+      end
+    end
     return dsFixture, store, envCatalog, cFixture, ledger, dLedger
   end
 
@@ -1146,5 +1150,364 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     assert.are.equal("limit_reached_blocked", settle6.grantOutcome)
     assert.are.equal(500, store:get_active_lease("account_a").profile.wallet.diamondBalance)
     assert.are.equal(5, store:get_active_lease("account_a").profile.entitlements.creditedCounts.diamond_100)
+  end)
+  it("M2 商城礼包购肤后两包钻石丢回包、换服接管与重放仍为 200", function()
+    local backend, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    local first = acquire_account(store, "account_a", "e1", "srv-1", 10)
+    assert.are.equal(0, first.profile.wallet.diamondBalance)
+    local pack = { ok = true, hasCommodity = true, isSimulated = true }
+    local granted = ledger:reconcile_business_item({
+      accountKey = "account_a", entryId = "e1", businessId = "ship_pack", platformQuery = pack, nowSeconds = 11,
+    })
+    assert.are.equal(6800, granted.profile.wallet.diamondBalance)
+    local purchase = {
+      accountKey = "account_a", entryId = "e1", businessId = "skin_01",
+      action = "buy_skin", operationId = "buy", nowSeconds = 12,
+    }
+    local bought = ledger:shop_action(purchase)
+    assert.is_true(bought.ok)
+    assert.are.equal(0, bought.profile.wallet.diamondBalance)
+    assert.are.equal(11, require("common.m2.ship_stats").resolve(bought.profile).speed)
+    assert.is_true(ledger:shop_action(purchase).idempotentReplay)
+    local function delivery(id)
+      return { ok = true, deliveryId = id, units = 1, isSimulated = true }
+    end
+    backend:queue_update_fault(store:get_active_lease("account_a").storageKey, { kind = "unknown_after_commit" })
+    local paid = ledger:reconcile_business_item({
+      accountKey = "account_a", entryId = "e1", businessId = "diamond_100",
+      platformQuery = delivery("first"), nowSeconds = 13,
+    })
+    assert.are.equal(100, paid.profile.wallet.diamondBalance)
+    assert.is_true(store:release_entry({ accountKey = "account_a", entryId = "e1" }, 14).ok)
+    local _, nextStore, _, _, nextLedger = create_harness({
+      dsFixture = backend, writerTag = "srv-2", bindings = commodity_fixture.shop_catalog(),
+    })
+    acquire_account(nextStore, "account_a", "e2", "srv-2", 15)
+    assert.is_false(ledger:shop_action(purchase).ok)
+    for _, id in ipairs({ "second", "first", "second" }) do
+      local res = nextLedger:reconcile_on_entry({
+        accountKey = "account_a", entryId = "e2", nowSeconds = 16,
+        queryByBusinessId = { ship_pack = pack, diamond_100 = delivery(id) },
+      })
+      assert.is_true(res.ok)
+      assert.are.equal(200, res.profile.wallet.diamondBalance)
+      assert.are.equal("skin_01", res.profile.equipment.skinKey)
+      assert.is_true(res.profile.entitlements.packs.ship_pack.granted)
+    end
+  end)
+  it("M2 商城金豆先到拒钻购，迟到只退实扣一次并保留改装", function()
+    local _, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local function deliver(id)
+      return ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = id, nowSeconds = 11,
+        trigger = "GoodsPurchaseCompleted", platformQuery = { ok = true, hasCommodity = true, isSimulated = true },
+      }).profile
+    end
+    local function action(id, kind)
+      return ledger:shop_action({
+        accountKey = "account_a", entryId = "e1", businessId = id, action = kind,
+        operationId = kind .. id, nowSeconds = 11,
+      })
+    end
+    deliver("ship_pack")
+    assert.are.equal("skin_02", deliver("skin_02").equipment.skinKey)
+    assert.are.equal("already_owned", action("skin_02", "buy_skin").detail)
+    assert.are.equal("insufficient_diamonds", action("skin_10", "buy_skin").detail)
+    assert.is_true(action("skin_01", "buy_skin").ok)
+    assert.is_true(action("skin_02", "equip_skin").ok)
+    for _ = 1, 2 do
+      local profile = deliver("skin_01")
+      assert.are.equal(6800, profile.wallet.diamondBalance)
+      assert.are.equal("skin_02", profile.equipment.skinKey)
+    end
+    local equipped = action("skin_01", "equip_skin")
+    assert.are.equal(11, require("common.m2.ship_stats").resolve(equipped.profile).speed)
+    assert.are.equal(6800, equipped.profile.wallet.diamondBalance)
+  end)
+  it("M2 商城按商品分别核对重复购买，复活只加次数，裸库存保留待核对", function()
+    local _, store, _, _, ledger, amounts = create_harness({
+      bindings = commodity_fixture.shop_catalog(), defaultBasis = diamond_ledger.DELIVERY_BASIS.MUTABLE_INVENTORY_ONLY,
+    })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local function check(id, proof)
+      proof.ok, proof.isSimulated = true, true
+      local result = ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = id, nowSeconds = 11, platformQuery = proof,
+      })
+      assert.is_true(result.ok, result.grantOutcome)
+      return result.profile
+    end
+    for _ = 1, 2 do
+      assert.are.equal(200, check("berry_200", { deliveryId = "berry" }).wallet.beriBalance)
+      assert.are.equal(500, check("diamond_500", { deliveryId = "diamonds" }).wallet.diamondBalance)
+      assert.are.equal(2, check("revive_now", { countSemantics = "monotonic_cumulative", count = 2 }).reviveCounts.revive_now)
+      assert.are.equal(1, check("revive_safe", { deliveryId = "safe" }).reviveCounts.revive_safe)
+    end
+    local held = check("revive_now", { count = 5 })
+    assert.are.equal(2, held.reviveCounts.revive_now)
+    assert.is_nil(held.pendingDeath)
+    local pending = held.entitlements.pendingVerifications[1]
+    assert.are.equal("revive_now", pending.businessId)
+    local result = amounts:settle_pending_verification({
+      accountKey = "account_a", entryId = "e1", businessId = "revive_now",
+      verificationId = pending.verificationId, nowSeconds = 12,
+      credential = { credentialType = "platform_confirmation", credentialId = "another" },
+    })
+    assert.is_false(result.ok)
+    assert.are.equal("basis_conflict_rejected", result.reason)
+  end)
+  local function pending_shop()
+    local bindings, runtimeGoods = commodity_fixture.shop_catalog()
+    local _, store, _, _, ledger, amounts = create_harness({ bindings = bindings })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local function observe(id, trigger, count, verificationId)
+      return ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = id, trigger = trigger, nowSeconds = 11,
+        platformQuery = {
+          ok = true, isSimulated = true, sourceKey = "shared", commodityVersion = "v1",
+          countSemantics = "mutable_inventory", count = count, verificationId = verificationId,
+        },
+      })
+    end
+    local function settle(id, verificationId, receipt)
+      return amounts:settle_pending_verification({
+        accountKey = "account_a", entryId = "e1", businessId = id, verificationId = verificationId,
+        credential = { credentialType = "platform_confirmation", credentialId = receipt }, nowSeconds = 12,
+      })
+    end
+    local function item(id)
+      local view = shop_view.new()
+      shop_view.apply_shop_state_sync(view, ledger:build_account_shop_state({
+        accountKey = "account_a", entryId = "e1", runtimeGoods = runtimeGoods,
+      }))
+      return shop_view.get_item_view(view, id)
+    end
+    return store, observe, settle, item
+  end
+
+  it("两种复活同来源、版本、库存及核对号时，分别查重、结算与解锁", function()
+    for _, explicit in ipairs({ false, true }) do
+      local store, observe, settle, item = pending_shop()
+      local key = explicit and "same" or nil
+      local now = observe("revive_now", "GoodsPurchaseCompleted", 1, key)
+      local safe = observe("revive_safe", "GoodsPurchaseCompleted", 1, key)
+      assert.is_true(now.mutated and safe.mutated)
+      assert.is_false(observe("revive_safe", "CommodityObtain", 1, key).mutated)
+      assert.are.equal(1, settle("revive_safe", safe.verificationId, "paid").deltaUnits)
+      assert.are.equal("待核对", item("revive_now").statusLabel)
+      assert.are.equal(1, settle("revive_now", now.verificationId, "paid").deltaUnits)
+      local saved = store:get_active_lease("account_a").profile
+      assert.are.same({ revive_now = 1, revive_safe = 1 }, saved.reviveCounts)
+    end
+  end)
+
+  it("复活购买零库存到获得一份沿用同一线索，确认后重查库存保持解锁", function()
+    local store, observe, settle, item = pending_shop()
+    local first = observe("revive_safe", "GoodsPurchaseCompleted", 0)
+    local second = observe("revive_safe", "CommodityObtain", 1)
+    assert.are.equal(first.verificationId, second.verificationId)
+    assert.are.equal(1, item("revive_safe").pendingVerificationCount)
+    assert.are.equal(1, settle("revive_safe", second.verificationId, "proof").deltaUnits)
+    assert.are.equal(0, settle("revive_safe", first.verificationId, "proof").deltaUnits)
+    observe("revive_safe", "EntryReconcile", 1)
+    assert.are.equal(0, item("revive_safe").pendingVerificationCount)
+    assert.is_true(item("revive_safe").canOpenPanel)
+    assert.are.equal(1, store:get_active_lease("account_a").profile.reviveCounts.revive_safe)
+  end)
+
+  it("复活复购时库存从一到二只留一条待核对，确认后可再次购买", function()
+    local store, observe, settle, item = pending_shop()
+    local first = observe("revive_safe", "GoodsPurchaseCompleted", 0)
+    observe("revive_safe", "CommodityObtain", 1)
+    assert.are.equal(1, settle("revive_safe", first.verificationId, "first").deltaUnits)
+    local purchase = observe("revive_safe", "GoodsPurchaseCompleted", 1)
+    local delivery = observe("revive_safe", "CommodityObtain", 2)
+    assert.are.equal(purchase.verificationId, delivery.verificationId)
+    assert.are.equal(1, item("revive_safe").pendingVerificationCount)
+    assert.are.equal(1, settle("revive_safe", delivery.verificationId, "second").deltaUnits)
+    observe("revive_safe", "EntryReconcile", 2)
+    assert.are.equal(0, item("revive_safe").pendingVerificationCount)
+    assert.is_true(item("revive_safe").canOpenPanel)
+    assert.are.equal(2, store:get_active_lease("account_a").profile.reviveCounts.revive_safe)
+  end)
+
+  it("复购先收到获得通知再收到购买旧库存时仍沿用同一待核对项", function()
+    local _, observe, settle, item = pending_shop()
+    local first = observe("revive_safe", "CommodityObtain", 1)
+    assert.are.equal(1, settle("revive_safe", first.verificationId, "first").deltaUnits)
+    local delivery = observe("revive_safe", "CommodityObtain", 2)
+    local purchase = observe("revive_safe", "GoodsPurchaseCompleted", 1)
+    assert.are.equal(delivery.verificationId, purchase.verificationId)
+    assert.are.equal(1, settle("revive_safe", purchase.verificationId, "second").deltaUnits)
+    observe("revive_safe", "EntryReconcile", 2)
+    assert.is_true(item("revive_safe").canOpenPanel)
+  end)
+
+  it("首笔免惩罚复活凭据误投第二笔时仍待核对，真凭据到账后解锁", function()
+    local store, observe, settle, item = pending_shop()
+    local first = observe("revive_safe", "GoodsPurchaseCompleted", 1)
+    assert.are.equal(1, settle("revive_safe", first.verificationId, "paid-1").deltaUnits)
+    local second = observe("revive_safe", "CommodityObtain", 2)
+    local duplicate = settle("revive_safe", second.verificationId, "paid-1")
+    assert.is_false(duplicate.mutated)
+    assert.are.equal(1, item("revive_safe").pendingVerificationCount)
+    assert.are.equal(1, settle("revive_safe", second.verificationId, "paid-2").deltaUnits)
+    assert.are.equal(0, settle("revive_safe", second.verificationId, "paid-2").deltaUnits)
+    assert.is_true(item("revive_safe").canOpenPanel)
+    local saved = store:read_account_profile({ accountKey = "account_a" }).record
+    assert.are.equal(2, saved.reviveCounts.revive_safe)
+  end)
+
+  it("同一真实凭据能关闭旧档的两条复活线索，重放只加一次且不覆盖原回执", function()
+    local store, observe, settle, item = pending_shop()
+    observe("revive_now", "GoodsPurchaseCompleted", 0, "old:1")
+    observe("revive_now", "CommodityObtain", 1, "old:2")
+    assert.are.equal(2, item("revive_now").pendingVerificationCount)
+    assert.are.equal(1, settle("revive_now", "old:1", "tx").deltaUnits)
+    assert.are.equal(0, settle("revive_now", "old:2", "tx").deltaUnits)
+    assert.are.equal(0, settle("revive_now", "old:2", "tx").deltaUnits)
+    assert.are.equal(0, item("revive_now").pendingVerificationCount)
+    assert.is_true(item("revive_now").canOpenPanel)
+    local saved = store:get_active_lease("account_a").profile
+    assert.are.equal("old:1", saved.entitlements.deliveryEvidence.revive_now.deliveries.tx.verificationId)
+    assert.are.equal(1, saved.reviveCounts.revive_now)
+  end)
+
+  it("带逗号单号与两笔复活交付互不吞单，旧批次回执重放不再加次", function()
+    local _, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local function deliver(...)
+      local rows = {}
+      for _, id in ipairs({ ... }) do rows[#rows + 1] = { deliveryId = id } end
+      local result = ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = "revive_safe", nowSeconds = 12,
+        platformQuery = { ok = true, isSimulated = true, deliveries = rows },
+      })
+      assert.is_true(result.ok)
+      return store:get_active_lease("account_a").profile.reviveCounts.revive_safe
+    end
+    assert.are.equal(1, deliver("a,b"))
+    assert.are.equal(3, deliver("a", "b"))
+    assert.are.equal(3, deliver("b", "a", "a,b"))
+    assert.is_true(store:apply_account_mutation({
+      accountKey = "account_a", entryId = "e1",
+      opId = "revive_safe:dlv:old,x", opType = "revive_safe_unique_delivery_credit",
+      mutator = function(draft)
+        draft.reviveCounts.revive_safe = 4
+        return true, { appliedDeliveryIds = { "old,x" }, deltaUnits = 1 }
+      end,
+    }, 13).ok)
+    assert.are.equal(4, deliver("old,x"))
+    assert.are.equal(6, deliver("old", "x"))
+  end)
+
+  it("复活交付从商城与成长入口交错重放，同一凭据只加一次", function()
+    local _, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local growth = require("server.rules.growth_ledger").new({ profileStore = store })
+    local function credit(id)
+      local result = growth:credit_revive_count({
+        accountKey = "account_a", entryId = "e1", businessId = "revive_safe", deliveryId = id,
+      }, 11)
+      assert.is_true(result.ok)
+      return result.creditedUnits
+    end
+    local function reconcile()
+      local result = ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = "revive_safe", nowSeconds = 11,
+        platformQuery = { ok = true, isSimulated = true, deliveries = { { deliveryId = "a" }, { deliveryId = "b" } } },
+      })
+      assert.is_true(result.ok)
+      return result.profile.reviveCounts.revive_safe
+    end
+    assert.are.equal(1, credit("a"))
+    assert.are.equal(2, reconcile())
+    assert.are.equal(0, credit("b"))
+    assert.are.equal(1, credit("c"))
+    assert.are.equal(0, credit("b"))
+    assert.are.equal(3, reconcile())
+  end)
+
+  it("M2 商城达标旧档核对后补弹，展示、购买和发放分开持久化", function()
+    for _, quarters in ipairs({ 299, 300, 301 }) do
+      local backend, store, _, goods, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+      seed_legacy_shop(backend)
+      local old = backend:peek_raw(TEST_ISOLATION.dataStoreName, TEST_ISOLATION.testScope, "account_a")
+      old.growth = { level = 2, xpQuarters = quarters, skills = { 10 }, choices = { 1, 19, 23 } }
+      backend:seed_raw(TEST_ISOLATION.dataStoreName, TEST_ISOLATION.testScope, "account_a", old)
+      acquire_account(store, "account_a", "e1", "srv-1", 10)
+      local function offer(current, entry, id)
+        local view = shop_view.new()
+        shop_view.apply_shop_state_sync(view, current:build_account_shop_state({
+          accountKey = "account_a", entryId = entry, runtimeGoods = goods:get_goods(),
+        }))
+        return shop_view.get_item_view(view, id).offer
+      end
+      local query = { ok = true, hasCommodity = false, count = 0, isSimulated = true }
+      local function reconcile(current, entry)
+        return current:reconcile_on_entry({
+          accountKey = "account_a", entryId = entry, nowSeconds = entry == "e1" and 14 or 18,
+          queryByBusinessId = { starter_pack = query, ship_pack = query },
+        })
+      end
+      assert.is_false(offer(ledger, "e1", "starter_pack"))
+      reconcile(ledger, "e1")
+      assert.are.equal(quarters >= 300, offer(ledger, "e1", "starter_pack"))
+      assert.is_true(offer(ledger, "e1", "ship_pack"))
+      local shown = ledger:shop_action({
+        accountKey = "account_a", entryId = "e1", businessId = "ship_pack", action = "show_pack",
+        operationId = "open", nowSeconds = 15,
+      })
+      assert.is_true(shown.profile.entitlements.packs.ship_pack.shown)
+      assert.is_false(shown.profile.entitlements.packs.ship_pack.purchased)
+      assert.is_false(shown.profile.entitlements.packs.ship_pack.granted)
+      assert.is_true(store:release_entry({ accountKey = "account_a", entryId = "e1" }, 16).ok)
+      local _, nextStore, _, _, nextLedger = create_harness({
+        dsFixture = backend, writerTag = "srv-2", bindings = commodity_fixture.shop_catalog(),
+      })
+      acquire_account(nextStore, "account_a", "e2", "srv-2", 17)
+      reconcile(nextLedger, "e2")
+      assert.is_false(offer(nextLedger, "e2", "ship_pack"))
+      query.hasCommodity = true
+      for _ = 1, 2 do
+        local profile = reconcile(nextLedger, "e2").profile
+        assert.is_true(profile.entitlements.packs.ship_pack.purchased)
+        assert.is_true(profile.entitlements.packs.ship_pack.granted)
+        assert.are.equal(7075, profile.wallet.diamondBalance)
+        assert.are.equal(150, profile.wallet.beriBalance)
+        assert.is_false(offer(nextLedger, "e2", "starter_pack"))
+      end
+    end
+  end)
+  it("M2 商城十款皮肤逐款实扣，倒序金豆补发与重放共返 83000 钻", function()
+    local _, store, _, _, ledger = create_harness({ bindings = commodity_fixture.shop_catalog() })
+    acquire_account(store, "account_a", "e1", "srv-1", 10)
+    local function grant(id, query)
+      query.isSimulated, query.ok = true, true
+      return ledger:reconcile_business_item({
+        accountKey = "account_a", entryId = "e1", businessId = id, platformQuery = query, nowSeconds = 11,
+      }).profile
+    end
+    grant("diamond_3000", { deliveryId = "large", units = 27 })
+    assert.are.equal(83000, grant("diamond_500", { deliveryId = "small", units = 4 }).wallet.diamondBalance)
+    for i = 1, 10 do
+      local id = string.format("skin_%02d", i)
+      local bought = ledger:shop_action({
+        accountKey = "account_a", entryId = "e1", businessId = id,
+        action = "buy_skin", operationId = id, nowSeconds = 11,
+      })
+      assert.is_true(bought.ok)
+      assert.are.equal(id, bought.profile.equipment.skinKey)
+      assert.are.equal(i <= 5 and 6800 or 9800, bought.opResult.paid)
+    end
+    assert.are.equal(0, store:get_active_lease("account_a").profile.wallet.diamondBalance)
+    for _ = 1, 2 do
+      for i = 10, 1, -1 do
+        local profile = grant(string.format("skin_%02d", i), { hasCommodity = true })
+        assert.are.equal("skin_10", profile.equipment.skinKey)
+      end
+      assert.are.equal(83000, store:get_active_lease("account_a").profile.wallet.diamondBalance)
+    end
   end)
 end)
