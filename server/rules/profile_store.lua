@@ -1434,12 +1434,16 @@ local function select_renew_token(active, requireDeferred)
   return selected
 end
 
--- 任一笔续租的写入或回读仍在途时，同一租约不得再派发新的续租写读。
+-- 续租的在途派发独立于令牌登记计数：令牌可被新确认结算，但底层网络调用返回前仍须约束同租约派发。
 local function renew_token_in_flight(active)
+  local kind = nil
+  if (active.renewReadsInFlight or 0) > 0 then kind = "read"
+  elseif (active.renewWritesInFlight or 0) > 0 then kind = "update" end
   for _, token in pairs(renew_tokens(active)) do
-    if token.reading or token.status == "writing" then return true end
+    if token.reading then kind = kind or "read"
+    elseif token.status == "writing" then kind = kind or "update" end
   end
-  return false
+  return kind
 end
 
 -- 只有已确认快照的租约有效期覆盖了某笔未决续租可能延长到的全部时刻，
@@ -1455,7 +1459,7 @@ local function settle_covered_renew_tokens(active, confirmedProfile, coveringTok
   local dropped = false
   for id, token in pairs(tokens) do
     local ordered = coveringTokenId == nil or token.id < coveringTokenId
-    if ordered and token.status == "uncertain" and token.transformed
+    if ordered and (token.status == "uncertain" or token.status == "writing") and token.transformed
       and token.unconfirmedUntilSeconds ~= nil
       and confirmedProfile.revision > token.startRevision
       and lease.expiresAtSeconds >= token.unconfirmedUntilSeconds then
@@ -1592,6 +1596,19 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       attempts = attempts,
     }
   end
+  local function renew_readback_owner_lost(latestRecord, attempts)
+    if type(latestRecord) ~= "table" or type(latestRecord.lease) ~= "table" then return nil end
+    local lease = latestRecord.lease
+    if lease.ownerId == active.ownerId and lease.epoch == active.epoch then return nil end
+    if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+      recoveredFromUnknown = true,
+      attempts = attempts,
+    }
+  end
   -- 未确认续租的最晚可能到期是硬边界：即使仍在共享冷却中也必须先失权。
   if active.renewUnconfirmedUntilSeconds and currentNow >= active.renewUnconfirmedUntilSeconds then
     return expire()
@@ -1628,14 +1645,22 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     return expire()
   end
   -- 已有续租写入或回读在途时，同一租约不得再派发新的续租写读，等本次结果落地后再继续。
-  if renew_token_in_flight(active) then
+  local inFlightKind = renew_token_in_flight(active)
+  if inFlightKind then
+    local denied = self.governor:record_inflight_denial(
+      governedNow,
+      inFlightKind,
+      datastore_governor.PRIORITY.RENEWAL,
+      datastore_governor.QUEUE_RETRY_AFTER_SECONDS
+    )
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
       retryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
       sharedRetryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
-      retryAtSeconds = currentNow + datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+      retryAtSeconds = denied and denied.retryAtSeconds
+        or (currentNow + datastore_governor.QUEUE_RETRY_AFTER_SECONDS),
       transformRan = false,
       notDispatched = true,
       queued = true,
@@ -1650,6 +1675,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     if token then
       token.readbackDeferred = false
       token.reading = true
+      active.renewReadsInFlight = (active.renewReadsInFlight or 0) + 1
       refresh_renew_tracking(active)
       local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
         nowSeconds = currentNow,
@@ -1657,6 +1683,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         retryKey = retryKey,
         priority = datastore_governor.PRIORITY.RENEWAL,
       })
+      active.renewReadsInFlight = (active.renewReadsInFlight or 1) - 1
       token.reading = false
       refresh_renew_tracking(active)
       currentNow = resolve_now(self, currentNow)
@@ -1668,6 +1695,10 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
           recoveredFromUnknown = true,
           attempts = 1,
         }
+      end
+      if recOk then
+        local observedLost = renew_readback_owner_lost(latestRecord, 1)
+        if observedLost then return observedLost end
       end
       if currentNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
       if renew_tokens(active)[token.id] ~= token then
@@ -1726,12 +1757,14 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       local readMetadata
       if token then
         token.reading = true
+        active.renewReadsInFlight = (active.renewReadsInFlight or 0) + 1
         local recOk, latestRecord, latestKeyInfo, _, metadata = read_without_cache(self, active.storageKey, {
           nowSeconds = currentNow,
           readKind = "unknown_readback",
           retryKey = retryKey,
           priority = datastore_governor.PRIORITY.RENEWAL,
         })
+        active.renewReadsInFlight = (active.renewReadsInFlight or 1) - 1
         readMetadata = metadata
         token.reading = false
         currentNow = resolve_now(self, currentNow)
@@ -1743,6 +1776,10 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
             recoveredFromUnknown = true,
             attempts = 1,
           }
+        end
+        if recOk then
+          local observedLost = renew_readback_owner_lost(latestRecord, 1)
+          if observedLost then return observedLost end
         end
         if currentNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
         if renew_tokens(active)[token.id] ~= token then
@@ -1817,6 +1854,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     readbackDeferred = false,
   }
   tokens[attemptToken.id] = attemptToken
+  active.renewWritesInFlight = (active.renewWritesInFlight or 0) + 1
   local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue, attemptNow)
     attemptToken.attemptAtSeconds = attemptNow
     attemptToken.unconfirmedUntilSeconds = attemptNow + self.leaseTtlSeconds
@@ -1834,6 +1872,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     accountKey = accountKey,
     priority = datastore_governor.PRIORITY.RENEWAL,
   })
+  active.renewWritesInFlight = (active.renewWritesInFlight or 1) - 1
   if self.activeLeases[accountKey] ~= active then
     return {
       ok = false,
@@ -1841,6 +1880,13 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       reason = profile_schema.CANCEL_REASON.LEASE_LOST,
       attempts = outcome.attempts,
     }
+  end
+  if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN
+    and tokens[attemptToken.id] ~= attemptToken then
+    -- 写入在途期间另一笔确认已覆盖并结算本令牌，不再重复核对，按当前确认状态回报。
+    local finishedNow = resolve_now(self, nowSeconds)
+    if finishedNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
+    return renew_recovered_success(outcome.attempts)
   end
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
@@ -1886,12 +1932,14 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         refresh_renew_tracking(active)
       else
         attemptToken.reading = true
+        active.renewReadsInFlight = (active.renewReadsInFlight or 0) + 1
         local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
           nowSeconds = readbackNow,
           readKind = "unknown_readback",
           retryKey = retryKey,
           priority = datastore_governor.PRIORITY.RENEWAL,
         })
+        active.renewReadsInFlight = (active.renewReadsInFlight or 1) - 1
         attemptToken.reading = false
         if self.activeLeases[accountKey] ~= active then
           return {
@@ -1902,6 +1950,12 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
             attempts = outcome.attempts,
           }
         end
+        if recOk then
+          local observedLost = renew_readback_owner_lost(latestRecord, outcome.attempts)
+          if observedLost then return observedLost end
+        end
+        local settledNow = resolve_now(self, readbackNow)
+        if settledNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
         if tokens[attemptToken.id] ~= attemptToken then
           -- 回读挂起期间另一笔已确认的续租覆盖并结算了本令牌。
           return renew_recovered_success(outcome.attempts)

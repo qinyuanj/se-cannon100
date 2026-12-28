@@ -1434,9 +1434,11 @@ describe("DataStore 共享准入回归", function()
     local active = store.activeLeases["alpha"]
     assert.are.equal(155, active.renewUnconfirmedUntilSeconds)
     assert.is_true(next(active.renewAttempts) ~= nil)
+    assert.are.equal(1, active.renewReadsInFlight)
 
     local callsWhileReading = #backend.calls
     now = 120
+    local admissionBeforeWrite = store.governor:snapshot(now).admission
     local blockedWrite = store:renew_lease("alpha", alpha.entryId, now)
     assert.is_false(blockedWrite.ok)
     assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, blockedWrite.status)
@@ -1444,12 +1446,21 @@ describe("DataStore 共享准入回归", function()
     assert.is_true(blockedWrite.queued)
     assert.are.equal("renew_in_flight", blockedWrite.admissionReason)
     assert.are.equal(callsWhileReading, #backend.calls)
+    local admissionAfterWrite = store.governor:snapshot(now).admission
+    assert.are.equal(admissionBeforeWrite.notDispatched + 1, admissionAfterWrite.notDispatched)
+    assert.are.equal(admissionBeforeWrite.queued + 1, admissionAfterWrite.queued)
+    assert.are.equal(admissionBeforeWrite.deniedRenewInFlight + 1, admissionAfterWrite.deniedRenewInFlight)
+    assert.are.equal(admissionBeforeWrite.deniedConcurrency, admissionAfterWrite.deniedConcurrency)
     now = 150
+    local admissionBeforeRead = store.governor:snapshot(now).admission
     local blockedRead = store:renew_lease("alpha", alpha.entryId, now)
     assert.is_false(blockedRead.ok)
     assert.is_true(blockedRead.notDispatched)
     assert.are.equal("renew_in_flight", blockedRead.admissionReason)
     assert.are.equal(callsWhileReading, #backend.calls, "已领取回读的令牌不得触发第二笔 Get 或 Update")
+    local admissionAfterRead = store.governor:snapshot(now).admission
+    assert.are.equal(admissionBeforeRead.notDispatched + 1, admissionAfterRead.notDispatched)
+    assert.are.equal(admissionBeforeRead.queued + 1, admissionAfterRead.queued)
 
     local newer = mutation(store, alpha, "op-during-renew-readback", now)
     assert.is_true(newer.ok)
@@ -1458,6 +1469,15 @@ describe("DataStore 共享准入回归", function()
     assert.is_nil(active.renewUnconfirmedUntilSeconds)
     assert.is_nil(active.renewReadbackRequired)
     assert.is_not_nil(store:get_confirmed_lease("alpha", now))
+    assert.are.equal(0, table_count(active.renewAttempts))
+    assert.are.equal(1, active.renewReadsInFlight, "令牌已结算但底层 Get 仍在途，在途计数须独立保留")
+    local callsAfterMutation = #backend.calls
+    local blockedAfterSettle = store:renew_lease("alpha", alpha.entryId, now)
+    assert.is_false(blockedAfterSettle.ok)
+    assert.is_true(blockedAfterSettle.notDispatched)
+    assert.is_true(blockedAfterSettle.queued)
+    assert.are.equal("renew_in_flight", blockedAfterSettle.admissionReason)
+    assert.are.equal(callsAfterMutation, #backend.calls, "已结算令牌的旧 Get 尚未返回时不得派发新续租")
     local callsBeforeResume = #backend.calls
     local resumed, oldResult = coroutine.resume(oldRenew)
     assert.is_true(resumed)
@@ -1466,11 +1486,65 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(3, oldResult.revision)
     assert.are.equal(195, oldResult.expiresAtSeconds)
     assert.are.equal(callsBeforeResume, #backend.calls)
+    assert.are.equal(0, active.renewReadsInFlight)
     assert.are.equal(3, active.profile.revision)
     assert.are.equal(195, active.expiresAtSeconds)
     assert.are.equal(3, backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha").revision)
     assert.are.equal(0, #store:tick_renewals(156), "新确认到期点之前不得按旧令牌的 155 秒误判到期")
     assert.is_not_nil(store:get_active_lease("alpha"))
+  end)
+
+  it("B 旧续租立即核对在覆盖确认也已过期后返回失权，不交回过期成功回执", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-cover-expired"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalGet = store.storage.get
+    local pauseNext = false
+    store.storage.get = function(...)
+      local values = table.pack(originalGet(...))
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("old-renew-read-snapshot")
+      end
+      return table.unpack(values, 1, values.n)
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    pauseNext = true
+    now = 120
+    local oldRenew = coroutine.create(function() return store:renew_lease("alpha", alpha.entryId, now) end)
+    local started, marker = coroutine.resume(oldRenew)
+    assert.is_true(started)
+    assert.are.equal("old-renew-read-snapshot", marker)
+    local active = store.activeLeases["alpha"]
+    assert.are.equal(165, active.renewUnconfirmedUntilSeconds)
+    assert.are.equal(1, active.renewReadsInFlight)
+    local committed = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.are.equal(2, committed.revision)
+    assert.are.equal(165, committed.lease.expiresAtSeconds)
+
+    now = 125
+    local newer = mutation(store, alpha, "op-covering-renew", now)
+    assert.is_true(newer.ok)
+    assert.are.equal(3, newer.revision)
+    assert.are.equal(170, newer.profile.lease.expiresAtSeconds)
+    assert.are.equal(0, table_count(active.renewAttempts))
+    assert.are.equal(1, active.renewReadsInFlight)
+
+    now = 171
+    local resumed, oldResult = coroutine.resume(oldRenew)
+    assert.is_true(resumed)
+    assert.is_false(oldResult.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, oldResult.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, oldResult.reason)
+    assert.is_false(oldResult.transformRan)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.is_nil(store:get_confirmed_lease("alpha", now))
+    assert.are.equal(0, active.renewReadsInFlight)
   end)
 
   it("B 释放核对收到前任租约的旧快照时保留当前租约，待新回读确认离场回执", function()
@@ -1836,6 +1910,127 @@ describe("DataStore 共享准入回归", function()
     local confirmed = store:get_confirmed_lease("alpha", now)
     assert.is_not_nil(confirmed)
     assert.are.equal(2, confirmed.profile.revision)
+  end)
+
+  it("B 续租写回包在途时业务变更覆盖旧到期边界，按新确认租约调度且旧回包落地不误判失权", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-writing-covered"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalUpdate = store.storage.update
+    local pauseNextUpdate = false
+    store.storage.update = function(...)
+      local ok, value, keyInfo = pcall(originalUpdate, ...)
+      if not ok then error(value, 0) end
+      if pauseNextUpdate then
+        pauseNextUpdate = false
+        coroutine.yield("renew-success-waiting")
+      end
+      return value, keyInfo
+    end
+    pauseNextUpdate = true
+    now = 110
+    local oldRenew = coroutine.create(function() return store:renew_lease("alpha", alpha.entryId, now) end)
+    local started, marker = coroutine.resume(oldRenew)
+    assert.is_true(started)
+    assert.are.equal("renew-success-waiting", marker)
+    local active = store.activeLeases["alpha"]
+    assert.are.equal("writing", active.renewAttempts[1].status)
+    assert.are.equal(155, active.renewUnconfirmedUntilSeconds)
+    assert.are.equal(1, active.renewWritesInFlight)
+
+    now = 150
+    local covering = mutation(store, alpha, "op-cover-writing-renew", now)
+    assert.is_true(covering.ok)
+    assert.are.equal(3, covering.revision)
+    assert.are.equal(195, covering.profile.lease.expiresAtSeconds)
+    assert.are.equal(0, table_count(active.renewAttempts))
+    assert.is_nil(active.renewUnconfirmedUntilSeconds)
+    assert.are.equal(1, active.renewWritesInFlight)
+
+    now = 156
+    assert.are.equal(0, #store:tick_renewals(now), "旧令牌的 155 秒边界不得压过新确认的 195 秒到期")
+    assert.is_not_nil(store:get_active_lease("alpha"))
+    local blocked = store:renew_lease("alpha", alpha.entryId, now)
+    assert.is_true(blocked.notDispatched)
+    assert.are.equal("renew_in_flight", blocked.admissionReason)
+
+    now = 157
+    local resumed, oldResult = coroutine.resume(oldRenew)
+    assert.is_true(resumed)
+    assert.is_true(oldResult.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.COMMITTED, oldResult.status)
+    assert.are.equal(1, oldResult.epoch)
+    assert.are.equal(3, oldResult.revision)
+    assert.are.equal(195, oldResult.expiresAtSeconds)
+    assert.are.equal(0, active.renewWritesInFlight)
+    assert.are.equal(3, active.profile.revision)
+    assert.are.equal(195, active.expiresAtSeconds)
+    assert.is_not_nil(store:get_confirmed_lease("alpha", now))
+  end)
+
+  it("B 旧续租立即回读被覆盖后读到新持有者，按接管返回 LEASE_LOST 并清除旧会话", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-readback-takeover"),
+      isolation = isolation(), nowClock = function() return now end, leaseTtlSeconds = 45,
+    })
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    local originalGet = store.storage.get
+    local pauseNext = false
+    store.storage.get = function(...)
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("old-renew-read-before-takeover")
+      end
+      return originalGet(...)
+    end
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    pauseNext = true
+    now = 110
+    local oldRenew = coroutine.create(function() return store:renew_lease("alpha", alpha.entryId, now) end)
+    local started, marker = coroutine.resume(oldRenew)
+    assert.is_true(started)
+    assert.are.equal("old-renew-read-before-takeover", marker)
+    local active = store.activeLeases["alpha"]
+    assert.are.equal(1, active.renewReadsInFlight)
+
+    now = 150
+    local covering = mutation(store, alpha, "op-cover-before-takeover", now)
+    assert.is_true(covering.ok)
+    assert.are.equal(3, covering.revision)
+    assert.are.equal(195, covering.profile.lease.expiresAtSeconds)
+    assert.are.equal(0, table_count(active.renewAttempts))
+
+    local takeoverNow = 196
+    local otherStore = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "renew-readback-new-holder"),
+      isolation = isolation(), nowClock = function() return takeoverNow end, leaseTtlSeconds = 45,
+    })
+    local replacement = account("alpha", "entry-takeover")
+    replacement.ownerId = "owner-takeover"
+    local reacquired = otherStore:acquire_entry(replacement, takeoverNow)
+    assert.is_true(reacquired.ok)
+    assert.are.equal(2, reacquired.epoch)
+
+    now = takeoverNow
+    local resumed, oldResult = coroutine.resume(oldRenew)
+    assert.is_true(resumed)
+    assert.is_false(oldResult.ok)
+    assert.are.equal(profile_schema.COMMIT_STATUS.CANCELLED, oldResult.status)
+    assert.are.equal(profile_schema.CANCEL_REASON.LEASE_LOST, oldResult.reason)
+    assert.is_true(oldResult.recoveredFromUnknown)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.are.equal(0, active.renewReadsInFlight)
+    local cold = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.are.equal(2, cold.lease.epoch)
+    assert.are.equal("owner-takeover", cold.lease.ownerId)
   end)
 
   it("B 同一 Store 已换代时，旧续租回读不得对新会话返回成功", function()

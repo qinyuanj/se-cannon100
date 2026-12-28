@@ -91,6 +91,7 @@ function governor.new(config)
       deniedCooldown = 0,
       deniedConcurrency = 0,
       deniedProbeInProgress = 0,
+      deniedRenewInFlight = 0,
     },
   }, Methods)
   return self
@@ -114,6 +115,8 @@ function Methods:_deny(reason, nowSeconds, kind, priority, queued, retryAfterSec
     stats.deniedCooldown = stats.deniedCooldown + 1
   elseif reason == "probe_in_progress" then
     stats.deniedProbeInProgress = stats.deniedProbeInProgress + 1
+  elseif reason == "renew_in_flight" then
+    stats.deniedRenewInFlight = stats.deniedRenewInFlight + 1
   else
     stats.deniedConcurrency = stats.deniedConcurrency + 1
   end
@@ -313,6 +316,19 @@ function Methods:record_cooldown_denial(nowSeconds, kind, priority, retryAfterSe
     kind == "read" and "read" or "update",
     priority,
     false,
+    retryAfterSeconds
+  )
+  return denied
+end
+
+-- 同一租约的续租写入或回读仍在途时，调用方已确认本次续租不派发，这里只补记账。
+function Methods:record_inflight_denial(nowSeconds, kind, priority, retryAfterSeconds)
+  local _, denied = self:_deny(
+    "renew_in_flight",
+    nowSeconds,
+    kind == "read" and "read" or "update",
+    priority,
+    true,
     retryAfterSeconds
   )
   return denied

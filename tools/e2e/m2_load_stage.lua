@@ -108,6 +108,7 @@ return function(engine, bridge, full, persistent)
       deniedCooldown = admission.deniedCooldown or 0,
       deniedConcurrency = admission.deniedConcurrency or 0,
       deniedProbeInProgress = admission.deniedProbeInProgress or 0,
+      deniedRenewInFlight = admission.deniedRenewInFlight or 0,
     }
     stats.dispatches = dispatches.actual
     stats.readDispatches = dispatches.reads
@@ -266,9 +267,16 @@ return function(engine, bridge, full, persistent)
     if frame and frame.retryState and frame.requestKey then
       if not ok then
         -- 写入失败后的核对读不替代原 Update；核对失败也不得抹掉写入待核对状态。
-        if prior ~= "update" then frame.retryState[frame.requestKey] = "read" end
+        if prior ~= "update" then
+          frame.retryState[frame.requestKey] = "read"
+          if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
+        end
       elseif prior == "read" then
-        frame.retryState[frame.requestKey] = nil
+        local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
+        if failedSeq == nil or frame.callSeq == nil or failedSeq <= frame.callSeq then
+          frame.retryState[frame.requestKey] = nil
+          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
+        end
       end
     end
     if not ok then
@@ -306,11 +314,17 @@ return function(engine, bridge, full, persistent)
     end)
     stats.writing = stats.writing - 1
     if frame and frame.retryState and frame.requestKey then
+      local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
+      local staleCompletion = failedSeq ~= nil and frame.callSeq ~= nil and failedSeq > frame.callSeq
       if ok and value ~= nil then
-        frame.retryState[frame.requestKey] = nil
-      else
+        if not staleCompletion then
+          frame.retryState[frame.requestKey] = nil
+          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
+        end
+      elseif not staleCompletion then
         -- 空回包也被存储层视为结果未知，后续真实派发属于重试。
         frame.retryState[frame.requestKey] = "update"
+        if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
       end
     end
     if not ok then
@@ -333,13 +347,18 @@ return function(engine, bridge, full, persistent)
     local original = store[name]
     if type(original) ~= "function" then return end
     local failed = {}
+    local failedBy = {}
+    local callSeq = 0
     store[name] = function(self, ...)
+      callSeq = callSeq + 1
+      local seq = callSeq
       local args = table.pack(...)
       local stage = stageFor(args)
       local key = keyFor(args)
       if name == "release_entry" then stats.releaseAttempts = stats.releaseAttempts + 1 end
       local frame = {
-        stage = stage, retryState = failed, requestKey = key, counterField = counterField,
+        stage = stage, retryState = failed, failedBy = failedBy, requestKey = key,
+        counterField = counterField, callSeq = seq,
       }
       local results = table.pack(try_with_frame(frame, original, self, ...))
       if not results[1] then error(results[2], 0) end
@@ -351,8 +370,11 @@ return function(engine, bridge, full, persistent)
         and first.status == schema.COMMIT_STATUS.CANCELLED
         and first.reason == schema.CANCEL_REASON.ABORTED_BY_MUTATOR
         and first.notDispatched ~= true
-      if key and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
+      -- 较早调用迟到返回时不得清掉之后已登记的新失败，只有本次或更早代的失败才随之结算。
+      local newerFailure = key ~= nil and failedBy[key] ~= nil and failedBy[key] > seq
+      if key and not newerFailure and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
         failed[key] = nil
+        failedBy[key] = nil
       end
       if name == "release_entry" and unsuccessful then stats.releaseFailures = stats.releaseFailures + 1 end
       return table.unpack(results, 2, results.n)

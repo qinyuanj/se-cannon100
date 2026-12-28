@@ -578,6 +578,59 @@ describe("样板负载 PC 探针", function()
     assert.is_true(stats.mutationRetries > 0)
   end)
 
+  it("J 续租核对在途门禁计入探针未派发与排队统计，且不虚增派发或共享并发拒绝", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadreinflight"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_renewinflight", scope, "world")
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    bus.now = 100
+    local alpha = {
+      accountKey = "alpha", entryId = "renew-inflight-a", ownerId = "owner-renew-inflight",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local probeGet = storage.get
+    local pauseNext = false
+    storage.get = function(...)
+      local values = table.pack(probeGet(...))
+      if pauseNext then
+        pauseNext = false
+        coroutine.yield("probe-renew-readback")
+      end
+      return table.unpack(values, 1, values.n)
+    end
+    datastore:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    pauseNext = true
+    bus.now = 110
+    local oldRenew = coroutine.create(function() return store:renew_lease("alpha", alpha.entryId, bus.now) end)
+    local started, marker = coroutine.resume(oldRenew)
+    assert.is_true(started)
+    assert.equal("probe-renew-readback", marker)
+
+    local baseline = bridge.readLoadStats()
+    bus.now = 120
+    local blocked = store:renew_lease("alpha", alpha.entryId, bus.now)
+    assert.is_false(blocked.ok)
+    assert.is_true(blocked.notDispatched)
+    assert.is_true(blocked.queued)
+    assert.equal("renew_in_flight", blocked.admissionReason)
+    local after = bridge.readLoadStats()
+    assert.equal(baseline.dispatches.actual, after.dispatches.actual, "门禁拒绝不得产生底层派发")
+    assert.equal(baseline.admission.notDispatched + 1, after.admission.notDispatched)
+    assert.equal(baseline.admission.queued + 1, after.admission.queued)
+    assert.equal(baseline.admission.deniedRenewInFlight + 1, after.admission.deniedRenewInFlight)
+    assert.equal(baseline.admission.deniedConcurrency, after.admission.deniedConcurrency)
+
+    local resumed, oldResult = coroutine.resume(oldRenew)
+    assert.is_true(resumed)
+    assert.is_true(oldResult.ok)
+    assert.is_true(oldResult.recoveredFromUnknown)
+    assert.equal(2, oldResult.revision)
+  end)
+
   it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadacquirestats"
