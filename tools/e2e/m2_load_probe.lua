@@ -37,6 +37,7 @@ local knownReasons = {
 for _, reason in pairs(require("server.rules.profile_schema").CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
 local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
+local finalSample, matched, autoMatched, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
 local windows = {}
@@ -274,8 +275,12 @@ function probe.aim(redeploy)
   return probe.read()
 end
 
+local function with_match(line)
+  return line .. " matched=" .. tostring(matched == true) .. " autoMatched=" .. tostring(autoMatched == true)
+end
+
 function probe.firing()
-  return firingSample or probe.read()
+  return firingSample and with_match(firingSample) or probe.read()
 end
 
 local function supervise()
@@ -297,8 +302,8 @@ local function supervise()
   end
   if reason then
     stats.stopReason = reason
-    firingSample = probe.read()
-    print("M2_LOAD STOP " .. firingSample)
+    firingSample = read_sample()
+    print("M2_LOAD STOP " .. probe.firing())
     probe.stop()
   else
     advance_aim(at)
@@ -347,11 +352,7 @@ local function summarize_reasons(items)
   return table.concat(fields, ",")
 end
 
-function probe.read(clientHit)
-  if clientHit then
-    stats.matched = tostring(hits[clientHit] ~= nil)
-    stats.autoMatched = tostring(hits[clientHit] == "autoHits")
-  end
+function read_sample()
   local at = stopped or now()
   local ships, outside, units = main.shipBody:list_ship_poses(), 0, 0
   for _, ship in ipairs(ships) do
@@ -403,11 +404,19 @@ function probe.read(clientHit)
   for key, value in pairs(stats) do fields[#fields + 1] = key .. "=" .. value end
   local line = table.concat(fields, " ")
   if cleaned then
-    print("M2_LOAD RESULT " .. line)
-    probe.read = function() return line end
-    batch, hits, autoSalvos = nil, nil, nil
+    finalSample = line
+    print("M2_LOAD RESULT " .. with_match(line))
+    batch, autoSalvos = nil, nil
   end
   return line
+end
+
+function probe.read(clientHit)
+  if clientHit then
+    matched = hits[clientHit] ~= nil
+    autoMatched = hits[clientHit] == "autoHits"
+  end
+  return with_match(finalSample or read_sample())
 end
 
 main.loadProbe = probe

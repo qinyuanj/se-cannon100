@@ -1,6 +1,21 @@
 # 由 m0_smoke.ps1 -Scenario Load8/Load32/Load64/Load100 调用。
+function Invoke-M2Query([string]$Platform, [string]$Command) {
+  $deadline = [DateTime]::UtcNow.AddSeconds(105)
+  do {
+    try {
+      return Invoke-DuelCode $Platform $Command
+    } catch {
+      if ("$_" -notmatch "EDITOR_MAIN_THREAD_BUSY|RPC_TIMEOUT|CONNECTION_ERROR" -or
+          [DateTime]::UtcNow -ge $deadline) { throw }
+      Write-Host "[M2] $Platform 读取超时 $($report.phase) $([DateTime]::UtcNow.ToString('o'))"
+      Start-Sleep -Seconds 2
+    }
+  } while ($true)
+}
+
 function Read-M2Load([string]$Command = "read()") {
-  $line = Invoke-DuelCode server "return require('server.main').loadProbe.$Command"
+  $code = "return require('server.main').loadProbe.$Command"
+  $line = if ($Command -match '^(read|firing)\(') { Invoke-M2Query server $code } else { Invoke-DuelCode server $code }
   $sample = Read-ProbeFields $line M2_LOAD
   if ($sample.run -cne $report.runtime.server.run -or $sample.clients -ne "1") {
     throw "运行号或实连人数不匹配 $line"
@@ -12,7 +27,8 @@ function Read-M2Load([string]$Command = "read()") {
 }
 
 function Read-M2View([string]$Method = "read") {
-  $line = Invoke-DuelCode client "return require('client.main').loadView.$Method()"
+  $code = "return require('client.main').loadView.$Method()"
+  $line = if ($Method -eq "read") { Invoke-M2Query client $code } else { Invoke-DuelCode client $code }
   $view = Read-ProbeFields $line M2_VIEW
   if ($view.run -cne $report.runtime.client.run) { throw "客户端运行号不匹配 $line" }
   $report.loadView = $view

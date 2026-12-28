@@ -152,6 +152,8 @@ describe("样板负载 PC 探针", function()
       assert.equal("true", closed.cleaned)
       assert.equal(7, closed.releaseAttempts)
       assert.equal("true", probe.stop():match("cleaned=(%w+)"))
+      assert.matches("matched=false", probe.read("unknown"))
+      assert.matches("autoMatched=false", probe.firing())
       return formed, probe.firing(), closed
     end
     for _ = 1, 110 do bus:frame(0.1) end
