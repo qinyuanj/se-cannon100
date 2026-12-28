@@ -400,6 +400,29 @@ describe("M1-C2 互杀、双档恢复与余弹清理", function()
     assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
   end)
 
+  it("击沉方续租限流，阵亡方立即离场仍由击沉方补登记并只领一次", function()
+    local bus = start_mutual()
+    local store = bus.bridge.store
+    bus.now = bus.now + 10
+    bus.backendFixture:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    bus.backendFixture:queue_get_fault("alpha", { message = "311" })
+    assert.is_false(store:renew_lease("alpha", bus:session("alpha").entryId, bus.now).ok)
+    local death = exchange(bus)
+    local departed = bus:session("bravo")
+    bus.server:remove_bot("bravo")
+    bus:drain()
+    bus:step(1.5)
+    bus:drain()
+    local saved = store:read_account_profile(departed).record
+    assert.is_nil(saved.lease.ownerId)
+    assert.are.equal(death.id, saved.reconciliation.outgoingDeaths[1].deathId)
+    local incoming = bus:profile("alpha").reconciliation.incomingKills
+    assert.are.equal(1, #incoming)
+    assert.are.equal(death.id, incoming[1].deathId)
+    assert.are.equal(60, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(0, #store:list_unresolved_saves())
+  end)
+
   it("实船创建后的确认首次失败，离场补写沿用首次建船时刻和护盾截止", function()
     local bus = start_mutual()
     local store = bus.bridge.store
