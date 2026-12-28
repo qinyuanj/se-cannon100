@@ -1598,6 +1598,8 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   end
   local function renew_readback_owner_lost(latestRecord, attempts)
     if type(latestRecord) ~= "table" or type(latestRecord.lease) ~= "table" then return nil end
+    -- 低于当前确认修订的快照可能来自更早的持有者；它不能推翻当前会话，仍按旧基线处理。
+    if type(active.profile) == "table" and latestRecord.revision < active.profile.revision then return nil end
     local lease = latestRecord.lease
     if lease.ownerId == active.ownerId and lease.epoch == active.epoch then return nil end
     if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
@@ -1856,6 +1858,8 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   tokens[attemptToken.id] = attemptToken
   active.renewWritesInFlight = (active.renewWritesInFlight or 0) + 1
   local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue, attemptNow)
+    -- 覆盖确认只能结算它已覆盖的那次派发；显式重试若仍实际提交，须重新登记令牌并保留待核对状态。
+    if tokens[attemptToken.id] ~= attemptToken then tokens[attemptToken.id] = attemptToken end
     attemptToken.attemptAtSeconds = attemptNow
     attemptToken.unconfirmedUntilSeconds = attemptNow + self.leaseTtlSeconds
     attemptToken.transformed = true

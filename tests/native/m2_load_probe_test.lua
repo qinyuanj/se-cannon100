@@ -631,6 +631,95 @@ describe("样板负载 PC 探针", function()
     assert.equal(2, oldResult.revision)
   end)
 
+  it("J 同一请求键的迟到旧读失败不回退较新失败代次，下一次真实派发仍计为重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadstaleget"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_staleget", scope, "world")
+    local rawGet = storage.get
+    local armed, staleCalls = false, 0
+    storage.get = function(...)
+      local values = table.pack(rawGet(...))
+      if armed then
+        staleCalls = staleCalls + 1
+        if staleCalls == 1 then error({ message = "read_unavailable" }, 0) end
+        if staleCalls >= 2 and (staleCalls <= 4 or staleCalls == 6 or staleCalls == 7) then
+          local outcome = coroutine.yield("same-key-read-" .. staleCalls)
+          if outcome == "fail" then error({ message = "read_unavailable" }, 0) end
+        end
+      end
+      return table.unpack(values, 1, values.n)
+    end
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "probe-race-a", ownerId = "owner-probe-race",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local requestId = "same-key-read-retry"
+    local function read()
+      return store:read_account_profile({
+        accountKey = "alpha", entryId = alpha.entryId, requestId = requestId, nowSeconds = bus.now,
+      })
+    end
+    armed = true
+    local firstFailure = read()
+    assert.is_false(firstFailure.ok)
+    local reads = {}
+    for index = 1, 3 do
+      reads[index] = coroutine.create(read)
+      local started, marker = coroutine.resume(reads[index])
+      assert.is_true(started)
+      assert.are.equal("same-key-read-" .. (index + 1), marker)
+    end
+    local resumedC, failedC = coroutine.resume(reads[3], "fail")
+    assert.is_true(resumedC)
+    assert.is_false(failedC.ok)
+    local resumedA, failedA = coroutine.resume(reads[1], "fail")
+    assert.is_true(resumedA)
+    assert.is_false(failedA.ok)
+    local resumedB, succeededB = coroutine.resume(reads[2], "ok")
+    assert.is_true(resumedB)
+    assert.is_true(succeededB.ok)
+
+    local before = bridge.readLoadStats()
+    local readRetriesBefore = stats.readRetries
+    local nextRead = read()
+    assert.is_true(nextRead.ok, tostring(nextRead.reason) .. " notDispatched=" .. tostring(nextRead.notDispatched)
+      .. " retryAfter=" .. tostring(nextRead.retryAfterSeconds) .. " error=" .. tostring(nextRead.error))
+    local after = bridge.readLoadStats()
+    assert.equal(before.dispatches.reads + 1, after.dispatches.reads)
+    assert.equal(before.retries + 1, after.retries)
+    assert.equal(readRetriesBefore + 1, stats.readRetries)
+
+    local older = coroutine.create(read)
+    local olderStarted, olderMarker = coroutine.resume(older)
+    assert.is_true(olderStarted)
+    assert.are.equal("same-key-read-6", olderMarker)
+    local newer = coroutine.create(read)
+    local newerStarted, newerMarker = coroutine.resume(newer)
+    assert.is_true(newerStarted)
+    assert.are.equal("same-key-read-7", newerMarker)
+    local newerResumed, newerResult = coroutine.resume(newer, "ok")
+    assert.is_true(newerResumed)
+    assert.is_true(newerResult.ok)
+    local olderResumed, olderResult = coroutine.resume(older, "fail")
+    assert.is_true(olderResumed)
+    assert.is_false(olderResult.ok)
+
+    local beforeLateFailure = bridge.readLoadStats()
+    local readRetriesBeforeLateFailure = stats.readRetries
+    local afterLateFailure = read()
+    assert.is_true(afterLateFailure.ok)
+    local afterLateStats = bridge.readLoadStats()
+    assert.equal(beforeLateFailure.dispatches.reads + 1, afterLateStats.dispatches.reads)
+    assert.equal(beforeLateFailure.retries, afterLateStats.retries)
+    assert.equal(readRetriesBeforeLateFailure, stats.readRetries)
+  end)
+
   it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadacquirestats"
