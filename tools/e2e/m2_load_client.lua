@@ -10,6 +10,7 @@ local camera = game:GetService("CameraService")
 local packets, packetHits, maxPacketHits, victims = 0, 0, 0, 0
 local sample, visibleText, maxFloats = "none", "none", 0
 local probe = {}
+local latest = "none"
 
 function hooks.onAreaChanged(instance, objects, hit, first, last)
   if first then packets, packetHits = packets + 1, 0 end
@@ -17,9 +18,8 @@ function hooks.onAreaChanged(instance, objects, hit, first, last)
     packetHits = packetHits + 1
     if hit.targetVoyageId and hit.hp then
       victims = victims + 1
-      if sample == "none" then
-        sample = string.format("%s:%d:%s:%.6f", hit.salvoId, hit.shotIndex, hit.targetVoyageId, hit.hp)
-      end
+      latest = string.format("%s:%d:%s:%.6f", hit.salvoId, hit.shotIndex, hit.targetVoyageId, hit.hp)
+      if sample == "none" then sample = latest end
     end
   end
   if last then maxPacketHits = math.max(maxPacketHits, packetHits) end
@@ -50,7 +50,7 @@ function probe.read()
     and view.shieldEffectCount == 0 and stats.spawnedProjectiles == stats.removedProjectiles
   return table.concat({
     "M2_VIEW", "run=" .. main.runtime.banner.runId, "packets=" .. packets,
-    "maxPacketHits=" .. maxPacketHits, "victims=" .. victims, "sample=" .. sample,
+    "maxPacketHits=" .. maxPacketHits, "victims=" .. victims, "sample=" .. sample, "latest=" .. latest,
     "visibleText=" .. visibleText, "maxFloats=" .. maxFloats, "damageTexts=" .. stats.damageTexts,
     "impacts=" .. stats.impacts, "duplicates=" .. stats.duplicateHitsIgnored, "sinks=" .. stats.sinkSounds,
     "spawned=" .. stats.spawnedProjectiles, "removed=" .. stats.removedProjectiles,

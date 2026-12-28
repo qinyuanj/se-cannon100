@@ -137,12 +137,28 @@ describe("样板负载 PC 探针", function()
       assert.equal(160, volley.peakInFlight)
       assert.equal(0, volley.enabled)
       assert.equal(0, volley.autoCannon)
+      assert.equal(0, volley.autoHits)
+      assert.is_true(volley.volleyHits > 0)
       assert.equal(30, volley.battleSteps)
       assert.equal(1.5, volley.battleMax)
       probe.aim()
     end
     for _ = 1, 110 do bus:frame(0.1) end
     local fired = read()
+    assert.is_true(fired.autoHits > 0)
+    assert.equal(fired.hits, fired.autoHits + fired.volleyHits)
+    if full then
+      for _ = 1, 500 do bus:frame(0.1) end
+      local idle = read()
+      assert.equal(0, idle.alive)
+      assert.equal(0, idle.fullShips)
+      assert.equal(0, idle.targetShips)
+      assert.equal(0, idle.windowShots)
+      assert.is_true(idle.idleSeconds > 30 and idle.steadySeconds < 20)
+      assert.is_true(idle.steadySteps < idle.battleSteps / 2)
+      assert.is_true(idle.steadyWrites < idle.writes)
+      fired = idle
+    end
     probe.stop()
     bus:flush_tasks()
     orphan = true
@@ -177,7 +193,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(16, fired.torpedo)
     assert.equal(8, fired.created)
     assert.equal(8, fired.aimWrites)
-    assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds <= 11)
+    assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds < 20)
     assert.is_true(fired.steadyWrites > 0)
     assert.equal(fired.steadyWrites, closed.steadyWrites)
     assert.equal(fired.battleSteps, closed.battleSteps)

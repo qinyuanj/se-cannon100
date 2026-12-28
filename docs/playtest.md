@@ -52,9 +52,9 @@ pwsh -NoProfile -File tools/e2e/m2_pressure.ps1 -EditorInstance $target -Persist
 
 在 `tmp/m2-load/<船数>-lv<阶数>-<存储>-<随机串>/` 按 `summary.json` 的运行号对齐截图、`play.log` 与 `closed-trace.json`，失败保留原目录，复跑另建新域。
 
-- `c3.steps` 的 `formed` 查港外实船、实体与建档数。`volley` 查同一 `firedAt` 下逐航次受理、弹序和战场登记，含实连船。满阶每舰 18 炮、2 雷，百船须实收 1,800 炮、200 雷、在途 2,000。首轮收弹后再开自瞄。`fireMs` 为提交首轮耗时，`motion` 为调度与运动，`volley`、`battle`、`steady` 分别统计首轮、交火全程、全员开启自瞄后 `battle.advance` 的步数、P95 和最大毫秒数。
-- `loadWindows` 记录各段客户端 Heartbeat、长帧、渲染帧率、Lua 堆及编辑器进程私有内存，边界含命令和截图开销。`c3.sailing` 查满阶交火转向。`impact.sample` 与 `firing.matched` 按齐射号、弹序、目标航次、剩余生命对读。服务端 `hits` 按受害者累计，客户端仅记录本机收到的命中、飘字和屏内采样。结合交火截图人工签核操船和命中可读性，截图错过飘字时另补画面。
-- 取 `firing` 的 `steadyWrites × 60 / steadySeconds`。满阶从全员开启自瞄后采满至少 60 秒，初始舰复测至少 12 秒。`writeRate` 分列存储更新调用与非空返回速率，百船列出相对每分钟 1,100 次估算和 2,250 次额度的差值。建档 `created`、模拟解锁 `aimWrites`、停测后 `cleanupWrites` 另列。短窗、快照调用、单实连下的持久写入及百人线上额度分别解读，注明实际存活船数和击沉、复活频率差异。
+- `c3.steps` 的 `formed` 查港外实船、实体与建档数。`volley` 查同一 `firedAt` 下逐航次受理、弹序和战场登记，含实连船。满阶每舰 18 炮、2 雷，百船须实收 1,800 炮、200 雷、在途 2,000。首轮收弹后再开自瞄。`fireMs` 为提交首轮耗时，`motion` 为调度与运动，`volley`、`battle`、`steady` 分别统计首轮、交火全程、全员开启自瞄后有效窗口内 `battle.advance` 的步数、P95 和最大毫秒数。
+- `loadWindows` 记录各段客户端 Heartbeat、长帧、渲染帧率、Lua 堆及编辑器进程私有内存，边界含命令和截图开销。`c3.sailing` 查满阶交火转向。`impact.sample` 与 `firing.matched` 按齐射号、弹序、目标航次、剩余生命对读。另用 `autoImpact.latest` 与 `firing.autoMatched` 核对自瞄命中。服务端 `hits` 按受害者累计，按自瞄齐射号拆分 `autoHits` 和首轮 `volleyHits`，客户端仅记录本机收到的命中、飘字和屏内采样。结合交火截图人工签核操船和命中可读性，截图错过飘字时另补画面。
+- 全员开启后按约 3 秒整窗采样，`windows` 每项依次为实秒、窗末存活舰数、窗内取得合法目标的舰数、自瞄实发增量、是否有效。窗末至少两舰存活且有索敌和发射才计入有效时间、战斗步与写入，其余整窗计入 `idleSeconds`。客户端指标覆盖整个阶段。取 `firing` 的 `steadyWrites × 60 / steadySeconds`。满阶从全员开启自瞄后采满至少 60 秒，初始舰复测至少 12 秒。`writeRate` 分列存储更新调用与非空返回速率，百船列出相对每分钟 1,100 次估算和 2,250 次额度的差值。建档 `created`、模拟解锁 `aimWrites`、停测后 `cleanupWrites` 另列。短窗、快照调用、单实连下的持久写入及百人线上额度分别解读，注明实际存活船数和击沉、复活频率差异。
 - `stopRequested` 至 `cleared` 核对 `writeErrors`、`lastError`、日志 `M2_LOAD_WRITE` 及释放尝试、失败、重试。容量恢复 2、实连占 1，机器人租约、保存监听、待写、未决、在途弹归零。客户端弹体生成与移除配平，飘字、附近血条和特效回收。超时查看 `load` 和 `loadView` 末次采样。
 
 离线回归覆盖探针和脚本，四档 PC 实测、32 艘持久清场复测及人工签核待集成。线上同服百人、平台实际额度和移动端表现另验。

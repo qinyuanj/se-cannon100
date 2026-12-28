@@ -66,13 +66,25 @@ function Invoke-M2Load {
     if ($impact.sample -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "受击标识异常" }
     $matchHit = Read-M2Load "read('$($impact.sample)')"
     if ($matchHit.matched -ne "true") { throw "双端命中不符 $($impact.sample)" }
+    $autoImpact = Wait-Duel {
+      $view = Read-M2View
+      if ($view.latest -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "自瞄受击标识异常" }
+      $matchHit = Read-M2Load "read('$($view.latest)')"
+      if ($matchHit.autoMatched -eq "true") { return $view }
+    } "缺少双端一致的自瞄命中" 60
+    Save-C3Step autoImpact $autoImpact
     $stableSeconds = if ($FullTier) { 60 } else { 12 }
     $firing = Wait-Duel {
       $sample = Read-M2Load
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
+      if ([int]$sample.alive -lt 2 -and [double]$sample.idleSeconds -gt 0) { return $sample }
       Save-Report
       Start-Sleep -Seconds 1
     } "自瞄交火未完成" 180
+    $report.loadWindows.autoAim = Read-M1Metrics $metricsHandle -Split
+    $firing.view = Read-M2View
+    Save-C3Step firing $firing
+    if ([double]$firing.steadySeconds -le 0) { throw "没有有效自瞄交火窗口" }
     $rate = [double]$firing.steadyWrites * 60 / [double]$firing.steadySeconds
     $report.writeRate = [ordered]@{
       persistent = [bool]$Persistent; attemptsPerMinute = $rate
@@ -83,10 +95,10 @@ function Invoke-M2Load {
       $report.writeRate.deltaEstimate = $rate - $report.writeRate.estimate100
       $report.writeRate.deltaBudget = $rate - $report.writeRate.budget100
     }
-    $report.loadWindows.autoAim = Read-M1Metrics $metricsHandle -Split
-    $firing.view = Read-M2View
-    Save-C3Step firing $firing
-    foreach ($key in "autoCannon","autoTorpedo","hits","battleSteps","steadySteps") {
+    if ([double]$firing.steadySeconds -lt $stableSeconds) {
+      throw "有效自瞄交火仅 $($firing.steadySeconds) 秒，未达到 $stableSeconds 秒"
+    }
+    foreach ($key in "autoCannon","autoTorpedo","volleyHits","autoHits","hits","battleSteps","steadySteps") {
       if ([int]$firing[$key] -le 0) { throw "自瞄交火缺少 $key" }
     }
   } finally {
