@@ -175,6 +175,60 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(1, m1:record().equipment.ammoId)
   end)
 
+  it("四桅帆船直购六类配件，双方同步满配属性，重进保留装配和余额", function()
+    local stats = require("common.m2.ship_stats")
+    local bus, receipts, _, bridge, _, storage = start(function(profile)
+      profile.growth = {
+        level = 15, xpQuarters = 0, choices = {},
+        skills = { 1, 2, 27, 3, 4, 28, 5, 6, 29, 7, 8, 30, 9, 10, 31 },
+      }
+      profile.wallet.beriBalance = 39095
+    end)
+    local function submit(intent)
+      local request = assert(bus.client:send_ship_action(intent))
+      bus:step(0)
+      bus:drain()
+      assert.is_true(receipts[#receipts].accepted)
+      return request
+    end
+    for id = 2, 5 do
+      submit({ action = "purchase_ammo", ammoId = id })
+    end
+    submit({ action = "select_ammo", ammoId = 5 })
+    local session = bus:session()
+    bus.server:update_combat_state(session, { hp = 1700, cooldowns = { cannon = 12 } })
+    local key = bridge.store:get_active_lease("alpha").storageKey
+    storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+    for _, id in ipairs({ 9, 13, 19, 24, 28 }) do
+      local request = submit({ action = "purchase_equipment", itemId = id })
+      bus.remote:FireServer(request)
+      bus:drain()
+    end
+    local function check_loadout(state)
+      local ship = stats.resolve(state)
+      assert.are.same({ 1, 2, 3, 4, 5 }, state.ownedAmmo)
+      assert.are.same({ 0, 5, 20, 2400, 19, 24, 1920, 240 }, {
+        state.growth.balance, state.ammoId, ship.speed, state.maxHp, ship.cannonId, ship.torpedoId,
+        ship.ram.damage, ship.ram.selfDamage,
+      })
+    end
+    local view = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 2200, 12 }, { view.hp, view.cooldowns.cannon })
+    check_loadout(view)
+    check_loadout(bus:session().combat)
+    assert.are.equal(28, #bus:record().equipment.owned)
+    assert.is_true(bridge.store:release_entry({ accountKey = "alpha", entryId = session.entryId }, bus.now).ok)
+    local recovered = bridge.store:acquire_entry({
+      accountKey = "alpha", entryId = "next", actorKind = constants.ACTOR_KINDS.PLAYER,
+      ownerId = "next", testAccountAlias = "alpha",
+    }, bus.now)
+    assert.is_true(recovered.ok)
+    local nextBus = fixture.start({ requiresRecovery = function() return true end }, {})
+    nextBus.server:complete_recovery("alpha", recovered.sessionProfileData)
+    nextBus:step(0)
+    check_loadout(nextBus.client.syncState.currentSnapshot.combat)
+  end)
+
   it("直购 48 磅炮补齐前置，同号重发只扣一次差价", function()
     for _, case in ipairs({
       { owned = { 1, 6, 14, 20 }, cost = 8070 },
@@ -872,6 +926,60 @@ local function sink(bus)
 end
 
 describe("阵亡后的同一入场", function()
+  it("阵亡直购爆破撞角，降回二级停用且五弹可切，重学撞击免费恢复", function()
+    local shop = require("client.rules.ammo_shop")
+    local stats = require("common.m2.ship_stats")
+    local bus, receipts, service = start(function(profile)
+      profile.growth = { level = 3, xpQuarters = 0, skills = { 10, 19, 1 }, choices = {} }
+      profile.equipment = { owned = { 1, 2, 3, 4, 5, 6, 14, 20 }, ammoId = 4 }
+      profile.wallet.beriBalance = 13310
+    end)
+    service.ledger.rng = function(first) return first end
+    local state = shop.new()
+    local function refresh()
+      shop.apply_snapshot(state, bus.client.syncState.currentSnapshot, bus.now)
+      return shop.project(state).items[28]
+    end
+    local function submit(intent)
+      assert(bus.client:send_ship_action(intent))
+      bus:step(0)
+      bus:drain()
+      assert.is_true(receipts[#receipts].accepted)
+    end
+    local _, death = sink(bus)
+    submit({ action = "shop", open = true })
+    assert.are.equal(13300, refresh().price)
+    submit(shop.request_purchase(state, 28, bus.now).intent)
+    assert.are.equal("active", refresh().status)
+    assert.are.equal(0, bus.client.syncState.currentSnapshot.combat.hp)
+    submit({ action = "shop", open = false })
+    bus:step(death.reviveAt - bus.now)
+    bus:drain()
+    bus:drain()
+    local item = refresh()
+    assert.is_true(item.owned)
+    assert.is_false(item.canBuy)
+    assert.are.equal("disabled", item.status)
+    assert.matches("撞击", item.detail, 1, true)
+    assert.is_nil(stats.resolve(bus:session().combat).ram)
+    local view = bus.client.syncState.currentSnapshot.combat
+    assert.are.same({ 2, 4, 10 }, { view.growth.level, view.ammoId, view.growth.balance })
+    for id = 1, 5 do
+      submit(shop.request_select(state, id, bus.now).intent)
+      refresh()
+      assert.are.equal(id, bus.client.syncState.currentSnapshot.combat.ammoId)
+      assert.are.equal(id, bus:record().equipment.ammoId)
+    end
+    service:credit_reward(bus.server, bus:session(), {
+      eventType = "chest", businessId = "relearn", xpQuarters = 600,
+    })
+    bus:drain()
+    submit({ action = "choose_skill", choiceNumber = 3, skillId = 1 })
+    assert.are.equal("active", refresh().status)
+    assert.are.same({ damage = 560, selfDamage = 70, cooldown = 2 }, stats.resolve(bus:session().combat).ram)
+    assert.are.equal(10, bus:record().wallet.beriBalance)
+  end)
+
   it("购物停在最后一秒，买弹并重发后满血出港，建船失败重试只启动一次护盾", function()
     local bus = start(function(profile)
       profile.growth = { level = 1, xpQuarters = 300, skills = { 10 }, choices = {} }

@@ -148,10 +148,10 @@ function combat_hud.new(options)
         },
     }, Methods)
 
-    for ammoId = 1, 5 do
-        local entry = official_catalog.get_entry(string.format("icon_accessory_%02d", ammoId))
-        self.assetSelection.ammoIcons[ammoId] = entry and (entry.assetUri or entry.temporaryFallbackUri) or nil
-        self.assetSelection.ammoIconFallback[ammoId] = not (entry and entry.assetUri)
+    for _, ammoId in ipairs(combat_view.AMMO_ORDER) do
+        local _, icon, fallback = combat_view.accessory(ammoId)
+        self.assetSelection.ammoIcons[ammoId] = icon
+        self.assetSelection.ammoIconFallback[ammoId] = fallback
     end
 
     if self.shipPresentation and self.shipPresentation.weaponPreview then

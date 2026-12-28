@@ -17,7 +17,7 @@ local function screen_pos(node)
   )
 end
 
-local function make_scene()
+local function make_scene(images)
   local serverNow = 100
   local function make_node(kind, props)
     local node = {}
@@ -136,7 +136,9 @@ local function make_scene()
     },
   }, { __index = _G })
   env.require = function(name)
-    if name:match("^client%.host%.") then
+    if images and name == "data.CustomAsset" then return { image = images } end
+    local withImages = images and (name == "client.rules.ammo_shop" or name == "client.rules.combat_view")
+    if name:match("^client%.host%.") or withImages then
       return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
     end
     return require(name)
@@ -396,6 +398,40 @@ describe("M1 配件商店 EUI 面板", function()
     assert.is_false(s.panel:is_ammo_shop_open())
   end)
 
+  it("阵亡时通过六个分类按钮浏览全部配件，按业务编号显示图标和发起购买", function()
+    local s = make_scene({ icon_accessory_03 = "custom://exampleChain", icon_accessory_02 = "custmp://solid" })
+    s.apply_snapshot({
+      hp = 0, death = { id = "dead", reviveAt = 110 },
+      growth = { level = 3, skills = { 10, 19, 1 }, balance = 13300 },
+      combat = { equipment = { owned = { 6, 14, 20 } } },
+    })
+    s.panel:open_ammo_shop()
+    for _, category in ipairs({
+      { "ammo", 1, 5 }, { "sail", 6, 9 }, { "armor", 10, 13 },
+      { "cannon", 14, 19 }, { "torpedo", 20, 24 }, { "ram", 25, 28 },
+    }) do
+      local tab = s.screen:FindFirstChild("ammo_shop_tab_" .. category[1], true)
+      tab.OnClicked:Fire()
+      local positions = s.panel:get_ammo_shop_positions()
+      for id = 1, 28 do
+        local visible = id >= category[2] and id <= category[3]
+        local button = positions["buy_" .. id]
+        assert.are.equal(visible, button.visible)
+        if visible then
+          assert.is_true(s.hooks.isWeaponInputBlocked(vec(button.uiX, button.uiY)))
+          local icon = s.screen:FindFirstChild("ammo_shop_icon_" .. id, true)
+          assert.is_false(icon.TouchEnabled)
+          assert.is_truthy(icon.Image)
+        end
+      end
+    end
+    assert.are.equal("official://image/14155", s.screen:FindFirstChild("ammo_shop_icon_2", true).Image)
+    assert.are.equal("custom://exampleChain", s.screen:FindFirstChild("ammo_shop_icon_3", true).Image)
+    s.screen:FindFirstChild("ammo_shop_buy_28", true).OnClicked:Fire()
+    assert.are.same({ action = "shop", open = true }, s.runtime.sentActions[1])
+    assert.are.same({ action = "purchase_equipment", itemId = 28 }, s.runtime.sentActions[2])
+  end)
+
   it("按快照展示前桅购买、停用与恢复，火炮直购显示缺失前置的差价", function()
     local s = make_scene()
     local owned = { 6, 14, 20 }
@@ -407,10 +443,16 @@ describe("M1 配件商店 EUI 面板", function()
     end
     refresh(2, { 10, 19 }, 320)
     s.panel:open_ammo_shop()
+    s.screen:FindFirstChild("ammo_shop_tab_cannon", true).OnClicked:Fire()
     local items = s.panel.ammoShopWidgets.items
+    assert.are.equal("48磅炮  8070万贝里", items[19].label.Text)
+    assert.matches("补齐12磅炮、18磅炮、24磅炮、32磅炮", items[19].detailLabel.Text, 1, true)
+    s.screen:FindFirstChild("ammo_shop_tab_sail", true).OnClicked:Fire()
+    assert.are.equal("次桅横帆  4300万贝里", items[9].label.Text)
+    assert.matches("补齐前桅横帆、后桅三角帆", items[9].detailLabel.Text, 1, true)
+    assert.are.equal("需6阶舰体", items[9].statusLabel.Text)
     assert.is_true(items[7].buyButton.Disabled)
     assert.are.equal("需2阶舰体", items[7].statusLabel.Text)
-    assert.are.equal("48磅炮  8070万贝里", items[19].label.Text)
     refresh(3, { 10, 19, 27 }, 320)
     assert.are.equal("前桅横帆  300万贝里", items[7].label.Text)
     assert.is_false(items[7].buyButton.Disabled)
@@ -429,12 +471,17 @@ describe("M1 配件商店 EUI 面板", function()
     s.panel:open_ammo_shop()
     assert.is_nil(s.panel.ammoShopWidgets.statusLabel.Text:find("购买成功", 1, true))
     assert.are.equal("已停用", items[7].statusLabel.Text)
+    assert.matches("需2阶舰体", items[7].detailLabel.Text, 1, true)
     assert.are.equal("已持有", items[7].buyButton.ButtonText)
     assert.is_true(items[7].buyButton.Disabled)
     owned = { 6, 7, 14, 15, 16, 20 }
     refresh(3, { 10, 19, 27 }, 7800)
     assert.are.equal("已生效", items[7].statusLabel.Text)
+    s.screen:FindFirstChild("ammo_shop_tab_cannon", true).OnClicked:Fire()
     assert.are.equal("48磅炮  7800万贝里", items[19].label.Text)
+    assert.matches("补齐24磅炮、32磅炮", items[19].detailLabel.Text, 1, true)
+    assert.are.equal("已替换", items[15].statusLabel.Text)
+    assert.are.equal("已生效", items[16].statusLabel.Text)
     items[19].buyButton.OnClicked:Fire()
     assert.are.same({ action = "purchase_equipment", itemId = 19 }, s.runtime.sentActions[2])
   end)
@@ -449,8 +496,8 @@ describe("M1 配件商店 EUI 面板", function()
     assert.are.equal("余额不足", w.items[2].statusLabel.Text)
     assert.is_false(w.items[2].buyButton.Disabled)
     assert.is_true(w.items[2].switchButton.Disabled)
-    assert.is_true(w.items[3].buyButton.Disabled)
-    assert.are.equal("未开放", w.items[3].statusLabel.Text)
+    assert.is_false(w.items[3].buyButton.Disabled)
+    assert.are.equal("余额不足", w.items[3].statusLabel.Text)
     assert.are.equal("当前装配", w.items[1].statusLabel.Text)
     assert.matches("99", w.headerLabel.Text, 1, true)
 

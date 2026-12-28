@@ -127,6 +127,11 @@ function equipment.item_info(id)
   return items[id]
 end
 
+function equipment.is_gear(id)
+  local item = items[id]
+  return item ~= nil and item.category ~= "ammo"
+end
+
 function equipment.is_owned(owned, itemId)
   return type(owned) == "table" and contains(owned, itemId)
 end
@@ -213,15 +218,6 @@ function equipment.quote(current, itemId, value, balance)
     return { ok = false, reason = "already_owned", itemId = itemId, cost = 0 }
   end
 
-  local skills = value and value.skills or {}
-  local level = value and value.level or 1
-  if row.category == "sail" and growth.hull_tier(skills, level) < row.minHullTier then
-    return { ok = false, reason = "hull_tier_required", itemId = itemId }
-  end
-  if row.category == "ram" and not contains(skills, 1) then
-    return { ok = false, reason = "skill_required", skillId = 1, itemId = itemId }
-  end
-
   local added, cost = {}, 0
   if row.category == "ammo" then
     added[1] = itemId
@@ -234,17 +230,19 @@ function equipment.quote(current, itemId, value, balance)
       end
     end
   end
-  if balance < cost then
-    return { ok = false, reason = "insufficient_balance", itemId = itemId, cost = cost, added = added }
+  local skills = value and value.skills or {}
+  local level = value and value.level or 1
+  local quote = { ok = false, itemId = itemId, cost = cost, added = added }
+  if row.category == "sail" and growth.hull_tier(skills, level) < row.minHullTier then
+    quote.reason = "hull_tier_required"
+  elseif row.category == "ram" and not contains(skills, 1) then
+    quote.reason, quote.skillId = "skill_required", 1
+  elseif balance < cost then
+    quote.reason = "insufficient_balance"
+  else
+    quote.ok, quote.spent, quote.balanceAfter = true, cost, balance - cost
   end
-  return {
-    ok = true,
-    itemId = itemId,
-    cost = cost,
-    spent = cost,
-    balanceAfter = balance - cost,
-    added = added,
-  }
+  return quote
 end
 
 function equipment.purchase(current, itemId, value, balance)

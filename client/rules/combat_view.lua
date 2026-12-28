@@ -2,19 +2,26 @@ local ballistics = require("common.m1.ballistics")
 local harbor_geometry = require("common.m1.harbor_geometry")
 local ship_stats = require("common.m1.ship_stats")
 local weapons = require("common.m2.weapons")
+local catalog = require("common.assets.official_catalog")
+local hasAssets, assets = pcall(require, "data.CustomAsset")
+local customImages = hasAssets and assets.image
 
 local combat_view = {}
 
 combat_view.AMMO_ORDER = { 2, 1, 3, 4, 5 }
 combat_view.DEFAULT_AMMO_ID = 1
 
-combat_view.AMMO_NAMES = {
-    [1] = "霰弹",
-    [2] = "实心弹",
-    [3] = "链弹",
-    [4] = "爆破弹",
-    [5] = "燃烧弹",
-}
+function combat_view.accessory(id)
+    local key = string.format("icon_accessory_%02d", id)
+    local entry = catalog.get_entry(key)
+    local icon = catalog.icon_uri(key, customImages)
+    return entry.displayName, icon, icon == entry.temporaryFallbackUri
+end
+
+combat_view.AMMO_NAMES = {}
+for _, id in ipairs(combat_view.AMMO_ORDER) do
+    combat_view.AMMO_NAMES[id] = combat_view.accessory(id)
+end
 
 local REASON_TEXTS = {
     cooldown = "装填未就绪",

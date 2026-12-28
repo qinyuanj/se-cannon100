@@ -933,8 +933,7 @@ function revival.build_combat_state(profile, options)
   local equipment = profile.equipment or equipment_rules.new()
   local ownedAmmo, gear = { 1 }, {}
   for _, id in ipairs(equipment.owned or {}) do
-    local item = equipment_rules.item_info(id)
-    if item and item.category ~= "ammo" then
+    if equipment_rules.is_gear(id) then
       gear[#gear + 1] = id
     elseif id ~= 1 and weapons.is_cannon_ammo(id) then
       ownedAmmo[#ownedAmmo + 1] = id

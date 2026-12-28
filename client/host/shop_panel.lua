@@ -437,7 +437,7 @@ function PanelMethods:_ensure_ammo_shop_ui(parentRoot)
   if not rootParent then
     return false
   end
-  local ok, widgets = pcall(ammo_shop_eui.build, self, rootParent, ammo_shop_rules.ORDER)
+  local ok, widgets = pcall(ammo_shop_eui.build, self, rootParent, ammo_shop_rules.CATEGORIES)
   if not ok or not widgets then
     return false
   end
@@ -451,7 +451,7 @@ function PanelMethods:_render_ammo_shop()
     return
   end
   local view = ammo_shop_rules.project(
-    self.ammoShopState, self:_get_clock(), self:_get_server_now()
+    self.ammoShopState, self:_get_clock(), self:_get_server_now(), self.ammoShopWidgets.category.ids
   )
   ammo_shop_eui.render(self.ammoShopWidgets, view)
   return view

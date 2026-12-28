@@ -1,29 +1,33 @@
 local equipment = require("common.m2.equipment")
 local weapons = require("common.m2.weapons")
-local catalog = require("common.assets.official_catalog")
+local combat_view = require("client.rules.combat_view")
 
 local ammo_shop = {}
 
-local FORE_SAIL, HEAVY_CANNON = 7, 19
-ammo_shop.ORDER = { 2, 1, 3, 4, 5, FORE_SAIL, HEAVY_CANNON }
-ammo_shop.DEFAULT_AMMO_ID = 1
+ammo_shop.ORDER = { table.unpack(combat_view.AMMO_ORDER) }
+while equipment.item_info(#ammo_shop.ORDER + 1) do
+  ammo_shop.ORDER[#ammo_shop.ORDER + 1] = #ammo_shop.ORDER + 1
+end
+ammo_shop.DEFAULT_AMMO_ID = combat_view.DEFAULT_AMMO_ID
 ammo_shop.PENDING_TIMEOUT_SECONDS = 6
 
-ammo_shop.NAMES = {
-  [1] = "霰弹",
-  [2] = "实心弹",
-  [3] = "链弹",
-  [4] = "爆破弹",
-  [5] = "燃烧弹",
+local categoryNames = {
+  ammo = "弹药", sail = "船帆", armor = "装甲", cannon = "火炮", torpedo = "鱼雷", ram = "撞角",
 }
-
+ammo_shop.CATEGORIES = {}
+local icons = {}
+ammo_shop.NAMES = {}
 ammo_shop.PRICES = {}
 for _, id in ipairs(ammo_shop.ORDER) do
   local info = equipment.item_info(id)
-  ammo_shop.PRICES[id] = info.price
-  if info.category ~= "ammo" then
-    ammo_shop.NAMES[id] = catalog.get_entry(string.format("icon_accessory_%02d", id)).displayName
+  local group = ammo_shop.CATEGORIES[#ammo_shop.CATEGORIES]
+  if not group or group.key ~= info.category then
+    group = { key = info.category, name = categoryNames[info.category], ids = {} }
+    ammo_shop.CATEGORIES[#ammo_shop.CATEGORIES + 1] = group
   end
+  group.ids[#group.ids + 1] = id
+  ammo_shop.PRICES[id] = info.price
+  ammo_shop.NAMES[id], icons[id] = combat_view.accessory(id)
 end
 
 local REASON_TEXTS = {
@@ -39,6 +43,7 @@ local REASON_TEXTS = {
   invalid_ammo = "该弹种暂未开放",
   invalid_item = "配件不可用",
   hull_tier_required = "舰体阶数不足",
+  skill_required = "需撞击技能",
   ammo_unavailable = "该弹种暂未开放",
   not_available = "暂未开放",
   sync_not_ready = "核对中，请稍候",
@@ -59,17 +64,13 @@ local function finite_number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
-local function is_gear(itemId)
-  return itemId == FORE_SAIL or itemId == HEAVY_CANNON
-end
-
 local function is_owned(state, itemId)
   return state.ownedSet[itemId] == true or equipment.is_owned(state.gear.owned, itemId)
 end
 
 local function purchase_price(state, itemId)
   local price = ammo_shop.PRICES[itemId] or math.huge
-  if not is_gear(itemId) or not state.hasSnapshot then return price end
+  if not equipment.is_gear(itemId) or not state.hasSnapshot then return price end
   local quote = equipment.quote(state.gear, itemId, state.growth, state.balance)
   return quote.cost or price, quote
 end
@@ -139,7 +140,8 @@ function ammo_shop.new()
     snapshotVersion = 0,
     balance = nil,
     ownedSet = { [1] = true },
-    gear = {},
+    gear = equipment.new(),
+    growth = {},
     ammoId = ammo_shop.DEFAULT_AMMO_ID,
     dead = false,
     deathId = nil,
@@ -173,8 +175,9 @@ function ammo_shop.apply_snapshot(state, snapshot, now)
   end
 
   state.hasSnapshot = true
-  state.gear = combat.equipment or {}
+  state.gear = combat.equipment or equipment.new()
   state.growth = combat.growth or {}
+  state.skin = combat.skin
   state.snapshotVersion = finite_number(snapshot.snapshotVersion) and snapshot.snapshotVersion
     or state.snapshotVersion
   if type(combat.growth) == "table" and finite_number(combat.growth.balance) then
@@ -269,7 +272,7 @@ function ammo_shop.fail_pending_send(state, kind, ammoId, reason, now)
 end
 
 function ammo_shop.request_purchase(state, ammoId, now)
-  if not is_gear(ammoId) and ammoId ~= 2 and ammoId ~= ammo_shop.DEFAULT_AMMO_ID then
+  if not equipment.item_info(ammoId) then
     local reason = "invalid_ammo"
     state.notice = { text = reason_label(reason), reason = reason, ammoId = ammoId, action = "purchase_ammo", at = now }
     return { action = "blocked", reason = reason, ammoId = ammoId }
@@ -288,6 +291,10 @@ function ammo_shop.request_purchase(state, ammoId, now)
     local reason = "purchase_pending"
     return { action = "blocked", reason = reason, ammoId = ammoId }
   end
+  local _, quote = purchase_price(state, ammoId)
+  if quote and not quote.ok and quote.reason ~= "insufficient_balance" then
+    return { action = "blocked", reason = quote.reason, ammoId = ammoId }
+  end
 
   state.seq = state.seq + 1
   state.pendingPurchase = { ammoId = ammoId, startedAt = now or 0, seq = state.seq }
@@ -296,7 +303,7 @@ function ammo_shop.request_purchase(state, ammoId, now)
     action = "send_ship_action",
     kind = "purchase",
     ammoId = ammoId,
-    intent = is_gear(ammoId) and { action = "purchase_equipment", itemId = ammoId }
+    intent = equipment.is_gear(ammoId) and { action = "purchase_equipment", itemId = ammoId }
       or { action = "purchase_ammo", ammoId = ammoId },
   }
 end
@@ -508,16 +515,55 @@ function ammo_shop.tick(state, now)
   end
 end
 
-local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
+local function attributes(info, active, skin)
+  if info.category == "ammo" then
+    local shot = weapons.snapshot({ cannonId = active.cannonId, ammoId = info.id, skinKey = skin }, "cannon", 0)
+    return string.format("直伤%d  半径%g", shot.damage, shot.radius)
+  elseif info.category == "sail" then
+    return string.format("航速+%d", info.sailSpeedIncrease)
+  elseif info.category == "armor" then
+    return string.format("生命+%d", info.hp)
+  elseif info.category == "cannon" then
+    local shot = weapons.snapshot({ cannonId = info.id }, "cannon", 0)
+    return string.format("射程%d  弹速%d", shot.range, shot.speed)
+  elseif info.category == "torpedo" then
+    return string.format("基础伤害%d  速度%d", info.damage, info.speed)
+  end
+  return string.format("撞击%d%%  自损%d%%", info.damagePercent, info.selfDamagePercent)
+end
+
+local function requirement_label(info)
+  if info.minHullTier then return string.format("需%d阶舰体", info.minHullTier) end
+  return REASON_TEXTS.skill_required
+end
+
+local function item_detail(info, quote, disabled, active, skin)
+  local detail = { attributes(info, active, skin) }
+  if disabled then
+    detail[#detail + 1] = requirement_label(info)
+  end
+  if quote and quote.added and #quote.added > 1 then
+    local missing = {}
+    for index = 1, #quote.added - 1 do
+      missing[index] = ammo_shop.NAMES[quote.added[index]]
+    end
+    detail[#detail + 1] = "补齐" .. table.concat(missing, "、")
+  end
+  return table.concat(detail, " · ")
+end
+
+local function project_item(state, ammoId, active)
   local price, quote = purchase_price(state, ammoId)
   local owned = is_owned(state, ammoId)
-  local gear = is_gear(ammoId)
-  local available = owned or ammoId == 2
+  local info = equipment.item_info(ammoId)
+  local gear = equipment.is_gear(ammoId)
+  local disabled = equipment.is_owned(active.disabled, ammoId)
+  local available = owned or not gear
   local requirement
   if quote then
     available = owned or quote.ok or quote.reason == "insufficient_balance"
-    if quote.reason == "hull_tier_required" then
-      requirement = string.format("需%d阶舰体", equipment.item_info(ammoId).minHullTier)
+    if quote.reason == "hull_tier_required" or quote.reason == "skill_required" then
+      requirement = requirement_label(info)
     end
   end
   local selected = owned and state.ammoId == ammoId
@@ -529,16 +575,18 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
     and finite_number(state.balance) and state.balance < price
 
   local status, statusLabel
-  if not state.hasSnapshot or syncingOwned then
-    status, statusLabel = "checking", "核对中"
-  elseif buyPending or selectPending then
+  if not state.hasSnapshot or itemPending then
     status, statusLabel = "checking", "核对中"
   elseif requirement then
     status, statusLabel = "locked", requirement
+  elseif disabled then
+    status, statusLabel = "disabled", "已停用"
   elseif gear and owned then
-    local active = equipment.effective(state.gear, state.growth.skills, state.growth.level)
-    local disabled = equipment.is_owned(active.disabled, ammoId)
-    status, statusLabel = disabled and "disabled" or "active", disabled and "已停用" or "已生效"
+    if info.category == "sail" or active[info.category .. "Id"] == ammoId then
+      status, statusLabel = "active", "已生效"
+    else
+      status, statusLabel = "replaced", "已替换"
+    end
   elseif not available then
     status, statusLabel = "unavailable", "未开放"
   elseif selected then
@@ -564,6 +612,8 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
   return {
     ammoId = ammoId,
     name = ammo_shop.NAMES[ammoId],
+    icon = icons[ammoId],
+    detail = item_detail(info, quote, disabled, active, state.skin),
     price = price,
     available = available,
     owned = owned,
@@ -573,23 +623,19 @@ local function project_item(state, ammoId, hasPendingPurchase, hasPendingSelect)
     insufficient = insufficient,
     affordable = finite_number(state.balance) and state.balance >= price,
     pending = itemPending,
-    canBuy = state.hasSnapshot and available and not owned and not hasPendingPurchase and not syncingOwned,
-    canSwitch = not gear and state.hasSnapshot and available and owned and not selected and not hasPendingSelect,
+    canBuy = state.hasSnapshot and available and not owned and not state.pendingPurchase and not syncingOwned,
+    canSwitch = not gear and state.hasSnapshot and owned and not selected and not state.pendingSelect,
     gear = gear,
     buyLabel = buyLabel,
     switchLabel = switchLabel,
   }
 end
 
-function ammo_shop.project(state, _now, serverNow)
+function ammo_shop.project(state, _now, serverNow, order)
   local items = {}
-  for index, ammoId in ipairs(ammo_shop.ORDER) do
-    items[index] = project_item(
-      state,
-      ammoId,
-      state.pendingPurchase ~= nil,
-      state.pendingSelect ~= nil
-    )
+  local active = equipment.effective(state.gear, state.growth.skills, state.growth.level)
+  for index, ammoId in ipairs(order or ammo_shop.ORDER) do
+    items[index] = project_item(state, ammoId, active)
   end
   local balanceText = state.balance ~= nil and tostring(state.balance) or "核对中"
   local headerText = string.format("配件商店 | 万贝里：%s", balanceText)
