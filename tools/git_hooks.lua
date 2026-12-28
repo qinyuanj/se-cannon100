@@ -12,15 +12,14 @@ M.HOOK_BODY = table.concat({
   'repo_root=$(git rev-parse --show-toplevel) || exit 1',
   'cd "$repo_root" || exit 1',
   'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
-  'lua tools/cli.lua test fast --compact || exit $?',
-  'exec lua tools/cli.lua emmylua',
+  'exec pwsh -NoProfile -File tools/check.ps1',
   '',
 }, '\n')
 
 function M.usage()
   return table.concat({
     '用法: lua tools/cli.lua git-hook-init [--root <检出根>]',
-    '  安装本地 pre-commit，提交前依次运行 lua tools/cli.lua test fast --compact 与 lua tools/cli.lua emmylua。',
+    '  安装本地 pre-commit，提交前运行 tools/check.ps1，只重跑输入有变化的门禁。',
     '  --root  目标检出根，默认当前仓库；重复执行幂等，自家旧版 hook 自动升级，不覆盖其他 hook。',
   }, '\n') .. '\n'
 end

@@ -33,8 +33,8 @@ $OutDir = [IO.Path]::GetFullPath($OutDir, $repo)
 $indexPath = Join-Path $OutDir "index.json"
 
 function Get-M1SourceHash {
-  $sources = Get-ChildItem client,common,server,tools/e2e,tests/tla,tools/check_gameplay.ps1,tools/check_mutations.ps1,
-    tests/unit/se_cannon100/slow/m1_random_replay_test.lua -Recurse -File -Include *.lua,*.ps1,*.tla,*.cfg |
+  $sources = Get-ChildItem client,common,server,tools/e2e,tests/tla,tools/check.ps1,tools/agnesse,tools/check_gameplay.ps1,tools/check_mutations.ps1,
+    tests/unit/se_cannon100/slow/m1_random_replay_test.lua -Recurse -File -Include *.lua,*.ps1,*.tla,*.cfg,*.md,*.py |
     Sort-Object FullName
   $manifest = foreach ($file in $sources) {
     $relative = [IO.Path]::GetRelativePath($repo, $file.FullName).Replace('\', '/')
@@ -46,20 +46,7 @@ function Get-M1SourceHash {
 
 function Invoke-M1Gates {
   $checks = [ordered]@{
-    fast = { lua tools/cli.lua test fast --compact }
-    tlc = { & "$PSScriptRoot/../check_gameplay.ps1" -SelfTest }
-    mutations = { & "$PSScriptRoot/../check_mutations.ps1" }
-    full = { lua tools/cli.lua test full --compact }
-    emmylua = { lua tools/cli.lua emmylua }
-    lint = { luacheck . --no-color --codes --quiet }
-    syntax = {
-      $files = Get-ChildItem client,common,server,tools,tests,data -Recurse -Filter *.lua
-      foreach ($file in $files) {
-        & luac -p $file.FullName
-        if ($LASTEXITCODE -ne 0) { throw "语法检查失败 $($file.Name)" }
-      }
-      Write-Output "luac -p 通过 $($files.Count) 个文件"
-    }
+    agnesse = { pwsh -NoProfile -File "$PSScriptRoot/../check.ps1" -Fresh }
     diff = { git diff --check HEAD }
     powershell = {
       $files = Get-ChildItem tools/e2e -Filter *.ps1
@@ -144,7 +131,11 @@ function Confirm-M1Index {
     if ($suite.manualReview[$aspect] -notin "pending", "approved", "changes_requested") { throw "缺少体验签收记录 $aspect" }
   }
   if (($suite.plan -join ",") -cne ($plan -join ",")) { throw "验收清单不符" }
-  foreach ($key in "fast", "tlc", "mutations", "full", "emmylua", "lint", "syntax", "diff", "powershell") {
+  # 接入 AgNesse 前的归档保留原门禁键，仍可用 -VerifyOnly 复核。
+  $gateKeys = if ($suite.gates.Contains("fast")) {
+    "fast", "tlc", "mutations", "full", "emmylua", "lint", "syntax", "diff", "powershell"
+  } else { "agnesse", "diff", "powershell" }
+  foreach ($key in $gateKeys) {
     $path = Join-Path $OutDir "$key.log"
     if (-not $Only -and (Get-FileHash -LiteralPath $path).Hash -cne $suite.gates[$key]) {
       throw "$key 门禁回执缺失或发生变化"

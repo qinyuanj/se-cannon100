@@ -10,7 +10,7 @@ function M.usage()
     "用法: lua tools/cli.lua worktree-init [--root <检出根>]",
     "  把 worktree 补齐到能跑 lua tools/cli.lua test full；重复执行只跳过已有条目。",
     "  --root         目标检出根，默认当前目录",
-    "  安装/升级提交前运行 test fast --compact 与 emmylua 的 pre-commit；已有其他 hook 时拒绝覆盖。",
+    "  安装/升级提交前运行 tools/check.ps1 的 pre-commit；已有其他 hook 时拒绝覆盖。",
     "  只安装 pre-commit；不准备其他质量工具。",
   }, "\n") .. "\n"
 end

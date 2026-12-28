@@ -5,9 +5,9 @@
 ## 验证
 
 - `lua tools/cli.lua --help` 与 `lua tools/cli.lua <子命令> --help` 是命令与参数的单一真源。
-- 日常玩法开发运行 `lua tools/cli.lua test fast --compact`。完整玩法回归运行 `lua tools/cli.lua test game`。改动工具、探针或工程配置时运行 `lua tools/cli.lua test tools`。CI 运行 `lua tools/cli.lua test full --compact` 覆盖玩法与工具。
-- 提交前在仓库根运行 `lua tools/cli.lua test fast --compact`、`lua tools/cli.lua emmylua` 与 `luacheck . --no-color --codes`。对改动的 Lua 文件逐个运行 `luac -p <文件>`。所有检查都须通过。
-- 改动 `tests/tla/` 或防重、旧包拒绝、账本重放守卫时，补跑 `tools/check_gameplay.ps1 -SelfTest` 与 `tools/check_mutations.ps1`。前置依赖与参数见 `README.md`。
+- 日常玩法开发运行 `lua tools/cli.lua test fast --compact`。完整玩法回归运行 `lua tools/cli.lua test game`。改动工具、探针或工程配置时运行 `lua tools/cli.lua test tools`。CI 运行 `tools/check.ps1 -Fresh` 覆盖玩法、工具、TLA+ 与定向变异。
+- 提交前在仓库根运行 `pwsh -NoProfile -File tools/check.ps1`，它经 AgNesse 并行执行各门禁页面，输入未变的页面沿用上次通过的结果，全部须通过。pre-commit 运行同一命令，安装后无需再手工重跑。
+- 改动 `tests/tla/` 或防重、旧包拒绝、账本重放守卫时，对应页面会自动重跑。改动复活、存档或成长规则时补跑 `tools/check.ps1 -All`，它包含缺省跳过的 `Revive` 与 `Growth`。只跑单页用 `-Page <页名>`。前置依赖与参数见 `README.md`。
 - 以上门禁只证明语法、lint、离线测试、模型检查与诊断基线通过，不代表编辑器试玩、地图可运行或玩法验收。未实际执行的验证不得写进回复、文档或提交信息。
 - 增加或移动 Lua 文件，或修改 `.luacheckrc`、`.busted`、工作流或结构守卫后，重跑受影响的检查。只有有意变更契约时才改守卫与锚点。
 
