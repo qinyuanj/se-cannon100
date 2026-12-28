@@ -137,8 +137,7 @@ local function make_scene(images)
   }, { __index = _G })
   env.require = function(name)
     if images and name == "data.CustomAsset" then return { image = images } end
-    local withImages = images and (name == "client.rules.ammo_shop" or name == "client.rules.combat_view")
-    if name:match("^client%.host%.") or withImages then
+    if name:match("^client%.host%.") then
       return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
     end
     return require(name)
@@ -218,7 +217,7 @@ end
 describe("M1 配件商店 EUI 面板", function()
   local function purchase_scene(route, rawId)
     local s = make_scene()
-    local protocol = require("common.m0.protocol")
+    local protocol = require("common.protocol.protocol")
     local requests, shown = {}, {}
     local function node(name) return assert(s.screen:FindFirstChild(name, true), name) end
     function s.runtime:send_message(msg)
@@ -344,7 +343,7 @@ describe("M1 配件商店 EUI 面板", function()
 
   it("新客户端从本人快照确定入场，迟到的陌生旧入场不能顶掉本局商店", function()
     local s = make_scene()
-    local protocol = require("common.m0.protocol")
+    local protocol = require("common.protocol.protocol")
     local function deliver(entryId, epoch, version, diamonds)
       local payload = protocol.build_shop_state_sync({
         entryId = entryId, connectionEpoch = epoch, snapshotVersion = version,
@@ -382,7 +381,7 @@ describe("M1 配件商店 EUI 面板", function()
       node(name).OnClicked:Fire()
     end
     local function sync(version)
-      s.hooks.onCustomMessage(s.runtime, require("common.m0.protocol").build_shop_state_sync({
+      s.hooks.onCustomMessage(s.runtime, require("common.protocol.protocol").build_shop_state_sync({
         entryId = "entry-1", connectionEpoch = 1, snapshotVersion = version,
         recoveryStatus = "ready", diamondBalance = 6800,
         items = {
@@ -523,9 +522,9 @@ describe("M1 配件商店 EUI 面板", function()
 
   it("系统购买窗与配件商店重叠时只在最后关闭的一层恢复倒计时", function()
     local s = make_scene()
-    local catalog = require("common.m0.catalog")
+    local catalog = require("common.core.catalog")
     local business = catalog.BUSINESS_IDS.AUTO_AIM
-    local show = require("common.m0.protocol").build_shop_open_panel_result({
+    local show = require("common.protocol.protocol").build_shop_open_panel_result({
       entryId = "entry-1", businessId = business, rawId = "panel", allowed = true,
     })
     s.apply_snapshot({})
@@ -556,8 +555,8 @@ describe("M1 配件商店 EUI 面板", function()
   it("限时购买窗到期自动返回，航行中恢复操作后阵亡不会误停", function()
     local s = make_scene()
     s.apply_snapshot({})
-    local show = require("common.m0.protocol").build_shop_open_panel_result({
-      entryId = "entry-1", businessId = require("common.m0.catalog").BUSINESS_IDS.AUTO_AIM,
+    local show = require("common.protocol.protocol").build_shop_open_panel_result({
+      entryId = "entry-1", businessId = require("common.core.catalog").BUSINESS_IDS.AUTO_AIM,
       rawId = "panel", allowed = true, showTimeSeconds = 5,
     })
     s.panel.commodityService = { ShowGoodsPurchasePanel = function() end }

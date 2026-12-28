@@ -1,6 +1,6 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local route_config = require("common.m0.route_config")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local route_config = require("common.domain.route_config")
 local island_route = require("server.rules.island_route")
 local session_registry = require("server.rules.session_registry")
 local ship_control = require("server.rules.ship_control")
@@ -644,7 +644,7 @@ describe("common.m0.route_config 与 server.rules.island_route", function()
       leaseTtlSeconds = 60,
     })
     local route = route_config.get_default_route()
-    local harbor = require("common.m1.scene_config").get_scene().harbor
+    local harbor = require("common.domain.scene_config").get_scene().harbor
     local registry = session_registry.new({
       runId = "srv-run-e2e",
       spawnPoints = {

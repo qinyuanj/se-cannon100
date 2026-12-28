@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
@@ -7,7 +7,7 @@ local fixture = require("tests.support.combat_runtime_fixture")
 local registry = require("server.rules.session_registry")
 local ammo_shop = require("client.rules.ammo_shop")
 local signal = require("tests.support.ordered_signal")
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 
 local function make_store(backend, writerTag)
   return profile_store.new({

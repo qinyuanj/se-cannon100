@@ -1,4 +1,4 @@
-local ship_stats = require("common.m1.ship_stats")
+local ship_stats = require("common.domain.ship_stats")
 
 describe("M1 战舰属性", function()
   it("新档以一级单桅帆船出港，满血 500、航速 10、单舷三炮一管鱼雷", function()
@@ -11,8 +11,7 @@ describe("M1 战舰属性", function()
     assert.are.equal(1, ship.torpedoCount)
   end)
 
-  it("联调停在二级，仍可查询升级表各段和满级的击沉收益", function()
-    assert.are.equal(2, ship_stats.M1_LEVEL_CAP)
+  it("可查询升级表各段和满级的击沉收益", function()
     -- 《升级表》各拐点：进入本级的累计经验、本级所需、击沉经验、基础赏格和基础生命。
     for _, row in ipairs({
       { 1, 0, 100, 50, 60, 500 },

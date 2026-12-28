@@ -264,10 +264,10 @@ local function duel_view()
 end
 
 local function late_salvo()
-  local stats = require("common.m1.ship_stats").resolve({})
+  local stats = require("common.domain.ship_stats").resolve({})
   local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local pose = { position = presentation:get_bound_ship_unit():GetPivot().Position, headingDeg = 0, voyageId = "late" }
-  local shot = require("common.m1.ballistics").project(stats, pose,
+  local shot = require("common.domain.ballistics").project(stats, pose,
     { weapon = "cannon", aimMode = "tap" }, now - 0.5, "late")
   local original = shot.salvo.inFlight
   shot.salvo.inFlight = { 2, 3 }

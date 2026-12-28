@@ -101,8 +101,8 @@ else
     }, " ")
   end
 
-  local ballistics = require("common.m1.ballistics")
-  local stats = require("common.m1.ship_stats").resolve(bot.combat)
+  local ballistics = require("common.domain.ballistics")
+  local stats = require("common.domain.ship_stats").resolve(bot.combat)
   local preview = assert(ballistics.project(stats, {
     position = { x = 10, y = 0, z = 60 }, headingDeg = 90,
   }, { weapon = "cannon", aimMode = "tap" }, 0))

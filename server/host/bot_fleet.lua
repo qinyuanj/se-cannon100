@@ -1,7 +1,7 @@
-local constants = require("common.m0.constants")
-local combat = require("common.m1.combat_protocol")
-local weapons = require("common.m1.weapons")
-local geometry = require("common.m1.harbor_geometry")
+local constants = require("common.core.constants")
+local combat = require("common.protocol.combat_protocol")
+local weapons = require("common.domain.weapons")
+local geometry = require("common.domain.harbor_geometry")
 local registry = require("server.rules.session_registry")
 local local_bot = require("server.rules.local_bot")
 

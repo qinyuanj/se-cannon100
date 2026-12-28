@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local runtime = require("client.host.runtime")
 local ship_presentation = require("client.host.ship_presentation")
 local shop_panel = require("client.host.shop_panel")

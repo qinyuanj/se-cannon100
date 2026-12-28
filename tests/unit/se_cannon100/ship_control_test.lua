@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local ship_control = require("server.rules.ship_control")
 
 local function make_sender(accountKey, actorKind)

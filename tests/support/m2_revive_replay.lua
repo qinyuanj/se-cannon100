@@ -2,9 +2,9 @@ local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
 local revival = require("server.rules.revival")
-local combat_protocol = require("common.m1.combat_protocol")
-local equipment_rules = require("common.m2.equipment")
-local growth_rules = require("common.m2.growth")
+local combat_protocol = require("common.protocol.combat_protocol")
+local equipment_rules = require("common.domain.equipment")
+local growth_rules = require("common.domain.growth")
 local datastore_fixture = require("tests.support.datastore_fixture")
 
 local M = {

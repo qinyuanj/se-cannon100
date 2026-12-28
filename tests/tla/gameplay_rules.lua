@@ -2,7 +2,7 @@
 local pickups = require("server.rules.pickups")
 local kills = require("server.rules.kill_settlement")
 local revival = require("server.rules.revival")
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 
 local function boolean(value)
   return value and "TRUE" or "FALSE"

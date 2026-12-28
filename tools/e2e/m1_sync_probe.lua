@@ -16,7 +16,7 @@ if side == "server" then
     end
   end
   assert(session and session.state == "active", "玩家尚未出船")
-  local harbor = require("common.m1.scene_config").get_scene().harbor
+  local harbor = require("common.domain.scene_config").get_scene().harbor
   assert(require("server.rules.combat_geometry").in_harbor(harbor, session.shipPosition), "请停在港内再检查同步")
   local receipt = session.weaponReceipts[stats.operationId]
   reason = receipt and receipt.reason

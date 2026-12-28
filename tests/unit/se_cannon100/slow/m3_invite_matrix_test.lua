@@ -1,5 +1,5 @@
-local activity_catalog = require("common.m3.activity_catalog")
-local activity_ledger = require("server.rules.m3.activity_ledger")
+local activity_catalog = require("common.domain.activity_catalog")
+local activity_ledger = require("server.rules.activity_ledger")
 local m3_helpers = require("tests.support.m3_test_helpers")
 
 local generate_permutations = m3_helpers.generate_permutations

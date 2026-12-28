@@ -9,11 +9,11 @@ if not token or #token ~= 12 then return "ERROR 请用 gm.ps1 Start 启动独立
 if main.gm then return main.gm.status() end
 
 local world = game:GetService("World")
-local combat = require("common.m1.combat_protocol")
-local equipment = require("common.m2.equipment")
-local growth = require("common.m2.growth")
-local shipStats = require("common.m2.ship_stats")
-local rewards = require("common.m2.rewards")
+local combat = require("common.protocol.combat_protocol")
+local equipment = require("common.domain.equipment")
+local growth = require("common.domain.growth")
+local shipStats = require("common.domain.ship_stats")
+local rewards = require("common.domain.rewards")
 local pickups = require("server.rules.pickups")
 local loot = require("server.host.pickup_flow").new(main.progression)
 local sea = runtime.pickups

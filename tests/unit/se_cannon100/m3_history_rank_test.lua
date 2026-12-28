@@ -1,5 +1,5 @@
-local history_schema = require("common.m3.history_rank_schema")
-local history_sync = require("server.rules.m3.history_rank_sync")
+local history_schema = require("common.domain.history_rank_schema")
+local history_sync = require("server.rules.history_rank_sync")
 local m3_helpers = require("tests.support.m3_test_helpers")
 
 local make_three_stores = m3_helpers.make_three_ordered_stores

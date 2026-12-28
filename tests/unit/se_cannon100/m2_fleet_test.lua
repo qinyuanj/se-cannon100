@@ -1,7 +1,7 @@
 local fixture = require("tests.support.bot_runner_fixture")
 local registry = require("server.rules.session_registry")
 local controls = require("server.rules.ship_control")
-local harbor = require("common.m1.harbor_geometry")
+local harbor = require("common.domain.harbor_geometry")
 local fleet = require("server.host.bot_fleet")
 
 local function prepare()

@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
@@ -533,7 +533,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_true(acquire(store, "u_ammo", "entry-ammo", "owner-ammo", 100).ok)
     local ledger = growth_ledger.new({
       profileStore = store,
-      is_cannon_ammo = require("common.m2.weapons").is_cannon_ammo,
+      is_cannon_ammo = require("common.domain.weapons").is_cannon_ammo,
     })
     local grant = ledger:credit_reward({
       accountKey = "u_ammo",
@@ -681,29 +681,23 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     end
   end)
 
-  it("显式 M1 配置与旧快照统一只放行弹种 1、2，拒绝 3..5 与错包且无扣款不改档", function()
-    local m1_weapons = require("common.m1.weapons")
-    local m2_weapons = require("common.m2.weapons")
-    local ship_stats = require("common.m1.ship_stats")
-    for ammoId = 1, 5 do
-      assert.are.equal(ammoId <= 2, m1_weapons.is_cannon_ammo(ammoId))
-      assert.is_true(m2_weapons.is_cannon_ammo(ammoId))
-      local shot, reason = m1_weapons.snapshot(ship_stats.resolve({ ammoId = ammoId }), "cannon", 10)
-      if ammoId <= 2 then
-        assert.is_not_nil(shot)
-      else
-        assert.is_nil(shot)
-        assert.are.equal("invalid_ammo", reason)
-      end
+  it("显式受限弹种校验器只放行弹种 1、2，拒绝 3..5 与错包且无扣款不改档", function()
+    local m2_weapons = require("common.domain.weapons")
+    local function m1_is_cannon_ammo(ammoId)
+      return ammoId == 1 or ammoId == 2
     end
-    assert.is_false(m1_weapons.is_cannon_ammo("1"))
-    assert.is_false(m1_weapons.is_cannon_ammo(nil))
+    for ammoId = 1, 5 do
+      assert.are.equal(ammoId <= 2, m1_is_cannon_ammo(ammoId))
+      assert.is_true(m2_weapons.is_cannon_ammo(ammoId))
+    end
+    assert.is_false(m1_is_cannon_ammo("1"))
+    assert.is_false(m1_is_cannon_ammo(nil))
 
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "srv-m1-ammo-scope")
     local account, entry = "u_m1_scope", "entry-m1-scope"
     assert.is_true(acquire(store, account, entry, "owner-m1-scope", 100).ok)
-    local ledger = growth_ledger.new({ profileStore = store, is_cannon_ammo = m1_weapons.is_cannon_ammo })
+    local ledger = growth_ledger.new({ profileStore = store, is_cannon_ammo = m1_is_cannon_ammo })
     assert.is_true(ledger:credit_reward({
       accountKey = account, entryId = entry, eventType = "test_grant", businessId = "grant-m1-scope", beri = 5000,
     }, 101).ok)
@@ -784,8 +778,8 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     }, 111)
     assert.is_true(buyCannon.ok)
     assert.are.equal(4830, buyCannon.profile.wallet.beriBalance)
-    assert.is_true(require("common.m2.equipment").is_owned(buyCannon.profile.equipment.owned, 15))
-    assert.is_true(require("common.m2.equipment").is_owned(buyCannon.profile.equipment.owned, 3))
+    assert.is_true(require("common.domain.equipment").is_owned(buyCannon.profile.equipment.owned, 15))
+    assert.is_true(require("common.domain.equipment").is_owned(buyCannon.profile.equipment.owned, 3))
   end)
 
   it("冻结后未附命中顺序的收益只暂存一次，不能改写本次阵亡基数", function()
@@ -1176,7 +1170,7 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.is_true(ledger:purchase(buy, 106).idempotentReplay)
     local persisted = store:read_account_profile({ accountKey = account }).record
     assert.are.equal(20, persisted.wallet.beriBalance)
-    assert.are.equal(13, require("common.m2.ship_stats").resolve(persisted).speed)
+    assert.are.equal(13, require("common.domain.ship_stats").resolve(persisted).speed)
   end)
 
   it("旧版主档已有已学项但缺少候选字段时保留学习顺序，补升后再发牌", function()

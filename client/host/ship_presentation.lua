@@ -1,9 +1,9 @@
 -- 客户端船体外观挂接、角色/相机绑定与操控输入采集薄装配层。
 -- 不变式：客户端仅观察服务端权威船体位姿，不修改权威船体；外观与权威碰撞完全解耦；
 -- 角色晚到或重建时只重挂角色与相机，不重建船也不重置输入序号。
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local manifest = require("common.assets.migrated_manifest")
-local combat_protocol = require("common.m1.combat_protocol")
+local combat_protocol = require("common.protocol.combat_protocol")
 local input_mapper = require("client.rules.input_mapper")
 -- 上游镜像由仓库清单校验，EmmyLua 工作区忽略了整个 common/packages。
 ---@diagnostic disable-next-line: unresolved-require

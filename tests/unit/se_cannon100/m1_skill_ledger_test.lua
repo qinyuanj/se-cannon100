@@ -1,6 +1,6 @@
-local constants = require("common.m0.constants")
-local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m2.weapons")
+local constants = require("common.core.constants")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 local skill_view = require("client.rules.skill_view")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
@@ -34,7 +34,7 @@ local function acquire(store, accountKey, entryId, ownerId, nowSeconds)
 end
 
 local function scripted_rng(skills, dealLevel, targetHand)
-  local growth = require("common.m2.growth")
+  local growth = require("common.domain.growth")
   local pool, desired = {}, {}
   for _, id in ipairs(growth.legal_skills(skills, dealLevel)) do
     if not growth.skill_info(id).mustOffer then

@@ -1,5 +1,5 @@
 local fixture = require("tests.support.bot_runner_fixture")
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 local ledger = require("server.rules.entitlement_ledger")
 local controls = require("server.rules.ship_control")
 local registry = require("server.rules.session_registry")

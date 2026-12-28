@@ -1,8 +1,8 @@
 -- 服务端 Studio 本地机器人门控、独立身份隔离、全链路进出船演练与平台模拟边界规则（纯 Lua，零引擎依赖）。
 -- 不变式：仅当 isStudio=true 且 testEnabled=true 时允许创建与接入机器人；
 -- 全部入场/泊位/出船/主档/操控/碰撞/航线结算均经真实规则模块，绝不走旁路。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local island_route = require("server.rules.island_route")
 local profile_schema = require("server.rules.profile_schema")
 local session_registry = require("server.rules.session_registry")

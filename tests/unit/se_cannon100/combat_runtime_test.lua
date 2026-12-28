@@ -1,5 +1,5 @@
 local fixture = require("tests.support.combat_runtime_fixture")
-local protocol = require("common.m0.protocol")
+local protocol = require("common.protocol.protocol")
 local registry = require("server.rules.session_registry")
 
 local tap = { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
@@ -29,12 +29,12 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     local applied
     local bus = fixture.start({ onWeaponIntent = function(_, session, intent, now)
       calls = calls + 1
-      local ship = require("common.m1.ship_stats").resolve({})
+      local ship = require("common.domain.ship_stats").resolve({})
       local pose = { voyageId = session.voyageId, position = session.shipPosition, headingDeg = 0 }
-      local shot = require("common.m1.ballistics").project(ship, pose, intent, now, "shot:" .. calls)
+      local shot = require("common.domain.ballistics").project(ship, pose, intent, now, "shot:" .. calls)
       return { accepted = true, cooldownUntil = shot.readyAt, salvo = shot.salvo }
     end }, { onWeaponReceipt = function(_, msg) applied = msg end })
-    local copy = require("common.m1.combat_protocol").copy
+    local copy = require("common.protocol.combat_protocol").copy
     -- 旧连接已送达服务端，新连接用相同的操作编号通过正常入口重发。
     local old = require("client.rules.sync_client").weapon_intent(copy(bus.client.syncState), tap, bus.now).message
     bus.remote:FireServer(old)
@@ -241,10 +241,10 @@ describe("SE 同名 RemoteEvent 双端接入", function()
   it("只按剩余后炮与爆炸范围筛选，船静止时也会随弹离开视距", function()
     local bus = fixture.start()
     local server, client = bus.server, bus.client
-    local stats = require("common.m1.ship_stats").resolve({})
+    local stats = require("common.domain.ship_stats").resolve({})
     local pose = { position = { x = 0, y = 0, z = 0 }, headingDeg = 0, voyageId = "enemy" }
     local aim = { weapon = "cannon", aimMode = "drag", direction = { x = 1, z = 0 }, rangeFraction = 1 }
-    local salvo = require("common.m1.ballistics").project(stats, pose, aim, 5, "parallel").salvo
+    local salvo = require("common.domain.ballistics").project(stats, pose, aim, 5, "parallel").salvo
     assert.is_true(server:publish_area_object(salvo))
     assert.is_true(server:finish_shot(salvo.id, 1))
     assert.is_true(server:finish_shot(salvo.id, 2))
@@ -275,8 +275,8 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       local server = bus.server
       local session = registry.get_session(server.registry, "alpha")
       local profile = count == 3 and {} or { level = 18, skills = { 27, 28, 29, 30, 31, 32 } }
-      local ship = require("common.m1.ship_stats").resolve(profile)
-      local ballistics = require("common.m1.ballistics")
+      local ship = require("common.domain.ship_stats").resolve(profile)
+      local ballistics = require("common.domain.ballistics")
       local salvo = ballistics.project(ship, { voyageId = session.voyageId, position = session.shipPosition,
         headingDeg = 0 }, tap, 5, "endpoints").salvo
       assert.is_true(server:publish_area_object(salvo))
@@ -287,7 +287,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       bus.run.PostSimulation:Connect(function()
         if count == 3 then
           local reader = { entryId = "reader", voyageId = session.voyageId, shipPosition = session.shipPosition }
-          local request = require("common.m1.combat_protocol").build_area_request(reader, "inspect")
+          local request = require("common.protocol.combat_protocol").build_area_request(reader, "inspect")
           local reply = require("server.rules.area_sync").refresh(server.areaState, reader, bus.now, request)
           assert.is_nil(reply.objects.endpoints)
         end
@@ -393,7 +393,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(current.connectionEpoch, after.connectionEpoch)
     assert.are.equal(current.state, after.state)
     local old = bus.client.syncState.currentSnapshot
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local payload = combat.build_weapon_intent(old.entryId, old.voyageId, "old", tap)
     bus.remote.OnServerEvent:emit(previous, payload)
     bus.players.PlayerRemoving:emit(previous)
@@ -513,7 +513,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     assert.are.equal(7, state.area.objects[bot.voyageId].position.x)
 
     bus.server:update_ship_pose("bot", { x = 8, y = 0, z = 0 }, 0)
-    local nextCombat = require("common.m1.combat_protocol").copy(
+    local nextCombat = require("common.protocol.combat_protocol").copy(
       registry.get_session(bus.server.registry, "bot").combat
     )
     nextCombat.hp = 350
@@ -524,7 +524,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
   end)
 
   it("实机探针按同一运行编号核对原始收包、本人拒绝和心跳补发，重复接收会体现在计数中", function()
-    local scene = require("common.m1.scene_config").get_scene()
+    local scene = require("common.domain.scene_config").get_scene()
     local bus = fixture.start({ combat = { scene = scene, sweep = function() end } })
     bus.server:update_ship_pose("alpha", scene.harbor.berths[1], 0)
     local function probe(side, phase)
@@ -609,7 +609,7 @@ describe("SE 同名 RemoteEvent 双端接入", function()
     server:update_combat_state(bot, status)
     bus:step(0.1)
     assert.are.equal(baseline, client.syncState.area.version)
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local request = combat.build_weapon_intent(bot.entryId, bot.voyageId, "bot-shot", tap)
     local response = server:submit_weapon_intent(bot, request)
     assert.are.equal(7, response.message.cooldownUntil)

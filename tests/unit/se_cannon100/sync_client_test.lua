@@ -1,6 +1,6 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local combat = require("common.m1.combat_protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local combat = require("common.protocol.combat_protocol")
 local sync_client = require("client.rules.sync_client")
 
 local function make_ready_snapshot(requestId, entryId, voyageId, version, progress)

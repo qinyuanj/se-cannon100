@@ -1,9 +1,9 @@
 -- 客户端快照同步、补发/超时、版本筛选与独立就绪判定规则（纯 Lua，零引擎依赖）。
 -- 不变式：仅在 network 就绪后才可发送同步请求；超时或失败绝不在本地创建新档或新船；
 -- 角色晚到或重建仅触发重新挂接表现，不修改当前入场或出船标识。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local combat = require("common.m1.combat_protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local combat = require("common.protocol.combat_protocol")
 
 local sync_client = {}
 

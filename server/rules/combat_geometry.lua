@@ -1,4 +1,4 @@
-local harbor_geometry = require("common.m1.harbor_geometry")
+local harbor_geometry = require("common.domain.harbor_geometry")
 
 local geometry = {
   harbor_interval = harbor_geometry.harbor_interval,

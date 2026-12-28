@@ -1,0 +1,288 @@
+{
+  "sources": [
+    {
+      "lang": "lua",
+      "root": "client",
+      "prefix": "client"
+    },
+    {
+      "lang": "lua",
+      "root": "common",
+      "prefix": "common",
+      "exclude": [
+        "packages"
+      ]
+    },
+    {
+      "lang": "lua",
+      "root": "server",
+      "prefix": "server"
+    }
+  ],
+  "exclude": [
+    "_trigger"
+  ],
+  "foreign": [
+    "common.packages.spoke.api",
+    "data.CustomAsset"
+  ],
+  "out": "docs/uml/se-cannon100.edn",
+  "hierarchical": true,
+  "groups": [
+    {
+      "name": "common.assets",
+      "kind": "internal",
+      "prefixes": [
+        "common.assets"
+      ]
+    },
+    {
+      "name": "common.core",
+      "kind": "internal",
+      "prefixes": [
+        "common.core"
+      ]
+    },
+    {
+      "name": "common.domain",
+      "kind": "internal",
+      "prefixes": [
+        "common.domain"
+      ]
+    },
+    {
+      "name": "common.protocol",
+      "kind": "internal",
+      "prefixes": [
+        "common.protocol"
+      ]
+    },
+    {
+      "name": "client.rules",
+      "kind": "internal",
+      "prefixes": [
+        "client.rules"
+      ]
+    },
+    {
+      "name": "server.rules",
+      "kind": "internal",
+      "prefixes": [
+        "server.rules"
+      ]
+    },
+    {
+      "name": "client.host",
+      "kind": "internal",
+      "prefixes": [
+        "client.host"
+      ]
+    },
+    {
+      "name": "server.host",
+      "kind": "internal",
+      "prefixes": [
+        "server.host"
+      ]
+    },
+    {
+      "name": "common.packages.spoke",
+      "kind": "foreign_anchor",
+      "prefixes": [
+        "common.packages.spoke"
+      ]
+    },
+    {
+      "name": "data",
+      "kind": "foreign_anchor",
+      "prefixes": [
+        "data"
+      ]
+    },
+    {
+      "name": "client.main",
+      "kind": "internal",
+      "prefixes": [
+        "client.main"
+      ]
+    },
+    {
+      "name": "server.main",
+      "kind": "internal",
+      "prefixes": [
+        "server.main"
+      ]
+    }
+  ],
+  "forbidden_rules": [
+    {
+      "id": "R1_no_cross_realm",
+      "reason": "禁止 client 与 server 跨端互相依赖",
+      "pairs": [
+        {
+          "from_prefixes": [
+            "client"
+          ],
+          "to_prefixes": [
+            "server"
+          ]
+        },
+        {
+          "from_prefixes": [
+            "server"
+          ],
+          "to_prefixes": [
+            "client"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R2_spoke_facade_only",
+      "reason": "仅 client.host.* 可导入 common.packages.spoke.api，禁止任何端导入 spoke 内部模块或由其他端/层直接导入 spoke",
+      "pairs": [
+        {
+          "from_prefixes": [
+            "client.host"
+          ],
+          "to_prefixes": [
+            "common.packages.spoke"
+          ],
+          "except_to_exact": [
+            "common.packages.spoke.api"
+          ]
+        },
+        {
+          "from_prefixes": [
+            "common",
+            "server",
+            "client.rules",
+            "client.main"
+          ],
+          "to_prefixes": [
+            "common.packages.spoke"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R3_data_client_host_only",
+      "reason": "仅 client.host.* 可导入 data.*，禁止 common/server/client.rules/client.main 导入 data.*",
+      "from_prefixes": [
+        "common",
+        "server",
+        "client.rules",
+        "client.main"
+      ],
+      "to_prefixes": [
+        "data"
+      ]
+    },
+    {
+      "id": "R4_thin_composition_root",
+      "reason": "组合根保持薄入口，禁止 client.main 直接依赖 client.rules.* 与 server.main 直接依赖 server.rules.*",
+      "pairs": [
+        {
+          "from_prefixes": [
+            "client.main"
+          ],
+          "to_prefixes": [
+            "client.rules"
+          ]
+        },
+        {
+          "from_prefixes": [
+            "server.main"
+          ],
+          "to_prefixes": [
+            "server.rules"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R5_substrate_isolation",
+      "reason": "最内层 common.assets 与 common.core 彼此独立，禁止双向互依",
+      "pairs": [
+        {
+          "from_prefixes": [
+            "common.assets"
+          ],
+          "to_prefixes": [
+            "common.core"
+          ]
+        },
+        {
+          "from_prefixes": [
+            "common.core"
+          ],
+          "to_prefixes": [
+            "common.assets"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R6_no_tools_or_editor_api",
+      "reason": "禁止三端导入 tools.*、EggyEditorAPI 或 SE 沙箱裁剪库（os/io/package/debug），禁止 common.* 导入 EggyAPI",
+      "pairs": [
+        {
+          "from_prefixes": [
+            "client",
+            "common",
+            "server"
+          ],
+          "to_prefixes": [
+            "tools",
+            "EggyEditorAPI",
+            "os",
+            "io",
+            "package",
+            "debug"
+          ]
+        },
+        {
+          "from_prefixes": [
+            "common"
+          ],
+          "to_prefixes": [
+            "EggyAPI"
+          ]
+        }
+      ]
+    }
+  ],
+  "engine_global_forbidden_prefixes": [
+    "common",
+    "client.rules",
+    "server.rules"
+  ],
+  "engine_globals": [
+    "game",
+    "Vector2",
+    "Vector3",
+    "CFrame",
+    "Color",
+    "Color3",
+    "Enums",
+    "RemoteEvent",
+    "DataStoreGetOptions",
+    "DataStoreSetOptions",
+    "DataStoreOptions",
+    "RaycastParams",
+    "OverlapParams"
+  ],
+  "sandbox_forbidden_prefixes": [
+    "client",
+    "common",
+    "server"
+  ],
+  "sandbox_globals": [
+    "os",
+    "io",
+    "package",
+    "debug"
+  ],
+  "cycle_allowlist": [],
+  "edge_allowlist": []
+}

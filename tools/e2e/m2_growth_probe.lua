@@ -1,9 +1,9 @@
 local run = game:GetService("RunService")
 assert(run:IsStudio() and (run:IsServer() or run:IsClient()), "仅限 SE Studio")
-local stats = require("common.m2.ship_stats")
-local growth = require("common.m2.growth")
-local equipment = require("common.m2.equipment")
-local weapons = require("common.m2.weapons")
+local stats = require("common.domain.ship_stats")
+local growth = require("common.domain.growth")
+local equipment = require("common.domain.equipment")
+local weapons = require("common.domain.weapons")
 
 local function promote(draft)
   local gained = growth.grant_xp(draft.growth, 150 * 4, function(first) return first end)
@@ -42,7 +42,7 @@ local main = require("server.main")
 if main.m2GrowthProbe then return main.m2GrowthProbe.read() end
 local bridge = require("server.host.datastore_bridge")
 local growth_ledger = require("server.rules.growth_ledger")
-local rewards = require("common.m2.rewards")
+local rewards = require("common.domain.rewards")
 local world = game:GetService("World")
 local key = "m2_" .. game:GenerateGUID():gsub("[^%w]", "")
 local report = {
@@ -192,8 +192,8 @@ local function verify_voyage(label, profile, expectedSpeed)
   local registry = require("server.rules.session_registry")
   local schema = require("server.rules.profile_schema")
   local battle = require("server.rules.battle")
-  local protocol = require("common.m0.protocol")
-  local scene = require("common.m1.scene_config").get_scene()
+  local protocol = require("common.protocol.protocol")
+  local scene = require("common.domain.scene_config").get_scene()
   local now = world:GetServerTime()
   local origin = { x = -72, y = scene.sea.y, z = 90 }
   local sessions = registry.new({

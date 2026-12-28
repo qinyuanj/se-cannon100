@@ -1,5 +1,5 @@
 local ship_presentation = require("client.host.ship_presentation")
-local combat_protocol = require("common.m1.combat_protocol")
+local combat_protocol = require("common.protocol.combat_protocol")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local salvo_replay = require("client.rules.salvo_replay")

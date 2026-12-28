@@ -1,9 +1,9 @@
 local area = require("server.rules.area_sync")
 local battle = require("server.rules.battle")
 local effects = require("server.rules.continuous_effects")
-local combat_protocol = require("common.m1.combat_protocol")
-local ship_stats = require("common.m2.ship_stats")
-local scene = require("common.m1.scene_config").get_scene()
+local combat_protocol = require("common.protocol.combat_protocol")
+local ship_stats = require("common.domain.ship_stats")
+local scene = require("common.domain.scene_config").get_scene()
 
 local function copy(value)
   if type(value) ~= "table" then return value end

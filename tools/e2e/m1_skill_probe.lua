@@ -104,7 +104,7 @@ main.m1SkillProbe = { read = read }
 
 game:GetService("Task"):Spawn(function()
   local ok, err = pcall(function()
-    local protocol = require("common.m1.combat_protocol")
+    local protocol = require("common.protocol.combat_protocol")
     local chooseMessage, chooseReason = protocol.build_ship_action(
       "probe-entry", "probe-voyage", "probe-op-choose",
       { action = "choose_skill", choiceNumber = 1, skillId = 10 }, 1
@@ -123,8 +123,8 @@ game:GetService("Task"):Spawn(function()
     stage = "ledger"
     local bridge = require("server.host.datastore_bridge")
     local growth_ledger = require("server.rules.growth_ledger")
-    local ship_stats = require("common.m2.ship_stats")
-    local weapons = require("common.m2.weapons")
+    local ship_stats = require("common.domain.ship_stats")
+    local weapons = require("common.domain.weapons")
     local world = game:GetService("World")
     local key = "m1_skill_" .. game:GenerateGUID():gsub("[^%w]", "")
     local store = bridge.new({ testScope = "m1_skill_probe", testAccountAlias = key }).store

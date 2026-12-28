@@ -1,7 +1,7 @@
-local m0_catalog = require("common.m0.catalog")
-local commerce_catalog = require("common.m3.commerce_catalog")
-local ship_stats = require("common.m2.ship_stats")
-local commerce_audit = require("server.rules.m3.commerce_audit")
+local m0_catalog = require("common.core.catalog")
+local commerce_catalog = require("common.domain.commerce_catalog")
+local ship_stats = require("common.domain.ship_stats")
+local commerce_audit = require("server.rules.commerce_audit")
 
 local function build_full_24_bindings()
   local bindings = {}

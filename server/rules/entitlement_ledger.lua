@@ -1,11 +1,11 @@
 -- 服务端统一商品审计与权益账本规则（纯 Lua，零引擎依赖）。
 -- 不变式：平台回调与客户端上报只触发服务端核对而不直接加资产；绝不拼接伪造平台订单号；
 -- 所有主档资产/权益/开关变更均经 profile_store.apply_account_mutation 在单次转换内原子落盘。
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local profile_schema = require("server.rules.profile_schema")
-local growth = require("common.m2.growth")
+local growth = require("common.domain.growth")
 local catalog_validator = require("server.rules.catalog_validator")
 
 local entitlement_ledger = {}

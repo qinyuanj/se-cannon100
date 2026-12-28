@@ -1,5 +1,5 @@
-local route_config = require("common.m0.route_config")
-local scene = require("common.m1.scene_config").get_scene()
+local route_config = require("common.domain.route_config")
+local scene = require("common.domain.scene_config").get_scene()
 local duel_bot = require("server.rules.duel_bot")
 
 local function pose(x, z, headingDeg, moving)

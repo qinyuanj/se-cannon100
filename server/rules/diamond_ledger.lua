@@ -1,7 +1,7 @@
 -- 数量型商品按业务编号、道具版本与交付依据核对，钻石消费沿用旧档操作编号。
 -- 不变式：单次主档转换内原子更新钻石余额、按道具版本保存的已入账份数、交付依据与待核对记录；
 -- 同一种交付来源只采用唯一入账依据；累计份数倒退绝不下调已入账份数；钻石消费绝不回退已入账份数。
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 local profile_schema = require("server.rules.profile_schema")
 
 local diamond_ledger = {

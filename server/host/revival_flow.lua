@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")

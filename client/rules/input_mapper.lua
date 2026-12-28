@@ -1,8 +1,8 @@
 -- 客户端操控输入映射与序号状态机（纯 Lua，零引擎依赖）。
 -- 不变式：输入相对相机水平朝向换算为单位方向与限幅力度；
 -- 同一入场/出船内输入序号严格递增，松手或显式停止立即下发停止指令，保持指哪转哪、松手即停。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 
 local input_mapper = {}
 

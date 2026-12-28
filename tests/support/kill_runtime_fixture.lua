@@ -1,7 +1,7 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local progression = require("server.host.progression")
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 local fixture = require("tests.support.combat_runtime_fixture")
 local backend = require("tests.support.datastore_fixture")
 

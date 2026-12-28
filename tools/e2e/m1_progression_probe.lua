@@ -4,7 +4,7 @@ local isServer = run:IsServer()
 local main = require(isServer and "server.main" or "client.main")
 local runtime = main.runtime
 local world = game:GetService("World")
-local stats = require("common.m1.ship_stats")
+local stats = require("common.domain.ship_stats")
 local probe = {}
 local actor
 
@@ -111,7 +111,7 @@ local scope = main.profileBridge.isolation.testScope
 if not scope:match("^m1_progress_%w+$") then return probe.read() end
 
 local ledger = require("server.rules.growth_ledger")
-local protocol = require("common.m1.combat_protocol")
+local protocol = require("common.protocol.combat_protocol")
 
 local function submit(method, fields)
   probe.lastWrite = "pending"
@@ -153,7 +153,7 @@ function probe.prepare(level)
         and { level = 8, xpQuarters = 300, skills = { 10, 19, 27, 20, 21, 22, 28 }, choices = { 1, 2, 6 } }
         or { level = 1, xpQuarters = 300, skills = { 10 }, choices = {} }
       draft.wallet.beriBalance = 150
-      draft.equipment = require("common.m2.equipment").new()
+      draft.equipment = require("common.domain.equipment").new()
       draft.reviveCounts = { revive_now = 1, revive_safe = 1 }
       return true
     end

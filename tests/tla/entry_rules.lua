@@ -1,6 +1,6 @@
 -- 导出真实 Lua 入口对同一操作号的单步响应，供 TLC 拼接重发、重连与迟到回调。
-local combat = require("common.m1.combat_protocol")
-local protocol = require("common.m0.protocol")
+local combat = require("common.protocol.combat_protocol")
+local protocol = require("common.protocol.protocol")
 local registry = require("server.rules.session_registry")
 local control = require("server.rules.ship_control")
 

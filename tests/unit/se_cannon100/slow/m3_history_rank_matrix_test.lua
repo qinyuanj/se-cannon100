@@ -1,8 +1,8 @@
 -- M3-B2 240 种净击杀乱序重放离线矩阵：
 -- 组 A（120 组）：空键起步下 5 个净击杀修订（正→负→新高→深跌→微升）的 5! 全排列乱序提交与终态复放。
 -- 组 B（120 组）：跨服已有高分正值起步下 5 个净击杀修订的 5! 全排列乱序提交、旧服滞后高分写拦截与写失败重传补更。
-local history_schema = require("common.m3.history_rank_schema")
-local history_sync = require("server.rules.m3.history_rank_sync")
+local history_schema = require("common.domain.history_rank_schema")
+local history_sync = require("server.rules.history_rank_sync")
 local m3_helpers = require("tests.support.m3_test_helpers")
 
 local generate_permutations = m3_helpers.generate_permutations

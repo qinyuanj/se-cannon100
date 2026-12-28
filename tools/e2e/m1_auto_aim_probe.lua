@@ -42,11 +42,11 @@ if sideServer then
   local contest = main.contestProbe
   assert(contest, "请先注入 tools/e2e/m1_contest_probe.lua")
 
-  local constants = require("common.m0.constants")
-  local catalog = require("common.m0.catalog")
-  local scene_config = require("common.m1.scene_config")
-  local ship_stats = require("common.m1.ship_stats")
-  local weapons = require("common.m2.weapons")
+  local constants = require("common.core.constants")
+  local catalog = require("common.core.catalog")
+  local scene_config = require("common.domain.scene_config")
+  local ship_stats = require("common.domain.ship_stats")
+  local weapons = require("common.domain.weapons")
   local profile_schema = require("server.rules.profile_schema")
   local session_registry = require("server.rules.session_registry")
   local continuous_effects = require("server.rules.continuous_effects")
@@ -525,8 +525,8 @@ if sideServer then
   return initial
 end
 
-local constants = require("common.m0.constants")
-local catalog = require("common.m0.catalog")
+local constants = require("common.core.constants")
+local catalog = require("common.core.catalog")
 local shop_view = require("client.rules.shop_view")
 local main = require("client.main")
 if main.autoAimProbe then return main.autoAimProbe.read() end
@@ -644,8 +644,8 @@ function probe.fire_on_departure(x, y)
   local ship = main.shipPresentation:get_bound_ship_unit()
   local pivot = ship:GetPivot().Position
   local position = { x = pivot.x, z = pivot.z }
-  local harbor = require("common.m1.scene_config").get_scene().harbor
-  assert(require("common.m1.harbor_geometry").in_harbor(harbor, position), "请先驶入西北门")
+  local harbor = require("common.domain.scene_config").get_scene().harbor
+  assert(require("common.domain.harbor_geometry").in_harbor(harbor, position), "请先驶入西北门")
   local gui = game:GetService("Players").LocalPlayer.PlayerGui.ScreenGui
   local origin = runtime.send_control_input
   local function on_course(instance, inputFields)

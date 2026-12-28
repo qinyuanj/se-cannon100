@@ -1,6 +1,6 @@
 -- 仅内嵌到 Studio 临时入口，首笔建档即写入通过正式选卡生成的成长状态。
 local function full_growth()
-  local growth = require("common.m2.growth")
+  local growth = require("common.domain.growth")
   local function first(low) return low end
   local xp = growth.level_info(growth.MAX_LEVEL).totalXp
   local value = assert(growth.grant_xp(growth.new(), xp * 4, first).growth)

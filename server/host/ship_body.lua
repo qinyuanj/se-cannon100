@@ -1,8 +1,8 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
-local constants = require("common.m0.constants")
-local harbor_geometry = require("common.m1.harbor_geometry")
+local constants = require("common.core.constants")
+local harbor_geometry = require("common.domain.harbor_geometry")
 local migrated_manifest = require("common.assets.migrated_manifest")
-local ship_stats = require("common.m2.ship_stats")
+local ship_stats = require("common.domain.ship_stats")
 local host_utils = require("server.host.host_utils")
 local ship_control = require("server.rules.ship_control")
 

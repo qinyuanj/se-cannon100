@@ -1,7 +1,7 @@
 -- 海岛宝箱与漂流瓶生命周期、奖励抽取和状态效果纯规则（零引擎依赖）。
 -- 不变式：每只宝箱或漂流瓶在同一批次只发出一次奖励；旧批次、已消失目标与离场攻方不产生新奖励。
-local growth = require("common.m2.growth")
-local rewards = require("common.m2.rewards")
+local growth = require("common.domain.growth")
+local rewards = require("common.domain.rewards")
 local pickup_sea = require("server.rules.pickup_sea")
 
 local pickups = {}

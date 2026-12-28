@@ -197,7 +197,7 @@ function Invoke-C3ScenarioAim([string]$ScopeName) {
   Invoke-DuelCode client @'
 local m = require('client.main')
 local ss = m.runtime.syncState.currentSnapshot
-local proto = require('common.m0.protocol')
+local proto = require('common.protocol.protocol')
 m.runtime:send_message(proto.build_auto_aim_toggle_request({
   entryId = ss.entryId, connectionEpoch = ss.connectionEpoch or 1, enabled = true, operationId = 'c3_unowned_direct_1'
 }))

@@ -7,7 +7,7 @@ if contest.counter then return "ready" end
 local counter = {}
 contest.counter = counter
 local world = game:GetService("World")
-local prefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX
+local prefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX
 
 if run:IsClient() then
   local oldVoyage, visual, own
@@ -55,7 +55,7 @@ end
 
 assert((main.profileBridge.isolation.testScope or ""):match("^m1_contest_%w+$"), "请使用争宝隔离档")
 local session_registry = require("server.rules.session_registry")
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local registry = runtime.registry
 local old, weaponPayload, controlPayload, saved
 
@@ -202,7 +202,7 @@ function counter.replay_recorded(spec)
   end
   local payload, buildReason = combat.build_weapon_intent(spec.entry, spec.voyage, spec.op, intent, spec.epoch)
   assert(payload, buildReason or "上一局真实武器包字段无法重建")
-  local input = require("common.m0.protocol").build_control_input({
+  local input = require("common.protocol.protocol").build_control_input({
     entryId = spec.entry, voyageId = spec.voyage, connectionEpoch = spec.inputEpoch,
     inputSeq = spec.inputSeq, dirX = spec.dirX, dirZ = spec.dirZ, throttle = spec.throttle,
   })

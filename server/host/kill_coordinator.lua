@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")

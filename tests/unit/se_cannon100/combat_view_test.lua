@@ -1,7 +1,7 @@
 local combat_view = require("client.rules.combat_view")
 local salvo_replay = require("client.rules.salvo_replay")
-local ballistics = require("common.m1.ballistics")
-local scene_config = require("common.m1.scene_config")
+local ballistics = require("common.domain.ballistics")
+local scene_config = require("common.domain.scene_config")
 
 local function make_salvo(id, inFlight, firedAt)
   return {

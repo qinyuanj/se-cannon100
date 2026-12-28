@@ -1,7 +1,7 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local combat = require("common.m1.combat_protocol")
-local scene = require("common.m1.scene_config").get_scene()
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local combat = require("common.protocol.combat_protocol")
+local scene = require("common.domain.scene_config").get_scene()
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local session_registry = require("server.rules.session_registry")
@@ -11,7 +11,7 @@ local auto_aim_rule = require("server.rules.auto_aim")
 local fixture = require("tests.support.combat_runtime_fixture")
 local datastore_fixture = require("tests.support.datastore_fixture")
 local commodity_fixture = require("tests.support.commodity_fixture")
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 
 local ENTITLED = { autoAimOwned = true, autoAimEnabled = true, diamondBalance = 0 }
 

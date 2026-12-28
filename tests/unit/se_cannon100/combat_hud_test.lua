@@ -1,8 +1,8 @@
 local signal = require("tests.support.ordered_signal")
 local ship_fixture = require("tests.support.ship_probe_fixture")
-local constants = require("common.m0.constants")
-local ballistics = require("common.m1.ballistics")
-local ship_stats = require("common.m1.ship_stats")
+local constants = require("common.core.constants")
+local ballistics = require("common.domain.ballistics")
+local ship_stats = require("common.domain.ship_stats")
 
 local vec = ship_fixture.vector
 local clone_tree
@@ -410,7 +410,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_false(s.combatHud.combatState:now().inHarbor)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
     assert.are.same(berth, s.snapshot.shipPosition)
-    local scene = require("common.m1.scene_config").get_scene()
+    local scene = require("common.domain.scene_config").get_scene()
     for _, gate in ipairs(scene.harbor.gates) do
       s.hull:PivotTo(ship_fixture.cframe((gate.a.x + gate.b.x) / 2, 0, (gate.a.z + gate.b.z) / 2, 0))
       s.tick(0.05)
@@ -802,7 +802,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       end
     end
     local bus = require("tests.support.combat_runtime_fixture").start({
-      combat = { scene = require("common.m1.scene_config").get_scene(), sweep = sweep },
+      combat = { scene = require("common.domain.scene_config").get_scene(), sweep = sweep },
     }, s.hooks)
     s.world.GetServerTime = function() return bus.now end
     local target = assert(bus.server:register_bot({ accountKey = "target" }).session)

@@ -1,4 +1,4 @@
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 local icons = require("common.assets.official_catalog")
 local shop_view = require("client.rules.shop_view")
 local set_enabled = require("client.host.set_button_enabled")

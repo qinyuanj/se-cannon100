@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local ship_control = require("server.rules.ship_control")
 
 describe("服务端实船扫掠", function()

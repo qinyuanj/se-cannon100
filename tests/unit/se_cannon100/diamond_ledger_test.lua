@@ -1,5 +1,5 @@
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
 local profile_store = require("server.rules.profile_store")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
 local diamond_ledger = require("server.rules.diamond_ledger")
@@ -1167,7 +1167,7 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
     local bought = ledger:shop_action(purchase)
     assert.is_true(bought.ok)
     assert.are.equal(0, bought.profile.wallet.diamondBalance)
-    assert.are.equal(11, require("common.m2.ship_stats").resolve(bought.profile).speed)
+    assert.are.equal(11, require("common.domain.ship_stats").resolve(bought.profile).speed)
     assert.is_true(ledger:shop_action(purchase).idempotentReplay)
     local function delivery(id)
       return { ok = true, deliveryId = id, units = 1, isSimulated = true }
@@ -1222,7 +1222,7 @@ describe("M0 diamond_100 累计份数记账、永久限购、消费重放与待�
       assert.are.equal("skin_02", profile.equipment.skinKey)
     end
     local equipped = action("skin_01", "equip_skin")
-    assert.are.equal(11, require("common.m2.ship_stats").resolve(equipped.profile).speed)
+    assert.are.equal(11, require("common.domain.ship_stats").resolve(equipped.profile).speed)
     assert.are.equal(6800, equipped.profile.wallet.diamondBalance)
   end)
   it("M2 商城按商品分别核对重复购买，复活只加次数，裸库存保留待核对", function()

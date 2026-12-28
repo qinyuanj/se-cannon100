@@ -1,4 +1,4 @@
-local growth = require("common.m2.growth")
+local growth = require("common.domain.growth")
 
 local kill_settlement = {
   EVENT_TYPE = {

@@ -1,7 +1,7 @@
 -- 拾取物有效海域与迷航落点几何（纯 Lua，零引擎依赖）。
 -- 不变式：漂流瓶只落在岛礁与港口外的有效海面；迷航落点能让完整船体避开边界、岛礁、港口与其他舰船。
-local ship_stats = require("common.m2.ship_stats")
-local harbor_geometry = require("common.m1.harbor_geometry")
+local ship_stats = require("common.domain.ship_stats")
+local harbor_geometry = require("common.domain.harbor_geometry")
 
 local pickup_sea = {}
 

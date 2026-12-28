@@ -4,8 +4,8 @@ local profile_schema = require("server.rules.profile_schema")
 local growth_ledger = require("server.rules.growth_ledger")
 local datastore_bridge = require("server.host.datastore_bridge")
 local entitlement_ledger = require("server.rules.entitlement_ledger")
-local catalog = require("common.m0.catalog")
-local protocol = require("common.m0.protocol")
+local catalog = require("common.core.catalog")
+local protocol = require("common.protocol.protocol")
 
 local PROBE_DATASTORE_NAME = "se_cannon100_m1_b1_probe"
 local PROBE_TEST_SCOPE = "m1_b1_probe"

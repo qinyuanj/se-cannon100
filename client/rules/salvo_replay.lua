@@ -1,6 +1,6 @@
-local ballistics = require("common.m1.ballistics")
-local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m1.weapons")
+local ballistics = require("common.domain.ballistics")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 
 local salvo_replay = {}
 

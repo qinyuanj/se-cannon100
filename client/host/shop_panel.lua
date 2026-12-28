@@ -1,10 +1,12 @@
 -- 约束：传给 EUI 的向量与颜色统一使用 Vector2.New / Color.New；销毁节点先隐藏再移除并 Destroy。
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
 local shop_view = require("client.rules.shop_view")
 local ammo_shop_rules = require("client.rules.ammo_shop")
 local ammo_shop_eui = require("client.host.ammo_shop")
 local set_button_enabled = require("client.host.set_button_enabled")
+local hasAssets, assets = pcall(require, "data.CustomAsset")
+local customImages = hasAssets and assets.image
 
 local market = require("client.host.market")
 local shop_panel = {}
@@ -116,7 +118,7 @@ function shop_panel.create()
     reconcileButton = nil,
     itemWidgets = {},
     connections = {},
-    ammoShopState = ammo_shop_rules.new(),
+    ammoShopState = ammo_shop_rules.new({ customImages = customImages }),
     ammoShopWidgets = nil,
     ammoShopUiBuilt = false,
     lastSnapshot = nil,

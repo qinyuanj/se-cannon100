@@ -3,8 +3,8 @@ local battle = require("server.rules.battle")
 local continuous_effects = require("server.rules.continuous_effects")
 local pickups = require("server.rules.pickups")
 local pickup_sea = require("server.rules.pickup_sea")
-local ship_stats = require("common.m2.ship_stats")
-local scene = require("common.m1.scene_config").get_scene()
+local ship_stats = require("common.domain.ship_stats")
+local scene = require("common.domain.scene_config").get_scene()
 
 local function copy(value)
   if type(value) ~= "table" then return value end

@@ -1,10 +1,12 @@
 local official_catalog = require("common.assets.official_catalog")
 ---@diagnostic disable-next-line: unresolved-require
 local spoke = require("common.packages.spoke.api")
-local ballistics = require("common.m1.ballistics")
-local scene_config = require("common.m1.scene_config")
+local ballistics = require("common.domain.ballistics")
+local scene_config = require("common.domain.scene_config")
 local combat_view = require("client.rules.combat_view")
 local combat_vfx = require("client.host.combat_vfx")
+local hasAssets, assets = pcall(require, "data.CustomAsset")
+local customImages = hasAssets and assets.image
 
 local combat_hud = {}
 local Methods = {}
@@ -149,7 +151,7 @@ function combat_hud.new(options)
     }, Methods)
 
     for _, ammoId in ipairs(combat_view.AMMO_ORDER) do
-        local _, icon, fallback = combat_view.accessory(ammoId)
+        local _, icon, fallback = combat_view.accessory(ammoId, customImages)
         self.assetSelection.ammoIcons[ammoId] = icon
         self.assetSelection.ammoIconFallback[ammoId] = fallback
     end

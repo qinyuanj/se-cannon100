@@ -1,6 +1,6 @@
-local m1_scene_config = require("common.m1.scene_config")
-local sea_map = require("common.m3.sea_map")
-local sea_obstacles = require("server.rules.m3.sea_obstacles")
+local m1_scene_config = require("common.domain.scene_config")
+local sea_map = require("common.domain.sea_map")
+local sea_obstacles = require("server.rules.sea_obstacles")
 
 describe("M3 五岛四港坐标真源与场景适配", function()
   it("提供精确的 9 处中心、16 道命名门线、40 树位与 5 宝箱，并与 M1 东港和右上岛完全重合", function()

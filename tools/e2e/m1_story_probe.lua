@@ -16,7 +16,7 @@ local cleanup
 local role = server and contest.bot_side or contest.pc_side
 
 local function approach_points()
-  local approach = require("common.m0.route_config").get_approach()
+  local approach = require("common.domain.route_config").get_approach()
   local points = {}
   for index = 1, 6 do points[index] = approach[index] end
   return points

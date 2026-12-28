@@ -1,6 +1,6 @@
 -- 离线商品与平台回调测试夹具：仅用于 tests/ 演练模拟购买、平台回调、持有查询、查询失败与取消购买。
 -- 绝不放入 server/、client/ 或 common/ 生产代码。
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 
 local commodity_fixture = {}
 

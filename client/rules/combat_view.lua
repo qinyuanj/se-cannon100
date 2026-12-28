@@ -1,17 +1,15 @@
-local ballistics = require("common.m1.ballistics")
-local harbor_geometry = require("common.m1.harbor_geometry")
-local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m2.weapons")
+local ballistics = require("common.domain.ballistics")
+local harbor_geometry = require("common.domain.harbor_geometry")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 local catalog = require("common.assets.official_catalog")
-local hasAssets, assets = pcall(require, "data.CustomAsset")
-local customImages = hasAssets and assets.image
 
 local combat_view = {}
 
 combat_view.AMMO_ORDER = { 2, 1, 3, 4, 5 }
 combat_view.DEFAULT_AMMO_ID = 1
 
-function combat_view.accessory(id)
+function combat_view.accessory(id, customImages)
     local key = string.format("icon_accessory_%02d", id)
     local entry = catalog.get_entry(key)
     local icon = catalog.icon_uri(key, customImages)

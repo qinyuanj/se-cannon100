@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local session_registry = require("server.rules.session_registry")
 
 local function sample_spawns()

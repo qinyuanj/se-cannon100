@@ -80,7 +80,7 @@ end
 function probe.stale_shop(oldEntry)
   local actor = contest.session("A")
   assert(oldEntry ~= actor.entryId and (oldEntry or actor.connectionEpoch > 1), "需要旧入场或已接回的会话")
-  local protocol = require("common.m0.protocol")
+  local protocol = require("common.protocol.protocol")
   local packet = protocol.build_shop_state_sync({
     entryId = oldEntry or actor.entryId, connectionEpoch = oldEntry and 3 or 1,
     snapshotVersion = 2048, diamondBalance = 880, recoveryStatus = actor.recoveryStatus,

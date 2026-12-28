@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local route_config = require("common.m0.route_config")
+local constants = require("common.core.constants")
+local route_config = require("common.domain.route_config")
 
 local FIRING_TOLERANCE_METERS = 0.05
 local duel_bot = {

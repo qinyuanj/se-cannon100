@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local input_mapper = require("client.rules.input_mapper")
 
 describe("client.rules.input_mapper 相机相对方向换算与松手即停规则", function()

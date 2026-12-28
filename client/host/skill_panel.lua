@@ -1,5 +1,7 @@
 local skill_view = require("client.rules.skill_view")
 local set_button_enabled = require("client.host.set_button_enabled")
+local hasAssets, assets = pcall(require, "data.CustomAsset")
+local customImages = hasAssets and assets.image
 
 local skill_panel = {}
 local PanelMethods = {}
@@ -102,7 +104,7 @@ function skill_panel.create()
       outline = Color.New(7, 17, 30, 235),
       toast = Color.New(20, 34, 50, 238),
     },
-    viewState = skill_view.new(),
+    viewState = skill_view.new({ customImages = customImages }),
     currentView = nil,
     runtimeInstance = nil,
     uiBuilt = false,

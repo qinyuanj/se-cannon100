@@ -1,9 +1,9 @@
 local fixture = require("tests.support.combat_runtime_fixture")
 local backend = require("tests.support.datastore_fixture")
 local registry = require("server.rules.session_registry")
-local combat = require("common.m1.combat_protocol")
-local scene = require("common.m1.scene_config").get_scene()
-local constants = require("common.m0.constants")
+local combat = require("common.protocol.combat_protocol")
+local scene = require("common.domain.scene_config").get_scene()
+local constants = require("common.core.constants")
 local progression = require("server.host.progression")
 
 local function start(seed, config)
@@ -349,7 +349,7 @@ describe("主档与战斗的双端入口", function()
     end
     for tier = 1, 7 do
       if tier > 1 then
-        profile.growth = assert(require("common.m2.growth").choose(profile.growth, tier + 25).growth)
+        profile.growth = assert(require("common.domain.growth").choose(profile.growth, tier + 25).growth)
       end
       equip(nil, tier, 2700)
       for _, key in ipairs({ "skin_01", "skin_07", "skin_10" }) do equip(key, tier, 2700) end
@@ -488,7 +488,7 @@ describe("主档与战斗的双端入口", function()
   end)
 
   it("四桅帆船直购六类配件，双方同步满配属性，重进保留装配和余额", function()
-    local stats = require("common.m2.ship_stats")
+    local stats = require("common.domain.ship_stats")
     local bus, receipts, _, bridge, _, storage = start(function(profile)
       profile.growth = {
         level = 15, xpQuarters = 0, choices = {},
@@ -623,7 +623,7 @@ end)
 describe("拾取回执与个人主档", function()
   local function collect(flow, bus, item, batch, roll)
     local session = bus:session()
-    local reward = require("common.m2.rewards").resolve(item, roll, session.combat.growth.level)
+    local reward = require("common.domain.rewards").resolve(item, roll, session.combat.growth.level)
     flow:claim(bus.server, {
       object = { id = item .. ":" .. batch, item = item, batch = batch },
       session = session, time = bus.now, reward = assert(reward),
@@ -631,9 +631,9 @@ describe("拾取回执与个人主档", function()
   end
 
   it("满级争宝后从第十八手补到三十二手，拒绝隐藏项并逐阶核对双端炮雷", function()
-    local growth = require("common.m2.growth")
+    local growth = require("common.domain.growth")
     local skill_view = require("client.rules.skill_view")
-    local stats = require("common.m2.ship_stats")
+    local stats = require("common.domain.ship_stats")
     local bus, receipts, service = start(function(profile)
       profile.growth = {
         level = 32, xpQuarters = 0, choices = { 10, 27 },
@@ -902,7 +902,7 @@ describe("拾取回执与个人主档", function()
       assert.are.equal(batch * 37.5, bus.client.syncState.currentSnapshot.combat.growth.experience)
     end
     assert.are.equal(300, bus:record().growth.xpQuarters)
-    assert.are.equal(175 * 4, require("common.m2.growth").cumulative_xp_quarters(bus:record().growth))
+    assert.are.equal(175 * 4, require("common.domain.growth").cumulative_xp_quarters(bus:record().growth))
   end)
 end)
 
@@ -967,7 +967,7 @@ describe("正式齐射、击沉双档与回港", function()
   end
 
   it("续档选 27 买帆，普通复活降阶停用，重学自动恢复且只扣一次", function()
-    local stats = require("common.m2.ship_stats")
+    local stats = require("common.domain.ship_stats")
     local bus, receipts, service, bridge = start(function(profile)
       profile.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
       profile.equipment = { ammoId = 2, owned = { 1, 2, 6, 14, 20 } }
@@ -1208,8 +1208,8 @@ describe("正式齐射、击沉双档与回港", function()
     assert.are.same({ 1, 0, { 10 }, 320, 2, 500, 0, 120, 60 },
       { state.growth.level, state.growth.experience, state.growth.skills, state.growth.balance,
         state.ammoId, state.hp, state.streak, state.bountyEarned, state.bounty })
-    local stats = require("common.m1.ship_stats").resolve(state)
-    assert.are.equal(6, require("common.m2.weapons").cooldown("cannon", stats.level, stats.learned))
+    local stats = require("common.domain.ship_stats").resolve(state)
+    assert.are.equal(6, require("common.domain.weapons").cooldown("cannon", stats.level, stats.learned))
     assert.are.equal(1, #bus:record().deathHistory)
     assert.are.equal(death.id, bus:record().deathHistory[1].deathId)
   end)
@@ -1339,7 +1339,7 @@ describe("阵亡后的同一入场", function()
 
   it("阵亡直购爆破撞角，降回二级停用且五弹可切，重学撞击免费恢复", function()
     local shop = require("client.rules.ammo_shop")
-    local stats = require("common.m2.ship_stats")
+    local stats = require("common.domain.ship_stats")
     local bus, receipts, service = start(function(profile)
       profile.growth = { level = 3, xpQuarters = 0, skills = { 10, 19, 1 }, choices = {} }
       profile.equipment = { owned = { 1, 2, 3, 4, 5, 6, 14, 20 }, ammoId = 4 }

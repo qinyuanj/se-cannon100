@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local scene = require("common.m1.scene_config").get_scene()
+local constants = require("common.core.constants")
+local scene = require("common.domain.scene_config").get_scene()
 local runtime = require("server.host.runtime")
 local ship_body = require("server.host.ship_body")
 local projectile_cast = require("server.host.projectile_cast")

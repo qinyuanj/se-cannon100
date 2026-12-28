@@ -1,5 +1,5 @@
-local bounty_rules = require("common.m3.bounty_rules")
-local live_leaderboard = require("server.rules.m3.live_leaderboard")
+local bounty_rules = require("common.domain.bounty_rules")
+local live_leaderboard = require("server.rules.live_leaderboard")
 
 describe("M3 赏格倍率、五榜定义与六称号纯规则", function()
   it("五榜顺序、九列清单与六称号常量精确匹配规格", function()

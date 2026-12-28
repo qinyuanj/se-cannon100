@@ -1,5 +1,5 @@
 local start_two = require("tests.support.kill_runtime_fixture")
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local profile_schema = require("server.rules.profile_schema")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")
