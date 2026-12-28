@@ -56,7 +56,7 @@ end)().get_scene()
 local run = (function()
 $script
 end)()
-return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]], [[$Owned]])
+return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]], [[$Owned]], Color3.FromRGB, MaterialParam.New)
 "@
   $file = Join-Path $dir "scene-run.lua"
   Set-Content -LiteralPath $file -Value $lua -Encoding utf8NoBOM
@@ -93,7 +93,7 @@ function Read-Objects {
 }
 
 function Get-AddedObjects($Rows) {
-  @($Rows) -cmatch '^(?:[^/|]+\|harbor_east(?:\||$)|harbor_east/|海岛2/[^/|]+\|AG5(?:\||$)|海岛2/AG5/)'
+  @($Rows) -cmatch '^(?:[^/|]+\|harbor_east(?:\||$)|harbor_east/|[^/|]+\|sea_environment(?:\||$)|sea_environment/|绕岛试航水面/SkinUnit\|水体材质(?:\||$)|海岛2/[^/|]+\|AG5(?:\||$)|海岛2/AG5/)'
 }
 
 function Get-Structure($Rows) {
