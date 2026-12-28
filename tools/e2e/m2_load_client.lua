@@ -15,33 +15,90 @@ local world = game:GetService("World")
 local MAX_FRAMES = 131072
 -- 旧回执的 deltaTime 多次封顶 500 ms，跨界超过该间隔时保守标缺证。
 local MAX_BOUNDARY_GAP_SECONDS = 0.5
-local frames = {}
-local clockError
+local segments = {}
+local sampleCount = 0
 local connection = run.Heartbeat:Connect(function()
-  if #frames >= MAX_FRAMES or clockError then return end
+  if sampleCount >= MAX_FRAMES then return end
   local at = world:GetServerTime()
-  if #frames > 0 and at < frames[#frames] then
-    clockError = "clock_reversed"
-    return
+  local current = segments[#segments]
+  -- 回退只切分新的连续区段，后续心跳继续采样，每个区段内部非递减。
+  if current and at < current[#current] then
+    current = {}
+    segments[#segments + 1] = current
+  elseif not current then
+    current = {}
+    segments[1] = current
   end
-  frames[#frames + 1] = at
+  current[#current + 1] = at
+  sampleCount = sampleCount + 1
 end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
 
-local function boundary_error(index, at)
+local function boundary_error(frames, index, at)
   if frames[index] == at then return end
   if not frames[index] or not frames[index + 1] then return "uncovered" end
   if frames[index + 1] - frames[index] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
 end
 
-local function last_sample_index_at_or_before(at)
+local function last_sample_index_at_or_before(frames, at)
   local low, high = 0, #frames
   while low < high do
     local mid = math.ceil((low + high) / 2)
     if frames[mid] <= at then low = mid else high = mid - 1 end
   end
   return low
+end
+
+-- 逆序匹配完整覆盖 (startAt, endAt] 的最近区段，优先解析回退后重叠的数值区间。
+local function nearest_segment_index(startAt, endAt)
+  for index = #segments, 1, -1 do
+    local frames = segments[index]
+    if frames[1] <= startAt and frames[#frames] >= endAt then return index end
+  end
+end
+
+local function nearest_segment_index_covering(at)
+  for index = #segments, 1, -1 do
+    local frames = segments[index]
+    if frames[1] <= at and frames[#frames] >= at then return index end
+  end
+end
+
+local function evaluate_window(frames, startAt, endAt)
+  local before = last_sample_index_at_or_before(frames, startAt)
+  local after = last_sample_index_at_or_before(frames, endAt)
+  local count = after - before
+  local error = (before == after and "no_frames")
+    or boundary_error(frames, before, startAt) or boundary_error(frames, after, endAt)
+  return count, error
+end
+
+-- 反转端点落在窗内或边界，或左右边界分属不同区段，均说明窗口跨过反转。
+local function reversal_touches_window(startAt, endAt)
+  for index = 2, #segments do
+    local previousLast = segments[index - 1][#segments[index - 1]]
+    local currentFirst = segments[index][1]
+    if currentFirst < previousLast
+      and (startAt <= previousLast and previousLast <= endAt
+        or startAt <= currentFirst and currentFirst <= endAt) then
+      return true
+    end
+  end
+  return false
+end
+
+local function window_result(startAt, endAt)
+  local completeIndex = nearest_segment_index(startAt, endAt)
+  if completeIndex then return evaluate_window(segments[completeIndex], startAt, endAt) end
+  local startIndex = nearest_segment_index_covering(startAt)
+  local endIndex = nearest_segment_index_covering(endAt)
+  -- 缺证时仍从最近边界区段保留可诊断计数与时长，但不会发布 FPS。
+  local diagnostic = segments[endIndex or startIndex or #segments] or {}
+  local count, error = evaluate_window(diagnostic, startAt, endAt)
+  if startIndex and endIndex and startIndex ~= endIndex then return count, "clock_reversed" end
+  if reversal_touches_window(startAt, endAt) then return count, "clock_reversed" end
+  return count, error
 end
 
 -- 连续有效窗的内部切点允许跨帧，真实空档两侧须分别核对心跳覆盖。
@@ -70,12 +127,10 @@ local function frame_report(bounds)
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
     local state = phases[phase] or { count = 0, seconds = 0 }
     phases[phase] = state
-    local before = last_sample_index_at_or_before(startAt)
-    local after = last_sample_index_at_or_before(endAt)
-    state.count = state.count + after - before
+    local count, error = window_result(startAt, endAt)
+    state.count = state.count + count
     state.seconds = state.seconds + (endAt - startAt)
-    state.error = state.error or clockError or (before == after and "no_frames")
-      or boundary_error(before, startAt) or boundary_error(after, endAt)
+    state.error = state.error or error
   end
   local fields = {}
   for _, phase in ipairs({ "sailing", "volley", "autoAim" }) do
