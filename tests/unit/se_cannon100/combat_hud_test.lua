@@ -653,6 +653,17 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
   end)
 
+  it("区域包与心跳同刻刷新时保留本帧船尾迹，下一帧停船收回", function()
+    local s = make_scene()
+    s.hull:PivotTo(ship_fixture.cframe(51, 0, 50, 0))
+    s.state.serverNow = s.state.serverNow + 0.1
+    s.hooks.onAreaChanged(s.runtime, {}, nil, true, true)
+    s.tick(0)
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+    s.tick(0.1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+  end)
+
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {
@@ -966,6 +977,66 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.hooks.onCharacterRemoving(s.runtime)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("出视后炮弹和鱼雷按武器复用，闲置超时和停局均释放脱离场景的弹体", function()
+    local s = make_scene()
+    local function fire(id, weapon, x)
+      local salvo = make_area_salvo(id, s.state.serverNow, { 1 })
+      salvo.weapon = weapon
+      salvo.origin.x, salvo.target.x = x, x
+      s.hooks.onAreaChanged(s.runtime, { [id] = salvo })
+      local root = assert(s.world:FindFirstChild("弹体_" .. weapon .. "_1"))
+      assert.is_true(root.Parent == s.world)
+      assert.is_near(x, root:GetPivot().Position.x, 1e-6)
+      return root
+    end
+    local cannon = fire("a", "cannon", 10)
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_nil(cannon.Parent)
+    local torpedo = fire("b", "torpedo", 20)
+    s.tick(1.3)
+    assert.is_nil(torpedo.Parent)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    assert.is_true(cannon == fire("c", "cannon", 30))
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_true(torpedo == fire("d", "torpedo", 40))
+    assert.is_true(s.combatHud:get_debug_snapshot().vfx.projectiles["d:1"].hasTrail)
+    s.tick(1.3)
+    s.tick(15)
+    assert.is_true(cannon._destroyed)
+    assert.is_true(torpedo._destroyed)
+
+    local idle = fire("e", "cannon", 50)
+    s.hooks.onAreaChanged(s.runtime, {})
+    local live = fire("f", "torpedo", 60)
+    s.combatHud:stop()
+    assert.is_true(idle._destroyed)
+    assert.is_true(live._destroyed)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 6, 6, 0, 0 }, {
+      view.stats.spawnedProjectiles, view.stats.removedProjectiles, view.activeProjectileCount, view.activeEffectCount,
+    })
+  end)
+
+  it("同包命中共用包首时刻判断护盾，跨过失效时刻的下一包正常爆炸", function()
+    local s = make_scene()
+    local now = s.state.serverNow
+    local enemy = { kind = "ship", id = "enemy", position = vec(10, 0, 8), hp = 500, shieldUntil = now + 0.05 }
+    local objects = { enemy = enemy }
+    s.hooks.onAreaChanged(s.runtime, objects)
+    s.world.GetServerTime = function()
+      local time = now
+      now = now + 0.1
+      return time
+    end
+    for index = 1, 3 do
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "shield", shotIndex = index, position = enemy.position, targetVoyageId = "enemy",
+      }, index ~= 2, index ~= 1)
+    end
+    local stats = s.combatHud:get_debug_snapshot().vfx.stats
+    assert.are.same({ 2, 1 }, { stats.shieldRipples, stats.impacts })
   end)
 
   it("样板负载客户端记录同包受击、飘字和回收前后的实例数", function()
