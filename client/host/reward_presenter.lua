@@ -290,11 +290,9 @@ function Methods:_pump_notice(now)
     end
     while self.currentNotice == nil and #self.noticeQueue > 0 do
         local nextNotice = table.remove(self.noticeQueue, 1)
-        if not nextNotice.noticeUntil or now < nextNotice.noticeUntil then
-            nextNotice.startedAt = now
-            nextNotice.expiresAt = nextNotice.noticeUntil or now + nextNotice.duration
-            self.currentNotice = nextNotice
-        end
+        nextNotice.startedAt = now
+        nextNotice.expiresAt = now + nextNotice.duration
+        self.currentNotice = nextNotice
     end
 end
 
@@ -311,8 +309,7 @@ function Methods:_enqueue_events(events, now)
             self.noticeQueue[#self.noticeQueue + 1] = notice
         end
         notice.text, notice.kind, notice.duration = event.text, event.kind, event.duration
-        notice.noticeUntil = event.noticeUntil
-        if notice == self.currentNotice then notice.expiresAt = event.noticeUntil or now + event.duration end
+        if notice == self.currentNotice then notice.expiresAt = now + event.duration end
     end
     self:_pump_notice(now)
 end

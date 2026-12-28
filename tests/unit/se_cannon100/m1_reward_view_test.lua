@@ -828,6 +828,37 @@ describe("M1 奖励宿主表现与生命周期", function()
         hooks.onStop(h.runtime)
     end)
 
+    it("前序播报占屏超过拾取时刻 2.8 秒时，效果瓶提示仍完整播一次且不重复", function()
+        local h = make_host(1280, 720)
+        local hooks = h.hooks_with({})
+        apply_snapshot(h, hooks, { hp = 500 })
+        apply_snapshot(h, hooks, {
+            hp = 500, streak = 1, bounty = 60, bountyEarned = 60,
+            killReward = { deathId = "d1", status = "confirmed", beri = 60, xpQuarters = 200 },
+        })
+        h.tick(1)
+        local seal = { id = "seal_bottle", row = 18, status = "confirmed", at = h.state.serverNow }
+        apply_snapshot(h, hooks, { hp = 500, pickup = seal, sealedUntil = seal.at + 10 })
+        h.tick(1.9)
+        assert.are.equal("击杀！", h.presenter:get_notice().text)
+        h.tick(2.5)
+        local notice = h.presenter:get_notice()
+        assert.is_truthy(notice)
+        assert.are.equal("漂流瓶奖励已生效：封印（禁攻 10 秒）", notice.text)
+        assert.are.equal("confirmed", notice.kind)
+        assert.is_true(notice.remaining > 2.7)
+        assert.is_true(find_unit(h.state, "panel_奖励提示").Visible)
+        assert.are.equal("漂流瓶奖励已生效：封印（禁攻 10 秒）", find_unit(h.state, "label_奖励提示").Text)
+
+        apply_snapshot(h, hooks, { hp = 500, pickup = seal, sealedUntil = seal.at + 10 })
+        h.tick(2.8)
+        assert.is_nil(h.presenter:get_notice())
+        assert.is_false(find_unit(h.state, "panel_奖励提示").Visible)
+        apply_snapshot(h, hooks, { hp = 500, pickup = seal, sealedUntil = seal.at + 10 })
+        assert.is_nil(h.presenter:get_notice())
+        hooks.onStop(h.runtime)
+    end)
+
     it("先后确认两笔收益时，屏幕和队列中对应的待核对提示都及时替换", function()
         local h = make_host(1920, 1080)
         local hooks = h.hooks_with({})
