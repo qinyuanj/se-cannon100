@@ -347,7 +347,9 @@ return function(engine, bridge, full, persistent)
       local unsuccessful = type(first) ~= "table" or first.ok ~= true
       local confirmedByReadback = type(first) == "table"
         and (first.recoveredFromUnknown == true or first.recoveredCommittedOp == true)
-      if key and (not unsuccessful or confirmedByReadback) then
+      local explicitlyCancelled = type(first) == "table"
+        and first.status == schema.COMMIT_STATUS.CANCELLED
+      if key and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
         failed[key] = nil
       end
       if name == "release_entry" and unsuccessful then stats.releaseFailures = stats.releaseFailures + 1 end

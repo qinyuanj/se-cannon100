@@ -228,16 +228,6 @@ local function resolve_now(store, fallbackNow)
   return fallback or 0
 end
 
-local function cooldown_retry_after(store, nowSeconds)
-  local remaining = store.governor:retry_after(nowSeconds)
-  if remaining > 0 then return remaining end
-  return datastore_governor.QUEUE_RETRY_AFTER_SECONDS
-end
-
-local function is_read_cooling_down(store, nowSeconds)
-  return store.governor:is_cooling_down(nowSeconds)
-end
-
 local function write_clock_now(store, baseSeconds)
   local result = baseSeconds
   if type(store.writeClock) == "function" then
@@ -245,6 +235,20 @@ local function write_clock_now(store, baseSeconds)
     if ok and is_finite_number(value) then result = math.max(result, value) end
   end
   return result
+end
+
+local function governor_retry_after(store, nowSeconds)
+  return store.governor:retry_after(write_clock_now(store, nowSeconds))
+end
+
+local function cooldown_retry_after(store, nowSeconds)
+  local remaining = governor_retry_after(store, nowSeconds)
+  if remaining > 0 then return remaining end
+  return datastore_governor.QUEUE_RETRY_AFTER_SECONDS
+end
+
+local function is_read_cooling_down(store, nowSeconds)
+  return store.governor:is_cooling_down(write_clock_now(store, nowSeconds))
 end
 
 local function admission_retry(admission)
@@ -486,7 +490,7 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
       return nextValue
     end)
     if active then active.writesInFlight = active.writesInFlight - 1 end
-    local completionNow = write_clock_now(store, resolve_now(store, opts.nowSeconds))
+    local completionNow = write_clock_now(store, resolve_now(store, admissionNow))
     local errorClass = nil
     local errorMessage = nil
     if not ok then
@@ -1398,7 +1402,11 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED, transformRan = false }
   end
   local function apply_renew_readback(latestRecord, attempts, requireExtended)
-    local lease = latestRecord.lease
+    -- 回读可能迟到；较旧的快照不能把本地档案或租约退回到它之前的修订。
+    local observedIsBaseline = type(active.profile) ~= "table"
+      or latestRecord.revision >= active.profile.revision
+    local baseline = observedIsBaseline and latestRecord or active.profile
+    local lease = baseline.lease
     local readbackNow = resolve_now(self, currentNow)
     if lease.ownerId ~= active.ownerId or lease.epoch ~= active.epoch then
       if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
@@ -1419,9 +1427,11 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       }
     end
     local extended = lease.expiresAtSeconds > active.expiresAtSeconds
-    active.profile = profile_schema.clone_profile(latestRecord)
-    active.expiresAtSeconds = lease.expiresAtSeconds
-    active.renewedAtSeconds = lease.renewedAtSeconds
+    if observedIsBaseline then
+      active.profile = profile_schema.clone_profile(latestRecord)
+      active.expiresAtSeconds = lease.expiresAtSeconds
+      active.renewedAtSeconds = lease.renewedAtSeconds
+    end
     active.renewReadbackRequired = nil
     active.renewRetry = nil
     if not extended and requireExtended then
@@ -1451,10 +1461,11 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     return expire()
   end
   -- 普通冷却跨越本地到期时交点尚未派发，不销毁本地记录也不延长租约。
-  local sharedRetryAfter = self.governor:retry_after(currentNow)
+  local governedNow = write_clock_now(self, currentNow)
+  local sharedRetryAfter = governor_retry_after(self, governedNow)
   if sharedRetryAfter > 0 then
     local denied = self.governor:record_cooldown_denial(
-      currentNow,
+      governedNow,
       active.renewReadbackRequired and "read" or "update",
       datastore_governor.PRIORITY.RENEWAL,
       sharedRetryAfter
@@ -1565,13 +1576,14 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       }
     end
     local delay = defer_renewal(active, currentNow, true)
+    local retryNow = write_clock_now(self, currentNow)
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
       retryAfterSeconds = delay,
       sharedRetryAfterSeconds = cooldown_retry_after(self, currentNow),
-      retryAtSeconds = currentNow + delay,
+      retryAtSeconds = retryNow + delay,
       throttled = true,
       notDispatched = true,
       queued = false,
@@ -1580,10 +1592,10 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil,
     }
   end
-  if retry and currentNow < retry.atSeconds then
+  if retry and governedNow < retry.atSeconds then
     return { ok = false, status = profile_schema.COMMIT_STATUS.UNKNOWN,
       reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
-      retryAfterSeconds = retry.atSeconds - currentNow,
+      retryAfterSeconds = retry.atSeconds - governedNow,
       leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil }
   end
 
@@ -1666,6 +1678,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     local deferredNow = resolve_now(self, nowSeconds)
     if deferredNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
     if outcome.throttled or outcome.readThrottled then
+      local throttledNow = write_clock_now(self, deferredNow)
       local retryAfterSeconds = cooldown_retry_after(self, deferredNow)
       if (outcome.retryAfterSeconds or 0) > retryAfterSeconds then
         retryAfterSeconds = outcome.retryAfterSeconds
@@ -1673,7 +1686,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       local previousBase = active.renewRetry and active.renewRetry.baseSeconds
         or constants.SYNC_RETRY_INTERVAL_SECONDS
       active.renewRetry = {
-        atSeconds = deferredNow + retryAfterSeconds,
+        atSeconds = throttledNow + retryAfterSeconds,
         baseSeconds = previousBase,
       }
       return {
@@ -1684,7 +1697,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
           outcome.sharedRetryAfterSeconds or 0,
           cooldown_retry_after(self, deferredNow)
         ),
-        retryAtSeconds = deferredNow + retryAfterSeconds,
+        retryAtSeconds = throttledNow + retryAfterSeconds,
         reason = outcome.reason or profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
         error = outcome.error,
         attempts = outcome.attempts,
@@ -1829,10 +1842,11 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
   end
   if active.renewRetry then
     local retryNow = resolve_now(self, nowSeconds)
+    local governedRetryNow = write_clock_now(self, retryNow)
     local retryAfterSeconds = math.max(
       0,
-      active.renewRetry.atSeconds - retryNow,
-      self.governor:retry_after(retryNow)
+      active.renewRetry.atSeconds - governedRetryNow,
+      self.governor:retry_after(governedRetryNow)
     )
     return {
       ok = false,
@@ -1843,7 +1857,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       opId = params.opId,
       transformRan = false,
       notDispatched = true,
-      throttled = self.governor:is_cooling_down(retryNow),
+      throttled = self.governor:is_cooling_down(governedRetryNow),
       queued = retryAfterSeconds > 0,
     }
   end
@@ -1891,7 +1905,9 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     end
     if shared and (not retryAfter or shared > retryAfter) then retryAfter = shared end
     local retryAt = outcome.retryAtSeconds or (readMetadata and readMetadata.retryAtSeconds)
-    if retryAfter and retryAfter > 0 and not retryAt then retryAt = deferredNow + retryAfter end
+    if retryAfter and retryAfter > 0 and not retryAt then
+      retryAt = write_clock_now(self, deferredNow) + retryAfter
+    end
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
@@ -1954,10 +1970,6 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       retryKey = retryKey,
       priority = account_write_priority(self, params.accountKey, nil),
     })
-    if not recOk then
-      if pending_entries()[pending.opId] ~= pending then return "stale", nil, readMetadata end
-      return "deferred", nil, readMetadata
-    end
     -- 读取可能在宿主处让出；同一 Store 换代后旧会话不得提交成功回执。
     if self.activeLeases[params.accountKey] ~= active then
       return "lost", {
@@ -1968,6 +1980,10 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         opId = params.opId,
         attempts = pending.attempts,
       }, readMetadata
+    end
+    if not recOk then
+      if pending_entries()[pending.opId] ~= pending then return "stale", nil, readMetadata end
+      return "deferred", nil, readMetadata
     end
     local entries = pending_entries()
     local registered = entries[pending.opId] == pending
@@ -1989,10 +2005,16 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       local committedOp = latestRecord.processedOps[pending.opId]
       if committedOp ~= nil then
         local recovered = profile_schema.clone_profile(latestRecord)
-        local leaseStillOwned = type(recovered.lease) == "table"
-          and recovered.lease.ownerId == active.ownerId
-          and recovered.lease.epoch == active.epoch
-          and recovered.lease.expiresAtSeconds > responseNow
+        -- 迟到的旧快照只能证明那笔操作已经落盘，不能把本地档案或租约回退到旧修订。
+        local baseline = active.profile
+        if type(baseline) ~= "table" or recovered.revision > baseline.revision then
+          baseline = recovered
+        end
+        local baselineLease = baseline.lease
+        local leaseStillOwned = type(baselineLease) == "table"
+          and baselineLease.ownerId == active.ownerId
+          and baselineLease.epoch == active.epoch
+          and baselineLease.expiresAtSeconds > responseNow
         if not leaseStillOwned then
           if self.activeLeases[params.accountKey] == active then
             self.activeLeases[params.accountKey] = nil
@@ -2007,12 +2029,13 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
             attempts = pending.attempts,
           }, readMetadata
         end
-        if self.activeLeases[params.accountKey] == active then
+        if recovered.revision >= active.profile.revision then
           active.profile = recovered
           active.profileUnconfirmed = nil
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
           active.renewedAtSeconds = recovered.lease.renewedAtSeconds
         end
+        local currentProfile = active.profile
         -- 旧操作确认落盘后更新基线，但不能把它的回执交给新操作。
         if pending.opId ~= params.opId then
           return "prior_recovered", nil, readMetadata
@@ -2024,11 +2047,11 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
           idempotentReplay = false,
           opId = pending.opId,
           opResult = profile_schema.deep_copy(committedOp.result),
-          revision = recovered.revision,
+          revision = currentProfile.revision,
           attempts = pending.attempts,
           keyInfo = latestKeyInfo,
-          profile = profile_schema.clone_profile(recovered),
-          sessionProfileData = profile_schema.to_session_profile_data(recovered),
+          profile = profile_schema.clone_profile(currentProfile),
+          sessionProfileData = profile_schema.to_session_profile_data(currentProfile),
         }, readMetadata
       end
     end
@@ -2356,10 +2379,12 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         admissionReason = "cooldown",
         retryAfterSeconds = waitSeconds,
         sharedRetryAfterSeconds = waitSeconds,
-        retryAtSeconds = readbackNow + waitSeconds,
+        retryAtSeconds = write_clock_now(self, readbackNow) + waitSeconds,
       }
     end
-    if recOk and type(record) == "table" and type(record.lease) == "table" then
+    local staleReadback = recOk and type(record) == "table" and type(active.profile) == "table"
+      and type(record.revision) == "number" and record.revision < active.profile.revision
+    if recOk and type(record) == "table" and type(record.lease) == "table" and not staleReadback then
       local lease = record.lease
       if lease.ownerId == active.ownerId and lease.epoch == active.epoch then
         if record.revision >= active.profile.revision then
@@ -2406,7 +2431,8 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         reason = readMetadata and readMetadata.admissionReason == "deadline"
           and "write_deadline_exceeded" or "leave_write_unconfirmed",
         opId = params.opId,
-        error = readMetadata and "readback_deferred" or "readback_failed",
+        error = staleReadback and "readback_stale"
+          or (readMetadata and "readback_deferred" or "readback_failed"),
         unconfirmed = true,
         transformRan = false,
         notDispatched = true,
@@ -2463,6 +2489,10 @@ function StoreMethods:release_entry(params, nowSeconds, options)
       sharedRetryAfterSeconds = outcome.sharedRetryAfterSeconds,
       retryAtSeconds = outcome.retryAtSeconds,
     }
+    if unknownResult.retryAfterSeconds and unknownResult.retryAfterSeconds > 0
+      and not unknownResult.retryAtSeconds then
+      unknownResult.retryAtSeconds = write_clock_now(self, deferredNow) + unknownResult.retryAfterSeconds
+    end
     if outcome.transformRan and opts.allowReadback ~= false
       and not is_read_cooling_down(self, deferredNow) then
       local recOk, record, _, _, readMetadata = read_without_cache(self, active.storageKey, {
@@ -2472,7 +2502,9 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         priority = datastore_governor.PRIORITY.RELEASE,
         deadlineSeconds = deadlineSeconds,
       })
-      if recOk and type(record) == "table" and type(record.lease) == "table" then
+      local staleReadback = recOk and type(record) == "table" and type(active.profile) == "table"
+        and type(record.revision) == "number" and record.revision < active.profile.revision
+      if recOk and type(record) == "table" and type(record.lease) == "table" and not staleReadback then
         unknownResult.readbackDeferred = false
         local lease = record.lease
         if lease.ownerId == active.ownerId and lease.epoch == active.epoch then
@@ -2552,6 +2584,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
       unknownResult.sharedRetryAfterSeconds = waitSeconds
       if not unknownResult.retryAfterSeconds or waitSeconds > unknownResult.retryAfterSeconds then
         unknownResult.retryAfterSeconds = waitSeconds
+        unknownResult.retryAtSeconds = write_clock_now(self, deferredNow) + waitSeconds
       end
     end
     return unknownResult

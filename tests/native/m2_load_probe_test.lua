@@ -494,6 +494,48 @@ describe("样板负载 PC 探针", function()
     assert.equal(baseline.retries + 1, after.retries)
   end)
 
+  it("J 业务规则明确取消 Update 后同号再次提交不计作派发失败重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadcancel"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = datastore:open_handle("m2_load_stage_cancel", scope, "world"),
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "cancel-a", ownerId = "owner-cancel",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local allow = false
+    local function submit()
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "cancel-a", opType = "test_progress", opId = "cancel-op",
+        mutator = function(draft)
+          if not allow then return false, "blocked_by_rule" end
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, bus.now)
+    end
+    local first = submit()
+    assert.is_false(first.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.CANCELLED, first.status)
+    assert.equal(profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR, first.reason)
+    local baseline = bridge.readLoadStats()
+    local retriesBefore = stats.mutationRetries
+    allow = true
+    local second = submit()
+    assert.is_true(second.ok)
+    local after = bridge.readLoadStats()
+    assert.equal(retriesBefore, stats.mutationRetries)
+    assert.equal(baseline.retries, after.retries)
+    assert.equal(baseline.dispatches.failed, after.dispatches.failed)
+  end)
+
   it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadacquirestats"
