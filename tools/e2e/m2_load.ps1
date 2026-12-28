@@ -42,6 +42,11 @@ function Assert-M2SteadyReadBudget {
   $steady = $report.readStats.periods.steady
   if ($steady.withinLimit -eq $true) { return }
   $report.c3.passed = $false
+  if (!$steady) {
+    $report.readBudgetFailureCode = "missing_steady_receipt"
+  } else {
+    $report.readBudgetFailureCode = "steady_read_limit_exceeded"
+  }
   Save-Report
   if (!$steady) { throw "缺少稳态读预算回执 $($report.readStatsError)" }
   throw "单实连稳态滚动读峰值 $($steady.rolling60sPeakReads) 超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"

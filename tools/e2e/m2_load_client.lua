@@ -16,19 +16,22 @@ local MAX_FRAMES = 131072
 -- 旧回执的 deltaTime 多次封顶 500 ms，跨界超过该间隔时保守标缺证。
 local MAX_BOUNDARY_GAP_SECONDS = 0.5
 local trustedFrames = {}
+local lastObserved
 local clockError
 local connection = run.Heartbeat:Connect(function()
   if clockError then return end
   local at = world:GetServerTime()
-  if #trustedFrames > 0 and at < trustedFrames[#trustedFrames] then
+  if lastObserved ~= nil and at < lastObserved then
     clockError = "clock_reversed"
     return
   end
+  lastObserved = at
   if #trustedFrames >= MAX_FRAMES then return end
   trustedFrames[#trustedFrames + 1] = at
 end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
+local frozenWindows = {}
 local ERROR_PRIORITY = {
   boundary_stall = 1,
   uncovered = 2,
@@ -36,13 +39,7 @@ local ERROR_PRIORITY = {
   clock_reversed = 4,
 }
 
-local function boundary_error(frames, index, at)
-  if frames[index] == at then return end
-  if not frames[index] or not frames[index + 1] then return "uncovered" end
-  if frames[index + 1] - frames[index] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
-end
-
-local function last_sample_index_at_or_before(frames, at)
+local function last_index_at_or_before(frames, at)
   local low, high = 0, #frames
   while low < high do
     local mid = math.ceil((low + high) / 2)
@@ -51,30 +48,64 @@ local function last_sample_index_at_or_before(frames, at)
   return low
 end
 
-local function evaluate_window(frames, startAt, endAt)
-  local before = last_sample_index_at_or_before(frames, startAt)
-  local after = last_sample_index_at_or_before(frames, endAt)
-  local count = after - before
-  local error = (before == after and "no_frames")
-    or boundary_error(frames, before, startAt) or boundary_error(frames, after, endAt)
-  return count, error
+local function locate_window(frames, startAt, endAt)
+  local leftIndex = last_index_at_or_before(frames, startAt)
+  local rightIndex = last_index_at_or_before(frames, endAt)
+  return leftIndex, rightIndex
 end
 
-local function trusted_window(frames, startAt, endAt)
-  return #frames > 0 and frames[1] <= startAt and endAt <= frames[#frames]
+local function left_boundary_error(frames, leftIndex, startAt)
+  if leftIndex > 0 and frames[leftIndex] == startAt then return end
+  local nextIndex = leftIndex + 1
+  if leftIndex == 0 or not frames[nextIndex] then return "uncovered" end
+  if frames[nextIndex] - frames[leftIndex] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
 end
 
-local function trusted_count(frames, startAt, endAt)
-  local before = last_sample_index_at_or_before(frames, startAt)
-  local after = last_sample_index_at_or_before(frames, endAt)
-  return after - before
-end
-
-local function window_result(startAt, endAt)
-  if clockError and not trusted_window(trustedFrames, startAt, endAt) then
-    return trusted_count(trustedFrames, startAt, endAt), clockError
+local function right_boundary_error(frames, rightIndex, endAt)
+  local nextIndex = rightIndex + 1
+  if rightIndex == 0 or not frames[nextIndex] or frames[nextIndex] <= endAt then
+    return "uncovered"
   end
-  return evaluate_window(trustedFrames, startAt, endAt)
+  if frames[rightIndex] == endAt then return end
+  if frames[nextIndex] - frames[rightIndex] > MAX_BOUNDARY_GAP_SECONDS then return "boundary_stall" end
+end
+
+local function evaluate_window(frames, leftIndex, rightIndex, startAt, endAt)
+  if leftIndex == rightIndex then return "no_frames" end
+  return left_boundary_error(frames, leftIndex, startAt)
+    or right_boundary_error(frames, rightIndex, endAt)
+end
+
+local function get_frozen_window(phase, startAt, endAt)
+  local byStart = frozenWindows[phase]
+  byStart = byStart and byStart[startAt]
+  return byStart and byStart[endAt]
+end
+
+local function freeze_window(phase, startAt, endAt, count, error)
+  local byStart = frozenWindows[phase]
+  if not byStart then
+    byStart = {}
+    frozenWindows[phase] = byStart
+  end
+  local byEnd = byStart[startAt]
+  if not byEnd then
+    byEnd = {}
+    byStart[startAt] = byEnd
+  end
+  local result = { count = count, error = error }
+  byEnd[endAt] = result
+  return result
+end
+
+local function window_result(phase, startAt, endAt)
+  local frozen = get_frozen_window(phase, startAt, endAt)
+  if frozen then return frozen.count, frozen.error end
+  local leftIndex, rightIndex = locate_window(trustedFrames, startAt, endAt)
+  local count = rightIndex - leftIndex
+  local error = clockError or evaluate_window(trustedFrames, leftIndex, rightIndex, startAt, endAt)
+  frozen = freeze_window(phase, startAt, endAt, count, error)
+  return frozen.count, frozen.error
 end
 
 local function merge_error(current, candidate)
@@ -107,7 +138,7 @@ local function frame_report(bounds)
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
     local state = phases[phase] or { count = 0, seconds = 0 }
     phases[phase] = state
-    local count, error = window_result(startAt, endAt)
+    local count, error = window_result(phase, startAt, endAt)
     state.count = state.count + count
     state.seconds = state.seconds + (endAt - startAt)
     state.error = merge_error(state.error, error)

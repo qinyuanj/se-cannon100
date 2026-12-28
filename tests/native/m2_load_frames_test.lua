@@ -2,10 +2,10 @@ local signal = require("tests.support.ordered_signal")
 local seam = require("tools.seam")
 
 local function client()
-  local heartbeat, at = signal(), 0
+  local heartbeat, serverTime, previousTime = signal(), 0, 0
   local services = {
     RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = heartbeat },
-    World = { GetServerTime = function() return at end },
+    World = { GetServerTime = function() return serverTime end },
     ProfileService = {},
   }
   local main = {
@@ -25,10 +25,11 @@ local function client()
   }, { __index = _G })
   assert(loadfile("tools/e2e/m1_metrics_probe.lua", "t", env))()
   assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
-  local function frame(time)
-    local dt = math.min(time - at, 0.5)
-    at = time
-    heartbeat:emit(dt)
+  local function frame(time, deltaTime)
+    serverTime = time
+    local heartbeatDelta = deltaTime or math.min(time - previousTime, 0.5)
+    previousTime = time
+    heartbeat:emit(heartbeatDelta)
   end
   return main.loadView, frame, heartbeat, main.metricsProbe
 end
@@ -97,8 +98,38 @@ describe("负载客户端真实帧率", function()
     assert.is_nil(line:find("autoAim_fps=", 1, true))
   end)
 
-  it("首次回退后可信前缀锁定，已覆盖旧窗重复读取保持 FPS 与计数", function()
+  it("右端等值心跳未越过时首次判定即冻结为缺证，越过后的结果保持稳定", function()
     local probe, frame = client()
+    for _, at in ipairs({ 1, 1.5, 2 }) do frame(at) end
+    local atEnd = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=2 ", atEnd, 1, true)
+    assert.matches("autoAim_status=uncovered", atEnd, 1, true)
+    assert.is_nil(atEnd:find("autoAim_fps=", 1, true))
+    frame(2)
+    local duplicate = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=2 ", duplicate, 1, true)
+    assert.matches("autoAim_status=uncovered", duplicate, 1, true)
+    frame(2.25)
+    local stillFrozen = probe.read("autoAim:1:2")
+    assert.matches("autoAim_count=2 ", stillFrozen, 1, true)
+    assert.matches("autoAim_status=uncovered", stillFrozen, 1, true)
+
+    local readyProbe, readyFrame = client()
+    for _, at in ipairs({ 1, 1.5, 2, 2, 2.25 }) do readyFrame(at) end
+    local ready = readyProbe.read("autoAim:1:2")
+    assert.matches("autoAim_count=3 ", ready, 1, true)
+    assert.matches("autoAim_seconds=1.000000", ready, 1, true)
+    assert.matches("autoAim_fps=3.000000", ready, 1, true)
+    assert.matches("autoAim_status=ok", ready, 1, true)
+    readyFrame(2.5)
+    local stable = readyProbe.read("autoAim:1:2")
+    assert.matches("autoAim_count=3 ", stable, 1, true)
+    assert.matches("autoAim_fps=3.000000", stable, 1, true)
+    assert.matches("autoAim_status=ok", stable, 1, true)
+  end)
+
+  it("首次判定后旧窗冻结，服务端时钟回退时 Heartbeat dt 仍为正", function()
+    local probe, frame, _, metrics = client()
     for tick = 1, 20 do frame(tick / 4) end
     local bounds = "autoAim:0.5:1.5"
     local function assert_window(line)
@@ -108,16 +139,48 @@ describe("负载客户端真实帧率", function()
       assert.matches("autoAim_status=ok", line, 1, true)
     end
     assert_window(probe.read(bounds))
-    for _, at in ipairs({ 0.5, 1.5 }) do frame(at) end
+    metrics.split()
+    frame(0.5, 0.016)
+    local rollbackMetrics = metrics.split()
+    assert.matches("sample_count=1.000000 ", rollbackMetrics, 1, true)
+    assert.matches("frame_time_s=0.016000", rollbackMetrics, 1, true)
     assert_window(probe.read(bounds))
     probe.stop()
     for _ = 1, 3 do assert_window(probe.read(bounds)) end
   end)
 
+  it("回退后首次观察的数值重叠窗仍标 clock_reversed，已冻结 span 保持原结果", function()
+    local probe, frame = client()
+    for tick = 15, 22 do frame(tick / 4) end
+    local frozenBounds = "sailing:4.5:5.25"
+    local before = probe.read(frozenBounds)
+    assert.matches("sailing_count=3 ", before, 1, true)
+    assert.matches("sailing_seconds=0.750000", before, 1, true)
+    assert.matches("sailing_fps=4.000000", before, 1, true)
+    assert.matches("sailing_status=ok", before, 1, true)
+    frame(4.25, 0.016)
+    local newWindow = probe.read("autoAim:4.5:5.25")
+    assert.matches("autoAim_count=3 ", newWindow, 1, true)
+    assert.matches("autoAim_status=clock_reversed", newWindow, 1, true)
+    assert.is_nil(newWindow:find("autoAim_fps=", 1, true))
+    local sameSpan = probe.read(frozenBounds)
+    assert.matches("sailing_count=3 ", sameSpan, 1, true)
+    assert.matches("sailing_fps=4.000000", sameSpan, 1, true)
+    assert.matches("sailing_status=ok", sameSpan, 1, true)
+    local combined = probe.read("sailing:4.5:5.25,sailing:5.25:5.5")
+    assert.matches("sailing_count=4 ", combined, 1, true)
+    assert.matches("sailing_seconds=1.000000", combined, 1, true)
+    assert.matches("sailing_status=clock_reversed", combined, 1, true)
+    assert.is_nil(combined:find("sailing_fps=", 1, true))
+    assert.matches("sailing_fps=4.000000", probe.read(frozenBounds), 1, true)
+  end)
+
   it("回退落在窗内、跨回退或回退后的窗均标 clock_reversed，新区段覆盖也不补帧", function()
     local probe, frame = client()
     for tick = 1, 20 do frame(tick / 4) end
-    for _, at in ipairs({ 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8 }) do frame(at) end
+    for _, at in ipairs({ 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8 }) do
+      frame(at, 0.016)
+    end
     local inside = probe.read("sailing:4:5.5")
     assert.matches("sailing_count=4 ", inside, 1, true)
     assert.matches("sailing_seconds=1.500000", inside, 1, true)
@@ -133,7 +196,7 @@ describe("负载客户端真实帧率", function()
     assert.matches("autoAim_seconds=1.000000", after, 1, true)
     assert.matches("autoAim_status=clock_reversed", after, 1, true)
     assert.is_nil(after:find("autoAim_fps=", 1, true))
-    for _, at in ipairs({ 0.5, 1, 2 }) do frame(at) end
+    for _, at in ipairs({ 0.5, 1, 2 }) do frame(at, 0.016) end
     local repeated = probe.read("autoAim:6:7")
     assert.matches("autoAim_count=0 ", repeated, 1, true)
     assert.matches("autoAim_status=clock_reversed", repeated, 1, true)
@@ -143,7 +206,7 @@ describe("负载客户端真实帧率", function()
   it("回退后新窗缺右侧且旧段数值落窗内时保持无 FPS", function()
     local probe, frame = client()
     for tick = 1, 32 do frame(tick / 4) end
-    for _, at in ipairs({ 5, 5.5, 6, 6.5, 7 }) do frame(at) end
+    for _, at in ipairs({ 5, 5.5, 6, 6.5, 7 }) do frame(at, 0.016) end
     local line = probe.read("autoAim:6.5:8.5")
     assert.matches("autoAim_count=6 ", line, 1, true)
     assert.matches("autoAim_seconds=2.000000", line, 1, true)
@@ -151,10 +214,14 @@ describe("负载客户端真实帧率", function()
     assert.is_nil(line:find("autoAim_fps=", 1, true))
   end)
 
-  it("新增窗外样本不改变已确定缺证窗的计数与状态", function()
+  it("新增窗外样本与窗外回退不改变已冻结的 uncovered、no_frames 和 boundary_stall", function()
     local probe, frame = client()
     for _, at in ipairs({ 1, 2, 2.2, 3.5, 4 }) do frame(at) end
     local function assert_missing()
+      local uncovered = probe.read("sailing:3.6:4.5")
+      assert.matches("sailing_count=1 ", uncovered, 1, true)
+      assert.matches("sailing_status=uncovered", uncovered, 1, true)
+      assert.is_nil(uncovered:find("sailing_fps=", 1, true))
       local stall = probe.read("autoAim:2.1:3")
       assert.matches("autoAim_count=1 ", stall, 1, true)
       assert.matches("autoAim_status=boundary_stall", stall, 1, true)
@@ -167,58 +234,76 @@ describe("负载客户端真实帧率", function()
     assert_missing()
     frame(5)
     assert_missing()
-    for _, at in ipairs({ 1.5, 2.4, 2.5, 2.6 }) do frame(at) end
+    for _, at in ipairs({ 0.5, 2.4, 2.5, 2.6 }) do frame(at, 0.016) end
     assert_missing()
   end)
 
   it("半开窗与单窗正常、缺帧、长帧、覆盖缺口语义保持不变", function()
     local probe, frame = client()
-    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3.5, 4 }) do frame(at) end
+    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3.5, 3.75, 4 }) do
+      frame(at)
+    end
     local halfOpen = probe.read("sailing:2:2.5")
     assert.matches("sailing_count=2 ", halfOpen, 1, true)
     assert.matches("sailing_seconds=0.500000", halfOpen, 1, true)
     assert.matches("sailing_fps=4.000000", halfOpen, 1, true)
     assert.matches("sailing_status=ok", halfOpen, 1, true)
-    local noFrames = probe.read("volley:2.5:3")
+    local noFrames = probe.read("volley:3:3.4")
     assert.matches("volley_count=0 ", noFrames, 1, true)
     assert.matches("volley_status=no_frames", noFrames, 1, true)
     assert.is_nil(noFrames:find("volley_fps=", 1, true))
-    local stall = probe.read("autoAim:2.4:3")
+    local stall = probe.read("autoAim:2.6:3")
     assert.matches("autoAim_count=1 ", stall, 1, true)
     assert.matches("autoAim_status=boundary_stall", stall, 1, true)
     assert.is_nil(stall:find("autoAim_fps=", 1, true))
     local uncovered = probe.read("autoAim:3.6:4.5")
-    assert.matches("autoAim_count=1 ", uncovered, 1, true)
+    assert.matches("autoAim_count=2 ", uncovered, 1, true)
     assert.matches("autoAim_status=uncovered", uncovered, 1, true)
     assert.is_nil(uncovered:find("autoAim_fps=", 1, true))
     local mixed = probe.read("autoAim:2:2.5,autoAim:3.6:4.5")
-    assert.matches("autoAim_count=3 ", mixed, 1, true)
+    assert.matches("autoAim_count=4 ", mixed, 1, true)
     assert.matches("autoAim_seconds=1.400000", mixed, 1, true)
     assert.matches("autoAim_status=uncovered", mixed, 1, true)
     assert.is_nil(mixed:find("autoAim_fps=", 1, true))
   end)
 
-  it("回退后可信范围内旧窗保留原状态，跨出范围的 clock_reversed 优先", function()
+  it("回退后已冻结旧窗保留原状态，新观察 span 的 clock_reversed 优先", function()
     local probe, frame = client()
-    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3.5, 4 }) do frame(at) end
+    for _, at in ipairs({ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3.5, 4 }) do frame(at) end
     local function assert_old_windows()
-      local noFrames = probe.read("volley:2.5:3")
+      local noFrames = probe.read("volley:3:3.4")
       assert.matches("volley_count=0 ", noFrames, 1, true)
       assert.matches("volley_status=no_frames", noFrames, 1, true)
       assert.is_nil(noFrames:find("volley_fps=", 1, true))
-      local stall = probe.read("autoAim:2.4:3")
+      local stall = probe.read("autoAim:2.6:3")
       assert.matches("autoAim_count=1 ", stall, 1, true)
       assert.matches("autoAim_status=boundary_stall", stall, 1, true)
       assert.is_nil(stall:find("autoAim_fps=", 1, true))
     end
     assert_old_windows()
-    frame(2)
+    frame(2, 0.016)
     assert_old_windows()
-    local mixed = probe.read("autoAim:2.5:3,autoAim:3.1:3.4,autoAim:4.5:5.5")
-    assert.matches("autoAim_count=0 ", mixed, 1, true)
-    assert.matches("autoAim_seconds=1.800000", mixed, 1, true)
+    local mixed = probe.read("autoAim:2.6:3,autoAim:3.1:3.4,autoAim:4.5:5.5")
+    assert.matches("autoAim_count=1 ", mixed, 1, true)
+    assert.matches("autoAim_seconds=1.700000", mixed, 1, true)
     assert.matches("autoAim_status=clock_reversed", mixed, 1, true)
     assert.is_nil(mixed:find("autoAim_fps=", 1, true))
+  end)
+
+  it("MAX_FRAMES 满后仍检测 160 到 150 的首次回退且不追加可信帧", function()
+    local probe, frame = client()
+    local maxFrames = 131072
+    for _ = 1, maxFrames do frame(160) end
+    frame(160)
+    local capped = probe.read("autoAim:159:160")
+    assert.matches("autoAim_count=131072 ", capped, 1, true)
+    assert.matches("autoAim_status=uncovered", capped, 1, true)
+    assert.is_nil(capped:find("autoAim_fps=", 1, true))
+    frame(150, 0.016)
+    local reversed = probe.read("autoAim:160:161")
+    assert.matches("autoAim_count=0 ", reversed, 1, true)
+    assert.matches("autoAim_status=clock_reversed", reversed, 1, true)
+    assert.is_nil(reversed:find("autoAim_fps=", 1, true))
   end)
 
   it("报告按服务端回执传窗，兼容旧回执，缺证时保留计数并将真实 FPS 留空", function()
@@ -267,16 +352,19 @@ describe("负载客户端真实帧率", function()
       Assert-M2SteadyReadBudget;
       if (!$report.c3.passed) { throw 'cold start blocked' }
       $report.readStats.periods.steady = @{rolling60sPeakReads = 101; withinLimit = $false};
-      try { Assert-M2SteadyReadBudget; throw 'missing steady gate' } catch {
-        if ($_.Exception.Message -notmatch '101.*100') { throw }
-      }
-      if ($report.c3.passed -or !$report.saved) { throw 'gate result missing' }
+      $report.readBudgetFailureCode = $null;
+      $threw = $false;
+      try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+      if (!$threw -or $report.readBudgetFailureCode -ne 'steady_read_limit_exceeded' -or
+          $report.c3.passed -or !$report.saved) { throw 'steady gate result missing' }
       $report.readStats.periods.steady = $null;
       $report.c3.passed = $true;
       $report.saved = $false;
+      $report.readBudgetFailureCode = $null;
       $threw = $false;
       try { Assert-M2SteadyReadBudget } catch { $threw = $true }
-      if (!$threw -or $report.c3.passed -or !$report.saved) { throw 'missing receipt gate' }
+      if (!$threw -or $report.readBudgetFailureCode -ne 'missing_steady_receipt' -or
+          $report.c3.passed -or !$report.saved) { throw 'missing receipt gate' }
       exit 0
     ]]
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
