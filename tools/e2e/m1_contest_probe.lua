@@ -7,9 +7,16 @@ if main.contestProbe then return main.contestProbe.read() end
 
 local world = game:GetService("World")
 local runtime = main.runtime
-local probe = {}
+local probe = { pc_side = "A", bot_side = "B" }
 local botId = "contest"
 local botKey = "bot_" .. botId
+
+function probe.set_player_side(side)
+  assert(side == "A" or side == "B", "playerSide 只能是 A 或 B")
+  probe.pc_side = side
+  probe.bot_side = side == "A" and "B" or "A"
+  return table.concat({ "M1_SIDES", "pcSide=" .. probe.pc_side, "botSide=" .. probe.bot_side }, " ")
+end
 
 local function session(side)
   if not server then return assert(runtime.syncState.currentSnapshot) end
@@ -22,6 +29,12 @@ local function session(side)
     end
   end
   return assert(found, "请等玩家入场")
+end
+
+local function role_session(role)
+  assert(role == "A" or role == "B", "未知角色侧 " .. tostring(role))
+  if role == probe.pc_side then return session("A") end
+  return session("B")
 end
 
 local function record_status(record)
@@ -74,7 +87,7 @@ local function state_fields(current, add)
   add("death", death and death.id)
   add("reviveAt", death and death.reviveAt)
   add("paused", death and death.paused)
-  add("remaining", death and math.max(death.paused and 1 or 0, death.reviveAt - world:GetServerTime()))
+  add("remaining", death and math.max(death.paused and 1 or 0, death.reviveAt - (main.gmClock and main.gmClock.now() or world:GetServerTime())))
   add("shield", state.shieldUntil)
   add("boost", state.boostUntil)
   add("sprint", state.sprintUntil)
@@ -99,11 +112,13 @@ local function state_fields(current, add)
   add("choices", state.growth and table.concat(state.growth.choices, ","))
 end
 
-function probe.read(side)
+local function read_snapshot(current, roleLabel)
   local fields = { "M1_CONTEST", "run=" .. runtime.banner.runId }
   local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
-  add("time", world:GetServerTime())
-  local current = session(side)
+  add("time", (main.gmClock and main.gmClock.now() or world:GetServerTime()))
+  if roleLabel then add("role", roleLabel) end
+  add("pcSide", probe.pc_side)
+  add("botSide", probe.bot_side)
   add("present", current ~= nil)
   if current then state_fields(current, add) end
   local objects = server and runtime.areaState.objects or runtime.syncState.area.objects
@@ -149,7 +164,7 @@ function probe.read(side)
       local effects = runtime.effectsByAccount[current.accountKey]
       if effects then
         add("speed", require("server.rules.continuous_effects").speed_multiplier(
-          effects, current.combat, world:GetServerTime()))
+          effects, current.combat, (main.gmClock and main.gmClock.now() or world:GetServerTime())))
         add("reviveShield", effects.shieldReviveUntil)
         add("bottleShield", effects.shieldBottleUntil)
       end
@@ -184,6 +199,10 @@ function probe.read(side)
   return table.concat(fields, " ")
 end
 
+function probe.read(side)
+  return read_snapshot(session(side))
+end
+
 function probe.island_mark(heading, state)
   local center = require("common.m1.scene_config").get_scene().island.chest
   local pose = { headingDeg = heading, position = { x = 0, y = 0, z = 0 } }
@@ -196,9 +215,31 @@ function probe.island_mark(heading, state)
   return { x = center.x - origin.x - range * dx, z = center.z - origin.z - range * dz, dx = dx, dz = dz }
 end
 
+function probe.claim_status(id)
+  local objects = server and runtime.areaState.objects or runtime.syncState.area.objects
+  local fields = { "M1_COLLECTED", "id=" .. id, "inArea=" .. tostring(objects[id] ~= nil) }
+  if server then
+    local active = runtime.pickups.bottles[id] ~= nil
+    for _, site in ipairs(runtime.pickups.sites) do
+      if site.active and site.object.id == id then active = true end
+    end
+    fields[#fields + 1] = "inPool=" .. tostring(active)
+  else
+    local visible = false
+    for _, model in ipairs(main.rewardPresenter:get_models()) do
+      if model.id == id then visible = true end
+    end
+    fields[#fields + 1] = "model=" .. tostring(visible)
+    fields[#fields + 1] = "claims=" .. tostring(probe.claimCounts[id] or 0)
+  end
+  return table.concat(fields, " ")
+end
+
 if not server then
+  probe.claimCounts = {}
   local previous = runtime.hooks.onPickupClaim
   local function watch(instance, claim)
+    probe.claimCounts[claim.id] = (probe.claimCounts[claim.id] or 0) + 1
     probe.lastClaim = claim.id .. "/" .. claim.voyageId
     if previous then previous(instance, claim) end
   end
@@ -206,25 +247,35 @@ if not server then
 
   function probe.remember()
     local active = session()
-    probe.oldControl = require("common.m0.protocol").build_control_input({
-      entryId = active.entryId, voyageId = assert(active.voyageId), inputSeq = 100000,
-      throttle = 1, dirX = 1, dirZ = 0,
-    })
+    probe.oldControl = assert(main.m1Helm.lastControl, "先操船再记录旧航次输入")
+    assert(probe.oldControl.voyageId == active.voyageId, "操船输入与当前航次不符")
     return active.voyageId
   end
 
   function probe.replay_control()
     runtime:send_message(assert(probe.oldControl))
-    return probe.oldControl.voyageId
+    return tostring(probe.oldControl.inputSeq)
   end
 
+  local purchaseObserver
   function probe.replay_purchase()
     local request = assert(main.shopProbe.lastPurchase, "先用配件商店购买实心弹")
+    local receiptType = require("common.m0.constants").MESSAGE_TYPES.SHIP_ACTION_RECEIPT
+    probe.purchaseReply = "pending"
+    purchaseObserver = runtime.remoteEvent.OnClientEvent:Connect(function(message)
+      if type(message) == "table" and message.type == receiptType and message.operationId == request.operationId
+        and message.action == "purchase_ammo" and message.accepted and message.ammoId == request.ammoId then
+        probe.purchaseReply = message.operationId
+        purchaseObserver:Disconnect()
+        purchaseObserver = nil
+      end
+    end)
     runtime:send_message(request)
     return request.operationId
   end
 
   function probe.stop()
+    if purchaseObserver then purchaseObserver:Disconnect() end
     if probe.story then probe.story.stop() end
     if runtime.hooks.onPickupClaim == watch then runtime.hooks.onPickupClaim = previous end
     main.contestProbe = nil
@@ -235,7 +286,7 @@ if not server then
 end
 
 local scope = main.profileBridge.isolation.testScope
-assert(scope and scope:match("^m1_contest_%w+$"), "请先绑定争夺测试域")
+assert(scope and scope:match("^m1_contest_%w+$") and not scope:match("^m1_contest_gm"), "请先绑定争夺验收域")
 assert(session().voyageId and not session("B"), "需先出船并留一个空泊位")
 local runner = require("server.host.bot_runner").new({
   runtime = runtime, shipBody = main.shipBody, profileBridge = main.profileBridge, routeTracker = main.routeTracker,
@@ -244,9 +295,14 @@ local joined = runner:spawn_bot(botId, { displayName = "试航乙" })
 assert(joined.ok and joined.identity.accountKey == botKey, joined.reason or "机器人入场失败")
 
 probe.runner, probe.botId, probe.session = runner, botId, session
+probe.role_session = role_session
+function probe.role_read(role)
+  return read_snapshot(role_session(role), role)
+end
 local store = main.profileStore
 local area = require("server.rules.area_sync")
 local sea = runtime.pickups
+local combat_protocol = require("common.m1.combat_protocol")
 local originalMutation = store.apply_account_mutation
 local override = rawget(store, "apply_account_mutation")
 local originalRng = main.progression.ledger.rng
@@ -256,7 +312,7 @@ local writes = {}
 local fault, loseReply
 local function observe_write(self, params, now)
   local step = params.opType or "-"
-  local account = params.accountKey == botKey and "B" or "A"
+  local account = params.accountKey == botKey and probe.bot_side or probe.pc_side
   local function log(status, profile)
     writes[#writes + 1] = table.concat({
       account, step, tostring(params.opId), status, profile and profile.revision or "-",
@@ -289,16 +345,73 @@ function probe.writes(first)
   return table.concat(writes, "\n", first or 1)
 end
 
+local botActionSeq = 0
+local botPayloads = {}
+local function submit_bot_payload(payload)
+  local result = runner:submit_weapon(botId, nil, { payload = payload })
+  return table.concat({
+    "M1_BOT_ACTION",
+    "action=" .. tostring(payload.action),
+    "op=" .. tostring(payload.operationId),
+    "result=" .. tostring(result.action),
+    "accepted=" .. tostring(result.accepted),
+    "reason=" .. tostring(result.reason or "nil"):gsub("%s+", "_"),
+  }, " ")
+end
+
+function probe.bot_action(action, operationId)
+  local actor = assert(session("B"), "机器人未入场")
+  local intent = { action = action }
+  if action == "purchase_ammo" or action == "select_ammo" then
+    intent.ammoId = 2
+  elseif action == "choose_skill" then
+    local learned = actor.combat and actor.combat.growth and actor.combat.growth.skills or {}
+    intent.skillId = 19
+    intent.choiceNumber = #learned + 1
+  else
+    error("不支持的机器人动作 " .. tostring(action))
+  end
+  botActionSeq = botActionSeq + 1
+  local opId = operationId or ("contest_" .. action .. "_" .. tostring(botActionSeq))
+  local payload, buildReason = combat_protocol.build_ship_action(
+    actor.entryId, actor.voyageId, opId, intent, actor.connectionEpoch)
+  assert(payload, buildReason or "机器人动作构造失败")
+  botPayloads[action] = payload
+  return submit_bot_payload(payload)
+end
+
+function probe.replay_bot_action(action)
+  local payload = assert(botPayloads[action], "请先执行该机器人动作 " .. tostring(action))
+  return submit_bot_payload(payload)
+end
+
 function probe.verify()
   probe.fresh = "pending"
   game:GetService("Task"):Spawn(function()
     local lines = {}
     for _, side in ipairs({ "A", "B" }) do
-      local current = assert(session(side))
+      local current = assert(role_session(side))
       local result = store:read_account_profile(current)
-      local fields = { side }
+      local fields = { side, "pc=" .. tostring(current.accountKey ~= botKey) }
       if result.ok and result.record then
-        profile_fields(result.record, function(k, v) fields[#fields + 1] = k .. "=" .. tostring(v) end)
+        local profile = result.record
+        local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
+        profile_fields(profile, add)
+        add("schema", profile.schemaVersion)
+        add("growthXpQuarters", profile.growth.xpQuarters)
+        add("ammo", profile.equipment.ammoId)
+        add("choices", #profile.growth.choices)
+        add("autoOwned", profile.entitlements.autoAimOwned)
+        add("autoEnabled", profile.entitlements.autoAimEnabled)
+        for i, death in ipairs(profile.deathHistory) do
+          add("death" .. i, table.concat({ death.deathId, death.settlementMode, death.newVoyageId }, "/"))
+        end
+        for i, debit in ipairs(profile.reconciliation.outgoingDeaths) do
+          add("debit" .. i, record_status(debit))
+        end
+        for i, credit in ipairs(profile.reconciliation.incomingKills) do
+          add("credit" .. i, record_status(credit))
+        end
       else
         fields[#fields + 1] = "failed=" .. tostring(result.reason)
       end
@@ -309,7 +422,14 @@ function probe.verify()
   return probe.fresh
 end
 
+-- 历史调试脚本会直接改动局内状态。统一验收域只允许正式航行、交火与领奖。
+local function require_debug_scope()
+  local token = scope:match("^m1_contest_([0-9a-f]+)$")
+  assert(not token or #token ~= 12, "统一验收局禁止直接改动船、奖励和泊位")
+end
+
 function probe.place(side, x, z, heading)
+  require_debug_scope()
   local current = assert(session(side))
   local unit = assert(main.shipBody:get_ship_unit(current.accountKey))
   local angle = math.rad(heading)
@@ -339,6 +459,7 @@ end
 
 -- 只移动一只已经刷出的瓶子，归属仍由下一步的真实船体接触决定。
 function probe.bottle(side, roll, dx, dz)
+  require_debug_scope()
   local first
   for _, record in pairs(sea.bottles) do
     if not first or record.object.batch < first.batch then first = record.object end
@@ -353,6 +474,7 @@ function probe.bottle(side, roll, dx, dz)
 end
 
 function probe.drift(blocked)
+  require_debug_scope()
   local other = assert(session("B").shipPosition)
   sea.driftCandidates = {
     { x = 150, z = 150 }, { x = 187.5, z = 0 }, { x = 300, z = 262.5 },
@@ -363,6 +485,7 @@ function probe.drift(blocked)
 end
 
 function probe.hp(side, amount)
+  require_debug_scope()
   local current = session(side)
   assert(amount > 0 and amount <= current.combat.maxHp and not current.combat.death)
   local state = require("common.m1.combat_protocol").copy(current.combat)
@@ -372,6 +495,7 @@ function probe.hp(side, amount)
 end
 
 function probe.fund_shop()
+  require_debug_scope()
   local player = session()
   main.progression:credit_reward(runtime, player, {
     eventType = "contest_start", businessId = "shop_begin", beri = 150,
@@ -381,6 +505,7 @@ end
 
 local spawnHook, capacities
 function probe.hold_berths()
+  require_debug_scope()
   assert(session().combat.death and not capacities, "需先阵亡，且尚未占泊")
   capacities = {}
   for _, point in ipairs(runtime.registry.spawnPoints) do
@@ -401,11 +526,36 @@ function probe.release_berths(failFirst)
       if current.accountKey ~= accountKey then return spawnHook(instance, current, player) end
       runtime.hooks.onSessionSpawned = spawnHook
       spawnHook = nil
-      probe.failedSpawn = world:GetServerTime()
+      probe.failedSpawn = (main.gmClock and main.gmClock.now() or world:GetServerTime())
       return false
     end
   end
   return "released"
+end
+
+local ammoWatch
+function probe.watch_switch()
+  assert(not ammoWatch, "已开始观察在途切弹")
+  local pc = session("A")
+  local target = assert(session("B"))
+  assert(pc.combat.ammoId == 1 and target.combat.hp == 500, "切弹前需要霰弹和满血靶船")
+  probe.ammoSwitch = "waiting"
+  ammoWatch = run.Heartbeat:Connect(function()
+    if pc.combat.ammoId ~= 2 then return end
+    ammoWatch:Disconnect()
+    ammoWatch = nil
+    probe.ammoSwitch = "missed"
+    for id, shot in pairs(runtime.areaState.shotsBySalvo) do
+      local salvo = runtime.areaState.objects[id]
+      if salvo and salvo.voyageId == pc.voyageId and salvo.weapon == "cannon" then
+        probe.ammoSwitch = string.format(
+          "M1_SWITCH id=%s ammo=%s damage=%s count=%d current=%d hp=%s fired=%.6f switched=%.6f ready=%.6f",
+          id, salvo.ammo, tostring(shot.damage), #salvo.inFlight, pc.combat.ammoId, tostring(target.combat.hp),
+          salvo.firedAt, (main.gmClock and main.gmClock.now() or world:GetServerTime()), pc.combat.cooldowns.cannon)
+      end
+    end
+  end)
+  return "ready"
 end
 
 function probe.fire(weapon)
@@ -422,6 +572,7 @@ end
 function probe.stop()
   if probe.story then probe.story.stop() end
   fault = nil
+  if ammoWatch then ammoWatch:Disconnect() end
   if capacities then probe.release_berths() end
   if spawnHook then runtime.hooks.onSessionSpawned = spawnHook end
   if sea then

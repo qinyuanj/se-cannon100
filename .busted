@@ -2,6 +2,7 @@ local unit = "tests/unit/se_cannon100"
 local slow = unit .. "/slow"
 local native = "tests/native"
 local transport = native .. "/slow"
+local contracts = native .. "/repo_contracts_test.lua"
 local full = { ROOT = { native, transport, unit, slow } }
 
 return {
@@ -14,8 +15,8 @@ return {
     output = "plainTerminal",
   },
   default = full,
-  fast = { ROOT = { unit } },
-  game = { ROOT = { unit, slow } },
+  fast = { ROOT = { unit, contracts } },
+  game = { ROOT = { unit, slow, contracts } },
   tools = { ROOT = { native, transport } },
   full = full,
   mutate = {

@@ -165,6 +165,42 @@ describe("永久自瞄索敌与 PostSimulation 发射", function()
     assert.is_true(session_registry.get_session(bus.server.registry, "alpha").combat.cooldowns.torpedo ~= nil)
   end)
 
+  local function leave_harbor()
+    local bus = make_bus()
+    bus.server:register_bot({ accountKey = "target" })
+    bus.server:update_ship_pose("target", pos(154, 34), 135)
+    bus.server:update_ship_pose("alpha", pos(169.55, 17.95), -45)
+    set_entitlements(bus, "alpha", ENTITLED)
+    bus:post(0)
+    bus.server:update_ship_pose("alpha", pos(169.35, 18.15), -45)
+    bus:post(1 / 30)
+    return bus
+  end
+
+  it("出港操舵比点炮早到一步时，手动首炮与自动鱼雷一起发射", function()
+    local bus = leave_harbor()
+    assert.are.equal(0, #bus.server.autoAimLog)
+    local diagonal = 1 / math.sqrt(2)
+    assert(bus.client:send_weapon_intent({
+      weapon = "cannon", aimMode = "tap", direction = { x = -diagonal, z = diagonal }, rangeFraction = 1,
+    }))
+    bus:post(1 / 30)
+    local list = receipts_for(bus, "alpha")
+    assert.are.equal(1, count_accepted(list, "cannon", false))
+    assert.are.equal(0, count_accepted(list, "cannon", true))
+    assert.are.equal(1, count_accepted(list, "torpedo", true))
+    assert.are.equal(list[1].salvo.firedAt, list[2].salvo.firedAt)
+  end)
+
+  it("出港后没有手动请求时，自瞄只等一个物理步", function()
+    local bus = leave_harbor()
+    assert.are.equal(0, #bus.server.autoAimLog)
+    bus:post(1 / 30)
+    local list = receipts_for(bus, "alpha")
+    assert.are.equal(1, count_accepted(list, "cannon", true))
+    assert.are.equal(1, count_accepted(list, "torpedo", true))
+  end)
+
   it("同一步有效手动火炮优先且同武器只发一轮，自动鱼雷仍可发射；无效手动不抢占", function()
     local bus = make_bus()
     bus.server:update_ship_pose("alpha", pos(-100, -50), 0)

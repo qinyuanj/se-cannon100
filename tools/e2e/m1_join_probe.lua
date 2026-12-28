@@ -91,15 +91,9 @@ else
     if current.actorKind == "player" then observer = current end
   end
   assert(observer and observer.voyageId and before.occupied == 1, "需要开箱后首次入场的玩家")
-  local function place(actor, x, z, dx, dz)
-    local unit = assert(main.shipBody:get_ship_unit(actor.accountKey))
-    local point = Vector3.New(x, actor.shipPosition.y, z)
-    unit:PivotTo(CFrame.LookAlong(point, Vector3.New(dx, 0, dz), Vector3.New(0, 1, 0)))
-  end
-
   function probe.island()
     local site = runtime.pickups.sites[1]
-    place(observer, 150, 124, 0, 1)
+    assert(math.abs(observer.shipPosition.x - 150) < 0.5 and math.abs(observer.shipPosition.z - 124) < 0.5)
     return table.concat({
       "M1_ISLAND", "entry=" .. observer.entryId, "before=" .. before.occupied,
       "claimed=" .. before.id, "paidAt=" .. before.at, "batch=" .. site.batch,
@@ -113,6 +107,9 @@ else
     position = { x = 10, y = 0, z = 60 }, headingDeg = 90,
   }, { weapon = "cannon", aimMode = "tap" }, 0))
   local edge = preview.salvo.target.x + runtime.areaState.distance + preview.radius
+  function probe.approach_point()
+    return "M1_APPROACH x=" .. (edge + 10) .. " z=" .. preview.salvo.target.z .. " botX=" .. bot.shipPosition.x
+  end
   local ready, salvo
   local step = run.PostSimulation:Connect(function()
     if not ready then return end
@@ -152,8 +149,8 @@ else
     add("before", before.occupied)
     add("entry", observer.entryId)
     add("edge", edge)
-    place(bot, 10, 60, 1, 0)
-    place(observer, edge + 10, preview.salvo.target.z, -1, 0)
+    assert(math.abs(bot.shipPosition.x - 10) < 0.2 and math.abs(bot.shipPosition.z - 60) < 0.2)
+    assert(observer.shipPosition.x > edge + 6)
     ready = true
     return probe.read()
   end

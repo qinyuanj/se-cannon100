@@ -45,7 +45,7 @@ end
 
 function probe.read()
   local session = observe()
-  local combat, now = session.combat, world:GetServerTime()
+  local combat, now = session.combat, (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local growth, death = assert(combat.growth), combat.death
   local ship = stats.resolve(combat)
   local fields = { "M1_PROGRESS", "run=" .. runtime.banner.runId }

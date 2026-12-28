@@ -177,7 +177,6 @@ local function pickup_event(pickup, key, baseline)
         kind = confirmed and "confirmed" or "pending",
         text = pickup.title .. "奖励" .. pickup.statusText .. "：" .. pickup.value,
         duration = confirmed and PICKUP_NOTICE_SECONDS or 2.6,
-        noticeUntil = pickup.noticeUntil,
     }
 end
 

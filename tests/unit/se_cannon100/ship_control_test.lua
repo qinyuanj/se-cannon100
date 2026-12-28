@@ -23,7 +23,7 @@ local function make_input(entryId, voyageId, seq, dirX, dirZ, throttle, isStop, 
 end
 
 describe("server.rules.ship_control 权威操控与碰撞校正规则", function()
-  it("拒绝旧输入序号、重复序号、过期入场/出船与伪造身份越权操控", function()
+  it("拒绝旧输入序号、重复序号、过期入场/出船与伪造身份越权操控 #dedup_input_seq", function()
     local ctrl = ship_control.new()
     ship_control.register_ship(ctrl, {
       accountKey = "u1",
@@ -289,7 +289,7 @@ describe("server.rules.ship_control 权威操控与碰撞校正规则", function
     assert.are.equal(0, currentShip.lastInputSeq)
   end)
 
-  it("新客户端接管失联同船后以新代次 seq=1 操船，旧代次与同代次回放均不改变当前船", function()
+  it("新客户端接管失联同船后以新代次 seq=1 操船，旧代次与同代次回放均不改变当前船 #reject_stale_connection", function()
     local ctrl = ship_control.new()
     ship_control.register_ship(ctrl, {
       accountKey = "u1",

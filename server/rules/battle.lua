@@ -504,6 +504,7 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
   end
   return {
     pose = pose,
+    leftHarbor = enter == 0 and leave < 1,
     repairSince = schedule_harbor_repair(frame, ship, previous and previous.repairSince, harborRepairs),
   }
 end

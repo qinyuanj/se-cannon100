@@ -30,6 +30,7 @@ local hud = main.combatHud
 if hud then
   centers = table.concat({
     centers, coordinates("sprint", assert(root:FindFirstChild("btn_冲刺", true))),
+    coordinates("grape", assert(root:FindFirstChild("btn_弹位_1", true))),
     coordinates("solid", assert(root:FindFirstChild("btn_弹位_2", true))),
   }, " ")
 end
@@ -264,7 +265,7 @@ end
 
 local function late_salvo()
   local stats = require("common.m1.ship_stats").resolve({})
-  local now = world:GetServerTime()
+  local now = (main.gmClock and main.gmClock.now() or world:GetServerTime())
   local pose = { position = presentation:get_bound_ship_unit():GetPivot().Position, headingDeg = 0, voyageId = "late" }
   local shot = require("common.m1.ballistics").project(stats, pose,
     { weapon = "cannon", aimMode = "tap" }, now - 0.5, "late")

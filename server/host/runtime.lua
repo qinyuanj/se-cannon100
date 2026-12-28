@@ -365,7 +365,11 @@ function runtime.start(hooks)
       local entitlements = session.entitlements
       if entitlements and entitlements.autoAimOwned and entitlements.autoAimEnabled
         and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition then
-        shooters[#shooters + 1] = session
+        -- 同帧推杆与点炮可能分两步到达。仅在跨出门线时给手动首发留一步。
+        local movement = fighting.previous[session.voyageId]
+        if manualWeapons[session.accountKey] or not (movement and movement.leftHarbor) then
+          shooters[#shooters + 1] = session
+        end
       end
     end
     if #shooters == 0 then return end

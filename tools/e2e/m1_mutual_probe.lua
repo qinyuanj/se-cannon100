@@ -1,4 +1,4 @@
--- 隔离档中固定购弹本金、射位、余血和单发炮数。命中、阵亡和双档写入走正式流程。
+-- 仅记录正式三发齐射、阵亡和离场清理；购弹、航行、伤害和双档写入均走正式流程。
 local run = game:GetService("RunService")
 assert(run:IsServer() and run:IsStudio(), "仅限 SE 服务端试玩")
 local main = require("server.main")
@@ -6,8 +6,6 @@ assert((main.profileBridge.isolation.testScope or ""):match("^m1_contest_%w+$"),
 local contest = assert(main.contestProbe, "请先加载争夺探针")
 if main.mutualProbe then return main.mutualProbe.read() end
 
-local combat = require("common.m1.combat_protocol")
-local stats = require("common.m2.ship_stats")
 local world = game:GetService("World")
 local runtime = main.runtime
 local probe, trace = {}, {}
@@ -19,48 +17,12 @@ function probe.read()
   return "M1_MUTUAL run=" .. runtime.banner.runId .. " " .. table.concat(trace, " ")
 end
 
-local function equip(actor, action, side)
-  local payload = assert(combat.build_ship_action(actor.entryId, actor.voyageId,
-    "mutual:" .. side .. ":" .. action, { action = action, ammoId = 2 }, actor.connectionEpoch))
-  local result = runtime:submit_weapon_intent(actor, payload)
-  record(side .. action, result.reason or result.action)
-end
-
-function probe.prepare()
-  assert(not probe.prepared, "请先核对该轮购弹回执")
-  for _, side in ipairs({ "A", "B" }) do
-    local actor = contest.session(side)
-    local growth = actor.combat.growth
-    assert(growth.level == 1 and growth.experience == 0 and growth.balance == 0
-      and growth.skills[1] == 10 and actor.combat.ammoId == 1 and not actor.combat.death, "需要全新双档")
-  end
-  probe.prepared = true
-  for _, side in ipairs({ "A", "B" }) do
-    local actor = contest.session(side)
-    main.progression:credit_reward(runtime, actor, {
-      eventType = "contest_start", businessId = "mutual_setup", beri = 100,
-    }, function(result)
-      record(side .. "funded", result.ok)
-      if result.ok then
-        equip(actor, "purchase_ammo", side)
-        equip(actor, "select_ammo", side)
-      end
-    end)
-  end
-  return probe.read()
-end
-
 local fire, sunk = runtime.hooks.onWeaponIntent, runtime.hooks.onShipSunk
 local replyAt, leaveAt, opponentSalvo, step
-local function single_gun() return 1 end
 
 local function launch(instance, actor, intent, now)
-  if intent.weapon ~= "cannon" then return fire(instance, actor, intent, now) end
-  local normalCount = stats.cannon_count
-  stats.cannon_count = single_gun
-  local ok, result = pcall(fire, instance, actor, intent, now)
-  stats.cannon_count = normalCount
-  assert(ok, result)
+  local result = fire(instance, actor, intent, now)
+  if intent.weapon ~= "cannon" then return result end
   local side = actor.actorKind == "player" and "A" or "B"
   if result.salvo then
     local salvo = result.salvo
@@ -68,6 +30,7 @@ local function launch(instance, actor, intent, now)
     record(side .. "Salvo", salvo.id)
     record(side .. "Count", #salvo.inFlight)
     record(side .. "Ammo", salvo.ammo)
+    record(side .. "Damage", result.shot and result.shot.damage or "nil")
     record(side .. "At", salvo.firedAt)
     if side == "A" then
       replyAt = now + 0.25
@@ -94,19 +57,16 @@ function probe.arm(leave)
     local actor = contest.session(side)
     local growth = actor.combat.growth
     assert(growth.level == 1 and growth.experience == 0 and growth.balance == 0
-      and actor.combat.ammoId == 2 and not actor.combat.death, "请先等待购弹、切弹和扣款")
+      and growth.skills[1] == 10 and actor.combat.ammoId == 2 and actor.combat.hp == 80
+      and not actor.combat.death, "请先用正式流程购弹、切成实心弹并将双方打到 80 生命")
   end
-  contest.place("A", 120, 60, 270)
-  contest.place("B", 95, 61.6, 90)
-  contest.hp("A", 80)
-  contest.hp("B", 80)
   probe.leave = leave
   runtime.hooks.onWeaponIntent, runtime.hooks.onShipSunk = launch, on_sunk
   step = run.PreSimulation:Connect(function()
     local now = world:GetServerTime()
     if replyAt and now >= replyAt then
       replyAt = nil
-      record("reply", contest.fire())
+      record("reply", contest.fire("cannon"))
     end
     if leaveAt then
       leaveAt = nil

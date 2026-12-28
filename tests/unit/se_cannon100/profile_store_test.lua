@@ -339,7 +339,7 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.are.equal(2, persisted.lease.epoch)
   end)
 
-  it("同操作编号重放返回原结果不重复增加，新操作编号累计为 2，跨次重进保留且乙测试档保持 0", function()
+  it("同操作编号重放返回原结果不重复增加，新操作编号累计为 2，跨次重进保留且乙测试档保持 0 #ledger_idempotent_replay", function()
     local backend = datastore_fixture.new()
     local store1 = profile_store.new({
       storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "srv-1"),

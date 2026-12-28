@@ -99,6 +99,14 @@ jobs:
       - name: 运行 Luacheck 静态检查
         run: luacheck . --no-color --codes
 
+      - name: 检查 TLA+ 玩法模型与 Lua 转移
+        shell: pwsh
+        run: ./tools/check_gameplay.ps1 -SelfTest
+
+      - name: 验证防重、旧包拒绝与账本重放可拦截定向变异
+        shell: pwsh
+        run: ./tools/check_mutations.ps1
+
       - name: 运行完整测试
         run: lua tools/cli.lua test full --compact
 

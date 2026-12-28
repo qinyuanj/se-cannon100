@@ -1,5 +1,6 @@
 local start_two = require("tests.support.kill_runtime_fixture")
 local combat = require("common.m1.combat_protocol")
+local profile_schema = require("server.rules.profile_schema")
 local kill_settlement = require("server.rules.kill_settlement")
 local kill_coordinator = require("server.host.kill_coordinator")
 
@@ -71,7 +72,67 @@ local function revive_both(bus)
   end
 end
 
+local function replay_both_ledgers(bus)
+  local before = {}
+  for _, key in ipairs({ "alpha", "bravo" }) do
+    local lease = assert(bus.bridge.store:get_active_lease(key))
+    assert.is_true(bus.bridge.store:release_entry({
+      accountKey = key,
+      entryId = lease.entryId,
+    }, bus.now).ok)
+    local acquired = bus.bridge.store:acquire_entry({
+      accountKey = key,
+      entryId = "rejoined-" .. key,
+      actorKind = lease.actorKind,
+      ownerId = "rejoined-owner-" .. key,
+      testAccountAlias = key,
+    }, bus.now + 1)
+    assert.is_true(acquired.ok, acquired.reason)
+    before[key] = profile_schema.deep_copy(acquired.profile)
+  end
+
+  for _, key in ipairs({ "alpha", "bravo" }) do
+    local lease = assert(bus.bridge.store:get_active_lease(key))
+    local profile = lease.profile
+    local actions = {
+      { method = "register_kill_clue", event = kill_settlement.INCOMING.CREDITED,
+        record = assert(profile.reconciliation.incomingKills[1]) },
+      { method = "credit_kill_reward", event = kill_settlement.INCOMING.CREDITED,
+        record = assert(profile.reconciliation.incomingKills[1]) },
+      { method = "confirm_kill_death", event = kill_settlement.OUTGOING.CONFIRMED,
+        record = assert(profile.reconciliation.outgoingDeaths[1]) },
+      { method = "confirm_kill_receipt", event = kill_settlement.OUTGOING.CONFIRMED,
+        record = assert(profile.reconciliation.outgoingDeaths[1]) },
+    }
+    for _, action in ipairs(actions) do
+      assert.are.equal(action.event, action.record.status)
+      local replay = kill_settlement.incident(action.record)
+      replay.accountKey, replay.entryId = key, lease.entryId
+      local result = bus.service.ledger[action.method](bus.service.ledger, replay, bus.now + 1)
+      assert.is_true(result.ok, key .. ":" .. action.method .. ":" .. tostring(result.reason))
+      assert.is_true(result.idempotentReplay, key .. ":" .. action.method)
+      assert.is_false(result.mutated, key .. ":" .. action.method)
+      assert.are.equal(before[key].revision, result.revision, key .. ":" .. action.method)
+    end
+    assert.are.same(before[key], bus.bridge.store:get_active_lease(key).profile)
+  end
+  assert.are.same({ 1, 0, 60, 60, 200 }, {
+    bus:profile("alpha").growth.level,
+    bus:profile("alpha").growth.xpQuarters,
+    bus:profile("alpha").wallet.beriBalance,
+    bus:profile("bravo").wallet.beriBalance,
+    bus:profile("bravo").growth.xpQuarters,
+  })
+end
+
 describe("M1-C2 互杀、双档恢复与余弹清理", function()
+  it("普通复活后双方换代重放全部八笔操作，原双档逐字段保持一致", function()
+    local bus = start_mutual()
+    confirm_both(bus)
+    revive_both(bus)
+    replay_both_ledgers(bus)
+  end)
+
   it("乙先沉后由余弹反杀，普通复活后各得 60，只有乙保留 50 经验", function()
     local bus = start_mutual()
     local alphaDeath, bravoDeath = confirm_both(bus)

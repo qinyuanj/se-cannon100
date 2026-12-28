@@ -125,8 +125,9 @@ describe("仓库机械契约", function()
     assert.is_false(cfg._all.recursive)
     assert.is_truthy(fs.exists(ROOT .. "/" .. cfg._all.helper))
     local unit, slow = "tests/unit/se_cannon100", "tests/unit/se_cannon100/slow"
-    assert.are.same({ unit }, cfg.fast.ROOT)
-    assert.are.same({ unit, slow }, cfg.game.ROOT)
+    local contracts = "tests/native/repo_contracts_test.lua"
+    assert.are.same({ unit, contracts }, cfg.fast.ROOT)
+    assert.are.same({ unit, slow, contracts }, cfg.game.ROOT)
     assert.are.same({ "tests/native", "tests/native/slow" }, cfg.tools.ROOT)
     assert.are.same({ "tests/native", unit, slow }, cfg.mutate.ROOT)
     assert.are.equal("m2_offline_enumeration_test", cfg.mutate["exclude-pattern"])
