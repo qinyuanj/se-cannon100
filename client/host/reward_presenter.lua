@@ -614,9 +614,9 @@ function reward_presenter.compose_runtime_hooks(presenter, baseHooks)
         safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
         presenter:on_snapshot(runtimeInstance, snapshot)
     end
-    composed.onAreaChanged = function(runtimeInstance, objects, hit)
-        safe_call(base.onAreaChanged, runtimeInstance, objects, hit)
-        presenter:on_area_changed(runtimeInstance, objects)
+    composed.onAreaChanged = function(runtimeInstance, objects, hit, first, last)
+        safe_call(base.onAreaChanged, runtimeInstance, objects, hit, first, last)
+        if last ~= false then presenter:on_area_changed(runtimeInstance, objects) end
     end
     composed.onPickupClaim = function(runtimeInstance, claim)
         safe_call(base.onPickupClaim, runtimeInstance, claim)

@@ -2,6 +2,24 @@ local projectile_cast = {}
 local OVERLAP_PROBE_METERS = 0.001
 local POSITION_EPSILON_METERS = 0.0001
 
+-- 与扫球包含相同的岛港子树，只有包围盒查询明确返回空集才允许跳过扫球。
+local function terrain_filter(physics, roots)
+  local params = OverlapParams.New()
+  params.FilterType = Enums.RaycastFilterType.Include
+  params.FilterDescendantsInstances = roots
+  params.MaxParts = 1
+  local function query(minX, maxX, minZ, maxZ, minY, maxY)
+    local center = CFrame.New((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
+    local margin = 2 * POSITION_EPSILON_METERS
+    local size = Vector3.New(maxX - minX + margin, maxY - minY + margin, maxZ - minZ + margin)
+    return physics:GetPartBoundsInBox(center, size, params)
+  end
+  return function(...)
+    local ok, units = pcall(query, ...)
+    return not ok or type(units) ~= "table" or next(units) ~= nil
+  end
+end
+
 function projectile_cast.new(scene)
   local world = game:GetService("World")
   local physics = game:GetService("PhysicsService")
@@ -9,9 +27,10 @@ function projectile_cast.new(scene)
   params.FilterType = Enums.RaycastFilterType.Include
   local island = assert(world:FindFirstChild(scene.island.name), "缺少宝箱岛")
   local harbor = assert(world:FindFirstChild("harbor_east"), "缺少东港")
-  params.FilterDescendantsInstances = { island, harbor }
+  local roots = { island, harbor }
+  params.FilterDescendantsInstances = roots
 
-  return function(from, to, radius)
+  local function sweep(from, to, radius)
     local origin = Vector3.New(from.x, from.y, from.z)
     local delta = Vector3.New(to.x - from.x, to.y - from.y, to.z - from.z)
     local length = delta.Magnitude
@@ -27,6 +46,8 @@ function projectile_cast.new(scene)
     local distance = travel.x * delta.x + travel.y * delta.y + travel.z * delta.z
     return math.max(0, math.min(1, distance / (length * length))), hit.Instance.Name
   end
+  local ok, nearTerrain = pcall(terrain_filter, physics, roots)
+  return sweep, ok and nearTerrain or nil
 end
 
 return projectile_cast

@@ -1038,16 +1038,19 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
     self:_render_now()
 end
 
-function Methods:on_area_changed(runtimeInstance, objects, hit)
-    self.runtimeInstance = runtimeInstance
-    self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
-    self.areaNeedsResync = false
+function Methods:on_area_changed(runtimeInstance, objects, hit, first, last)
     local now = self:_now(runtimeInstance)
-    self.lastAreaObjects = objects or {}
-    self.vfx:sync_salvos(self.lastAreaObjects, now)
+    if first ~= false then
+        self.runtimeInstance = runtimeInstance
+        self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
+        self.areaNeedsResync = false
+        self.lastAreaObjects = objects or {}
+        self.vfx:sync_salvos(self.lastAreaObjects, now)
+    end
     if hit then
         self.vfx:impact(hit, now)
     end
+    if last == false then return end
     self.vfx:update_ships(self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now)
     if not self.uiBuilt then self:_ensure_ui() end
     self:_render_now()
@@ -1243,9 +1246,9 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
         safe_call(base.onBindPresentation, runtimeInstance, bindInfo, character)
         hud:on_bind_presentation(runtimeInstance)
     end
-    composed.onAreaChanged = function(runtimeInstance, objects, hit)
-        safe_call(base.onAreaChanged, runtimeInstance, objects, hit)
-        hud:on_area_changed(runtimeInstance, objects, hit)
+    composed.onAreaChanged = function(runtimeInstance, objects, hit, first, last)
+        safe_call(base.onAreaChanged, runtimeInstance, objects, hit, first, last)
+        hud:on_area_changed(runtimeInstance, objects, hit, first, last)
     end
     composed.onWeaponReceipt = function(runtimeInstance, msg)
         hud:on_receipt(runtimeInstance, msg)

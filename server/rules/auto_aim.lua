@@ -2,7 +2,7 @@
 local constants = require("common.m0.constants")
 local ballistics = require("common.m1.ballistics")
 local combat_protocol = require("common.m1.combat_protocol")
-local ship_stats = require("common.m1.ship_stats")
+local ship_stats = require("common.m2.ship_stats")
 local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
 local continuous_effects = require("server.rules.continuous_effects")
@@ -32,7 +32,8 @@ local function is_ship_damageable_target(state, candidate, now)
   return true
 end
 
-function auto_aim.select_target(state, session, weapon, now, sessions)
+-- 可伤害性只在同一步结算完毕后的索敌阶段共用，射程仍由各武器的炮口复核。
+function auto_aim.select_target(state, session, weapon, now, sessions, damageable)
   if type(state) ~= "table" or not state.scene or type(session) ~= "table"
     or not session.shipPosition or not session.combat then
     return nil, "invalid_session"
@@ -72,9 +73,12 @@ function auto_aim.select_target(state, session, weapon, now, sessions)
   local coarseLimitSquared = coarseLimit * coarseLimit
 
   local candidates = {}
+  damageable = damageable or {}
   for _, candidate in ipairs(sessions or {}) do
-    if candidate.accountKey ~= session.accountKey and candidate.voyageId ~= session.voyageId
-      and is_ship_damageable_target(state, candidate, now) then
+    if damageable[candidate] == nil then
+      damageable[candidate] = is_ship_damageable_target(state, candidate, now)
+    end
+    if damageable[candidate] and candidate.accountKey ~= session.accountKey and candidate.voyageId ~= session.voyageId then
       local distanceSquared = horizontal_distance_squared(session.shipPosition, candidate.shipPosition)
       if distanceSquared <= coarseLimitSquared then
         candidates[#candidates + 1] = { session = candidate, distanceSquared = distanceSquared }

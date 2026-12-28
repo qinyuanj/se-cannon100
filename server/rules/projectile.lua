@@ -1,8 +1,10 @@
 local ballistics = require("common.m1.ballistics")
 local geometry = require("server.rules.combat_geometry")
+local ship_grid = require("server.rules.ship_grid")
 local projectile = {}
 
 local SHOT_RADIUS = 0.1
+local HULL_PADDING = SHOT_RADIUS + 1e-6
 local MAX_SEGMENT = 0.25
 local CHEST_SIZE = { x = 1, y = 1, z = 1 }
 local TIME_EPSILON = 1e-9
@@ -53,7 +55,7 @@ local function ship_contact(ship, a, b, startRatio, endRatio)
   ), false
 end
 
-local function first_contact(frame, salvo, a, b, startRatio, endRatio, startTime, endTime, ignoreChests)
+local function first_contact(frame, path, a, b, startRatio, endRatio, startTime, endTime, ignoreChests)
   local harbor = frame.scene.harbor
   local best, kind, target, name
   local function consider(t, what, object, obstacle)
@@ -63,13 +65,17 @@ local function first_contact(frame, salvo, a, b, startRatio, endRatio, startTime
   end
 
   -- 同一接触点优先截断力场和地形，避免贴墙目标抢先受击。
-  local gate, gateName = geometry.gate_contact(harbor, a, b)
-  consider(gate, "gate", nil, gateName)
-  consider(geometry.sea_exit(frame.scene.sea, a, b), "boundary")
-  local t, obstacle = frame.sweep(a, b, SHOT_RADIUS)
-  consider(t, "terrain", nil, obstacle)
-  if salvo.weapon == "cannon" and not ignoreChests then
-    for _, chest in ipairs(frame.chests or {}) do
+  if path.nearGate then
+    local gate, gateName = geometry.gate_contact(harbor, a, b)
+    consider(gate, "gate", nil, gateName)
+  end
+  if path.nearBoundary then consider(geometry.sea_exit(frame.scene.sea, a, b), "boundary") end
+  if path.nearTerrain then
+    local t, obstacle = frame.sweep(a, b, SHOT_RADIUS)
+    consider(t, "terrain", nil, obstacle)
+  end
+  if not ignoreChests then
+    for _, chest in ipairs(path.chests) do
       local pose = { position = chest.position, headingDeg = 0 }
       local contact = geometry.hull_contact(a, b, pose, pose, CHEST_SIZE, SHOT_RADIUS)
       if contact then
@@ -81,11 +87,13 @@ local function first_contact(frame, salvo, a, b, startRatio, endRatio, startTime
       end
     end
   end
-  for _, ship in ipairs(frame.ships) do
+  for _, ship in ipairs(path.ships) do
     local reach = ship.hull.reach + SHOT_RADIUS
-    if ship.session.voyageId ~= salvo.voyageId and ship.minX <= math.max(a.x, b.x) + reach
+    if ship.minX <= math.max(a.x, b.x) + reach
       and ship.maxX >= math.min(a.x, b.x) - reach and ship.minZ <= math.max(a.z, b.z) + reach
-      and ship.maxZ >= math.min(a.z, b.z) - reach then
+      and ship.maxZ >= math.min(a.z, b.z) - reach
+      and ship.minY <= math.max(a.y, b.y) + HULL_PADDING
+      and ship.maxY >= math.min(a.y, b.y) - HULL_PADDING then
       local contact, afterDrift = ship_contact(ship, a, b, startRatio, endRatio)
       if contact then
         local contactRatio = startRatio + (endRatio - startRatio) * contact
@@ -97,38 +105,122 @@ local function first_contact(frame, salvo, a, b, startRatio, endRatio, startTime
   return best, kind, target, name
 end
 
-function projectile.trace(frame, shot, index, ignoreChests)
+local function frame_ratio(frame, time)
+  if frame.now <= frame.start then return 1 end
+  return (time - frame.start) / (frame.now - frame.start)
+end
+
+-- 平行弹各层共用基准炮的时刻、抛物线和水平扫掠候选，命中仍按原弹序独立求解。
+local function salvo_path(frame, shot)
   local salvo = shot.salvo
   local deadline = salvo.firedAt + salvo.duration
   local start = math.max(salvo.firedAt, frame.start)
   local finish = math.min(deadline, frame.now)
-  local elapsed = frame.now - frame.start
-  local function ratio(t)
-    if elapsed <= 0 then return 1 end
-    return (t - frame.start) / elapsed
+  local path = { offsets = {}, ships = {}, chests = {}, points = {}, activeSteps = {} }
+  local minX, maxX, minZ, maxZ = 0, 0, 0, 0
+  local topDeck = 0
+  for _, index in ipairs(salvo.inFlight) do
+    local x, y, z = ballistics.projectile_offset(salvo, index)
+    path.offsets[index] = { x = x, y = y, z = z }
+    topDeck = math.max(topDeck, y)
+    minX, maxX = math.min(minX, x), math.max(maxX, x)
+    minZ, maxZ = math.min(minZ, z), math.max(maxZ, z)
   end
+  local first = ballistics.sample(salvo, 1, start)
+  local last = ballistics.sample(salvo, 1, finish)
+  first.time, first.ratio = start, frame_ratio(frame, start)
+  last.time, last.ratio = finish, frame_ratio(frame, finish)
+  if finish >= deadline then path.endpoint = last end
+  minX = minX + math.min(first.x, last.x) - HULL_PADDING
+  maxX = maxX + math.max(first.x, last.x) + HULL_PADDING
+  minZ = minZ + math.min(first.z, last.z) - HULL_PADDING
+  maxZ = maxZ + math.max(first.z, last.z) + HULL_PADDING
+  local ceiling = -math.huge
+  for _, ship in ipairs(ship_grid.query(frame.grid, minX, maxX, minZ, maxZ, 0)) do
+    if ship.session.voyageId ~= salvo.voyageId then
+      path.ships[#path.ships + 1] = ship
+      ceiling = math.max(ceiling, ship.maxY + HULL_PADDING)
+    end
+  end
+  if salvo.weapon == "cannon" then
+    for _, chest in ipairs(frame.chests) do
+      local p = chest.position
+      if p.x >= minX - CHEST_SIZE.x / 2 and p.x <= maxX + CHEST_SIZE.x / 2
+        and p.z >= minZ - CHEST_SIZE.z / 2 and p.z <= maxZ + CHEST_SIZE.z / 2 then
+        path.chests[#path.chests + 1] = chest
+      end
+    end
+  end
+  for _, gate in ipairs(frame.scene.harbor.gates) do
+    if minX <= math.max(gate.a.x, gate.b.x) and maxX >= math.min(gate.a.x, gate.b.x)
+      and minZ <= math.max(gate.a.z, gate.b.z) and maxZ >= math.min(gate.a.z, gate.b.z) then
+      path.nearGate = true
+      break
+    end
+  end
+  local sea = frame.scene.sea
+  path.nearBoundary = minX <= sea.minX or maxX >= sea.maxX or minZ <= sea.minZ or maxZ >= sea.maxZ
+  local nearTerrain = frame.state.nearTerrain
+  local arc = salvo.weapon == "cannon" and ballistics.cannon_arc(0.5) or 0
+  local minY = math.min(salvo.origin.y, salvo.target.y) - SHOT_RADIUS
+  local maxY = math.max(salvo.origin.y, salvo.target.y) + arc + topDeck + SHOT_RADIUS
+  path.nearTerrain = not nearTerrain or nearTerrain(minX, maxX, minZ, maxZ, minY, maxY)
+  -- 基准炮在最低层。只有整段高过全部候选舰且没有其他障碍，才能略过该段。
+  if path.nearTerrain or path.nearBoundary or path.nearGate or #path.chests > 0 then ceiling = math.huge end
+  if math.min(first.y, last.y) > ceiling then return path end
   local distance = (finish - start) * shot.speed
   local steps = math.max(1, math.ceil(distance / MAX_SEGMENT))
-  local a = ballistics.sample(salvo, index, start)
-  local t0 = start
+  path.points[0] = first
   for step = 1, steps do
-    local t1 = lerp(start, finish, step / steps)
-    local b = ballistics.sample(salvo, index, t1)
-    local u, kind, target, name = first_contact(
-      frame, salvo, a, b, ratio(t0), ratio(t1), t0, t1, ignoreChests
-    )
-    if not u and step == steps and finish >= deadline then
-      u, kind = 1, "range"
+    local point = last
+    if step < steps then
+      local time = lerp(start, finish, step / steps)
+      point = ballistics.sample(salvo, 1, time)
+      point.time, point.ratio = time, frame_ratio(frame, time)
     end
+    path.points[step] = point
+    if math.min(point.y, path.points[step - 1].y) <= ceiling then
+      path.activeSteps[#path.activeSteps + 1] = step
+    end
+  end
+  return path
+end
+
+local function translate(point, offset)
+  return { x = point.x + offset.x, y = point.y + offset.y, z = point.z + offset.z }
+end
+
+function projectile.trace(frame, shot, index, ignoreChests)
+  local path = frame.paths[shot]
+  if not path then
+    path = salvo_path(frame, shot)
+    frame.paths[shot] = path
+  end
+  local offset = path.offsets[index]
+  local previous, a
+  for _, step in ipairs(path.activeSteps) do
+    local from, to = path.points[step - 1], path.points[step]
+    if previous ~= from then a = translate(from, offset) end
+    local b = translate(to, offset)
+    local u, kind, target, name = first_contact(
+      frame, path, a, b, from.ratio, to.ratio, from.time, to.time, ignoreChests
+    )
     if u then
-      local time = lerp(t0, t1, u)
+      local time = lerp(from.time, to.time, u)
       return {
-        shot = shot, index = index, time = time, ratio = ratio(time),
+        shot = shot, index = index, time = time, ratio = frame_ratio(frame, time),
         kind = kind, target = target, obstacle = name,
         position = { x = lerp(a.x, b.x, u), y = lerp(a.y, b.y, u), z = lerp(a.z, b.z, u) },
       }
     end
-    a, t0 = b, t1
+    previous, a = to, b
+  end
+  local endpoint = path.endpoint
+  if endpoint then
+    return {
+      shot = shot, index = index, time = endpoint.time, ratio = endpoint.ratio,
+      kind = "range", position = translate(endpoint, offset),
+    }
   end
 end
 

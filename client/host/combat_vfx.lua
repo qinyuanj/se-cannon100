@@ -452,6 +452,7 @@ function combat_vfx.new(deps)
             trail = trail,
             salvo = salvo,
             index = action.index,
+            offset = action.offset,
             position = action.position,
         }
         instance.stats.spawnedProjectiles = instance.stats.spawnedProjectiles + 1
@@ -771,25 +772,29 @@ function combat_vfx.new(deps)
         self.pendingDamage = {}
         self.pendingTargets = {}
         apply_actions(self.replay:tick(serverNow))
+        local samples = {}
         for _, item in pairs(self.projectiles) do
-            local point = combat_view.projectile_pose(item.salvo, item.index, serverNow)
-            if point then
-                item.position = point
-                local before = combat_view.projectile_pose(
-                    item.salvo, item.index, math.max(item.salvo.firedAt, serverNow - 0.05)
-                )
-                local dir = { x = point.x - before.x, y = point.y - before.y, z = point.z - before.z }
-                safe_call(function()
-                    local cf = orientation_cframe(point, dir)
-                    if cf then
-                        item.root:PivotTo(cf)
-                    end
-                end)
-                if item.trail then
-                    safe_call(function()
-                        item.trail.Position = vector3(point)
-                    end)
-                end
+            local salvo = item.salvo
+            local sample = samples[salvo]
+            if not sample then
+                local point = combat_view.projectile_pose(salvo, 1, serverNow)
+                local before = combat_view.projectile_pose(salvo, 1, math.max(salvo.firedAt, serverNow - 0.05))
+                sample = {
+                    point = point,
+                    direction = { x = point.x - before.x, y = point.y - before.y, z = point.z - before.z },
+                }
+                samples[salvo] = sample
+            end
+            local point, offset = item.position, item.offset
+            point.x = sample.point.x + offset.x
+            point.y = sample.point.y + offset.y
+            point.z = sample.point.z + offset.z
+            safe_call(function()
+                local cf = orientation_cframe(point, sample.direction)
+                if cf then item.root:PivotTo(cf) end
+            end)
+            if item.trail then
+                safe_call(function() item.trail.Position = vector3(point) end)
             end
         end
 

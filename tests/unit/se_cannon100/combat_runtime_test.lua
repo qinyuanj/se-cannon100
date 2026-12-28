@@ -264,9 +264,13 @@ describe("SE 同名 RemoteEvent 双端接入", function()
 
   for _, count in ipairs({ 3, 18 }) do
     it("终点同一步提交 " .. count .. " 发命中，查询隐藏到期弹，心跳只发一份变化", function()
-      local impacts = {}
-      local bus = fixture.start(nil, { onAreaChanged = function(_, _, hit)
-        if hit then impacts[#impacts + 1] = hit.shotIndex end
+      local impacts, starts, ends = {}, {}, {}
+      local bus = fixture.start(nil, { onAreaChanged = function(_, _, hit, first, last)
+        if hit then
+          impacts[#impacts + 1] = hit.shotIndex
+          if first then starts[#starts + 1] = hit.shotIndex end
+          if last then ends[#ends + 1] = hit.shotIndex end
+        end
       end })
       local server = bus.server
       local session = registry.get_session(server.registry, "alpha")
@@ -296,6 +300,8 @@ describe("SE 同名 RemoteEvent 双端接入", function()
       end)
       bus:step(0.75)
       assert.are.same(expected, impacts)
+      assert.are.same({ 1 }, starts)
+      assert.are.same({ count }, ends)
       assert.are.equal(before + 1, bus.client.syncState.area.version)
       assert.is_nil(bus.client.syncState.area.objects.endpoints)
       local msg = bus.received[received + 1]

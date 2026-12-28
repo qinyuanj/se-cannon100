@@ -379,16 +379,10 @@ function salvo_replay.new()
         for _, id in ipairs(ids) do
             local entry = instance.entries[id]
             local deadline = entry.salvo.firedAt + entry.salvo.duration
-            local indices = {}
-            for index in pairs(entry.shots) do
-                indices[#indices + 1] = index
-            end
-            table.sort(indices)
-            for _, index in ipairs(indices) do
-                if now >= deadline then
-                    local action = remove_shot(entry, index, now, true)
-                    if action then
-                        actions[#actions + 1] = action
+            if now >= deadline and next(entry.shots) then
+                for index = 1, entry.shotCount do
+                    if entry.shots[index] then
+                        actions[#actions + 1] = remove_shot(entry, index, now, true)
                     end
                 end
             end

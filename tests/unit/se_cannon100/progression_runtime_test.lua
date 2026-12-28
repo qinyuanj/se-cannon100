@@ -175,6 +175,67 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(1, m1:record().equipment.ammoId)
   end)
 
+  it("七阶在途切遍五弹与换肤，原装填不变，十八炮与双雷按各自发射时皮肤逐发扣血", function()
+    local bus, receipts = start(function(profile)
+      local skills = {}
+      for id = 1, 32 do skills[id] = id end
+      profile.growth = { level = 32, xpQuarters = 0, choices = {}, skills = skills }
+      profile.equipment.owned = { 1, 2, 3, 4, 5, 6, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 }
+      profile.equipment.ammoId = 2
+    end)
+    local target = bus.server:register_bot({ accountKey = "target" }).session
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0, z = 0 }, 0)
+    bus.server:update_ship_pose("target", { x = 0, y = 0, z = 50 }, 180)
+    assert(bus.server:update_combat_state(target, { hp = 6450, maxHp = 6450, cooldowns = {} }))
+    local function equip_skin(key)
+      local profile = combat.copy(bus:record())
+      profile.equipment.skinKey = key
+      bus.server:apply_profile(bus:session(), profile)
+      bus:step(0)
+    end
+    local function fire(weapon)
+      assert(bus.client:send_weapon_intent({
+        weapon = weapon, aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1,
+      }))
+      bus:step(0)
+      return assert(receipts[#receipts].salvo)
+    end
+    equip_skin("skin_10")
+    local cannon = fire("cannon")
+    equip_skin("skin_07")
+    local torpedo = fire("torpedo")
+    equip_skin(nil)
+    assert.are.same({ 18, "solid", 2, "tiger_whale" }, {
+      #cannon.inFlight, cannon.ammo, #torpedo.inFlight, torpedo.ammo,
+    })
+    local area = bus.client.syncState.area.objects
+    for _, id in ipairs({ 3, 4, 5, 1, 2 }) do
+      assert(bus.client:send_ship_action({ action = "select_ammo", ammoId = id }))
+      bus:step(0.125)
+      bus:drain()
+      local current = bus.client.syncState.currentSnapshot.combat
+      assert.are.same({ id, id, 7, 11 }, {
+        bus:record().equipment.ammoId, current.ammoId, current.cooldowns.cannon, current.cooldowns.torpedo,
+      })
+      assert.are.same(cannon, area[cannon.id])
+      assert.are.same(torpedo, area[torpedo.id])
+    end
+    bus:step(0.625)
+    assert.are.equal(2850, area[target.voyageId].hp)
+    bus:step(0.5)
+    assert.are.equal(2210, area[target.voyageId].hp)
+    assert.are.equal(2210, registry.get_session(bus.server.registry, "target").combat.hp)
+    local hits = {}
+    for _, message in ipairs(bus.received) do
+      for _, hit in ipairs(message.hits or {}) do hits[#hits + 1] = hit end
+    end
+    assert.are.equal(20, #hits)
+    for i = 1, 18 do assert.are.equal(6450 - 200 * i, hits[i].hp) end
+    assert.are.same({ 1, 2530, 2, 2210 }, {
+      hits[19].shotIndex, hits[19].hp, hits[20].shotIndex, hits[20].hp,
+    })
+  end)
+
   it("四桅帆船直购六类配件，双方同步满配属性，重进保留装配和余额", function()
     local stats = require("common.m2.ship_stats")
     local bus, receipts, _, bridge, _, storage = start(function(profile)

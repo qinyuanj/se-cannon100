@@ -11,10 +11,10 @@ local function tap(weapon)
   return { weapon = weapon, aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 }
 end
 
-local function start(sweep)
+local function start(sweep, nearTerrain)
   local receipts, hits = {}, {}
   local bus = fixture.start({
-    combat = { scene = scene, sweep = sweep or function() end },
+    combat = { scene = scene, sweep = sweep or function() end, nearTerrain = nearTerrain },
   }, {
     onWeaponReceipt = function(_, receipt) receipts[#receipts + 1] = receipt end,
     onAreaChanged = function(_, _, hit)
@@ -54,6 +54,65 @@ local function bot_fire(bus, weapon, id)
 end
 
 describe("M1 服务端实弹", function()
+  it("整轮包围盒查岛港，港墙先于门线挡弹，空查询保留门线，查询失败保留扫球", function()
+    local parts = require("tests.support.ship_probe_fixture")
+    local island, harbor, wall = {}, {}, { Name = scene.harbor.gates[1].name }
+    local physics = {}
+    local casts, mode, bounds
+    function physics:GetPartBoundsInBox(center, size, params)
+      if mode == "error" then error("查询不可用") end
+      bounds = { center = center.Position, size = size, params = params }
+      return mode == "wall" and { wall } or {}
+    end
+    function physics:Spherecast(origin, radius, delta, params)
+      casts = casts + 1
+      assert.are.same({ island, harbor }, params.FilterDescendantsInstances)
+      if origin.z >= 20 and origin.z + delta.z <= 20 then
+        local center = origin + delta * ((20 - origin.z) / delta.z)
+        local normal = parts.vector(0, 0, 1)
+        return { Instance = wall, Normal = normal, Position = center + normal * radius }
+      end
+    end
+    local services = {
+      World = { FindFirstChild = function(_, name) return name == scene.island.name and island or harbor end },
+      PhysicsService = physics,
+    }
+    local env = setmetatable({
+      game = { GetService = function(_, name) return services[name] end },
+      RaycastParams = { New = function() return {} end },
+      OverlapParams = { New = function() return {} end },
+      CFrame = { New = parts.cframe },
+      Enums = { RaycastFilterType = { Include = 1 } },
+      Vector3 = { New = parts.vector },
+    }, { __index = _G })
+    local cast = assert(loadfile("server/host/projectile_cast.lua", "t", env))()
+    local function shoot(query)
+      casts, mode, bounds = 0, query, nil
+      local bus = start(cast.new(scene))
+      bus.server:update_ship_pose("alpha", pos(169.5, 38), 180)
+      fire(bus, tap("cannon"))
+      fire(bus, tap("torpedo"))
+      bus:step(1.5)
+      assert.are.equal(4, #bus.hits)
+      for _, hit in ipairs(bus.hits) do
+        if query == "empty" then
+          assert.is_near(151.5, hit.position.x - hit.position.z, 1e-5)
+          assert.are.equal(0, hit.radius)
+        else
+          assert.is_near(20, hit.position.z, 1e-5)
+        end
+      end
+    end
+    shoot("wall")
+    assert.are.equal(1, bounds.params.FilterType)
+    assert.are.same({ island, harbor }, bounds.params.FilterDescendantsInstances)
+    assert.is_true(math.abs(bounds.center.z - 20) < bounds.size.z / 2)
+    shoot("error")
+    assert.is_true(casts > 0)
+    shoot("empty")
+    assert.are.equal(0, casts)
+  end)
+
   it("十杀扩大水下受击边界和发射阵列，十一杀保持倍率", function()
     for _, streak in ipairs({ 9, 10, 11 }) do
       local bus = start()

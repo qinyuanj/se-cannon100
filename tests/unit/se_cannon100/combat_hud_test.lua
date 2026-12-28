@@ -864,6 +864,46 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
   end)
 
+  it("同包双雷波及两船，逐目标飘字、逐弹爆炸，重复致死消息只播一次沉船", function()
+    local s = make_scene()
+    local objects = {}
+    for _, id in ipairs({ "front", "wing" }) do
+      local position = { x = id == "front" and 0 or 3, y = 0, z = 8 }
+      objects[id] = { kind = "ship", id = id, position = position, hp = 500, maxHp = 500 }
+    end
+    local now = s.state.serverNow
+    objects.dual = {
+      kind = "salvo", id = "dual", voyageId = "v1", firedAt = now, duration = 3,
+      weapon = "torpedo", ammo = "salted_fish", side = "bow", hullTier = 7, scale = 1, shipHeadingDeg = 0,
+      origin = { x = 0.5, y = -0.5, z = 0 }, target = { x = 0.5, y = -0.5, z = 60 },
+      inFlight = { 1, 2 }, radius = 2.5,
+    }
+    s.hooks.onAreaChanged(s.runtime, objects, nil, true, true)
+    s.tick(0.2)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.is_near(0.5, view.projectiles["dual:1"].position.x, 1e-6)
+    assert.is_near(-0.5, view.projectiles["dual:2"].position.x, 1e-6)
+    assert.is_near(4, view.projectiles["dual:2"].position.z, 1e-6)
+    objects.dual = nil
+    objects.front.hp, objects.wing.hp = 0, 180
+    local function hit(index, id, hp, first, last)
+      s.hooks.onAreaChanged(s.runtime, objects, {
+        salvoId = "dual", shotIndex = index, targetVoyageId = id, position = objects[id].position,
+        hp = hp, deathId = hp == 0 and "sunk" or nil,
+      }, first, last)
+    end
+    hit(1, "front", 180, true, false)
+    hit(1, "wing", 180, false, false)
+    hit(2, "front", 0, false, true)
+    hit(2, "front", 0, true, true)
+    s.tick(0.05)
+    view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 0, 2, 3, 1, 1 }, {
+      view.activeProjectileCount, view.stats.impacts, view.activeFloatCount,
+      view.stats.sinkSounds, view.stats.duplicateHitsIgnored,
+    })
+  end)
+
   it("角色晚到或重建保留同一航次区域，重建后恢复剩余在飞弹与附近舰船表现", function()
     for _, repopulateWhileAbsent in ipairs({ false, true }) do
       local s = make_scene()
