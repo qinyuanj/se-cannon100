@@ -170,7 +170,13 @@ describe("M2 交火负载：布局缓存、弹道裁剪与局部重算", functio
       return original(salvo, index)
     end
     local ok, err = pcall(function()
-      local state, field = fresh({ pickups = false })
+      local state, field = fresh({
+        pickups = false,
+        sweep = function(from, to)
+          local wallZ = 30
+          if from.z < wallZ and to.z >= wallZ then return (wallZ - from.z) / (to.z - from.z), "墙" end
+        end,
+      })
       local shooter = make_session("alpha", 0, 0, 0, { hullTier = 7 })
       local sessions = { shooter }
       battle.advance(state, sessions, field, 0)
@@ -205,12 +211,23 @@ describe("M2 交火负载：布局缓存、弹道裁剪与局部重算", functio
         assert.are.equal(expectedZ, torpedoLayout.offsets[index].z)
       end
       area.remove(field, cannon.salvo.id)
-      battle.advance(state, sessions, field, 0.4)
-      assert.is_nil(state.layouts[cannon])
-      assert.is_not_nil(state.layouts[torpedo])
-      local active = 0
-      for _ in pairs(state.layouts) do active = active + 1 end
-      assert.are.equal(1, active)
+      local impacts = {}
+      for step = 4, 10 do
+        local frame = finish_frame(state, sessions, field, step / 10)
+        for _, impact in ipairs(frame.impacts) do
+          assert.are.equal(torpedo.salvo.id, impact.shot.salvo.id)
+          assert.are.equal("terrain", impact.kind)
+          assert.is_near(30, impact.position.z, 1e-6)
+          assert.is_nil(impacts[impact.index])
+          impacts[impact.index] = impact
+        end
+      end
+      assert.is_not_nil(impacts[1])
+      assert.is_not_nil(impacts[2])
+      assert.is_nil(field.objects[cannon.salvo.id])
+      assert.is_nil(field.objects[torpedo.salvo.id])
+      assert.is_nil(next(field.shotsBySalvo))
+      assert.is_nil(next(state.layouts))
     end)
     ballistics.projectile_offset = original
     if not ok then error(err) end

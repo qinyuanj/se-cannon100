@@ -1,9 +1,5 @@
-local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local profile_schema = require("server.rules.profile_schema")
-local profile_store = require("server.rules.profile_store")
-
-local MAX_RETRY_BASE_SECONDS = 4
 
 local pickup_flow = {}
 local Methods = {}
@@ -32,17 +28,13 @@ local function submit(self, runtime, session, award)
   award.retryAt = nil
   local function retry(operation)
     award.retryAttempts = (award.retryAttempts or 0) + 1
-    local base = math.min(
-      MAX_RETRY_BASE_SECONDS,
-      constants.SYNC_RETRY_INTERVAL_SECONDS * (2 ^ math.max(0, award.retryAttempts - 1))
-    )
     local key = table.concat({
       tostring(award.accountKey or ""),
       tostring(award.businessId or ""),
       "pickup",
       tostring(operation or "write"),
     }, ":")
-    award.retryAt = self.progression.bridge:_now() + profile_store.staggered_retry_delay(key, base)
+    award.retryAt = self.progression.bridge:_settlement_retry_at(key, award.retryAttempts)
   end
   if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry("await_freeze") end
   self.progression:write(runtime, session, credit, award, function(result)

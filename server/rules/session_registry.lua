@@ -361,6 +361,7 @@ function session_registry.register_player(state, params, nowSeconds)
     voyageId = nil,
     state = constants.SESSION_STATE.RECOVERING,
     recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
+    requiresRecovery = params.requiresRecovery == true,
     snapshotVersion = 1,
     spawnPointId = nil,
     slotIndex = nil,

@@ -85,6 +85,7 @@ describe("样板负载 PC 探针", function()
     prepare(bus.gameObject, bridge, false, true)
     local store = bridge.store
     local stats = bridge.loadStats
+    local stages = bridge.loadStageMetrics.byStage
     local actorKind = constants.ACTOR_KINDS.PLAYER
     local function request(accountKey, entryId)
       return { accountKey = accountKey, actorKind = actorKind, entryId = entryId, ownerId = "owner-" .. accountKey }
@@ -114,6 +115,7 @@ describe("样板负载 PC 探针", function()
     assert.is_true(store:record_test_progress({
       accountKey = "metric_a", entryId = "entry-a", opId = "progress-1", delta = 1,
     }, bus.now).ok)
+    assert.is_true(mutate("metric_a", "entry-a", "island_route_complete", "route-1").ok)
 
     bus.now = 59
     local acquiredAlpha = store:get_active_lease("metric_a")
@@ -124,7 +126,7 @@ describe("样板负载 PC 探针", function()
     local throttled = mutate("metric_a", "entry-a", "kill_credit", "kill-1")
     assert.is_false(throttled.ok)
     assert.is_true(throttled.throttled)
-    assert.equal(0, stats.settlementReadbacks)
+    assert.equal(0, stages.settlement.readbacks)
     bus.now = 65
     assert.is_true(mutate("metric_a", "entry-a", "kill_credit", "kill-1").ok)
 
@@ -144,47 +146,115 @@ describe("样板负载 PC 探针", function()
     bus.now = 69
     assert.is_true(store:release_entry(betaRequest, bus.now).ok)
 
-    assert.equal(12, stats.writes)
-    assert.equal(10, stats.returned)
+    assert.equal(13, stats.writes)
+    assert.equal(11, stats.returned)
     assert.equal(2, stats.created)
     assert.equal(0, stats.empty)
     assert.equal(2, stats.writeErrors)
     assert.equal("datastore_timeout_unknown", stats.lastError)
     assert.equal(2, stats.releaseAttempts)
-    assert.equal(0, stats.releaseRetries)
+    assert.equal(0, stages.release.retries)
     assert.equal(0, stats.releaseFailures)
     assert.equal(0, stats.writing)
 
     assert.equal(2, stats.explicitReads)
-    assert.equal(12, stats.updateReads)
+    assert.equal(13, stats.updateReads)
     assert.equal(1, stats.readbacks)
-    assert.equal(15, stats.readBudget)
+    assert.equal(16, stats.readBudget)
     assert.equal(1, stats.throttle311)
     assert.equal(2, stats.retries)
-    assert.equal(8, stats.fixed60sPeakReads)
-    assert.equal(15, stats.rolling60sPeakReads)
+    assert.equal(9, stats.fixed60sPeakReads)
+    assert.equal(16, stats.rolling60sPeakReads)
 
-    assert.equal(2, stats.formingExplicitReads)
-    assert.equal(2, stats.formingUpdateReads)
-    assert.equal(4, stats.formingTotalReads)
-    assert.equal(1, stats.firstChoiceUpdateReads)
-    assert.equal(1, stats.autoAimUpdateReads)
-    assert.equal(1, stats.departureUpdateReads)
-    assert.equal(4, stats.settlementUpdateReads)
-    assert.equal(1, stats.settlementReadbacks)
-    assert.equal(2, stats.settlementRetries)
-    assert.equal(1, stats.settlementThrottle311)
-    assert.equal(5, stats.settlementTotalReads)
-    assert.equal(1, stats.revivalUpdateReads)
-    assert.equal(1, stats.leaveSaveUpdateReads)
-    assert.equal(1, stats.releaseUpdateReads)
+    assert.equal(2, stages.forming.explicitReads)
+    assert.equal(2, stages.forming.updateReads)
+    assert.equal(4, stages.forming.totalReads)
+    assert.equal(1, stages.firstChoice.updateReads)
+    assert.equal(1, stages.autoAim.updateReads)
+    assert.equal(2, stages.departure.updateReads)
+    assert.equal(4, stages.settlement.updateReads)
+    assert.equal(1, stages.settlement.readbacks)
+    assert.equal(2, stages.settlement.retries)
+    assert.equal(1, stages.settlement.throttle311)
+    assert.equal(5, stages.settlement.totalReads)
+    assert.equal(1, stages.revival.updateReads)
+    assert.equal(1, stages.leaveSave.updateReads)
+    assert.equal(1, stages.release.updateReads)
 
-    assert.equal(15, bridge.loadStageMetrics.rolling60sPeakReads)
-    assert.equal(8, bridge.loadStageMetrics.fixed60sPeakReads)
+    assert.equal(16, bridge.loadStageMetrics.rolling60sPeakReads)
+    assert.equal(9, bridge.loadStageMetrics.fixed60sPeakReads)
     assert.equal(5, bridge.loadStageMetrics.byStage.settlement.totalReads)
+    assert.is_true(store:read_account_profile({ accountKey = "metric_a", stage = "departure" }).ok)
+    assert.is_true(store:read_account_profile({ accountKey = "metric_a" }).ok)
+    assert.equal(1, stages.departure.explicitReads)
+    assert.equal(1, stages.other.explicitReads)
+    assert.equal(0, stages.settlement.explicitReads)
   end)
 
-  local function exercise(full, returnToBattle, disconnected)
+  it("交错的账号请求和异常退出不串阶段，拒绝写槽与匿名写各按实际重试计数", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadcoroutines"
+    local bus = fixture.start_bus({ scope = scope })
+    local handle = datastore:open_handle("load_context", scope, "world")
+    local get = handle.get
+    local pause = false
+    function handle.get(key, options)
+      if pause then coroutine.yield(key) end
+      return get(key, options)
+    end
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = handle })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    local alpha = { accountKey = "alpha", entryId = "a", ownerId = "owner-a" }
+    local beta = { accountKey = "beta", entryId = "b", ownerId = "owner-b" }
+    assert.is_true(store:acquire_entry(beta, bus.now).ok)
+    pause = true
+    local recovering = coroutine.create(function() assert.is_true(store:acquire_entry(alpha, bus.now).ok) end)
+    local reading = coroutine.create(function()
+      assert.is_true(store:read_account_profile({
+        accountKey = "beta", stage = "settlement", requestId = "receipt",
+      }).ok)
+    end)
+    assert.are.same({ true, "alpha" }, { coroutine.resume(recovering) })
+    assert.are.same({ true, "beta" }, { coroutine.resume(reading) })
+    assert.is_false(pcall(store.apply_account_mutation, store, { accountKey = "beta" }, bus.now))
+    assert.is_true(coroutine.resume(recovering))
+    assert.is_true(coroutine.resume(reading))
+    pause = false
+    local function unnamed()
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "a", opType = "island_route_complete",
+        mutator = function() return true end,
+      }, bus.now)
+    end
+    datastore:queue_update_fault("alpha", { kind = "before_transform_error" })
+    assert.is_false(unnamed().ok)
+    assert.is_true(unnamed().ok)
+    local task = store:register_leave_save_task(beta, bus.now)
+    local reject = true
+    assert.is_true(store:run_leave_save_task(task.taskKey, bus.now, nil, function()
+      reject = false
+      return bus.now
+    end, {
+      writeGate = { acquire = function() return not reject end, release = function() end },
+    }).ok)
+    local stages = bridge.loadStageMetrics.byStage
+    assert.are.equal(2, stages.forming.updateReads)
+    assert.are.equal(0, stages.settlement.updateReads)
+    assert.are.equal(1, stages.settlement.explicitReads)
+    assert.are.equal(2, stages.departure.updateReads)
+    assert.are.equal(0, stages.departure.retries)
+    assert.are.equal(1, stages.release.updateReads)
+    assert.are.equal(1, stages.release.retries)
+    assert.are.equal(1, bridge.loadStats.releaseRetries)
+    assert.is_nil(bridge.loadStats.settlementTotalReads)
+    local metrics = bridge.readLoadStats()
+    assert.are.equal(100, metrics.budget.limit)
+    assert.are.equal(60, metrics.budget.windowSeconds)
+    assert.are.equal(8, metrics.rolling60sPeakReads)
+  end)
+
+  local function exercise(full, returnToBattle, disconnected, aimFault)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -245,6 +315,17 @@ describe("样板负载 PC 探针", function()
     assert.equal("formed", formed.phase, probe.read())
     assert.equal(123.5, formed.playerX)
     assert.equal(64, formed.playerZ)
+    if aimFault then
+      local update = store.storage.update
+      local reject = true
+      store.storage.update = function(key, transform)
+        if reject then
+          reject = false
+          error(aimFault, 0)
+        end
+        return update(key, transform)
+      end
+    end
     probe.fire(full)
     if full then
       for _ = 1, 30 do bus:frame(0.1) end
@@ -306,11 +387,22 @@ describe("样板负载 PC 探针", function()
     store.list_unresolved_saves = unresolved
     orphan = false
     local closed = read()
-    return formed, fired, closed
+    return formed, fired, closed, probe.readStats
   end
 
+  it("自瞄解锁遇一次 311 按原业务编号重试后全队启用", function()
+    local _, fired, closed = exercise(false, false, nil, "311 NormalReadSpaceThrottle")
+    assert.equal("none", fired.error)
+    assert.equal(8, fired.enabled)
+    assert.equal(8, closed.aimWrites)
+  end)
+
   it("隔离档实发计数、自瞄命中与清场回执来自同一轮运行", function()
-    local formed, fired, closed = exercise(false)
+    local formed, fired, closed, readStats = exercise(false)
+    local metrics = readStats()
+    assert.matches('"limit":100', metrics)
+    assert.matches('"rolling60sPeakReads":' .. closed.rolling60sPeakReads, metrics)
+    assert.matches('"departure":{', metrics)
     assert.equal("formed", formed.phase)
     assert.equal(8, formed.outside)
     assert.equal(24, fired.cannon)
@@ -370,11 +462,11 @@ describe("样板负载 PC 探针", function()
     assert.equal(8, fired.created)
     assert.equal(8, fired.aimWrites)
     assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds < 20)
-    assert.is_true(fired.steadyWrites > 0)
+    assert.is_true(fired.steadyWrites < fired.writes)
     assert.equal(fired.writes, fired.updateReads)
     assert.is_true(fired.explicitReads >= 0 and fired.readbacks >= 0 and fired.retries >= 0)
     assert.is_true(fired.rolling60sPeakReads >= fired.fixed60sPeakReads)
-    assert.is_not_nil(fired.formingUpdateReads)
+    assert.is_nil(fired.formingUpdateReads)
     assert.equal(fired.steadyWrites, closed.steadyWrites)
     assert.equal(fired.battleSteps, closed.battleSteps)
     assert.equal(7, closed.releaseAttempts)

@@ -14,6 +14,7 @@ local selectTarget = aim.select_target
 local battle = require("server.rules.battle")
 local geometry = require("common.domain.harbor_geometry")
 local catalog = require("common.core.catalog")
+local schema = require("server.rules.profile_schema")
 local prefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX
 local utils = require("server.host.host_utils")
 local world = game:GetService("World")
@@ -34,12 +35,13 @@ local knownReasons = {
   leave_write_timeout = true, release_timeout = true, shutdown_timeout = true,
   killer_lease_changed = true, update_error_unknown = true, conflict_exhausted = true,
 }
-for _, reason in pairs(require("server.rules.profile_schema").CANCEL_REASON) do knownReasons[reason] = true end
+for _, reason in pairs(schema.CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
 local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
 local finalSample, matched, autoMatched, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
+local aimRetries = {}
 local windows = {}
 local frameBounds = {}
 local stats = {
@@ -236,13 +238,23 @@ local function enable_aim(session)
     trigger = "M2Load",
   }
   bridge:enqueue_write(runtime, params, function(_, request, at)
+    if stopped or at >= aiming + AIM_TIMEOUT then return { ok = false, reason = "aim_timeout" } end
     request.nowSeconds = at
     return main.entitlementLedger:reconcile_business_item(request)
   end, function(result, valid)
-    if stopped then return end
-    local data = result.sessionProfileData
+    if stopped or failure then return end
+    local data = result.sessionProfileData or (result.profile and schema.to_session_profile_data(result.profile))
     if not valid or not result.ok or not data or not data.entitlements.autoAimEnabled then
-      failure = result.reason or result.error or "aim_failed"
+      local reason = result.reason or result.error or "aim_failed"
+      if valid and (result.retryable or reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
+        local at = now() + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, result.retryAfterSeconds or 0)
+        if at < aiming + AIM_TIMEOUT then
+          aimRetries[session.accountKey] = { session = session, at = at }
+          return
+        end
+        reason = "aim_timeout"
+      end
+      failure = reason
       return
     end
     registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
@@ -258,6 +270,16 @@ local function enable_aim(session)
 end
 
 local function advance_aim(at)
+  local dueRetries = {}
+  for key, retry in pairs(aimRetries) do
+    if retry.at <= at then dueRetries[#dueRetries + 1] = key end
+  end
+  table.sort(dueRetries)
+  for _, key in ipairs(dueRetries) do
+    local retry = aimRetries[key]
+    aimRetries[key] = nil
+    enable_aim(retry.session)
+  end
   if not aimQueue then return end
   local due = math.min(#aimQueue, 1 + math.floor((at - aiming) * #aimQueue / RAMP_SECONDS))
   while stats.requested < due do
@@ -333,15 +355,15 @@ function probe.fire(deferAim)
   stats.peakInFlight = in_flight()
   print("M2_LOAD VOLLEY cannon=" .. stats.cannon .. " torpedo=" .. stats.torpedo
     .. " inFlight=" .. stats.peakInFlight .. " fireMs=" .. stats.fireMs)
-  if not deferAim then return probe.aim() end
   guard = run.Heartbeat:Connect(supervise)
+  if not deferAim then return probe.aim() end
   return probe.read()
 end
 
 function probe.stop()
   if batch and not stopped then
     stopped, stopWrites = now(), writes.writes
-    aimQueue = nil
+    aimQueue, aimRetries = nil, {}
     if guard and not firingSample then guard:Disconnect() end
     aim.select_target = selectTarget
     runtime.hooks.onSimulationStep, battle.advance = simulate, advance
@@ -429,6 +451,20 @@ function probe.read(clientHit)
     autoMatched = hits[clientHit] == "autoHits"
   end
   return with_match(finalSample or read_sample())
+end
+
+function probe.readStats()
+  local record = bridge.readLoadStats()
+  local function json_object(value)
+    local fields = {}
+    for key, item in pairs(value) do
+      local encoded = type(item) == "table" and json_object(item) or tostring(item)
+      fields[#fields + 1] = string.format('"%s":%s', key, encoded)
+    end
+    table.sort(fields)
+    return "{" .. table.concat(fields, ",") .. "}"
+  end
+  return json_object(record)
 end
 
 main.loadProbe = probe

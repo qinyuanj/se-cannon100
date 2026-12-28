@@ -189,6 +189,9 @@ function combat_vfx.new(deps)
         destroyed = false,
         stats = {
             spawnedProjectiles = 0,
+            createdProjectileRoots = 0,
+            reusedProjectileRoots = 0,
+            updatedProjectiles = 0,
             removedProjectiles = 0,
             muzzleFlashes = 0,
             impacts = 0,
@@ -489,6 +492,9 @@ function combat_vfx.new(deps)
                 return
             end
             item = { root = root }
+            instance.stats.createdProjectileRoots = instance.stats.createdProjectileRoots + 1
+        else
+            instance.stats.reusedProjectileRoots = instance.stats.reusedProjectileRoots + 1
         end
         item.salvo, item.index = salvo, action.index
         item.offset, item.position = action.offset, action.position
@@ -675,37 +681,37 @@ function combat_vfx.new(deps)
         local x, y, z = position.x, position.y + HP_BAR_OFFSET_Y, position.z
         local lastPosition = visual.barPosition
         if not lastPosition or lastPosition.x ~= x or lastPosition.y ~= y or lastPosition.z ~= z then
-            visual.barPosition = { x = x, y = y, z = z }
-            safe_call(function()
+            local applied = pcall(function()
                 bar.Position = Vector3.New(x, y, z)
             end)
+            if applied then visual.barPosition = { x = x, y = y, z = z } end
         end
         if visual.hpBar and maxHp > 0 then
             if visual.barHp ~= hp or visual.barMaxHp ~= maxHp then
-                visual.barHp, visual.barMaxHp = hp, maxHp
                 local percent = math.max(0, math.min(100, hp / maxHp * 100))
                 local label = string.format("%.0f / %.0f", hp, maxHp)
-                safe_call(function()
+                local applied = pcall(function()
                     visual.hpBar.Percent = percent
                     visual.hpLabel.Text = label
                 end)
+                if applied then visual.barHp, visual.barMaxHp = hp, maxHp end
             end
         end
         if visual.shieldLabel then
             local active = shieldUntil > serverNow
             if visual.barShieldVisible ~= active then
-                visual.barShieldVisible = active
-                safe_call(function()
+                local applied = pcall(function()
                     visual.shieldLabel.Visible = active
                 end)
+                if applied then visual.barShieldVisible = active end
             end
             if active then
                 local seconds = math.ceil(shieldUntil - serverNow)
                 if visual.barShieldSeconds ~= seconds then
-                    visual.barShieldSeconds = seconds
-                    safe_call(function()
+                    local applied = pcall(function()
                         visual.shieldLabel.Text = string.format("护盾 %ds", seconds)
                     end)
+                    if applied then visual.barShieldSeconds = seconds end
                 end
             else
                 visual.barShieldSeconds = nil
@@ -946,11 +952,12 @@ function combat_vfx.new(deps)
                 point.x = sample.point.x + offset.x
                 point.y = sample.point.y + offset.y
                 point.z = sample.point.z + offset.z
-                safe_call(pivot_projectile, item.root, point, sample.direction, up)
-                if item.trail then
-                    safe_call(move_trail, item.trail, point)
+                local pivoted = pcall(pivot_projectile, item.root, point, sample.direction, up)
+                local trailMoved = not item.trail or pcall(move_trail, item.trail, point)
+                if pivoted and trailMoved then
+                    item.movedAt = serverNow
+                    self.stats.updatedProjectiles = self.stats.updatedProjectiles + 1
                 end
-                item.movedAt = serverNow
             end
         end
 

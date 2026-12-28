@@ -27,6 +27,8 @@ return function(engine, bridge, full, persistent)
   local world
   pcall(function() world = engine:GetService("World") end)
 
+  local READ_WINDOW_SECONDS = 60
+  local SINGLE_CLIENT_READ_LIMIT = 100
   local STAGE_ORDER = {
     "forming", "departure", "firstChoice", "autoAim", "settlement",
     "revival", "leaveSave", "release", "renewal", "other",
@@ -39,40 +41,38 @@ return function(engine, bridge, full, persistent)
     retries = 0, throttle311 = 0, fixed60sPeakReads = 0, rolling60sPeakReads = 0,
     renewRetries = 0, mutationRetries = 0, acquireRetries = 0, readRetries = 0,
   }
-  local metrics = {
-    byStage = {},
-    fixedBuckets = {},
-    eventTimes = {},
-    eventHead = 1,
-    fixed60sPeakReads = 0,
-    rolling60sPeakReads = 0,
-  }
-  local function sync_stage(stage)
-    local record = metrics.byStage[stage]
-    stats[stage .. "ExplicitReads"] = record.explicitReads
-    stats[stage .. "UpdateReads"] = record.updateReads
-    stats[stage .. "Readbacks"] = record.readbacks
-    stats[stage .. "Retries"] = record.retries
-    stats[stage .. "Throttle311"] = record.throttle311
-    stats[stage .. "TotalReads"] = record.totalReads
+  local function new_window()
+    return { fixedBuckets = {}, eventTimes = {}, eventHead = 1, fixed60sPeakReads = 0, rolling60sPeakReads = 0 }
   end
+  local metrics = new_window()
+  metrics.byStage = {}
+  local stageWindows = {}
+  local requestByThread = {}
   for _, stage in ipairs(STAGE_ORDER) do
     metrics.byStage[stage] = {
       explicitReads = 0, updateReads = 0, readbacks = 0, retries = 0, throttle311 = 0, totalReads = 0,
+      fixed60sPeakReads = 0, rolling60sPeakReads = 0,
     }
-    sync_stage(stage)
+    stageWindows[stage] = new_window()
   end
   bridge.loadStats = stats
   bridge.loadStageMetrics = metrics
 
-  local frames = {}
-  local leaveSaveDepth = 0
-  bridge.onLeaveSavePhase = function(active)
-    if active then
-      leaveSaveDepth = leaveSaveDepth + 1
-    else
-      leaveSaveDepth = math.max(0, leaveSaveDepth - 1)
-    end
+  function bridge.readLoadStats()
+    local limit = SINGLE_CLIENT_READ_LIMIT
+    return {
+      budget = {
+        clients = 1, limit = limit, windowSeconds = READ_WINDOW_SECONDS,
+        fixedRemaining = limit - stats.fixed60sPeakReads,
+        rollingRemaining = limit - stats.rolling60sPeakReads,
+        withinLimit = stats.rolling60sPeakReads <= limit,
+      },
+      explicitReads = stats.explicitReads, updateReads = stats.updateReads,
+      readbacks = stats.readbacks, totalReads = stats.readBudget,
+      retries = stats.retries, throttle311 = stats.throttle311,
+      fixed60sPeakReads = stats.fixed60sPeakReads, rolling60sPeakReads = stats.rolling60sPeakReads,
+      byStage = schema.deep_copy(metrics.byStage),
+    }
   end
 
   local function now_seconds()
@@ -86,45 +86,38 @@ return function(engine, bridge, full, persistent)
     end
     return 0
   end
-  local function current_stage()
-    local frame = frames[#frames]
-    return frame and frame.stage or nil
+  local function request_context()
+    return requestByThread[coroutine.running()]
   end
+
   local function mentions_311(value)
     local text = tostring(value or "")
     return text:find("%f[%d]311%f[%D]") ~= nil
   end
+  local function track_window(window, at)
+    local bucket = math.floor(at / READ_WINDOW_SECONDS)
+    local fixed = (window.fixedBuckets[bucket] or 0) + 1
+    window.fixedBuckets[bucket] = fixed
+    window.fixed60sPeakReads = math.max(window.fixed60sPeakReads, fixed)
+    local times, head = window.eventTimes, window.eventHead
+    times[#times + 1] = at
+    while head <= #times and times[head] <= at - READ_WINDOW_SECONDS do head = head + 1 end
+    window.eventHead = head
+    window.rolling60sPeakReads = math.max(window.rolling60sPeakReads, #times - head + 1)
+    if head > 512 then
+      window.eventTimes = table.move(times, head, #times, 1, {})
+      window.eventHead = 1
+    end
+  end
+
   local function add_read_event(stage, at)
-    local record = metrics.byStage[stage]
+    local record, window = metrics.byStage[stage], stageWindows[stage]
     record.totalReads = record.totalReads + 1
     stats.readBudget = stats.readBudget + 1
-    local bucket = math.floor(at / 60) * 60
-    local fixed = (metrics.fixedBuckets[bucket] or 0) + 1
-    metrics.fixedBuckets[bucket] = fixed
-    if fixed > stats.fixed60sPeakReads then
-      stats.fixed60sPeakReads = fixed
-      metrics.fixed60sPeakReads = fixed
-    end
-    local times = metrics.eventTimes
-    times[#times + 1] = at
-    local head = metrics.eventHead
-    while head <= #times and times[head] <= at - 60 do
-      head = head + 1
-    end
-    metrics.eventHead = head
-    local rolling = #times - head + 1
-    if rolling > stats.rolling60sPeakReads then
-      stats.rolling60sPeakReads = rolling
-      metrics.rolling60sPeakReads = rolling
-    end
-    if head > 512 then
-      local kept = {}
-      for index = head, #times do
-        kept[#kept + 1] = times[index]
-      end
-      metrics.eventTimes = kept
-      metrics.eventHead = 1
-    end
+    track_window(metrics, at)
+    track_window(window, at)
+    stats.fixed60sPeakReads, stats.rolling60sPeakReads = metrics.fixed60sPeakReads, metrics.rolling60sPeakReads
+    record.fixed60sPeakReads, record.rolling60sPeakReads = window.fixed60sPeakReads, window.rolling60sPeakReads
   end
   local function record_read(stage, kind, at)
     local record = metrics.byStage[stage]
@@ -136,57 +129,49 @@ return function(engine, bridge, full, persistent)
       stats.explicitReads = stats.explicitReads + 1
     end
     add_read_event(stage, at)
-    sync_stage(stage)
   end
   local function record_update_read(stage, at)
     local record = metrics.byStage[stage]
     record.updateReads = record.updateReads + 1
     stats.updateReads = stats.updateReads + 1
     add_read_event(stage, at)
-    sync_stage(stage)
   end
   local function record_retry(stage)
     local record = metrics.byStage[stage]
     record.retries = record.retries + 1
     stats.retries = stats.retries + 1
-    sync_stage(stage)
   end
   local function record_311(stage)
     local record = metrics.byStage[stage]
     record.throttle311 = record.throttle311 + 1
     stats.throttle311 = stats.throttle311 + 1
-    sync_stage(stage)
   end
 
-  local function with_stage(stage, fn, ...)
-    local frame = { stage = stage, failed = false }
-    frames[#frames + 1] = frame
-    local args = table.pack(...)
-    local results = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
-    frames[#frames] = nil
-    if not results[1] then error(results[2], 0) end
-    return table.unpack(results, 2, results.n)
+  local function try_with_stage(stage, fn, ...)
+    local thread = coroutine.running()
+    local previous = requestByThread[thread]
+    requestByThread[thread] = { stage = stage }
+    local results = table.pack(pcall(fn, ...))
+    requestByThread[thread] = previous
+    return table.unpack(results, 1, results.n)
   end
-  local function stage_from_options(key, options)
-    local readKind = options and options.ReadKind
-    if readKind == "acquire_precheck" then return "forming" end
-    local retryKey = tostring(options and options.retryKey or key or "")
-    if retryKey:find(":release:", 1, true) then return "release" end
-    if retryKey:find(":acquire", 1, true) then return "forming" end
-    if retryKey:find(":renew", 1, true) then return "renewal" end
-    return "other"
+
+  bridge.tryLeaveSave = function(fn, ...)
+    return try_with_stage("leaveSave", fn, ...)
   end
+
   local function mutation_stage(params)
-    if leaveSaveDepth > 0 then return "leaveSave" end
+    local frame = request_context()
+    if frame and frame.stage == "leaveSave" then return frame.stage end
     local opType = tostring(params and params.opType or "")
     if opType == "choose_skill" then return "firstChoice" end
     if opType == "auto_aim_permanent_unlock" or opType == "auto_aim_toggle" then return "autoAim" end
-    if opType == "test_progress" then return "departure" end
+    if opType == "test_progress" or opType == "island_route_complete" then return "departure" end
     if opType:sub(1, 5) == "kill_" then return "settlement" end
     if opType:sub(1, 7) == "revive_" or opType == "revival_pause" then return "revival" end
+    if opType == "release_final_save" then return "leaveSave" end
     if opType == "mark_pending_reconcile" or opType == "clear_pending_reconcile"
-      or opType == "pending_ownership" or opType == "grant_permanent"
-      or opType == "release_final_save" then
+      or opType == "pending_ownership" or opType == "grant_permanent" then
       return "forming"
     end
     return "other"
@@ -194,7 +179,8 @@ return function(engine, bridge, full, persistent)
 
   function storage.get(key, options)
     local opts = type(options) == "table" and options or {}
-    local stage = current_stage() or stage_from_options(key, opts)
+    local frame = request_context()
+    local stage = frame and frame.stage or "other"
     local at = now_seconds()
     local kind = opts.ReadKind == "unknown_readback" and "readback" or "explicit"
     record_read(stage, kind, at)
@@ -205,13 +191,12 @@ return function(engine, bridge, full, persistent)
     end
     return value, keyInfo
   end
-  bridge.loadStats = stats
   function storage.update(key, transform)
     stats.writes = stats.writes + 1
     local attempt = stats.writes
     stats.writing = stats.writing + 1
-    local stage = current_stage() or stage_from_options(key)
-    local frame = frames[#frames]
+    local frame = request_context()
+    local stage = frame and frame.stage or "other"
     if frame and frame.failed then
       frame.failed = false
       record_retry(stage)
@@ -249,26 +234,6 @@ return function(engine, bridge, full, persistent)
     return value, keyInfo
   end
 
-  local released, release = {}, store.release_entry
-  if type(release) == "function" then
-    function store:release_entry(params, ...)
-      local args = table.pack(...)
-      local repeated = false
-      if type(params) == "table" then
-        stats.releaseAttempts = stats.releaseAttempts + 1
-        repeated = released[params.entryId] == true
-        if repeated then stats.releaseRetries = stats.releaseRetries + 1 end
-        released[params.entryId] = true
-      end
-      local outerFrame = frames[#frames]
-      local function invoke() return release(self, params, table.unpack(args, 1, args.n)) end
-      local result = outerFrame and invoke() or with_stage("release", invoke)
-      if result and result.ok == false then stats.releaseFailures = stats.releaseFailures + 1 end
-      if repeated and not outerFrame then record_retry("release") end
-      return result
-    end
-  end
-
   local function wrap_failed_method(name, stageFor, keyFor, counterField)
     local original = store[name]
     if type(original) ~= "function" then return end
@@ -277,76 +242,45 @@ return function(engine, bridge, full, persistent)
       local args = table.pack(...)
       local stage = stageFor(args)
       local key = keyFor(args)
-      local repeated = key ~= nil and failed[key] == true
-      local results = table.pack(with_stage(stage, function()
-        return original(self, table.unpack(args, 1, args.n))
-      end))
-      if repeated then
+      if key and failed[key] then
         stats[counterField] = stats[counterField] + 1
         record_retry(stage)
       end
-      local first = results[1]
-      if key ~= nil then
-        failed[key] = (first == nil or first.ok ~= true) and true or nil
-      end
-      return table.unpack(results, 1, results.n)
+      if name == "release_entry" then stats.releaseAttempts = stats.releaseAttempts + 1 end
+      local results = table.pack(try_with_stage(stage, original, self, ...))
+      if not results[1] then error(results[2], 0) end
+      local first = results[2]
+      local unsuccessful = not first or first.ok ~= true
+      if key then failed[key] = unsuccessful and true or nil end
+      if name == "release_entry" and unsuccessful then stats.releaseFailures = stats.releaseFailures + 1 end
+      return table.unpack(results, 2, results.n)
     end
   end
 
-  wrap_failed_method(
-    "acquire_entry",
-    function() return "forming" end,
-    function(args)
-      local params = args[1]
-      if type(params) ~= "table" then return nil end
-      return table.concat({
-        tostring(params.accountKey or ""), tostring(params.entryId or ""), tostring(params.ownerId or ""),
-      }, ":")
-    end,
-    "acquireRetries"
-  )
-  wrap_failed_method(
-    "renew_lease",
-    function() return "renewal" end,
-    function(args)
-      if args[1] == nil then return nil end
-      return tostring(args[1]) .. ":" .. tostring(args[2] or "")
-    end,
-    "renewRetries"
-  )
-  wrap_failed_method(
-    "apply_account_mutation",
-    function(args) return mutation_stage(args[1]) end,
-    function(args)
-      local params = args[1]
-      if type(params) ~= "table" then return nil end
-      if params.opId == nil and params.opType == nil then return nil end
-      return table.concat({
-        tostring(params.accountKey or ""), tostring(params.entryId or ""),
-        tostring(params.opId or params.opType or ""),
-      }, ":")
-    end,
-    "mutationRetries"
-  )
-  wrap_failed_method(
-    "read_account_profile",
-    function() return "settlement" end,
-    function(args)
-      local params = args[1]
-      if type(params) ~= "table" or params.accountKey == nil then return nil end
-      return tostring(params.accountKey) .. ":" .. tostring(params.actorKind or "player")
-    end,
-    "readRetries"
-  )
-
-  local runLeaveSave = store.run_leave_save_task
-  if type(runLeaveSave) == "function" then
-    store.run_leave_save_task = function(self, taskKey, nowSeconds, writeFailure, retry, options)
-      local task = self.pendingSaveTasks and self.pendingSaveTasks[taskKey]
-      local stage = (task and task.finalMutator ~= nil and writeFailure == nil) and "leaveSave" or "release"
-      return with_stage(stage, function()
-        return runLeaveSave(self, taskKey, nowSeconds, writeFailure, retry, options)
-      end)
-    end
+  local function account_request_key(args, requestId)
+    local params = args[1]
+    if type(params) ~= "table" or not params.accountKey or not requestId then return nil end
+    return table.concat({ params.accountKey, params.entryId or params.actorKind or "", requestId }, "\0")
   end
+
+  wrap_failed_method("acquire_entry", function() return "forming" end, function(args)
+    return account_request_key(args, args[1] and args[1].ownerId)
+  end, "acquireRetries")
+  wrap_failed_method("renew_lease", function() return "renewal" end, function(args)
+    if args[1] and args[2] then return args[1] .. "\0" .. args[2] end
+  end, "renewRetries")
+  wrap_failed_method("apply_account_mutation", function(args) return mutation_stage(args[1]) end, function(args)
+    return account_request_key(args, args[1] and args[1].opId)
+  end, "mutationRetries")
+  wrap_failed_method("read_account_profile", function(args)
+    local stage = args[1] and args[1].stage
+    return metrics.byStage[stage] and stage or "other"
+  end, function(args)
+    return account_request_key(args, args[1] and args[1].requestId)
+  end, "readRetries")
+  wrap_failed_method("release_entry", function(args)
+    return args[1] and args[1].finalMutator and "leaveSave" or "release"
+  end, function(args)
+    return account_request_key(args, args[1] and (args[1].opId or args[1].entryId))
+  end, "releaseRetries")
 end

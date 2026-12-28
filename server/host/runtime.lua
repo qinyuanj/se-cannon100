@@ -119,6 +119,13 @@ function runtime.start(hooks)
     return host_utils.server_now(world)
   end
 
+  function instance:allows_session_actions(accountKey, entryId, now)
+    local guard = self.hooks.allowsSessionActions
+    local session = registry.sessionsByAccount[accountKey]
+    return not guard or (session and not session.requiresRecovery)
+      or safe_call(guard, accountKey, entryId, now) == true
+  end
+
   local function admit_request(accountKey, payload)
     local kind = payload.type
     local now = server_now()
@@ -283,7 +290,10 @@ function runtime.start(hooks)
     end
   end
 
-  local function begin_repair(requests, sender, payload)
+  local function begin_repair(requests, sender, payload, now)
+    if not instance:allows_session_actions(sender.accountKey, payload.entryId, now) then
+      return { action = "rejected", reason = "lease_unavailable" }
+    end
     local known, session = session_registry.begin_intent(registry, sender, payload)
     if known then return known end
     if combat.needs_first_choice(session.combat) then
@@ -356,11 +366,11 @@ function runtime.start(hooks)
     if #log > AUTO_AIM_LOG_LIMIT then table.remove(log, 1) end
   end
 
-  local function try_auto_fire(session, weapon, candidates, now, damageable, candidateIndex)
+  local function try_auto_fire(session, weapon, now, candidateIndex, damageable)
     local retries = retryBySession[session]
     if retries and retries[weapon] and now < retries[weapon] then return false end
     local target = auto_aim_rule.select_target(
-      fighting, session, weapon, now, candidates, damageable, candidateIndex
+      fighting, session, weapon, now, candidateIndex, damageable
     )
     if not target then return false end
 
@@ -393,7 +403,8 @@ function runtime.start(hooks)
     for _, session in pairs(registry.sessionsByAccount) do
       local entitlements = session.entitlements
       if entitlements and entitlements.autoAimOwned and entitlements.autoAimEnabled
-        and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition then
+        and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition
+        and instance:allows_session_actions(session.accountKey, session.entryId, now) then
         -- 同帧推杆与点炮可能分两步到达。仅在跨出门线时给手动首发留一步。
         local movement = fighting.previous[session.voyageId]
         if manualWeapons[session.accountKey] or not (movement and movement.leftHarbor) then
@@ -415,7 +426,7 @@ function runtime.start(hooks)
       local fired = false
       for _, weapon in ipairs(auto_aim_rule.WEAPONS) do
         if not (manual and manual[weapon])
-          and try_auto_fire(session, weapon, candidates, now, damageable, candidateIndex) then
+          and try_auto_fire(session, weapon, now, candidateIndex, damageable) then
           fired = true
         end
       end
@@ -432,11 +443,15 @@ function runtime.start(hooks)
   end
 
   local function submit_intent(self, sender, payload, now, options)
+    now = now or server_now()
+    if type(payload) == "table" and not self:allows_session_actions(sender.accountKey, payload.entryId, now) then
+      return { action = "rejected", reason = "lease_unavailable" }
+    end
     if fighting and type(payload) == "table" and payload.action == "repair" then
       local repairs = {}
-      local known = begin_repair(repairs, sender, payload)
+      local known = begin_repair(repairs, sender, payload, now)
       if known then return known end
-      resolve_battle(now or server_now(), repairs)
+      resolve_battle(now, repairs)
       return repairs[1].result
     end
     if progression and type(payload) == "table" and progression.handles(payload.action) then
@@ -450,7 +465,7 @@ function runtime.start(hooks)
     end
     local rule = self.hooks.onWeaponIntent
     local result = session_registry.handle_weapon_intent(
-      registry, sender, payload, now or server_now(), rule and function(session, intent, nowSeconds)
+      registry, sender, payload, now, rule and function(session, intent, nowSeconds)
         return rule(self, session, intent, nowSeconds)
       end, options
     )
@@ -679,7 +694,8 @@ function runtime.start(hooks)
             return
           end
           local session = session_registry.get_session(registry, accountKey)
-          if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat) then
+          if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat)
+            and instance:allows_session_actions(accountKey, session.entryId, server_now()) then
             safe_call(instance.hooks.onControlInput, instance, sender, payload, session)
           end
           return
@@ -755,7 +771,7 @@ function runtime.start(hooks)
     if fighting then
       local repairs = {}
       for _, item in ipairs(batch) do
-        if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
+        if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload, simulatedThrough) end
       end
       if loot then loot:retry(instance, simulatedThrough) end
       resolve_battle(simulatedThrough, repairs)

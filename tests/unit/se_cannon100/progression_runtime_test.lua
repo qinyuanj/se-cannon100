@@ -33,6 +33,8 @@ local function start(seed, config)
   local bridge = datastore_bridge.new({
     storage = cfg.storage or backendFixture:open_handle("progression", "test", "world"),
     leaseTtlSeconds = cfg.leaseTtlSeconds or 300,
+    leaseRenewIntervalSeconds = 10,
+    shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
   })
   local service = progression.new(bridge)
   local serverHooks = {
@@ -91,6 +93,89 @@ local function throttle_renewal(bus, bridge, storage)
 end
 
 describe("主档与战斗的双端入口", function()
+  it("就地安装组合 hooks 时，控制包的恢复判断只调用原 hook 一次", function()
+    local bus, _, _, bridge = start(function(profile)
+      profile.growth.choices = {}
+      profile.growth.skills = { 1 }
+    end)
+    local module = require("server.host.datastore_bridge")
+    local hooks = bus.server.hooks
+    local recoveryCalls, controls = 0, 0
+    hooks.requiresRecovery = function()
+      recoveryCalls = recoveryCalls + 1
+      return true
+    end
+    hooks.onControlInput = function() controls = controls + 1 end
+    for key, hook in pairs(module.create_runtime_hooks(bridge, hooks)) do hooks[key] = hook end
+    local session = bus:session()
+    local protocol = require("common.protocol.protocol")
+    local payload = protocol.build_control_input({
+      entryId = session.entryId, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch,
+      inputSeq = 1, dirX = 1, dirZ = 0, throttle = 1,
+    })
+    debug.sethook(function() error("组合 hook 超出指令上限", 0) end, "", 100000)
+    local ok, err = pcall(bus.remote.FireServer, bus.remote, payload)
+    debug.sethook()
+    assert.is_true(ok, tostring(err))
+    assert.are.equal(1, recoveryCalls)
+    assert.are.equal(1, controls)
+  end)
+
+  it("关服时钟停滞且写槽任务未恢复时，等待次数仍受截止约束", function()
+    local bus, _, _, bridge, _, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.3,
+    })
+    bus:drain()
+    local calls, waits = #storage.calls, 0
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function()
+      waits = waits + 1
+      assert.is_true(waits <= 3, "关服等待超过 0.3 秒的预算")
+    end
+    bus.shutdown("test")
+    assert.are.equal(3, waits)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    assert.are.equal("shutdown_timeout", bridge.store:list_unresolved_saves()[1].reason)
+  end)
+
+  it("关服硬截止时恢复队列即使有空写槽仍不派发释放", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 90,
+    })
+    bus:drain()
+    local calls, startAt = #storage.calls, bus.now
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function()
+      bus.now = startAt + 30
+      while tasks[1] do table.remove(tasks, 1)() end
+    end
+    bus.shutdown("test")
+    assert.are.equal(calls, #storage.calls)
+    assert.are.equal(startAt + 30, bus.now)
+    assert.are.equal("shutdown_timeout", bridge.store:list_unresolved_saves()[1].reason)
+    assert.is_not_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+  end)
+
+  it("恢复期间另一账号触发共享读冷却后继续原入场", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local originalEntry = bus:session().entryId
+    storage:queue_get_fault("other", { message = "311 NormalReadSpaceThrottle" })
+    local failed = bridge.store:read_account_profile({ accountKey = "other", nowSeconds = bus.now })
+    assert.is_true(failed.throttled)
+    local firstAttemptAt
+    bridge.taskService.Wait = function(_, seconds)
+      assert.are.equal(1, #storage.calls)
+      bus.now = bus.now + seconds
+      firstAttemptAt = bus.now
+    end
+    bus:drain()
+    assert.is_not_nil(firstAttemptAt)
+    assert.are.equal(originalEntry, bus:session().entryId)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, bus:session().recoveryStatus)
+    assert.are.equal("bridge-guid-1", bridge.store:get_active_lease("alpha").ownerId)
+  end)
+
   it("关服释放按现成编排器分批错峰启动，全部租约在硬上限内回收且未决归零", function()
     local bus, _, _, bridge, tasks = start(nil, { deferredRecovery = true })
     bus:drain()
@@ -859,6 +944,7 @@ describe("拾取回执与个人主档", function()
     fail_write()
     bus:step(0.1)
     assert.are.equal("pending", bus:session().combat.pickup.status)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
     function bus:close()
       function bridge.taskService.Wait(_, seconds)
         bus.now = bus.now + seconds
@@ -945,14 +1031,8 @@ describe("拾取回执与个人主档", function()
         if closing then bus:close() else bus.now = bus.now + 2 end
       end
       bus:drain()
-      if closing then
-        -- 关服已到硬上限并定稿，不再越界发起网络写；未决与本地清理仍需完整记录。
-        assert.are.equal(before, #storage.calls)
-      else
-        -- 普通离场补写超时仍有明确失败回包，必须再补发一次远端释放写。
-        assert.are.equal(before + 1, #storage.calls)
-        assert.is_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
-      end
+      assert.are.equal(before, #storage.calls)
+      assert.is_not_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
       local unresolved = store:list_unresolved_saves()
       assert.are.equal(1, #unresolved)
       assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
@@ -1780,20 +1860,20 @@ describe("宿主恢复、重连与离线暂停", function()
       profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
     end)
     sink(bus)
-    local session = bus:session()
-    local entry = assert(bus.server.hooks.progression.revival.entries[session.entryId])
-    local deathId = entry.deathId
     backendFixture:queue_update_fault("alpha", {
       kind = "before_transform_error",
       message = "service_unavailable",
     })
     bus.player.LoseClient:emit()
     bus:drain()
-    assert.is_true(entry.pauseRetryAt > 0)
-    local firstDelay = entry.pauseRetryAt - bus.now
-    assert.is_true(firstDelay >= 0.5 and firstDelay < 1)
-    local key = "alpha:" .. tostring(deathId) .. ":revive:pause"
-    local expected = require("server.rules.profile_store").staggered_retry_delay(key, 1)
-    assert.are.equal(expected, firstDelay, "同一阵亡与操作的退避延迟必须确定可复现")
+    local calls = #backendFixture.calls
+    assert.is_nil(bus:record().pendingDeath.pauseReasons.offline)
+    bus:step(0.49)
+    bus:drain()
+    assert.are.equal(calls, #backendFixture.calls)
+    bus:step(0.51)
+    bus:drain()
+    assert.are.equal(calls + 1, #backendFixture.calls)
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
   end)
 end)

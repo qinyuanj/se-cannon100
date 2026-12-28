@@ -189,29 +189,25 @@ local function make_scene()
     controls = {},
     coreEnabled = { true, true, true, true, true },
   }
-  local worldRoot = make_node("World", { Name = "World" })
-  local world = {
-    _children = worldRoot._children,
-    FindFirstChild = function(target, name)
-      for _, child in ipairs(target._children) do
-        if not child._destroyed and child.Name == name then return child end
+  local world = make_node("World", { Name = "World" })
+  function world:GetDescendants()
+    local list = {}
+    local function visit(parent)
+      for _, child in ipairs(parent:GetChildren()) do
+        list[#list + 1] = child
+        visit(child)
       end
-      return nil
-    end,
-    GetDescendants = function(target)
-      local list = {}
-      for _, child in ipairs(target._children) do
-        if not child._destroyed then list[#list + 1] = child end
-      end
-      return list
-    end,
-    GetServerTime = function() return state.serverNow end,
-    CreateUnit = function(_, kind, props)
-      local node = make_node(kind, props)
-      if node.Parent == nil and not kind:match("^EUI") then node.Parent = worldRoot end
-      return node
-    end,
-  }
+    end
+    visit(self)
+    return list
+  end
+  function world:GetServerTime() return state.serverNow end
+  function world:CreateUnit(kind, props)
+    local node = make_node(kind, props)
+    if node.Parent == nil and not kind:match("^EUI") then node.Parent = world end
+    return node
+  end
+  local worldRoot = world
 
   local screen = make_node("EUILayout", { Name = "EuiRoot", Size = vec(1920, 1080), Anchor = vec(0, 0), Position = vec(0, 0), Visible = true })
   local manager = {
@@ -741,6 +737,42 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_true(replacement.ModelVisible)
   end)
 
+  it("血条位置和生命文案 setter 瞬时失败后仍用相同输入补写", function()
+    local s = make_scene()
+    local ship = { kind = "ship", id = "v2", position = vec(1, 0, 1), hp = 350, maxHp = 500 }
+    local area = { v2 = ship }
+    s.hooks.onAreaChanged(s.runtime, area)
+    local bar = assert(find_scene_node(s.state, "hud_舰船血条"))
+    local label = assert(bar:FindFirstChild("label_生命"))
+    local function fail_once(target, field)
+      local mt = getmetatable(target)
+      local value = target[field]
+      rawset(target, field, nil)
+      local failed = false
+      setmetatable(target, {
+        __index = function(node, key)
+          if key == field then return value end
+          return mt.__index[key] or rawget(node, key)
+        end,
+        __newindex = function(node, key, nextValue)
+          if key ~= field then return mt.__newindex(node, key, nextValue) end
+          if not failed then failed = true error("瞬时 setter 失败") end
+          value = nextValue
+        end,
+      })
+    end
+    fail_once(bar, "Position")
+    fail_once(label, "Text")
+    ship.hp = 250
+    ship.position = vec(5, 0, 1)
+    s.hooks.onAreaChanged(s.runtime, area)
+    assert.are.equal(1, bar.Position.x)
+    assert.are.equal("350 / 500", label.Text)
+    s.tick(0.1)
+    assert.are.equal(5, bar.Position.x)
+    assert.are.equal("250 / 500", label.Text)
+  end)
+
   it("血条按差值写入，hp 原地归零与复活重建不残留旧缓存", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {
@@ -1200,6 +1232,62 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.same({ 6, 6, 0, 0 }, {
       view.stats.spawnedProjectiles, view.stats.removedProjectiles, view.activeProjectileCount, view.activeEffectCount,
     })
+  end)
+
+  it("百船同输入的客户端弹体走完创建、更新、复用、换船与清空", function()
+    local function replay()
+      local s = make_scene()
+      local function volley(tag)
+        local objects = {
+          target = { kind = "ship", id = "target", position = vec(80, 0, 80), hp = 500, maxHp = 500 },
+        }
+        for ship = 1, 100 do
+          for _, weapon in ipairs({ "cannon", "torpedo" }) do
+            local id = tag .. "-" .. ship .. "-" .. weapon
+            local inFlight = {}
+            for index = 1, weapon == "cannon" and 18 or 2 do inFlight[index] = index end
+            local salvo = make_area_salvo(id, s.state.serverNow, inFlight)
+            salvo.weapon, salvo.hullTier = weapon, 7
+            salvo.voyageId = "fleet-" .. ship
+            objects[id] = salvo
+          end
+        end
+        return objects
+      end
+      local first = volley("first")
+      s.hooks.onAreaChanged(s.runtime, first)
+      local before = s.combatHud:get_debug_snapshot().vfx
+      assert.are.equal(2000, before.activeProjectileCount)
+      local start = before.projectiles["first-1-cannon:1"].position.z
+      s.tick(0.25)
+      local during = s.combatHud:get_debug_snapshot().vfx
+      assert.is_true(during.projectiles["first-1-cannon:1"].position.z > start)
+      assert.are.equal(2000, during.stats.updatedProjectiles)
+      first.target = nil
+      s.hooks.onAreaChanged(s.runtime, first)
+      assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
+      s.hooks.onAreaChanged(s.runtime, {})
+      local idle = s.combatHud:get_debug_snapshot().vfx
+      assert.are.same({ 1800, 200 }, { idle.idleCannon, idle.idleTorpedo })
+      s.hooks.onAreaChanged(s.runtime, volley("second"))
+      local active = s.combatHud:get_debug_snapshot().vfx
+      assert.are.equal(2000, active.activeProjectileCount)
+      assert.are.equal(2000, active.stats.createdProjectileRoots)
+      assert.are.equal(2000, active.stats.reusedProjectileRoots)
+      s.runtime.syncState.area = { version = 0, objects = {} }
+      s.apply_combat({ hp = 500 }, { voyageId = "new-voyage" })
+      s.tick(0.05)
+      s.combatHud:stop()
+      local done = s.combatHud:get_debug_snapshot().vfx
+      assert.are.same({ 0, 0, 0, 0 }, {
+        done.activeProjectileCount, done.idleCannon, done.idleTorpedo, done.activeEffectCount,
+      })
+      return { done.stats.createdProjectileRoots, done.stats.reusedProjectileRoots,
+        done.stats.updatedProjectiles, done.stats.removedProjectiles }
+    end
+    local baseline = { 2000, 2000, 2000, 4000 }
+    assert.are.same(baseline, replay())
+    assert.are.same(baseline, replay())
   end)
 
   it("同包命中共用包首时刻判断护盾，跨过失效时刻的下一包正常爆炸", function()
