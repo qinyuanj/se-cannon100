@@ -190,12 +190,12 @@ local function apply_growth(draft, plan)
     local death = draft.deathHistory[change.index]
     if not death or death.deathId ~= change.deathId or not death.beforePenalty
       or death.beforePenalty.level ~= change.before.level
-      or death.beforePenalty.xpQuarters ~= change.before.xpQuarters then
+      or death.beforePenalty.xpQuarters ~= change.before.xpQuarters
+      or death.beforePenalty.retainedSkill ~= change.before.retainedSkill
+      or death.removedSkill ~= change.previousRemoved then
       return false, "growth_changed"
     end
-    if change.before.retainedSkill and change.after.level > 1 then
-      death.removedSkill = change.before.retainedSkill
-    end
+    death.removedSkill = change.removedSkill
     death.beforePenalty = profile_schema.deep_copy(change.after)
   end
   current.level, current.xpQuarters = result.growth.level, result.growth.xpQuarters
@@ -222,34 +222,49 @@ function LedgerMethods:choose_skill(params, nowSeconds)
   return normalize_result(self.profileStore, result, params.accountKey)
 end
 
--- ADR 0004：按命中顺序逐次重算受罚后的累计经验差，保留其后实际获得的经验与选卡。
+local function rebuild_after_removal(value, missingSkill)
+  if not missingSkill or value.skills[1] ~= missingSkill then return value end
+  local skills = {}
+  for position = 2, #value.skills do
+    local id = value.skills[position]
+    if growth.is_legal(id, skills, #skills + 1) then skills[#skills + 1] = id end
+  end
+  return { level = value.level, xpQuarters = value.xpQuarters, skills = skills, choices = {} }
+end
+
+-- ADR 0004：一级补升会把原本保留的首选提前扣除，直到原扣除点为止，之后重学的同名技能归玩家。
 local function replay_penalties(ledger, profile, index, quarters)
   local changes = {}
-  local value = profile.growth
+  local missingSkill
   for i = index, #profile.deathHistory do
     local death = profile.deathHistory[i]
     local before = death.beforePenalty
     if before then
-      local cap = math.max(ledger.maxLevel, before.level)
-      local after, retainedXp = growth.replay_penalty_xp(before, quarters, cap)
-      quarters = retainedXp
-      if after.level == 1 then after.retainedSkill = before.retainedSkill end
-      changes[#changes + 1] = {
-        index = i, deathId = death.deathId, before = before,
-        after = after,
-      }
-      if before.retainedSkill and after.level > 1 and #value.skills == 1
-        and value.skills[1] == before.retainedSkill then
-        value = profile_schema.deep_copy(value)
-        table.remove(value.skills)
-        value.choices = {}
+      local after = { level = before.level, xpQuarters = before.xpQuarters }
+      if quarters > 0 then
+        after, quarters = growth.replay_penalty_xp(before, quarters, math.max(ledger.maxLevel, before.level))
       end
-      if quarters == 0 then break end
+      local removed = death.removedSkill
+      if missingSkill and removed == missingSkill then
+        removed, missingSkill = nil, nil
+      elseif not missingSkill and before.retainedSkill then
+        if after.level == 1 then
+          after.retainedSkill = before.retainedSkill
+        else
+          removed, missingSkill = before.retainedSkill, before.retainedSkill
+        end
+      end
+      changes[#changes + 1] = {
+        index = i, deathId = death.deathId, before = before, after = after,
+        previousRemoved = death.removedSkill, removedSkill = removed,
+      }
+      if quarters == 0 and not missingSkill then break end
     elseif (death.settlementMode or death.route) ~= revival_rules.ROUTE.REVIVE_SAFE then
       quarters = 0
       break
     end
   end
+  local value = rebuild_after_removal(profile.growth, missingSkill)
   local result = growth.grant_xp(value, quarters, ledger.rng, math.max(ledger.maxLevel, value.level))
   result.penalties = changes
   return result

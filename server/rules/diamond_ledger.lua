@@ -468,7 +468,9 @@ local function find_pending_verification(profile, key)
           end
         elseif not credited or credited == key.creditedUnitsAtObservation then
           if sameCount then return entry end
-          if entry.automatic and entry.observedInventoryCount == 0 then return entry, true end
+          if entry.automatic and type(entry.observedInventoryCount) == "number" then
+            return entry, key.observedInventoryCount > entry.observedInventoryCount
+          end
         end
       end
     end
@@ -862,6 +864,27 @@ function LedgerMethods:spend_diamonds(params)
   }
 end
 
+-- #53 旧档可能把同一交付的购买通知和获得通知分存为两条线索。
+local function matches_delivery_pair(draft, pending, deliveryId, units)
+  local evidence = draft.entitlements.deliveryEvidence[pending.businessId]
+  local proof = evidence and evidence.deliveries and evidence.deliveries[deliveryId]
+  if not proof or not proof.verificationId or proof.units ~= units then return false end
+  local original = find_pending_verification(draft, {
+    businessId = pending.businessId, verificationId = proof.verificationId,
+  })
+  if not original or original.resolvedDeliveryId ~= deliveryId
+    or original.sourceKey ~= pending.sourceKey or original.commodityVersion ~= pending.commodityVersion
+    or not original.creditedUnitsAtObservation
+    or original.creditedUnitsAtObservation ~= pending.creditedUnitsAtObservation then
+    return false
+  end
+  local purchase, obtain = original, pending
+  if pending.trigger == "GoodsPurchaseCompleted" then purchase, obtain = pending, original end
+  return purchase.trigger == "GoodsPurchaseCompleted" and obtain.trigger == "CommodityObtain"
+    and type(purchase.observedInventoryCount) == "number"
+    and obtain.observedInventoryCount == purchase.observedInventoryCount + units
+end
+
 function LedgerMethods:settle_pending_verification(params)
   assert(type(params) == "table", "params must be a table")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -938,7 +961,8 @@ function LedgerMethods:settle_pending_verification(params)
         proof.basis = credential.credentialType
         proof.verificationId = params.verificationId
         proof.evidence = credentialEvidence
-      elseif creditRes.reason == "duplicate_delivery_noop" then
+      elseif creditRes.reason == "duplicate_delivery_noop"
+        and matches_delivery_pair(draft, pending, credential.credentialId, confirmedUnits) then
         creditRes.deltaUnits, creditRes.deltaDiamonds = 0, 0
         creditRes.totalCredited = profile_schema.get_credited_count(draft, id)
       else
