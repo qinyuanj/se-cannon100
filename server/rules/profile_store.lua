@@ -1570,6 +1570,12 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     local confirmed = token.transformed and token.unconfirmedUntilSeconds ~= nil
       and baseline.revision > token.startRevision
       and lease.expiresAtSeconds >= token.unconfirmedUntilSeconds
+    if not observedIsBaseline and not confirmed then
+      -- 前任快照不足以判断本次续租是否落盘，保留令牌等待下一次无缓存核对。
+      token.readbackDeferred = true
+      refresh_renew_tracking(active)
+      return nil
+    end
     drop_renew_token(active, token)
     settle_covered_renew_tokens(active, active.profile, token.id)
     local hasOtherAttempts = next(renew_tokens(active)) ~= nil
