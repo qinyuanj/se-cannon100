@@ -438,10 +438,8 @@ function Invoke-C3Shop {
   $profBought = Wait-C3Profiles "bot_contest" @{ balance = 50; ammo = 1 } $null "购买主档落盘" 15
   Assert-C3 (($profBought.A.owned -split ',') -contains "2") "购买后持久档未持有实心弹 $($profBought._raw)"
   $revBeforeReplay = [int]$profBought.A.revision
-  $replayOp = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
+  $replayOp = Replay-ContestPurchase
   Assert-C3 ($replayOp -ceq $buyOp) "重发购买操作号改变 $replayOp != $buyOp"
-  Wait-C3Mutation A ammo_purchase replay 12 | Out-Null
-  Start-Sleep -Milliseconds 200
   $afterReplay = Read-C3Shop
   $profReplay = Read-C3Profiles "bot_contest"
   Assert-C3 ([double]$afterReplay.balance -eq 50 -and ($afterReplay.owned -split ',').Count -eq 2 -and
@@ -589,10 +587,8 @@ function Prepare-C3Mutual([bool]$Leave) {
       $bought.lastIntent -ceq "purchase_ammo:2:$pcBuyOp") "甲购买回执与操作号不一致 $pcBuyOp"
   $profBought = Wait-C3Profiles "bot_contest" @{ balance = 0; ammo = 1 } @{ balance = 100 } "甲购弹主档" 20
   $pcRevision = [int]$profBought.A.revision
-  $pcReplay = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
+  $pcReplay = Replay-ContestPurchase
   Assert-C3 ($pcReplay -ceq $pcBuyOp) "甲重发购买操作号改变 $pcReplay != $pcBuyOp"
-  Wait-C3Mutation A ammo_purchase replay 12 | Out-Null
-  Start-Sleep -Milliseconds 200
   $afterPcReplay = Read-C3Shop
   $profAfterPcReplay = Read-C3Profiles "bot_contest"
   Assert-C3 ([double]$afterPcReplay.balance -eq 0 -and [int]$profAfterPcReplay.A.revision -eq $pcRevision) `
@@ -615,8 +611,7 @@ function Prepare-C3Mutual([bool]$Leave) {
   Wait-C3Mutation B ammo_purchase committed 12 | Out-Null
   $beforeBotReplay = Read-C3Profiles "bot_contest"
   $botReplay = Invoke-C3BotAction purchase_ammo -Replay
-  Wait-C3Mutation B ammo_purchase replay 12 | Out-Null
-  Start-Sleep -Milliseconds 200
+  Assert-C3 ($botReplay.result -ceq "replay" -and $botReplay.op -ceq $botBuy.op) "机器人重发未返回原操作回执"
   $afterBotReplay = Read-C3Profiles "bot_contest"
   Assert-C3 ([double]$afterBotReplay.B.balance -eq 0 -and
       [int]$afterBotReplay.B.revision -eq [int]$beforeBotReplay.B.revision) `

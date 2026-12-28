@@ -160,6 +160,7 @@ function Wait-C3BotRestored([int]$Seconds = 25) {
 }
 
 function Invoke-C3TorpedoDamageA([double]$TargetHp = 300) {
+  Wait-C3BotRestored 35 | Out-Null
   Move-C3Pair 60 -30 270 35 -30 90 | Out-Null
   for ($shot = 0; $shot -lt 6; $shot++) {
     $ready = Wait-C3Condition {
@@ -194,7 +195,7 @@ function Invoke-C3KillBotForXp([int]$Ordinal) {
     if ($a.dead -ne "false" -or $b.dead -ne "false" -or $b.hull -ne "true" -or $b.maxHp -ne "500") { return $null }
     if ([double]$b.shieldRemain -gt 0.05 -or [double]$a.cannonRemain -gt 0.05 -or [double]$a.torpedoRemain -gt 0.05) { return $null }
     return @{ A = $a; B = $b }
-  } "第 $Ordinal 次击杀前双方就位、目标满血无护盾且甲武器就绪" 15
+  } "第 $Ordinal 次击杀前双方就位、目标无护盾且甲武器就绪" 15
   $hpBeforeShot = [double]$ready.B.hp
   $salvoDelta = $null
   $deadline = [DateTime]::UtcNow.AddSeconds(50)
@@ -682,6 +683,7 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     hp = $slowed.A.hp
   })
 
+  Move-C3Ship B 110 -108
   $boost = Invoke-C3BottlePickup "A" 60 14 132 -80
   $boosted = Wait-C3Condition {
     $a = Get-C3State "A"
@@ -696,7 +698,6 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     speedBefore = $slowed.A.speedFactor; speedAfter = $boosted.speedFactor; notice = $ui14.notice
   })
 
-  Move-C3Ship B 110 -108
   Move-C3Ship B 174 -92
   $null = Wait-C3State @{ dead = "false"; hull = "true" } "B" 10
   $shield = Invoke-C3BottlePickup "A" 50 13 160 -80
@@ -797,6 +798,8 @@ function Invoke-C3RewardsScenario([string]$InitialSkill) {
     receipts = @($denials | ForEach-Object { "$($_.control):$($_.accepted):$($_.serverReason):#$($_.seq)" }) -join ","
   })
 
+  Move-C3Ship A 235 -42
+  Move-C3Ship A 235 48
   $rows = @(
     @{ Roll = 20; Row = 2; Need = "300_万贝里" }, @{ Roll = 35; Row = 3; Need = "500_万贝里" },
     @{ Roll = 50; Row = 4; Need = "700_万贝里" }, @{ Roll = 60; Row = 5; Need = "1,000_万贝里" },
@@ -862,6 +865,7 @@ function Invoke-C3Skills {
       firstSkill = $pcBoot.skills; hp = $pcBoot.hp; maxHp = $pcBoot.maxHp; botEntry = $botBoot.entry
     })
 
+    if ($Scenario -ne "Rewards") { Start-C3Helm }
     if ($Scenario -eq "Skill1") { Invoke-C3Ram }
     if ($Scenario -eq "Skill23") {
       $a = Wait-C3State @{ dead = "false"; level = "1"; skills = "23"; maxHp = "550"; hp = "550" } "A" 6

@@ -3,9 +3,8 @@
 -- 首次注入：exec --platform server|client --file tools/e2e/m1_auto_aim_probe.lua
 -- 查询：poll() 返回 M1_AUTO_AIM_POLL tag=<tag> done=<bool> [execOk=<bool> k=v ...]，结果字段以空格分隔。
 -- C3 专项接口：lease_view / ledger_route_info / catalog_status（服务端）与
--- queue_priority_pair / hold_shop_sync / release_shop_sync（客户端）。
+-- fire_on_departure / hold_shop_sync / release_shop_sync（客户端）。
 -- 隔离平台查询的领取、累计与扣款仅作商品目录重放和样品结算证据，不冒充普通玩家真实购买。
--- queue_priority_pair 只在同一客户端 Heartbeat 内用官方 ScreenGui:SimulateTap 点击真实手动按钮与自瞄开关。
 -- DataStore 写入与无缓存回读均在 Task:Spawn 内执行；poll() 轮询结果，完成后日志也打印 M1_AUTO_AIM_ASYNC。
 local run = game:GetService("RunService")
 local sideServer = run and run:IsServer()
@@ -527,9 +526,7 @@ local probe = {
   lastToggleOp = "none",
   unownedBlocked = 0,
   stage = "init",
-  pendingPair = nil,
   pairState = "none",
-  pairCount = 0,
   originalRequestToggle = panel.request_toggle_auto_aim,
   originalCustomMessage = runtime.hooks and runtime.hooks.onCustomMessage or nil,
   stopped = false,
@@ -589,6 +586,8 @@ function probe.read()
     "labelText=" .. clean(widgets.label and widgets.label.Text),
     "buttonText=" .. clean(widgets.toggleButton and widgets.toggleButton.ButtonText),
     "buttonDisabled=" .. tostring(widgets.toggleButton and widgets.toggleButton.Disabled == true),
+    "buttonTouchEnabled=" .. tostring(widgets.toggleButton and widgets.toggleButton.TouchEnabled),
+    "panelVisible=" .. tostring(panel.rootNode and panel.rootNode.Visible),
     "uiDiamond=" .. num(panel.viewState.diamondBalance),
     "snapDiamond=" .. num(ent.diamondBalance),
     "diamondCredited=" .. num(dview.creditedCount),
@@ -618,32 +617,33 @@ function probe.set_stage(name)
   return TAG .. "_CLIENT stage=" .. clean(probe.stage)
 end
 
-local function parse_ui_point(text)
-  local x, y = tostring(text or ""):match("^([+-]?%d+%.?%d*),([+-]?%d+%.?%d*)$")
-  x, y = tonumber(x), tonumber(y)
-  assert(x and y, "UI 坐标无效: " .. tostring(text))
-  return { x = x, y = y }
-end
-
-function probe.queue_priority_pair(weapon, manual_ui, toggle_ui)
-  assert(weapon == "cannon" or weapon == "torpedo", "仅支持正式武器按钮: " .. tostring(weapon))
-  assert(not probe.pendingPair, "已有待发送的同帧按钮组")
-  local players = game:GetService("Players")
-  local gui = players and players.LocalPlayer and players.LocalPlayer.PlayerGui
-    and players.LocalPlayer.PlayerGui.ScreenGui
-  assert(gui and type(gui.SimulateTap) == "function", "缺少 ScreenGui:SimulateTap")
-  local manual, toggle = parse_ui_point(manual_ui), parse_ui_point(toggle_ui)
-  probe.pendingPair = { screen = gui, weapon = weapon, manual = manual, toggle = toggle }
-  probe.pairState = "queued:" .. weapon
-  log("PAIR_QUEUE", string.format("manual=%s@%.1f,%.1f toggle@%.1f,%.1f order=manual_then_toggle",
-    weapon, manual.x, manual.y, toggle.x, toggle.y))
-  return string.format("%s_PAIR queued=true manual=%s order=manual_then_toggle", TAG, weapon)
-end
-
-function probe.show()
-  if panel.rootNode then panel.rootNode.Visible = true end
-  panel:render()
-  return probe.read()
+function probe.fire_on_departure(x, y)
+  local helm = assert(main.m1Helm, "请先加载航行探针")
+  local ship = main.shipPresentation:get_bound_ship_unit()
+  local pivot = ship:GetPivot().Position
+  local position = { x = pivot.x, z = pivot.z }
+  local harbor = require("common.m1.scene_config").get_scene().harbor
+  assert(require("common.m1.harbor_geometry").in_harbor(harbor, position), "请先驶入西北门")
+  local gui = game:GetService("Players").LocalPlayer.PlayerGui.ScreenGui
+  local origin = runtime.send_control_input
+  local function on_course(instance, inputFields)
+    local message = origin(instance, inputFields)
+    if not message.isStop then
+      runtime.send_control_input = origin
+      probe.endDeparture = nil
+      gui:SimulateTap(Vector2.New(x, y))
+      probe.pairState = "fired:cannon"
+      log("DEPART_FIRE", "inputSeq=" .. message.inputSeq)
+    end
+    return message
+  end
+  probe.endDeparture = function()
+    if runtime.send_control_input == on_course then runtime.send_control_input = origin end
+  end
+  -- 靠门停稳后按住摇杆向西北驶出，在首个前进输入上点炮。
+  helm.follow({ { x = position.x - 3, z = position.z + 3 } })
+  runtime.send_control_input = on_course
+  return "departing"
 end
 
 function probe.toggle(enabled)
@@ -678,7 +678,7 @@ end
 function probe.stop()
   if probe.stopped then return TAG .. "_CLIENT stopped" end
   probe.stopped = true
-  probe.pendingPair = nil
+  if probe.endDeparture then probe.endDeparture() end
   probe.release_shop_sync()
   for _, conn in ipairs(probe.connections) do
     pcall(function() conn:Disconnect() end)
@@ -733,23 +733,6 @@ end
 
 if run.Heartbeat then
   probe.connections[#probe.connections + 1] = run.Heartbeat:Connect(function()
-    if probe.pendingPair and not probe.stopped then
-      local pair = probe.pendingPair
-      probe.pendingPair = nil
-      local ok, err = pcall(function()
-        pair.screen:SimulateTap(Vector2.New(pair.manual.x, pair.manual.y))
-        pair.screen:SimulateTap(Vector2.New(pair.toggle.x, pair.toggle.y))
-      end)
-      if ok then
-        probe.pairCount = probe.pairCount + 1
-        probe.pairState = "fired:" .. pair.weapon
-        log("PAIR_FIRED", string.format("n=%d manual=%s order=manual_then_toggle",
-          probe.pairCount, pair.weapon))
-      else
-        probe.pairState = "failed"
-        log("PAIR_FAILED", clean(err))
-      end
-    end
     local snapshot = runtime.syncState and runtime.syncState.currentSnapshot
     local cd = snapshot and snapshot.combat and snapshot.combat.cooldowns or {}
     local sig = table.concat({

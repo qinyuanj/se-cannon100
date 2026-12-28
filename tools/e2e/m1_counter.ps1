@@ -32,11 +32,12 @@ function Invoke-C3Rejoin {
     $report.contest.botEntry = $fresh.entry
   }
   $cleared = Wait-C3Counter client "cleared()" M1_CLEARED
+  $controlSeq = $null
   if ($PlayerSide -eq "A") {
-    Invoke-DuelCode client "return require('client.main').contestProbe.replay_control()" | Out-Null
+    $controlSeq = [int](Invoke-DuelCode client "return require('client.main').contestProbe.replay_control()")
   }
   $stale = Wait-C3Counter server "replay()" M1_STALE
-  if ($stale.reason -cne "stale_entry" -or $stale.moving -ne "false" -or [int]$stale.seq -ge 100000 -or
+  if ($stale.reason -cne "stale_entry" -or $stale.moving -ne "false" -or ($controlSeq -and [int]$stale.seq -ge $controlSeq) -or
       $old.operations.Split(",") -cnotcontains $stale.op) {
     throw "旧输入或武器操作未失效 $($stale | ConvertTo-Json -Compress)"
   }
@@ -52,7 +53,7 @@ function Invoke-C3Rejoin {
   }
   $profiles = Read-ContestGrowth
   Save-C3Step "rejoin" @{
-    A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; profiles = $profiles
+    A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; oldInputSeq = $controlSeq; profiles = $profiles
   }
 }
 

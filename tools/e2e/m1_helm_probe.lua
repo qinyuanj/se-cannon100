@@ -55,7 +55,7 @@ end
 local function steer(position, state)
   helm.x, helm.z = position.x, position.z
   local pickup = state.pickup
-  if helm.delivery and pickup and pickup.id == helm.delivery and pickup.row == 17 then
+  if pickup and pickup.id == helm.delivery and (pickup.row == 17 or not helm.points[#helm.points].dx) then
     helm.index = #helm.points + 1
     return
   end
@@ -119,8 +119,9 @@ if server then
     sea.random = function(low, high)
       if low == 1 and high == 100 then return random(low, high) end
       index = index + 1
-      if coords[index] then return coords[index] end
-      return index % 2 == 1 and -210 + index % 100 or -150
+      local value = coords[index] or (index % 2 == 1 and -210 + index % 100 or -150)
+      assert(value >= low and value <= high, "预定坐标超出合法抽样范围")
+      return value
     end
     return "planned"
   end
@@ -166,7 +167,11 @@ else
         raw.forceStop = true
       end
     end
-    return sample(state, raw, now)
+    local result = sample(state, raw, now)
+    if result.action == "send_control_input" and not result.message.isStop then
+      helm.lastControl = result.message
+    end
+    return result
   end
   disconnect = function() mapper.sample = sample end
 end

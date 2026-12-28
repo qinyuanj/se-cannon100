@@ -86,10 +86,10 @@ function Get-M1Cases {
     Rewards = @{
       screenshots = "bottle_row16_storm bottle_row18_seal"
       script = "m1_skills.ps1"; invoke = "Invoke-C3Skills"
-      steps = "ready start chest_row2 chest_row3 chest_row4 chest_row5 chest_row6 chest_row7 " +
-        "chest_row8 chest_row9 chest_row10 chests_done bottle_row11 bottle_row12 bottle_row15 " +
-        "bottle_row16_storm bottle_row14 bottle_row13 bottle_row17 bottle_row18_seal " +
-        "rewards_final"
+      steps = "ready start bottle_row11 bottle_row12 bottle_row15 bottle_row16_storm " +
+        "bottle_row14 bottle_row13 bottle_row17 bottle_row18_seal " +
+        "chest_row2 chest_row3 chest_row4 chest_row5 chest_row6 chest_row7 " +
+        "chest_row8 chest_row9 chest_row10 chests_done rewards_final"
     }
     Aim = @{
       screenshots = "unowned_rejected permanent_unlock auto_torpedo_40m manual_auto_same_step diamond_100_replay"

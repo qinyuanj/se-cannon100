@@ -247,25 +247,35 @@ if not server then
 
   function probe.remember()
     local active = session()
-    probe.oldControl = require("common.m0.protocol").build_control_input({
-      entryId = active.entryId, voyageId = assert(active.voyageId), inputSeq = 100000,
-      throttle = 1, dirX = 1, dirZ = 0,
-    })
+    probe.oldControl = assert(main.m1Helm.lastControl, "先操船再记录旧航次输入")
+    assert(probe.oldControl.voyageId == active.voyageId, "操船输入与当前航次不符")
     return active.voyageId
   end
 
   function probe.replay_control()
     runtime:send_message(assert(probe.oldControl))
-    return probe.oldControl.voyageId
+    return tostring(probe.oldControl.inputSeq)
   end
 
+  local purchaseObserver
   function probe.replay_purchase()
     local request = assert(main.shopProbe.lastPurchase, "先用配件商店购买实心弹")
+    local receiptType = require("common.m0.constants").MESSAGE_TYPES.SHIP_ACTION_RECEIPT
+    probe.purchaseReply = "pending"
+    purchaseObserver = runtime.remoteEvent.OnClientEvent:Connect(function(message)
+      if type(message) == "table" and message.type == receiptType and message.operationId == request.operationId
+        and message.action == "purchase_ammo" and message.accepted and message.ammoId == request.ammoId then
+        probe.purchaseReply = message.operationId
+        purchaseObserver:Disconnect()
+        purchaseObserver = nil
+      end
+    end)
     runtime:send_message(request)
     return request.operationId
   end
 
   function probe.stop()
+    if purchaseObserver then purchaseObserver:Disconnect() end
     if probe.story then probe.story.stop() end
     if runtime.hooks.onPickupClaim == watch then runtime.hooks.onPickupClaim = previous end
     main.contestProbe = nil
@@ -412,7 +422,14 @@ function probe.verify()
   return probe.fresh
 end
 
+-- 历史调试脚本会直接改动局内状态。统一验收域只允许正式航行、交火与领奖。
+local function require_debug_scope()
+  local token = scope:match("^m1_contest_([0-9a-f]+)$")
+  assert(not token or #token ~= 12, "统一验收局禁止直接改动船、奖励和泊位")
+end
+
 function probe.place(side, x, z, heading)
+  require_debug_scope()
   local current = assert(session(side))
   local unit = assert(main.shipBody:get_ship_unit(current.accountKey))
   local angle = math.rad(heading)
@@ -442,6 +459,7 @@ end
 
 -- 只移动一只已经刷出的瓶子，归属仍由下一步的真实船体接触决定。
 function probe.bottle(side, roll, dx, dz)
+  require_debug_scope()
   local first
   for _, record in pairs(sea.bottles) do
     if not first or record.object.batch < first.batch then first = record.object end
@@ -456,6 +474,7 @@ function probe.bottle(side, roll, dx, dz)
 end
 
 function probe.drift(blocked)
+  require_debug_scope()
   local other = assert(session("B").shipPosition)
   sea.driftCandidates = {
     { x = 150, z = 150 }, { x = 187.5, z = 0 }, { x = 300, z = 262.5 },
@@ -466,6 +485,7 @@ function probe.drift(blocked)
 end
 
 function probe.hp(side, amount)
+  require_debug_scope()
   local current = session(side)
   assert(amount > 0 and amount <= current.combat.maxHp and not current.combat.death)
   local state = require("common.m1.combat_protocol").copy(current.combat)
@@ -475,6 +495,7 @@ function probe.hp(side, amount)
 end
 
 function probe.fund_shop()
+  require_debug_scope()
   local player = session()
   main.progression:credit_reward(runtime, player, {
     eventType = "contest_start", businessId = "shop_begin", beri = 150,
@@ -484,6 +505,7 @@ end
 
 local spawnHook, capacities
 function probe.hold_berths()
+  require_debug_scope()
   assert(session().combat.death and not capacities, "需先阵亡，且尚未占泊")
   capacities = {}
   for _, point in ipairs(runtime.registry.spawnPoints) do

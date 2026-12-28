@@ -76,7 +76,7 @@ function Invoke-C3ToggleSwitch([bool]$Target, [string]$Label) {
     throw "开关点击前置状态已等于目标 $Label enabled=$($before.enabled)"
   }
   $cBefore = Read-C3AutoClient
-  if ($cBefore.canToggle -cne "true" -or $cBefore.buttonDisabled -cne "false") {
+  if ($cBefore.canToggle -cne "true" -or $cBefore.buttonDisabled -cne "false" -or $cBefore.buttonTouchEnabled -cne "true") {
     throw "开关当前不可点击 $Label canToggle=$($cBefore.canToggle) disabled=$($cBefore.buttonDisabled)"
   }
   $callsBefore = [int]$cBefore.toggleCalls
@@ -170,8 +170,9 @@ function Invoke-C3ScenarioAim([string]$ScopeName) {
     if ($c.recovery -eq "ready" -and $c.owned -eq "false" -and $c.uiDiamond -eq "0") { return $c }
     return $null
   }
-  if ($c0.canToggle -cne "false" -or $c0.buttonDisabled -cne "true" -or $c0.buyDisabled -cne "true") {
-    throw "未持有自瞄按钮门禁不符：canToggle=$($c0.canToggle) buttonDisabled=$($c0.buttonDisabled) buyDisabled=$($c0.buyDisabled)"
+  if ($c0.canToggle -cne "false" -or $c0.buttonDisabled -cne "true" -or $c0.buttonTouchEnabled -cne "false" -or
+      $c0.buyDisabled -cne "true") {
+    throw "未持有自瞄按钮门禁不符：canToggle=$($c0.canToggle) buttonDisabled=$($c0.buttonDisabled) touchEnabled=$($c0.buttonTouchEnabled) buyDisabled=$($c0.buyDisabled)"
   }
   Save-C3Step "fresh_domain" ([ordered]@{
     scope = $ScopeName; entry = $serverEntry; voyage = $serverVoyage
@@ -181,15 +182,16 @@ function Invoke-C3ScenarioAim([string]$ScopeName) {
 
   $pos = Read-C3AutoPositions
   Invoke-C3Tap $pos.toggle_px "未持有自瞄开关"
-  $cUnowned = Wait-C3 -Label "未持有点按返回" -Check {
-    param($ctx)
-    $c = Read-C3AutoClient
-    $ctx.last = "calls=$($c.toggleCalls) action=$($c.lastToggleAction) reason=$($c.lastToggleReason)"
-    if ([int]$c.toggleCalls -gt [int]$c0.toggleCalls) { return $c }
-    return $null
-  }
-  if ($cUnowned.lastToggleAction -cne "blocked" -or $cUnowned.lastToggleReason -cne "entitlement_not_owned") {
-    throw "未持有开关回执不符：action=$($cUnowned.lastToggleAction) reason=$($cUnowned.lastToggleReason)"
+  $cUnowned = Read-C3AutoClient
+  $tappedServer = Read-C3AutoServer
+  $tappedLease = Read-C3Lease
+  $callbacks = [int]$cUnowned.toggleCalls - [int]$c0.toggleCalls
+  # 部分 SE 版本会把禁用按钮的点击传给本地回调。两种情况下都不能发出开启请求。
+  $blocked = $callbacks -eq 1 -and $cUnowned.lastToggleAction -ceq "blocked" -and
+    $cUnowned.lastToggleReason -ceq "entitlement_not_owned"
+  if (($callbacks -ne 0 -and -not $blocked) -or $cUnowned.lastToggleOp -cne "none" -or
+      $cUnowned.enabled -cne "false" -or $tappedServer.enabled -cne "false" -or $tappedLease.enabled -cne "false") {
+    throw "未持有时点按自瞄发生了异常请求或状态变化 $($cUnowned | ConvertTo-Json -Compress)"
   }
   Invoke-DuelCode client @'
 local m = require('client.main')
@@ -224,9 +226,11 @@ return "pending"
   }
   Save-C3Step "unowned_rejected" ([ordered]@{
     action = $cUnowned.lastToggleAction; reason = $cUnowned.lastToggleReason
-    toggleCalls = [int]$cUnowned.toggleCalls; directOp = "c3_unowned_direct_1"; audit = $audit
+    toggleCalls = [int]$cUnowned.toggleCalls; buttonDisabled = $c0.buttonDisabled; touchEnabled = $c0.buttonTouchEnabled
+    tap = @{ point = $pos.toggle_px; callbacks = $callbacks; serverEnabled = $tappedServer.enabled; leaseEnabled = $tappedLease.enabled }
+    directOp = "c3_unowned_direct_1"; audit = $audit
     serverEnabled = $sUnowned.enabled; leaseEnabled = $leaseUnowned.enabled
-    evidence = "isolated_protocol_rejection"
+    evidence = "disabled_ui_tap_and_separate_protocol_rejection"
   })
 
   $unlock = Invoke-C3Async "inject_auto_aim()" "inject_auto_aim"
@@ -306,7 +310,10 @@ return "pending"
     navigation = "Move-C3Ship"
   })
 
-  Move-C3Ship B 96 60 90
+  Move-C3Ship A 169.5 18 -45
+  $offset = 24 / [math]::Sqrt(2)
+  Move-C3Ship B (169.5 - $offset) (18 + $offset) 135
+  Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = -45 return 'northwest'" | Out-Null
   $manualA = Read-C3ContestServer "A"
   $manualB = Read-C3ContestServer "B"
   $manualGap = [math]::Sqrt([math]::Pow([double]$manualA.x - [double]$manualB.x, 2) +
@@ -325,29 +332,18 @@ return "pending"
   if ([double]$bBefore.hp -ne 400) { throw "40 米自动雷后接近射位期间出现额外伤害：botHp=$($bBefore.hp)" }
   Invoke-C3AutoCall server 'set_stage("manual")' | Out-Null
   Invoke-C3AutoCall client 'set_stage("manual")' | Out-Null
-  $w = Wait-C3 -Label "出港后正式火炮控件就绪" -Check {
+  $w = Wait-C3 -Label "门线内正式火炮控件就绪" -Check {
     param($ctx)
     $g = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) "M1_A3"
     $ctx.last = "inHarbor=$($g.inHarbor) hp=$($g.hp) entryMatch=$($g.entry -ceq $serverEntry) cannon=$($g.cannon_ui)"
     if ($g.entry -cne $serverEntry) { throw "武器控件入场号变化：$($g.entry)" }
-    if ($g.inHarbor -eq "false" -and $g.cannon_px -match '^\d+,\d+$' -and
+    if ($g.inHarbor -eq "true" -and $g.cannon_px -match '^\d+,\d+$' -and
         $g.cannon_ui -match '^\d+\.\d+,\d+\.\d+$') { return $g }
     return $null
   }
-  $pairPos = Read-C3AutoPositions
-  if ($pairPos.toggle_ui -notmatch '^\d+\.\d+,\d+\.\d+$') { throw "自瞄开关 UI 坐标无效：$($pairPos.toggle_ui)" }
-  $cBeforePair = Read-C3AutoClient
-  if ($cBeforePair.enabled -cne "false" -or $cBeforePair.canToggle -cne "true" -or
-      $cBeforePair.buttonDisabled -cne "false") {
-    throw "同帧双输入前自瞄开关状态异常：$($cBeforePair | ConvertTo-Json -Compress)"
-  }
-  $toggleCallsBefore = [int]$cBeforePair.toggleCalls
-  $pairCall = 'queue_priority_pair("cannon","{0}","{1}")' -f $w.cannon_ui, $pairPos.toggle_ui
-  $pairLine = Invoke-C3AutoCall client $pairCall
-  $pair = Read-ProbeFields $pairLine "M1_AUTO_AIM_PAIR"
-  if ($pair.queued -cne "true" -or $pair.manual -cne "cannon" -or $pair.order -cne "manual_then_toggle") {
-    throw "同帧真实按钮输入排队失败：$pairLine"
-  }
+  $enabled = Invoke-C3ToggleSwitch $true "港内启用自瞄"
+  $departure = Invoke-C3AutoCall client ("fire_on_departure({0})" -f $w.cannon_ui)
+  if ($departure -cne "departing") { throw "操船出港点炮失败 $departure" }
   $sameStep = Wait-C3 -Label "同帧手动炮与自动雷受理" -Seconds 10 -Check {
     param($ctx)
     $rows = @(Get-C3FireRows | Where-Object { $_.stage -eq "manual" -and $_.acc -eq "true" })
@@ -369,14 +365,9 @@ return "pending"
       $sameStep.at.op -notlike "*:auto_aim:torpedo:*" -or $sameStep.mc.salvo -ceq $sameStep.at.salvo) {
     throw "同帧手动炮与自动雷对账不符：mcNow=$($sameStep.mc.now) autoNow=$($sameStep.at.now) manualOp=$($sameStep.mc.op) autoOp=$($sameStep.at.op)"
   }
-  $cAfterPair = Wait-C3 -Label "同帧双输入后开关与客户端回执同步" -Seconds 10 -Check {
-    param($ctx)
-    $c = Read-C3AutoClient
-    $ctx.last = "enabled=$($c.enabled) calls=$($c.toggleCalls) action=$($c.lastToggleAction) pair=$($c.lastPair)"
-    if ($c.enabled -eq "true" -and [int]$c.toggleCalls -gt $toggleCallsBefore -and
-        $c.lastToggleAction -ceq "send_auto_aim_toggle" -and $c.lastToggleOp -cne "none" -and
-        $c.lastPair -ceq "fired:cannon") { return $c }
-    return $null
+  $cAfterPair = Read-C3AutoClient
+  if ($cAfterPair.enabled -ne "true" -or $cAfterPair.lastPair -cne "fired:cannon") {
+    throw "出港点炮或自瞄开关状态异常 $($cAfterPair | ConvertTo-Json -Compress)"
   }
   $wAfter = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) "M1_A3"
   if ([int]$wAfter.intents -le [int]$w.intents -or $wAfter.lastWeapon -cne "cannon") {
@@ -389,7 +380,7 @@ return "pending"
     if ($b.salvos -eq "0" -and [double]$b.hp -lt [double]$bBefore.hp) { return $b }
     return $null
   }
-  if ([double]$bHit.hp -ne ([double]$bBefore.hp - 180)) {
+  if ([double]$bHit.hp -ne ([double]$bBefore.hp - 3 * 40 - 100)) {
     throw "同帧手动霰弹与自动鱼雷合计伤害异常：hpBefore=$($bBefore.hp) botHp=$($bHit.hp)"
   }
   $cCd = Wait-C3 -Label "快照带回双武器装填截止" -Check {
@@ -405,10 +396,10 @@ return "pending"
     manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo
     hpBefore = $bBefore.hp; botHp = $bHit.hp
     cannonCount = $sameStep.cannonCount; cannonCd = $cCd.snapCannonCd; torpedoCd = $cCd.snapTorpedoCd
-    centerDistance = [math]::Round($manualGap, 3); pairOrder = "manual_cannon_then_toggle_same_frame"
-    pairState = $cAfterPair.lastPair; toggleOp = $cAfterPair.lastToggleOp
-    inputMethod = "ScreenGui:SimulateTap x2 in one Heartbeat on real cannon and toggle buttons"
-    manualButton = $w.cannon_ui; toggleButton = $pairPos.toggle_ui
+    centerDistance = [math]::Round($manualGap, 3); inHarborBefore = $w.inHarbor
+    pairState = $cAfterPair.lastPair; toggleOp = $enabled.client.lastToggleOp
+    inputMethod = "西北门向外推摇杆，同帧 ScreenGui:SimulateTap 点炮"
+    manualButton = $w.cannon_ui
   })
 
   $nextCannon = Wait-C3 -Label "下一轮自动火炮受理" -Seconds 10 -Check {
@@ -631,7 +622,7 @@ function Invoke-C3Samples {
     }
     Read-DuelProbe server m1_auto_aim_probe | Out-Null
     Read-DuelProbe client m1_auto_aim_probe | Out-Null
-    Invoke-C3AutoCall client "show()" | Out-Null
+    if ((Read-C3AutoClient).panelVisible -cne "true") { throw "正常入口的商店面板不可见" }
     $null = Wait-C3 -Label "商店按钮坐标稳定" -Seconds 6 -Check {
       param($ctx)
       $p1 = Read-C3AutoPositions

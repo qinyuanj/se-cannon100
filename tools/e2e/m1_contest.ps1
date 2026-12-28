@@ -113,6 +113,14 @@ function Confirm-ContestClaim([string]$Id) {
   return @{ server = $server; client = $client }
 }
 
+function Replay-ContestPurchase {
+  $operation = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
+  return Wait-Duel {
+    $reply = Invoke-DuelCode client "return require('client.main').contestProbe.purchaseReply"
+    if ($reply -ceq $operation) { return $reply }
+  } "同号重交购买未收到原回执 $operation"
+}
+
 function Buy-ContestAmmo {
   if ($PlayerSide -ne "A") {
     $cannonBefore = $report.contest.steps[-1].A.cannon
@@ -140,7 +148,7 @@ function Buy-ContestAmmo {
     Send-WeaponTouch $key tap $shop["${key}_px"]
   }
   $purchased = Wait-Contest PC @{ wallet = 200 }
-  $report.contest.purchase = Invoke-DuelCode client "return require('client.main').contestProbe.replay_purchase()"
+  $report.contest.purchase = Replay-ContestPurchase
   $shop = Read-ProbeFields (Read-DuelProbe client m1_shop_probe) M1_SHOP
   if ($shop.owned -ne "1,2" -or $shop.balance -ne 200) { throw "实心弹重交后账面异常" }
   $receipt = Capture-ValidShot "contest_shop.png"
