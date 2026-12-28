@@ -99,6 +99,9 @@ function Invoke-M1Case([string]$Name) {
   }
   $smokeArgs = @("-CliPath", $CliPath, "-EditorInstance", $EditorInstance, "-OutDir", $path,
     "-Scenario", $Name, "-TestScope", $scope)
+  if ($previous) {
+    $smokeArgs += @("-PreviousSummary", (Join-Path $OutDir (Join-Path $suite.runs[$previous].folder "summary.json")))
+  }
   & pwsh -NoProfile -File "$PSScriptRoot/m0_smoke.ps1" @smokeArgs
   if ($LASTEXITCODE -ne 0) { throw "$Name 失败，检查 $folder/summary.json 后使用 -Resume" }
   $summary = Read-M1Json (Join-Path $path "summary.json")

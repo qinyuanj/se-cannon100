@@ -35,7 +35,42 @@ function Confirm-M1Scope([string]$Name, $Row, $Summary) {
       }
     }
     "Handoff" {
-      $previousProfiles = $before.c3.steps[-1].data.profiles
+      $savedStep = @($before.c3.steps | Where-Object { $_.name -eq "saved" })[0]
+      $savedOld = $savedStep.data.old
+      $previousProfiles = $savedStep.data.profiles
+      $prevB = $before.contest.steps[-1].B
+      if (-not $savedStep -or -not $previousProfiles -or $before.editor_state -ne "idle" -or
+          $before.exitCheck.passed -ne $true -or $before.exitCheck.dirty -eq $true -or
+          $Summary.play_session -ceq $source.session -or $Row.session -ceq $before.play_session -or
+          $Summary.runtime.server.run -ceq $source.server -or $Row.server -ceq $before.runtime.server.run -or
+          $Summary.runtime.client.run -ceq $source.client -or $Row.client -ceq $before.runtime.client.run -or
+          $last.A.entry -ceq $savedOld.entry -or $last.A.voyage -ceq $savedOld.voyage -or
+          $last.A.entry -ceq $last.old.entry -or $last.A.voyage -ceq $last.old.voyage -or
+          $last.old.entry -cne $savedOld.entry -or $last.old.voyage -cne $savedOld.voyage -or
+          $last.A.level -cne "2" -or $last.A.skills -cne "10,19" -or $last.A.ammo -cne "2" -or
+          $last.A.owned.Split(",") -notcontains "2" -or $last.A.balance -cne "320" -or
+          $last.A.wallet -cne "320" -or $last.A.streak -cne "0" -or $last.A.bounty -cne "70" -or
+          [double]$last.A.hp -ne 600 -or [double]$last.A.maxHp -ne 600 -or [double]$last.A.xp -ne 0 -or
+          [double]$last.A.progress -ne 0 -or [double]$last.A.goal -ne 150 -or
+          $last.A.hull -ne "true" -or $last.A.death -cne "nil" -or $last.A.history -cne "0" -or
+          $last.B.balance -cne "50" -or [double]$last.B.hp -ne 500 -or $last.B.hull -ne "true" -or
+          $last.B.voyage -ceq $prevB.voyage -or
+          $last.PC.entry -cne $last.A.entry -or $last.PC.voyage -cne $last.A.voyage -or
+          $last.PC.wallet -cne "320" -or $last.PC.chosen -cne "10,19" -or $last.PC.controllable -ne "true" -or
+          $last.PC.ownVisual -ne "true") {
+        throw "Handoff 第八步新会话、新入场/新航次、PC 甲恢复或乙回场回执不符"
+      }
+      if ($last.clean.old -cne $savedOld.voyage -or $last.clean.bound -cne $last.A.voyage -or
+          $last.clean.oldHull -ne "false" -or $last.clean.oldBar -ne "false" -or $last.clean.oldText -ne "false" -or
+          $last.serverClean.oldArea -ne "false" -or $last.serverClean.oldView -ne "false" -or
+          $last.serverClean.oldUnit -ne "false" -or $last.serverClean.bodies -ne "2" -or
+          $last.serverClean.occupied -ne "2" -or
+          $last.replay.action -cne "reject" -or $last.replay.reason -cne "stale_entry" -or
+          $last.replay.op -cne $savedOld.op -or $last.replay.unchanged -ne "true" -or
+          $last.replay.noReceipt -ne "true" -or
+          $before.contest.steps[-1].A.operations.Split(",") -cnotcontains $last.replay.op) {
+        throw "Handoff 旧船、头顶 UI 清理或上一局真实操作失效不符"
+      }
       foreach ($side in "A", "B") {
         foreach ($field in "level", "growthXpQuarters", "skills", "choices", "owned", "ammo", "balance",
             "diamonds", "autoOwned", "autoEnabled", "history", "lastDeath", "incoming", "outgoing") {
@@ -100,22 +135,49 @@ function Confirm-M1Story([string]$Name, $Summary, $Step7) {
   }
   $data = @{}
   foreach ($step in $Summary.c3.steps) { $data[$step.name] = $step.data }
-  if ($Name -ne "Before") {
+  if ($Name -eq "After") {
     $entry = $data.rejoin
-    $before = if ($side -eq "B") { "true" } else { "not_applicable" }
-    $after = if ($side -eq "B") { "false" } else { "not_applicable" }
-    if ($data.watch.old.bar -ne $before -or $entry.old.oldBar -ne $after -or $entry.old.oldText -ne $after) {
-      throw "$Name 甲的头顶节点与 PC 观察身份不符"
+    if ($data.watch.old.bar -ne "true" -or $data.watch.old.own -ne "false" -or
+        $entry.old.oldBar -ne "false" -or $entry.old.oldText -ne "false") {
+      throw "$Name 机器人甲的头顶节点与 PC 乙观察身份不符"
     }
     if ($data.release.lease -ne "false" -or $data.release.bodies -ne "1" -or $data.release.occupied -ne "1" -or
         $data.release.voyage -cne $last.voyage -or $entry.old.old -cne $last.voyage -or
         $entry.old.oldHull -ne "false" -or $entry.replay.moving -ne "false" -or
+        $entry.replay.controlReason -cne "stale_entry" -or $entry.replay.authReason -cne "stale_entry" -or
+        $entry.replay.unchanged -ne "true" -or $entry.replay.noReceipt -ne "true" -or
+        $entry.replay.controlSeq -notmatch '^\d+$' -or [int64]$entry.replay.controlSeq -lt 1 -or
+        $last.operations.Split(",") -cnotcontains $entry.replay.op -or
         $entry.A.voyage -ceq $last.voyage -or $entry.A.level -ne "2" -or $entry.A.skills -ne "10,19" -or
         $entry.A.ammo -ne "2" -or $entry.A.balance -ne "320" -or [double]$entry.A.hp -ne 600 -or
+        [double]$entry.A.maxHp -ne 600 -or [double]$entry.A.xp -ne 0 -or
         $entry.A.streak -ne "0" -or $entry.A.bounty -ne "70" -or
         $entry.A.entry -ceq $Step7.checkpoint.A.entry -or $entry.B.voyage -cne $Step7.checkpoint.B.voyage -or
+        $entry.B.entry -cne $Step7.checkpoint.B.entry -or $entry.PC.voyage -cne $Step7.checkpoint.B.voyage -or
         $entry.B.balance -ne "50" -or $entry.replay.reason -cne "stale_entry") {
       throw "$Name 第八步离场重进回执不符"
+    }
+  } elseif ($Name -eq "Rejoin") {
+    $beforeStep = $data.before_leave
+    $saved = $data.saved
+    if ($beforeStep.watch.voyage -cne $last.voyage -or $beforeStep.watch.own -ne "true" -or
+        $beforeStep.A.entry -cne $last.entry -or $beforeStep.A.voyage -cne $last.voyage -or
+        $beforeStep.B.balance -ne "50" -or [double]$beforeStep.B.hp -ne 500 -or $beforeStep.B.hull -ne "true" -or
+        $saved.old.entry -cne $last.entry -or $saved.old.voyage -cne $last.voyage -or
+        $saved.old.weaponEntry -cne $last.entry -or $saved.old.weaponVoyage -cne $last.voyage -or
+        $last.operations.Split(",") -cnotcontains $saved.old.op -or
+        $Step7.checkpoint.A.operations.Split(",") -cnotcontains $saved.old.op -or
+        $saved.old.controlSeq -notmatch '^\d+$' -or [int64]$saved.old.controlSeq -lt 1) {
+      throw "Rejoin 离场前旧信息与真实包记录不符"
+    }
+    foreach ($role in "A", "B") {
+      foreach ($field in "level", "growthXpQuarters", "skills", "choices", "owned", "ammo", "balance",
+          "diamonds", "autoOwned", "autoEnabled", "history", "lastDeath", "incoming", "outgoing") {
+        $value = $Step7[$role][$field]
+        if ($null -eq $value -or $value -cne $saved.profiles[$role][$field]) {
+          throw "Rejoin 离场前两档与第七步 $role.$field 不符"
+        }
+      }
     }
   }
   if ($Name -eq "Rejoin") { return }
