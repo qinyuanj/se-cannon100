@@ -707,16 +707,18 @@ function session_registry.check_weapon_intent(state, sender, payload)
   local id = payload.operationId
   if receipts[id] then
     local replay = combat.copy(receipts[id])
+    local retryAt = replay.retryAtSeconds
+    replay.retryAtSeconds = nil
     replay.connectionEpoch = session.connectionEpoch
-    return { action = "replay", message = replay }
+    return { action = "replay", message = replay, retryAtSeconds = retryAt }
   end
   if receipts[id] == false then return { action = "pending" } end
   return nil
 end
 
-function session_registry.begin_intent(state, sender, payload)
+function session_registry.begin_intent(state, sender, payload, nowSeconds)
   local known = session_registry.check_weapon_intent(state, sender, payload)
-  if known then return known end
+  if known and not (nowSeconds and known.retryAtSeconds and nowSeconds >= known.retryAtSeconds) then return known end
   local session = state.sessionsByAccount[sender.accountKey]
   session.weaponReceipts[payload.operationId] = false
   return nil, clone_session_view(session)
@@ -739,9 +741,11 @@ function session_registry.finish_intent(state, sender, payload, result, options)
     session.snapshotVersion = session.snapshotVersion + 1
     receipt = combat.build_receipt(payload, session.snapshotVersion, result)
     session.weaponReceipts[payload.operationId] = combat.copy(receipt)
+    session.weaponReceipts[payload.operationId].retryAtSeconds = options and options.retryAtSeconds
   end
   combat.apply_receipt(session.combat, receipt)
-  return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil }
+  return { action = "receipt", message = receipt, shot = receipt.accepted and result.shot or nil,
+    retryAtSeconds = options and options.retryAtSeconds }
 end
 
 function session_registry.handle_weapon_intent(state, sender, payload, nowSeconds, rule, options)

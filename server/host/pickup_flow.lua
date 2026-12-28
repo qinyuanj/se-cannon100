@@ -26,7 +26,7 @@ end
 local function submit(self, runtime, session, award)
   self.pending[award.businessId] = award
   award.retryAt = nil
-  local function retry(operation)
+  local function retry(operation, minimumDelay)
     award.retryAttempts = (award.retryAttempts or 0) + 1
     local key = table.concat({
       tostring(award.accountKey or ""),
@@ -34,12 +34,12 @@ local function submit(self, runtime, session, award)
       "pickup",
       tostring(operation or "write"),
     }, ":")
-    award.retryAt = self.progression.bridge:_settlement_retry_at(key, award.retryAttempts)
+    award.retryAt = self.progression.bridge:_settlement_retry_at(key, award.retryAttempts, minimumDelay)
   end
   if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry("await_freeze") end
   self.progression:write(runtime, session, credit, award, function(result)
     if self.pending[award.businessId] ~= award then return end
-    if not result.ok then return retry("write") end
+    if not result.ok then return retry("write", result.retryAfterSeconds) end
     self.pending[award.businessId] = nil
     local current = registry.get_session(runtime.registry, award.accountKey)
     local receipt = current and current.combat.pickup

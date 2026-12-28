@@ -139,6 +139,46 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal("shutdown_timeout", bridge.store:list_unresolved_saves()[1].reason)
   end)
 
+  it("关服逻辑时钟到期后，在途普通写收到 504 不再派发", function()
+    local bus, _, _, bridge = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.25,
+    })
+    bus:drain()
+    bus.now = 100
+    local calls = 0
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      calls = calls + 1
+      assert.is_true(calls <= 2, "普通写冲突重试次数失控")
+      if calls == 1 then
+        coroutine.yield()
+        error("504 VersionConflict", 0)
+      end
+      return update(...)
+    end
+    local session = bus:session()
+    local result
+    local worker = coroutine.create(function()
+      result = bridge.store:record_test_progress({
+        accountKey = "alpha", entryId = session.entryId, opId = "late-conflict",
+      }, bus.now)
+    end)
+    assert(coroutine.resume(worker))
+    bridge:bind_to_close(bus.server)
+    local waits = 0
+    bridge.taskService.Wait = function()
+      waits = waits + 1
+      assert.is_true(waits <= 3)
+    end
+    bus.shutdown("test")
+    assert.are.equal(100, bus.now)
+    assert.are.equal(3, waits)
+    assert(coroutine.resume(worker))
+    assert.are.equal("dead", coroutine.status(worker))
+    assert.are.equal(1, calls)
+    assert.are.equal("write_deadline_exceeded", result.reason)
+  end)
+
   it("关服硬截止时恢复队列即使有空写槽仍不派发释放", function()
     local bus, _, _, bridge, tasks, storage = start(nil, {
       deferredRecovery = true, shutdownWaitTimeoutSeconds = 90,
@@ -796,6 +836,23 @@ describe("拾取回执与个人主档", function()
       session = session, time = bus.now, reward = assert(reward),
     })
   end
+
+  it("拾取写遇 311 等共享冷却结束才入账", function()
+    local bus, _, service, _, _, storage = start()
+    local flow = require("server.host.pickup_flow").new(service)
+    storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local calls = #storage.calls
+    bus:step(1)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    bus:step(2)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    assert.are.equal(50, bus:record().wallet.beriBalance)
+  end)
 
   it("拾取失败按账号与业务编号确定性错峰重试，不固定对齐整秒", function()
     local bus, _, service, bridge = start()
@@ -1853,6 +1910,24 @@ describe("宿主恢复、重连与离线暂停", function()
     assert.are.equal(1, #bus:record().deathHistory)
     assert.are.equal(2, registry.get_occupied_capacity(bus.server.registry))
     assert.is_true(bus:record().revivalSpawn.spawnedConfirmed)
+  end)
+
+  it("复活离线暂停写遇 311 等共享冷却结束才重试", function()
+    local bus, _, _, _, _, storage = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    sink(bus)
+    storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    bus.player.LoseClient:emit()
+    bus:drain()
+    local calls = #storage.calls
+    bus:step(0.99)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    bus:step(2.01)
+    bus:drain()
+    assert.are.equal(calls + 1, #storage.calls)
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
   end)
 
   it("离线暂停写失败按账号与阵亡编号确定性错峰重试，不固定对齐整秒", function()

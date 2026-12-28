@@ -42,11 +42,14 @@ return function(engine, bridge, full, persistent)
     renewRetries = 0, mutationRetries = 0, acquireRetries = 0, readRetries = 0,
   }
   local function new_window()
-    return { fixedBuckets = {}, eventTimes = {}, eventHead = 1, fixed60sPeakReads = 0, rolling60sPeakReads = 0 }
+    return { fixedBuckets = {}, eventTimes = {}, eventHead = 1, totalReads = 0,
+      fixed60sPeakReads = 0, rolling60sPeakReads = 0 }
   end
   local metrics = new_window()
   metrics.byStage = {}
   local stageWindows = {}
+  local periods = { coldStart = new_window(), steady = new_window(), cleanup = new_window() }
+  local currentPeriod = periods.coldStart
   local requestByThread = {}
   for _, stage in ipairs(STAGE_ORDER) do
     metrics.byStage[stage] = {
@@ -58,14 +61,29 @@ return function(engine, bridge, full, persistent)
   bridge.loadStats = stats
   bridge.loadStageMetrics = metrics
 
-  function bridge.readLoadStats()
+  function bridge.setLoadReadPhase(phase)
+    currentPeriod = assert(periods[phase], "未知读预算阶段")
+  end
+
+  local function window_budget(window)
     local limit = SINGLE_CLIENT_READ_LIMIT
     return {
-      budget = {
-        clients = 1, limit = limit, windowSeconds = READ_WINDOW_SECONDS,
-        fixedRemaining = limit - stats.fixed60sPeakReads,
-        rollingRemaining = limit - stats.rolling60sPeakReads,
-        withinLimit = stats.rolling60sPeakReads <= limit,
+      totalReads = window.totalReads, fixed60sPeakReads = window.fixed60sPeakReads,
+      rolling60sPeakReads = window.rolling60sPeakReads, fixedRemaining = limit - window.fixed60sPeakReads,
+      rollingRemaining = limit - window.rolling60sPeakReads,
+      withinLimit = window.rolling60sPeakReads <= limit,
+    }
+  end
+
+  function bridge.readLoadStats()
+    local budget = window_budget(metrics)
+    budget.clients, budget.limit, budget.windowSeconds = 1, SINGLE_CLIENT_READ_LIMIT, READ_WINDOW_SECONDS
+    return {
+      budget = budget,
+      periods = {
+        coldStart = window_budget(periods.coldStart),
+        steady = window_budget(periods.steady),
+        cleanup = window_budget(periods.cleanup),
       },
       explicitReads = stats.explicitReads, updateReads = stats.updateReads,
       readbacks = stats.readbacks, totalReads = stats.readBudget,
@@ -95,6 +113,7 @@ return function(engine, bridge, full, persistent)
     return text:find("%f[%d]311%f[%D]") ~= nil
   end
   local function track_window(window, at)
+    window.totalReads = window.totalReads + 1
     local bucket = math.floor(at / READ_WINDOW_SECONDS)
     local fixed = (window.fixedBuckets[bucket] or 0) + 1
     window.fixedBuckets[bucket] = fixed
@@ -116,6 +135,7 @@ return function(engine, bridge, full, persistent)
     stats.readBudget = stats.readBudget + 1
     track_window(metrics, at)
     track_window(window, at)
+    track_window(currentPeriod, at)
     stats.fixed60sPeakReads, stats.rolling60sPeakReads = metrics.fixed60sPeakReads, metrics.rolling60sPeakReads
     record.fixed60sPeakReads, record.rolling60sPeakReads = window.fixed60sPeakReads, window.rolling60sPeakReads
   end

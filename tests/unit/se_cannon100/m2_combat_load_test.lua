@@ -160,7 +160,7 @@ describe("M2 交火负载：布局缓存、弹道裁剪与局部重算", functio
     assert.are.equal("cf0f5f27b65fd73c", result.outcomeHash)
   end)
 
-  it("齐射布局跨帧与帧内重算只求一次偏移，并与原函数逐分量一致", function()
+  it("齐射跨帧只计算一次偏移，各弹按固定落点击墙并全部回收", function()
     local original = ballistics.projectile_offset
     local multiShotCalls = {}
     ballistics.projectile_offset = function(salvo, index)
@@ -196,38 +196,29 @@ describe("M2 交火负载：布局缓存、弹道裁剪与局部重算", functio
       battle.advance(state, sessions, field, 0.3)
       assert.are.equal(17, multiShotCalls[cannon.salvo.id])
       assert.are.equal(1, multiShotCalls[torpedo.salvo.id])
-      local layout = assert(state.layouts[cannon])
-      for index = 1, 18 do
-        local expectedX, expectedY, expectedZ = original(cannon.salvo, index)
-        assert.are.equal(expectedX, layout.offsets[index].x)
-        assert.are.equal(expectedY, layout.offsets[index].y)
-        assert.are.equal(expectedZ, layout.offsets[index].z)
-      end
-      local torpedoLayout = assert(state.layouts[torpedo])
-      for index = 1, 2 do
-        local expectedX, expectedY, expectedZ = original(torpedo.salvo, index)
-        assert.are.equal(expectedX, torpedoLayout.offsets[index].x)
-        assert.are.equal(expectedY, torpedoLayout.offsets[index].y)
-        assert.are.equal(expectedZ, torpedoLayout.offsets[index].z)
-      end
-      area.remove(field, cannon.salvo.id)
-      local impacts = {}
+      local impacts = { [cannon.salvo.id] = {}, [torpedo.salvo.id] = {} }
       for step = 4, 10 do
         local frame = finish_frame(state, sessions, field, step / 10)
         for _, impact in ipairs(frame.impacts) do
-          assert.are.equal(torpedo.salvo.id, impact.shot.salvo.id)
+          local hits = assert(impacts[impact.shot.salvo.id])
           assert.are.equal("terrain", impact.kind)
           assert.is_near(30, impact.position.z, 1e-6)
-          assert.is_nil(impacts[impact.index])
-          impacts[impact.index] = impact
+          assert.is_nil(hits[impact.index])
+          hits[impact.index] = impact.position
         end
       end
-      assert.is_not_nil(impacts[1])
-      assert.is_not_nil(impacts[2])
+      local cannonHits, torpedoHits = impacts[cannon.salvo.id], impacts[torpedo.salvo.id]
+      for index = 1, 18 do assert.is_not_nil(cannonHits[index]) end
+      assert.is_near(0, cannonHits[1].x, 1e-6)
+      assert.is_near(-0.2735, cannonHits[2].x, 1e-6)
+      assert.is_near(0, torpedoHits[1].x, 1e-6)
+      assert.is_near(-0.8660254, torpedoHits[2].x, 1e-6)
+      assert.is_near(0, torpedoHits[2].y, 1e-6)
+      assert.are.equal(17, multiShotCalls[cannon.salvo.id])
+      assert.are.equal(1, multiShotCalls[torpedo.salvo.id])
       assert.is_nil(field.objects[cannon.salvo.id])
       assert.is_nil(field.objects[torpedo.salvo.id])
       assert.is_nil(next(field.shotsBySalvo))
-      assert.is_nil(next(state.layouts))
     end)
     ballistics.projectile_offset = original
     if not ok then error(err) end

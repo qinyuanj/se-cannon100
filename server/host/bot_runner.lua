@@ -627,16 +627,6 @@ function RunnerMethods:choose_first_skill(botId, nowSeconds)
     }
   end
   local operationId = session.voyageId .. ":first"
-  local receipts = session.weaponReceipts or {}
-  if receipts[operationId] == false then
-    return {
-      ok = true,
-      pending = true,
-      operationId = operationId,
-      skillId = 10,
-      choiceNumber = 1,
-    }
-  end
   local payload, buildReason = combat.build_ship_action(
     session.entryId,
     session.voyageId,
@@ -647,7 +637,9 @@ function RunnerMethods:choose_first_skill(botId, nowSeconds)
   if not payload then
     return { ok = false, reason = buildReason or "invalid_payload", skillId = 10 }
   end
-  local result = self:_submit_weapon_payload(accountKey, payload, now)
+  local known = session_registry.check_weapon_intent(self.runtime.registry, session, payload)
+  local waiting = known and (known.action == "pending" or (known.retryAtSeconds and now < known.retryAtSeconds))
+  local result = waiting and known or self:_submit_weapon_payload(accountKey, payload, now)
   local receipt = type(result) == "table" and result.message or nil
   return {
     ok = result.action == "receipt" or result.action == "replay" or result.action == "pending",
@@ -655,6 +647,7 @@ function RunnerMethods:choose_first_skill(botId, nowSeconds)
     action = result.action,
     accepted = receipt ~= nil and receipt.accepted == true,
     reason = receipt and receipt.reason or result.reason,
+    retryAtSeconds = result.retryAtSeconds,
     operationId = operationId,
     skillId = 10,
     choiceNumber = 1,

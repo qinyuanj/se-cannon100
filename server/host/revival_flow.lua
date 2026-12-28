@@ -34,15 +34,15 @@ local function waiting(session)
   }
 end
 
-local function next_retry_at(bridge, entry, operation, accountKey, identity)
+local function next_retry_at(bridge, entry, operation, identity, minimumDelay)
   entry.retryCounts[operation] = (entry.retryCounts[operation] or 0) + 1
   local key = table.concat({
-    tostring(accountKey or entry.accountKey or ""),
+    tostring(entry.accountKey or ""),
     tostring(identity or entry.deathId or entry.entryId or ""),
     "revive",
     tostring(operation),
   }, ":")
-  return bridge:_settlement_retry_at(key, entry.retryCounts[operation])
+  return bridge:_settlement_retry_at(key, entry.retryCounts[operation], minimumDelay)
 end
 
 local function write_pause(self, runtime, session, entry)
@@ -64,10 +64,7 @@ local function write_pause(self, runtime, session, entry)
       if #entry.pauses > 0 then write_pause(self, runtime, session, entry) end
     else
       entry.pauseRetryAt = next_retry_at(
-        self.progression.bridge, entry,
-        "pause",
-        session.accountKey,
-        entry.deathId
+        self.progression.bridge, entry, "pause", entry.deathId, result.retryAfterSeconds
       )
     end
   end)
@@ -151,7 +148,7 @@ local function freeze(self, runtime, session, entry, _now)
       entry.freeze = nil
       entry.retryCounts.freeze = nil
     else
-      entry.retryAt = next_retry_at(self.progression.bridge, entry, "freeze", session.accountKey, entry.deathId)
+      entry.retryAt = next_retry_at(self.progression.bridge, entry, "freeze", entry.deathId, result.retryAfterSeconds)
     end
   end)
 end
@@ -222,7 +219,7 @@ local function settle(self, runtime, session, entry, _now)
       entry.pauseRetryAt = 0
       entry.retryCounts.settle = nil
     elseif not result.ok then
-      entry.retryAt = next_retry_at(self.progression.bridge, entry, "settle", session.accountKey, entry.deathId)
+      entry.retryAt = next_retry_at(self.progression.bridge, entry, "settle", entry.deathId, result.retryAfterSeconds)
     end
     for _, request in ipairs(requests) do
       if result.settled and result.opResult and result.opResult.requestId == request.requestId then
@@ -249,10 +246,7 @@ local function confirm_spawn(self, runtime, session, entry, _now)
       entry.retryCounts.confirm_spawn = nil
     else
       entry.retryAt = next_retry_at(
-        self.progression.bridge, entry,
-        "confirm_spawn",
-        session.accountKey,
-        entry.spawn and entry.spawn.voyageId
+        self.progression.bridge, entry, "confirm_spawn", entry.spawn and entry.spawn.voyageId, result.retryAfterSeconds
       )
     end
   end)
@@ -269,7 +263,7 @@ local function try_spawn(self, runtime, session, entry, now)
     if result.action == "waiting_berth" then
       entry.retryCounts.spawn = nil
     end
-    entry.retryAt = next_retry_at(self.progression.bridge, entry, "spawn", session.accountKey, entry.spawn.voyageId)
+    entry.retryAt = next_retry_at(self.progression.bridge, entry, "spawn", entry.spawn.voyageId)
     return
   end
   entry.retryCounts.spawn = nil

@@ -107,15 +107,16 @@ local function write(self, runtime, flow, lease, method, complete)
     flow.busy = false
     local profile = result.sessionProfileData
     if not result.ok then
+      local operation = "write:" .. tostring(method)
       local latest = self.bridge.store:get_confirmed_lease(lease.accountKey, self.bridge:_now())
       if not latest or latest.entryId ~= lease.entryId then
-        return retry(self, flow, "write:" .. tostring(method))
+        return retry(self, flow, operation, result.retryAfterSeconds)
       end
       local record = latest.profile
       local saved = method == "credit_kill_reward" and settlement.verify_killer_credit(
         record, flow.deathId, flow.killerAccountKey
       ) or method == "confirm_kill_death" and settlement.verify_victim_confirmation(record, flow)
-      if not saved then return retry(self, flow, "write:" .. tostring(method)) end
+      if not saved then return retry(self, flow, operation, result.retryAfterSeconds) end
       profile = schema.to_session_profile_data(record)
     end
     flow.retryAt = nil

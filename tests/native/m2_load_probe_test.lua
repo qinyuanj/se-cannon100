@@ -254,7 +254,41 @@ describe("样板负载 PC 探针", function()
     assert.are.equal(8, metrics.rolling60sPeakReads)
   end)
 
-  local function exercise(full, returnToBattle, disconnected, aimFault)
+  it("冷启动读峰值超额独立留档，稳态滚动窗单独判定 100 次边界", function()
+    local bus = fixture.start_bus({ scope = "m1_contest_loadperiods" })
+    local bridge = bus.profileBridge
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, false)
+    local function read_at(now, count)
+      bus.now = now
+      for _ = 1, count do
+        assert.is_true(bridge.store:read_account_profile({ accountKey = "alpha", stage = "settlement" }).ok)
+      end
+    end
+    read_at(59, 51)
+    read_at(60, 50)
+    bridge.setLoadReadPhase("steady")
+    read_at(60, 52)
+    read_at(120, 48)
+    read_at(121, 52)
+    local stats = bridge.readLoadStats()
+    assert.equal(102, stats.fixed60sPeakReads)
+    assert.equal(153, stats.rolling60sPeakReads)
+    assert.equal(101, stats.periods.coldStart.rolling60sPeakReads)
+    assert.equal(51, stats.periods.coldStart.fixed60sPeakReads)
+    assert.is_false(stats.periods.coldStart.withinLimit)
+    assert.equal(100, stats.periods.steady.rolling60sPeakReads)
+    assert.is_true(stats.periods.steady.withinLimit)
+    read_at(122, 1)
+    assert.is_false(bridge.readLoadStats().periods.steady.withinLimit)
+    bridge.setLoadReadPhase("cleanup")
+    read_at(122, 3)
+    stats = bridge.readLoadStats()
+    assert.equal(101, stats.periods.steady.rolling60sPeakReads)
+    assert.equal(3, stats.periods.cleanup.totalReads)
+    assert.equal(stats.totalReads, stats.byStage.settlement.totalReads)
+  end)
+
+  local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -267,6 +301,32 @@ describe("样板负载 PC 探针", function()
     end
     prepare(bus.gameObject, bus.profileBridge, full, false)
     local store = bus.profileBridge.store
+    if firstChoiceFault then
+      bus.profileBridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+      local apply = store.apply_account_mutation
+      local update = store.storage.update
+      local firstOp
+      store.apply_account_mutation = function(self, params, at)
+        if params.opType ~= "choose_skill" then return apply(self, params, at) end
+        if not firstOp then firstOp = params.opId end
+        if params.opId ~= firstOp then return apply(self, params, at) end
+        firstChoiceFault.attempts[#firstChoiceFault.attempts + 1] = { id = params.opId, at = at }
+        if #firstChoiceFault.attempts > 1 then return apply(self, params, at) end
+        if firstChoiceFault.reason == "lease_renew_failed" then
+          return { ok = false, reason = firstChoiceFault.reason, retryAfterSeconds = 3 }
+        end
+        local rejected = false
+        store.storage.update = function(...)
+          if rejected then return update(...) end
+          rejected = true
+          error("311 NormalReadSpaceThrottle", 0)
+        end
+        local result = apply(self, params, at)
+        store.storage.update = update
+        firstChoiceFault.retryAfterSeconds = assert(result.retryAfterSeconds)
+        return result
+      end
+    end
     local acquired = store:acquire_entry({
       accountKey = player.accountKey, actorKind = player.actorKind, entryId = player.entryId, ownerId = "owner",
     }, bus.now)
@@ -306,8 +366,8 @@ describe("样板负载 PC 探针", function()
       for k, v in probe.read():gmatch("([%w_]+)=([^%s]+)") do fields[k] = tonumber(v) or v end
       return fields
     end
-    probe.start(8)
-    for _ = 1, 400 do
+    probe.start(initialFleetSize or 8)
+    for _ = 1, initialFleetSize and 4200 or 400 do
       bus:frame(0.1)
       if read().phase == "formed" then break end
     end
@@ -327,6 +387,17 @@ describe("样板负载 PC 探针", function()
       end
     end
     probe.fire(full)
+    if initialFleetSize then
+      local first = read()
+      assert.equal(1, first.requested)
+      bus:frame(0.1)
+      assert.is_true(read().enabled < initialFleetSize)
+      for _ = 1, 35 do bus:frame(0.1) end
+      local enabled = read()
+      assert.equal(initialFleetSize, enabled.enabled)
+      assert.is_true(enabled.rampSeconds >= 2.8)
+      return
+    end
     if full then
       for _ = 1, 30 do bus:frame(0.1) end
       local volley = read()
@@ -387,7 +458,7 @@ describe("样板负载 PC 探针", function()
     store.list_unresolved_saves = unresolved
     orphan = false
     local closed = read()
-    return formed, fired, closed, probe.readStats
+    return formed, fired, closed, probe.readStats, bus.profileBridge
   end
 
   it("自瞄解锁遇一次 311 按原业务编号重试后全队启用", function()
@@ -395,6 +466,31 @@ describe("样板负载 PC 探针", function()
     assert.equal("none", fired.error)
     assert.equal(8, fired.enabled)
     assert.equal(8, closed.aimWrites)
+  end)
+
+  it("初始舰首选遇 311 或续租退避，等待后按同一操作编号重试并出港", function()
+    for _, reason in ipairs({ "311", "lease_renew_failed" }) do
+      local fault = { reason = reason, attempts = {} }
+      local formed = exercise(false, false, nil, nil, fault)
+      assert.equal(8, formed.outside)
+      assert.equal(2, #fault.attempts)
+      assert.equal(fault.attempts[1].id, fault.attempts[2].id)
+      assert.is_true(fault.attempts[2].at - fault.attempts[1].at >= (fault.retryAfterSeconds or 3))
+    end
+  end)
+
+  it("32 艘初始舰分批解锁自瞄", function()
+    exercise(false, false, nil, nil, nil, 32)
+  end)
+
+  it("读预算 JSON 的键和值保留引号、反斜杠、换行和控制字符", function()
+    local _, _, _, readStats, bridge = exercise(false)
+    local key, value = '冷启动"\\\n', '错误\\187"\n\r\t\0\1\127中文'
+    bridge.readLoadStats = function()
+      return { budget = { [key] = value, normal = true, count = 100 } }
+    end
+    local decoded = assert(require("dkjson").decode(readStats()))
+    assert.same({ budget = { [key] = value, normal = true, count = 100 } }, decoded)
   end)
 
   it("隔离档实发计数、自瞄命中与清场回执来自同一轮运行", function()

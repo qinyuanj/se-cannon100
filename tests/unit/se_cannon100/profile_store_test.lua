@@ -14,6 +14,86 @@ local function base_isolation(alias)
 end
 
 describe("server.rules.profile_schema 与 profile_store", function()
+  it("释放清除活动租约后凭原请求身份只读重放已确认回执", function()
+    for _, loseReply in ipairs({ false, true }) do
+      local backend = datastore_fixture.new()
+      local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "release")
+      local store = profile_store.new({ storage = storage, isolation = base_isolation() })
+      local acquired = store:acquire_entry({ accountKey = "alpha", entryId = "entry", ownerId = "owner" }, 100)
+      assert.is_true(acquired.ok)
+      local mutations = 0
+      local params = {
+        accountKey = "alpha", entryId = "entry", ownerId = "owner", expectedEpoch = acquired.epoch,
+        requestId = "release-1", opId = "last",
+        finalMutator = function(draft)
+          mutations = mutations + 1
+          draft.wallet.beriBalance = 7
+          return true, { beri = 7 }
+        end,
+      }
+      if loseReply then backend:queue_update_fault("alpha", { kind = "unknown_after_commit" }) end
+      local first = store:release_entry(params, 105)
+      assert.is_true(first.ok)
+      assert.is_nil(store:get_active_lease("alpha"))
+      local calls = #backend.calls
+      local replay = store:release_entry({
+        accountKey = "alpha", entryId = "entry", ownerId = "owner", expectedEpoch = acquired.epoch,
+        requestId = "release-1",
+      }, 110)
+      assert.is_true(replay.ok)
+      assert.are.equal(first.status, replay.status)
+      assert.are.equal("last", replay.opId)
+      assert.are.equal(first.revision, replay.revision)
+      assert.are.same(first.opResult, replay.opResult)
+      assert.are.same(first.profile, replay.profile)
+      assert.are.equal(calls + 1, #backend.calls)
+      assert.are.equal("get", backend.calls[calls + 1].op)
+      assert.are.equal(1, mutations)
+
+      for _, mismatch in ipairs({
+        { ownerId = "other" }, { expectedEpoch = acquired.epoch + 1 }, { requestId = "release-2" },
+        { opId = "other-op" },
+      }) do
+        local wrong = profile_schema.deep_copy(params)
+        for key, value in pairs(mismatch) do wrong[key] = value end
+        assert.are.equal("lease_lost", store:release_entry(wrong, 111).reason)
+        assert.are.equal("get", backend.calls[#backend.calls].op)
+      end
+      assert.are.equal(1, mutations)
+    end
+  end)
+
+  it("释放未知回读挂起期间撤销快照资格，回读确认后恢复或清除", function()
+    for _, fault in ipairs({ "unknown_not_committed", "unknown_after_commit" }) do
+      local backend = datastore_fixture.new()
+      local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "release")
+      local store = profile_store.new({ storage = storage, isolation = base_isolation() })
+      local params = { accountKey = "alpha", entryId = "entry", ownerId = "owner" }
+      assert.is_true(store:acquire_entry(params, 100).ok)
+      assert.is_not_nil(store:get_confirmed_lease("alpha", 105))
+      backend:queue_update_fault("alpha", { kind = fault })
+      local get = storage.get
+      storage.get = function(...)
+        coroutine.yield()
+        return get(...)
+      end
+      local result
+      local worker = coroutine.create(function() result = store:release_entry(params, 105) end)
+      assert(coroutine.resume(worker))
+      assert.are.equal("suspended", coroutine.status(worker))
+      assert.is_nil(store:get_confirmed_lease("alpha", 105))
+      assert(coroutine.resume(worker))
+      assert.are.equal("dead", coroutine.status(worker))
+      if fault == "unknown_after_commit" then
+        assert.is_true(result.ok)
+        assert.is_nil(store:get_active_lease("alpha"))
+      else
+        assert.is_false(result.ok)
+        assert.is_not_nil(store:get_confirmed_lease("alpha", 105))
+      end
+    end
+  end)
+
   it("离场回执只允许同持有者同请求重放，且不再改档", function()
     local backend = datastore_fixture.new()
     local storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", "release")
