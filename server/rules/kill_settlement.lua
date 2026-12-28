@@ -36,6 +36,91 @@ function kill_settlement.current_bounty(level, streak)
   return kill_settlement.bounty_amount(growth.level_info(level).baseBounty, streak)
 end
 
+local function empty_stats()
+  return { kills = 0, deaths = 0, bestStreak = 0, maxBounty = 0, bountyEarned = 0 }
+end
+
+local function count_kill(stats, item, streak)
+  stats.kills = stats.kills + 1
+  stats.bountyEarned = stats.bountyEarned + (item.beri or 0)
+  stats.bestStreak = math.max(stats.bestStreak, streak)
+end
+
+-- 旧档只有逐笔账本。阵亡在冻结时计数，转入历史后不再加一次。
+function kill_settlement.restore_statistics(draft, makeOpId)
+  local history, voyages = empty_stats(), {}
+  history.deaths = #draft.deathHistory + (draft.pendingDeath and 1 or 0)
+  history.maxBounty = kill_settlement.current_bounty(draft.growth.level, 0)
+  if draft.pendingDeath then
+    history.maxBounty = math.max(history.maxBounty, draft.pendingDeath.frozenBounty or 0)
+  end
+  for _, item in ipairs(draft.reconciliation.incomingKills) do
+    if item.status == kill_settlement.INCOMING.CREDITED then
+      local voyage = item.killerVoyageId or item.deathId
+      voyages[voyage] = (voyages[voyage] or 0) + 1
+      count_kill(history, item, voyages[voyage])
+      local op = draft.processedOps[makeOpId(kill_settlement.EVENT_TYPE.CREDIT, item.deathId)]
+      local result = type(op) == "table" and op.result
+      local level = type(result) == "table" and math.tointeger(result.levelAfter)
+      if level and level >= 1 and level <= growth.MAX_LEVEL then
+        history.maxBounty = math.max(history.maxBounty, kill_settlement.current_bounty(level, voyages[voyage]))
+      end
+    end
+  end
+  for _, item in ipairs(draft.reconciliation.outgoingDeaths) do
+    history.maxBounty = math.max(history.maxBounty, item.frozenBounty or 0)
+    history.bestStreak = math.max(history.bestStreak, item.victimStreak or 0)
+  end
+  draft.statistics = { history = history, entry = empty_stats() }
+end
+
+function kill_settlement.track_bounty(draft, bounty)
+  local stats = draft.statistics
+  stats.history.maxBounty = math.max(stats.history.maxBounty, bounty)
+  stats.entry.maxBounty = math.max(stats.entry.maxBounty, bounty)
+end
+
+function kill_settlement.begin_entry(draft, entryId)
+  local stats = draft.statistics or { history = empty_stats(), entry = empty_stats() }
+  draft.statistics = stats
+  if draft.lease.entryId ~= entryId then
+    draft.lease.entryId, stats.entry = entryId, empty_stats()
+  end
+  if not draft.pendingDeath then
+    kill_settlement.track_bounty(draft, kill_settlement.current_bounty(draft.growth.level, 0))
+  end
+end
+
+function kill_settlement.count_credit(draft, item)
+  local stats = draft.statistics
+  local streak = 0
+  for _, other in ipairs(draft.reconciliation.incomingKills) do
+    if other.status == kill_settlement.INCOMING.CREDITED and other.killerEntryId == item.killerEntryId
+      and other.killerVoyageId == item.killerVoyageId then streak = streak + 1 end
+  end
+  count_kill(stats.history, item, streak)
+  local bounty = kill_settlement.current_bounty(item.killerLevel or draft.growth.level, streak)
+  stats.history.maxBounty = math.max(stats.history.maxBounty, bounty)
+  if item.killerEntryId == draft.lease.entryId then
+    count_kill(stats.entry, item, streak)
+    stats.entry.maxBounty = math.max(stats.entry.maxBounty, bounty)
+  end
+end
+
+function kill_settlement.track_active_bounty(draft)
+  if draft.pendingDeath then return end
+  local sunk = {}
+  for _, death in ipairs(draft.deathHistory) do
+    if death.previousVoyageId then sunk[death.previousVoyageId] = true end
+  end
+  local streak = 0
+  for _, item in ipairs(draft.reconciliation.incomingKills) do
+    if item.killerEntryId == draft.lease.entryId and item.status == kill_settlement.INCOMING.CREDITED
+      and not sunk[item.killerVoyageId] then streak = streak + 1 end
+  end
+  kill_settlement.track_bounty(draft, kill_settlement.current_bounty(draft.growth.level, streak))
+end
+
 function kill_settlement.reward_for_victim(level, streak)
   local info = growth.level_info(level)
   local frozenBounty = kill_settlement.bounty_amount(info.baseBounty, streak)
@@ -98,6 +183,7 @@ function kill_settlement.apply_clue(draft, params, nowSeconds)
     })
   end
   local record = kill_settlement.build_clue(params, nowSeconds)
+  record.killerLevel = draft.growth.level
   incoming[#incoming + 1] = record
   return true, {
     deathId = record.deathId, status = record.status,

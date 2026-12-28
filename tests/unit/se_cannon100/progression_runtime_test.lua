@@ -21,6 +21,7 @@ local function start(seed, config)
     game = {
       GetService = function(_, name) return services[name] end,
       BindToClose = function(_, callback) bus.shutdown = callback end,
+      ServerRestartScheduled = require("tests.support.ordered_signal")(),
       GenerateGUID = function()
         guidSeq = guidSeq + 1
         return "bridge-guid-" .. guidSeq
@@ -30,7 +31,7 @@ local function start(seed, config)
   }, { __index = _G })
   local datastore_bridge = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
   local bridge = datastore_bridge.new({
-    storage = backendFixture:open_handle("progression", "test", "world"),
+    storage = cfg.storage or backendFixture:open_handle("progression", "test", "world"),
     leaseTtlSeconds = 300,
   })
   local service = progression.new(bridge)
@@ -45,6 +46,7 @@ local function start(seed, config)
   bus = fixture.start(serverHooks, {
     onWeaponReceipt = function(_, msg) receipts[#receipts + 1] = msg end,
   })
+  bus.restart = env.game.ServerRestartScheduled
   function bus:session()
     return registry.get_session(self.server.registry, "alpha")
   end
@@ -78,6 +80,212 @@ local function start(seed, config)
 end
 
 describe("主档与战斗的双端入口", function()
+  it("计划重启与直接关服均停收新入场和购买，已排队选卡先落盘再释放", function()
+    for _, scheduled in ipairs({ true, false }) do
+      local bus, _, _, bridge, tasks = start(function(profile) profile.wallet.beriBalance = 150 end)
+      bridge:bind_to_close(bus.server)
+      assert(bus.client:send_ship_action({ action = "choose_skill", choiceNumber = 1, skillId = 10 }))
+      local rejected
+      local function late()
+        local session = bus:session()
+        local buy = assert(combat.build_ship_action(session.entryId, session.voyageId, "late",
+          { action = "purchase_ammo", ammoId = 2 }, session.connectionEpoch))
+        bus.remote:FireServer(buy)
+        rejected = bus.server:submit_weapon_intent(session, buy)
+        bus.players.PlayerAdded:emit(fixture.player("late"))
+        bus.server:register_bot({ accountKey = "latebot" })
+        bus.run.PreSimulation:emit(1)
+        bus:step(0)
+      end
+      bridge.taskService.Wait = function(_, seconds)
+        bus.now = bus.now + seconds
+        if not rejected then late() end
+        if tasks[1] then table.remove(tasks, 1)() end
+      end
+      if scheduled then
+        bus.restart:emit(20)
+        late()
+      end
+      bus.shutdown("test")
+      assert.are.equal("server_closing", rejected.reason)
+      assert.is_nil(registry.get_session(bus.server.registry, "late"))
+      assert.is_nil(registry.get_session(bus.server.registry, "latebot"))
+      local saved = bridge.store:read_account_profile({ accountKey = "alpha" }).record
+      assert.are.same({ 10 }, saved.growth.skills)
+      assert.are.equal(150, saved.wallet.beriBalance)
+      assert.is_nil(saved.lease.ownerId)
+      assert.are.equal(0, #tasks)
+      assert.are.equal(0, #bridge.store:list_unresolved_saves())
+    end
+  end)
+
+  it("重启和关服共用超时预算，原操作超时后停续租且迟到队列不能覆盖新服", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bus:drain()
+    local session = bus:session()
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    assert(bus.client:send_ship_action({ action = "choose_skill", choiceNumber = 1, skillId = 10 }))
+    bus.restart:emit(40)
+    bus.shutdown("test")
+    assert.is_true(bus.now <= 35.001)
+    local unresolved = bridge.store:list_unresolved_saves()
+    assert.are.equal(1, #unresolved)
+    assert.are.equal("shutdown_timeout", unresolved[1].reason)
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    local nextStore = require("server.rules.profile_store").new({
+      isolation = bridge.isolation, storage = storage:open_handle("progression", "test", "new"),
+    })
+    local acquired = nextStore:acquire_entry({ accountKey = "alpha", entryId = "new", ownerId = "new" }, 306)
+    assert.is_true(acquired.ok)
+    bus:drain()
+    assert.are.same(acquired.profile, nextStore:read_account_profile(session).record)
+  end)
+
+  it("续租临时失败后业务不抢写，已到期的续租排在同账号前序业务后恢复", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bus:drain()
+    bus.now = bus.now + 10
+    storage:queue_update_fault("alpha", { kind = "unknown_not_committed" })
+    bus.run.PreSimulation:emit(10)
+    bus:drain()
+    local session = bus:session()
+    local result
+    bridge:submit_test_progress(bus.server, {
+      accountKey = "alpha", entryId = session.entryId, opId = "blocked",
+    }, function(reply) result = reply end)
+    bus.now = bus.now + 1
+    bus.run.PreSimulation:emit(1)
+    bus:drain()
+    assert.are.equal("lease_renew_failed", result.reason)
+    local saved = bridge.store:read_account_profile(session).record
+    assert.are.equal(0, saved.testProgress)
+    assert.are.equal(16, saved.lease.renewedAtSeconds)
+  end)
+
+  it("业务排队期间被接管，旧写被拒后回收原船，不再接受旧连接", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bus:drain()
+    local session = bus:session()
+    assert(bus.client:send_ship_action({ action = "choose_skill", choiceNumber = 1, skillId = 10 }))
+    bus:step(0)
+    local nextStore = require("server.rules.profile_store").new({
+      isolation = bridge.isolation, storage = storage:open_handle("progression", "test", "new"),
+    })
+    bus.now = bus.now + 301
+    assert(nextStore:acquire_entry({ accountKey = "alpha", entryId = "new", ownerId = "new" }, bus.now).ok)
+    bus:drain()
+    assert.is_nil(bus:session())
+    assert.are.equal(0, registry.get_occupied_capacity(bus.server.registry))
+    local saved = nextStore:read_account_profile(session).record
+    assert.are.equal("new", saved.lease.ownerId)
+    assert.are.same({}, saved.growth.skills)
+  end)
+
+  it("续租与业务串行，离场重试期间禁止续租", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bus:drain()
+    local session = bus:session()
+    bus.now = 15
+    storage:queue_update_fault("alpha", { kind = "before_transform_error" })
+    local during
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      bus.run.PreSimulation:emit(1)
+      bus:drain()
+      during = bridge.store:read_account_profile(session).record.lease.renewedAtSeconds
+    end
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.are.equal(5, during)
+    assert.is_nil(bridge.store:read_account_profile(session).record.lease.ownerId)
+  end)
+
+  it("释放回包和首次回读同时丢失仍能确认，持续拒写耗尽后停续租", function()
+    for _, committed in ipairs({ true, false }) do
+      local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+      bus:drain()
+      local store = bridge.store
+      store.shutdownWaitTimeoutSeconds = 2
+      bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+      local session = bus:session()
+      if committed then
+        storage:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+        storage:queue_get_fault("alpha", { message = "read_timeout" })
+      else
+        for _ = 1, 10 do storage:queue_update_fault("alpha", { kind = "unknown_not_committed" }) end
+      end
+      bus.players.PlayerRemoving:emit(bus.player)
+      local result
+      bridge:on_leave_save_settled("alpha", session.entryId, function(saved) result = saved end)
+      bus:drain()
+      assert.are.equal(committed, result.ok)
+      assert.is_nil(store:get_active_lease("alpha"))
+      assert.are.equal(committed and 0 or 1, #store:list_unresolved_saves())
+      assert.is_true(bus.now <= 7)
+      bus.now = bus.now + 90
+      bus.run.PreSimulation:emit(90)
+      bus:drain()
+      local lease = store:read_account_profile(session).record.lease
+      assert.is_true(lease.ownerId == nil or lease.renewedAtSeconds == 5)
+    end
+  end)
+
+  it("集中离场的 32 艘中 26 次拒写，退避后全部释放且无未决", function()
+    local storage = backend.new()
+    local handle = storage:open_handle("progression", "test", "fleet")
+    local bus, _, _, bridge, tasks = start(nil, { storage = handle })
+    local accounts = {}
+    bridge.taskService.Wait = function(_, seconds) coroutine.yield(seconds) end
+    for index = 1, 32 do
+      local key = "fleet" .. index
+      accounts[index] = { accountKey = key, entryId = key, ownerId = key,
+        actorKind = constants.ACTOR_KINDS.LOCAL_BOT, testAccountAlias = key }
+      assert(bridge.store:acquire_entry(accounts[index], bus.now).ok)
+      if index <= 26 then
+        local storageKey = bridge.store:get_active_lease(key).storageKey
+        storage:queue_update_fault(storageKey, { kind = "before_transform_error", message = "412" })
+      end
+      bridge:schedule_leave_save(accounts[index])
+    end
+    local update, active, peak = handle.update, 0, 0
+    handle.update = function(...)
+      active = active + 1
+      peak = math.max(peak, active)
+      coroutine.yield(0.05)
+      active = active - 1
+      return update(...)
+    end
+    local workers = {}
+    for _, fn in ipairs(tasks) do
+      workers[#workers + 1] = { run = coroutine.create(fn), wake = bus.now }
+    end
+    local deadline = bus.now + 30
+    while #workers > 0 do
+      for index = #workers, 1, -1 do
+        local worker = workers[index]
+        if bus.now >= worker.wake then
+          local ok, delay = coroutine.resume(worker.run)
+          assert(ok, delay)
+          if coroutine.status(worker.run) == "dead" then
+            table.remove(workers, index)
+          else
+            worker.wake = bus.now + delay
+          end
+        end
+      end
+      bus.now = bus.now + 0.05
+      assert.is_true(bus.now < deadline)
+    end
+    assert.is_true(peak > 0 and peak <= 4)
+    for _, account in ipairs(accounts) do
+      assert.is_nil(bridge.store:read_account_profile(account).record.lease.ownerId)
+      assert.is_nil(bridge.store:get_active_lease(account.accountKey))
+    end
+    assert.are.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.are.equal(0, #bridge.store:list_unresolved_saves())
+  end)
+
   it("七阶各四种装配延续在航战舰，生命皮肤保留比例与状态期限", function()
     local resolver = require("client.rules.ship_appearance_resolver")
     local bus = start(function(profile)

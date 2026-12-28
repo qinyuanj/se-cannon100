@@ -95,10 +95,11 @@ local function sink_alpha(bus, online)
   return bus:session()
 end
 
-local function start_shop_bus(withCombat)
+local function start_shop_bus(withCombat, domain)
   local bus
   local tasks = {}
-  local backendFixture = datastore_fixture.new()
+  local backendFixture = domain and domain.storage or datastore_fixture.new()
+  local run = domain and domain.run or ""
   local bindings, goods = commodity_fixture.shop_catalog()
   local cFixture = commodity_fixture.new({ runtimeGoods = goods })
   cFixture:set_commodity_count("alpha", 10001, 1)
@@ -115,18 +116,25 @@ local function start_shop_bus(withCombat)
   }
   local services = {
     World = { GetServerTime = function() return bus and bus.now or 10 end },
-    Task = { Spawn = function(_, fn) tasks[#tasks + 1] = fn end },
+    Task = {
+      Spawn = function(_, fn) tasks[#tasks + 1] = fn end,
+      Wait = function(_, seconds)
+        bus.now = bus.now + seconds
+        if domain and domain.wait then domain.wait() end
+      end,
+    },
     RunService = { IsStudio = function() return true end },
     CommodityService = commodityService,
+    MessageService = domain and domain.messages,
   }
   local guidSeq = 0
   local env = setmetatable({
     game = {
       GetService = function(_, name) return services[name] end,
-      BindToClose = function() end,
+      BindToClose = function(_, callback) bus.shutdown = callback end,
       GenerateGUID = function()
         guidSeq = guidSeq + 1
-        return "shop-guid-" .. guidSeq
+        return run .. "shop-guid-" .. guidSeq
       end,
     },
     print = function() end,
@@ -150,7 +158,7 @@ local function start_shop_bus(withCombat)
     onCustomMessage = function(_, msg)
       if msg.type == constants.MESSAGE_TYPES.SHOP_STATE_SYNC then shop_view.apply_shop_state_sync(shop, msg) end
     end,
-  })
+  }, nil, run)
   function bus:item(id)
     return shop_view.get_item_view(shop, id)
   end
@@ -610,6 +618,105 @@ describe("C2 服务器会话与连接边界", function()
     assert.is_nil(bus:session().combat.skin)
     assert.are.equal(voyage, bus:session().voyageId)
     assert.are.equal(6800, bridge.store:get_active_lease("alpha").profile.wallet.diamondBalance)
+  end)
+
+  it("关服停收平台交付与商店新请求，已受理的皮肤入账后才释放", function()
+    local bus, bridge, goods, service, bindings = start_shop_bus(true)
+    local session = bus:session()
+    local function notify(id)
+      goods:set_commodity_count("alpha", bindings[id].commodityId, 1)
+      service.GoodsPurchaseCompleted:emit(bindings[id].rawId, 1, bus.player)
+    end
+    notify("skin_01")
+    bridge:bind_to_close(bus.server)
+    local late = false
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      if not late then
+        late = true
+        notify("skin_02")
+        service.CommodityObtain:emit(bindings.skin_02.commodityId, 1, bus.player, false)
+        bus.remote:FireServer(protocol.build_shop_reconcile_request({
+          entryId = session.entryId, connectionEpoch = session.connectionEpoch, businessId = "skin_02",
+        }))
+      end
+      bus:drain()
+    end
+    bus.shutdown("test")
+    local saved = bridge.store:read_account_profile(session).record
+    assert.is_true(saved.entitlements.skins.skin_01.gold)
+    assert.is_nil(saved.entitlements.skins.skin_02)
+    assert.is_nil(saved.lease.ownerId)
+  end)
+
+  local function shared_domain()
+    local topic = signal()
+    return {
+      run = "old", storage = datastore_fixture.new(),
+      messages = {
+        SubscribeAsync = function(_, _, fn) return topic:Connect(fn) end,
+        PublishAsync = function(_, _, msg) topic:emit({ Data = msg }) end,
+      },
+    }
+  end
+
+  it("接管催办只回收原代次的船和租约，新持有者续约失效后也停收", function()
+    local domain = shared_domain()
+    local old = start_shop_bus(true, domain)
+    local before = old:session()
+    domain.run = "new"
+    domain.wait = function() old:drain() end
+    local bus, bridge = start_shop_bus(true, domain)
+    assert.is_nil(old:session())
+    assert.are.equal(0, registry.get_occupied_capacity(old.server.registry))
+    assert.are.equal(2, bridge.store:get_active_lease("alpha").epoch)
+    assert.are_not.equal(before.entryId, bus:session().entryId)
+    bus.now = bus.now + 301
+    bus.run.PreSimulation:emit(301)
+    bus:drain()
+    assert.is_nil(bus:session())
+    bus.client:retry_sync()
+    bus:drain()
+    assert.is_nil(bus:session())
+  end)
+
+  it("旧服晚到的交付只通知新持有者查证，丢消息后同域重进仍恢复皮肤", function()
+    local domain = shared_domain()
+    local old, _, _, platform, bindings = start_shop_bus(true, domain)
+    old.players.PlayerRemoving:emit(old.player)
+    old:drain()
+    domain.run = "new"
+    local bus, bridge, goods = start_shop_bus(true, domain)
+    local function notify(id)
+      platform.GoodsPurchaseCompleted:emit(bindings[id].rawId, 999, old.player)
+      old:drain()
+      bus:drain()
+    end
+    notify("skin_01")
+    assert.is_nil(bus:session().combat.skin)
+    goods:set_commodity_count("alpha", bindings.skin_01.commodityId, 1)
+    notify("skin_01")
+    notify("skin_01")
+    local confirmed = bridge.store:read_account_profile(bus:session()).record
+    assert.is_true(confirmed.entitlements.skins.skin_01.gold)
+    assert.are.equal(1, confirmed.entitlements.creditedCounts.skin_01)
+    bus.remote:FireServer(protocol.build_shop_action_request({
+      entryId = bus:session().entryId, connectionEpoch = bus:session().connectionEpoch,
+      action = "equip_skin", businessId = "skin_01", operationId = "equip",
+    }))
+    bus:drain()
+    assert.are.equal("skin_01", bus:session().combat.skin)
+    domain.messages.PublishAsync = function() error("丢失消息") end
+    goods:set_commodity_count("alpha", bindings.skin_02.commodityId, 1)
+    notify("skin_02")
+    assert.is_nil(bridge.store:read_account_profile(bus:session()).record.entitlements.skins.skin_02)
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    bus.players.PlayerAdded:emit(bus.player)
+    bus:drain()
+    local saved = bridge.store:read_account_profile(bus:session()).record
+    assert.is_truthy(saved.entitlements.skins.skin_02)
+    assert.are.equal("skin_01", bus:session().combat.skin)
   end)
 
   it("M2 商城开窗后改装，迟到金豆权益只解锁，主动核对可恢复查询失败", function()

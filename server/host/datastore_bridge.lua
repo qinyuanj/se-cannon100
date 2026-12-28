@@ -9,7 +9,11 @@ local datastore_bridge = {}
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
+local ACCOUNT_TOPIC = "se_cannon100_account"
 local SHUTDOWN_POLL_INTERVAL_SECONDS = 0.1
+local MAX_CONCURRENT_RELEASES = 4
+local INITIAL_RELEASE_BACKOFF_SECONDS = 0.25
+local MAX_RELEASE_BACKOFF_SECONDS = 4
 local LEASE_WAIT_GRACE_SECONDS = 5
 local RENEWAL_TICK_INTERVAL_SECONDS = 1
 
@@ -117,6 +121,8 @@ function datastore_bridge.new(config)
     store = store,
     inFlightRecoveryEntries = {},
     inFlightSaveTasks = {},
+    releasingCount = 0,
+    outstandingTasks = 0,
     saveCompletionListeners = {},
     accountQueuePumping = {},
     renewalAccumulatorSeconds = 0,
@@ -131,7 +137,12 @@ end
 
 function BridgeMethods:_spawn(fn)
   if self.taskService and self.taskService.Spawn then
-    self.taskService:Spawn(fn)
+    self.outstandingTasks = self.outstandingTasks + 1
+    self.taskService:Spawn(function()
+      local ok, err = pcall(fn)
+      self.outstandingTasks = self.outstandingTasks - 1
+      if not ok then error(err) end
+    end)
   else
     fn()
   end
@@ -150,14 +161,49 @@ function BridgeMethods:_pump_account_queue(accountKey)
   self.accountQueuePumping[accountKey] = true
   self:_spawn(function()
     while self.store:get_pending_queue_depth(accountKey) > 0 do
-      self.store:step_account_queue(accountKey)
+      local task = self.store:step_account_queue(accountKey)
+      if task.endedEntryId and self.runtime and not self.closing then
+        self.runtime:retire_entry(accountKey, task.endedEntryId)
+      end
     end
     self.accountQueuePumping[accountKey] = nil
   end)
 end
 
+function BridgeMethods:notify_holder(accountKey, notice)
+  if not self.messages or self.closing then return end
+  notice.accountKey = accountKey
+  notice.scope = self.isolation.testScope
+  notice.store = self.isolation.dataStoreName
+  notice.environment = self.isolation.environment
+  pcall(self.messages.PublishAsync, self.messages, ACCOUNT_TOPIC, notice)
+end
+
+local function subscribe(bridge, runtime)
+  local ok, messages = pcall(game.GetService, game, "MessageService")
+  if not ok or not messages or not messages.SubscribeAsync then return end
+  bridge.messages = messages
+  local function receive(message)
+    if bridge.closing or type(message) ~= "table" then return end
+    local notice = message.Data or message
+    if type(notice) ~= "table" or notice.scope ~= bridge.isolation.testScope
+      or notice.store ~= bridge.isolation.dataStoreName or notice.environment ~= bridge.isolation.environment then return end
+    local lease = bridge.store:get_active_lease(notice.accountKey)
+    if not lease or lease.expiresAtSeconds <= bridge:_now() then return end
+    if notice.ownerId == lease.ownerId and notice.epoch == lease.epoch then
+      bridge:_spawn(function()
+        if not bridge.closing then runtime:retire_entry(notice.accountKey, lease.entryId) end
+      end)
+    elseif notice.businessId then
+      safe_call(runtime.hooks.onDeliveryNotice, runtime, lease, notice.businessId)
+    end
+  end
+  local subscribed, connection = pcall(messages.SubscribeAsync, messages, ACCOUNT_TOPIC, receive)
+  if subscribed then runtime.serviceConnections[#runtime.serviceConnections + 1] = connection end
+end
+
 function BridgeMethods:start_recovery(runtimeInstance, player, session)
-  if not runtimeInstance or not session then
+  if not runtimeInstance or not session or self.closing then
     return
   end
   local accountKey = session.accountKey
@@ -171,14 +217,15 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
   local actorKind = session.actorKind or constants.ACTOR_KINDS.PLAYER
   local alias = (player and player.GetName and player:GetName()) or session.displayName or self.isolation.testAccountAlias
 
-  self:_spawn(function()
+  self.store:enqueue_account_task(accountKey, entryId, nil, function()
     local startedAt = self:_now()
     local maxWaitWindow = self.store.leaseTtlSeconds + LEASE_WAIT_GRACE_SECONDS
+    local notifiedOwner
     local result
 
     while true do
       local currentSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-      if not currentSession or currentSession.entryId ~= entryId then
+      if self.closing or not currentSession or currentSession.entryId ~= entryId then
         self.inFlightRecoveryEntries[entryId] = nil
         return
       end
@@ -194,6 +241,10 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
       if result.ok or result.state ~= "waiting_lease" then
         break
       end
+      if not notifiedOwner and not self.closing and actorKind == constants.ACTOR_KINDS.PLAYER then
+        notifiedOwner = result.holderOwnerId
+        self:notify_holder(accountKey, { ownerId = notifiedOwner, epoch = result.holderEpoch })
+      end
       if (self:_now() - startedAt) >= maxWaitWindow then
         break
       end
@@ -202,6 +253,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
 
     self.inFlightRecoveryEntries[entryId] = nil
 
+    if self.closing then return end
     local latestSession = session_registry.get_session(runtimeInstance.registry, accountKey)
     local stillRecovering = latestSession
       and latestSession.entryId == entryId
@@ -210,10 +262,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
     if not stillRecovering then
       local activeLease = self.store:get_active_lease(accountKey)
       if result and result.ok and activeLease and activeLease.ownerId == ownerId then
-        self.store:release_entry({
-          accountKey = accountKey,
-          entryId = entryId,
-        }, self:_now())
+        self:schedule_leave_save({ accountKey = accountKey, entryId = entryId, actorKind = actorKind })
       end
       return
     end
@@ -247,12 +296,19 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
       runtimeInstance:fail_recovery(accountKey)
     end
   end)
+  self:_pump_account_queue(accountKey)
 end
 
 function BridgeMethods:enqueue_write(runtimeInstance, params, writeFn, onComplete)
   local accountKey, entryId = params.accountKey, params.entryId
   local guard = self.store:create_async_guard(accountKey, entryId)
   self.store:enqueue_account_task(accountKey, entryId, params.opId or params.businessId, function()
+    if not self.store:verify_async_guard(guard, accountKey, entryId) then
+      local stale = { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
+        reason = profile_schema.CANCEL_REASON.LEASE_LOST }
+      safe_call(onComplete, stale, false)
+      return stale
+    end
     local ok, result = pcall(writeFn, self.store, params, self:_now())
     if not ok then
       print(string.format("[se-cannon100] 主档写入异常 entry=%s reason=%s", entryId, tostring(result)))
@@ -333,7 +389,7 @@ local function finish_writes(bridge, beforeRelease)
   if not beforeRelease then return end
   local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
   local remaining = bridge.store.shutdownWaitTimeoutSeconds
-  local deadline = bridge:_now() + remaining
+  local deadline = bridge.closeDeadline or (bridge:_now() + remaining)
   while true do
     local ok, failed = pcall(beforeRelease, bridge:_now())
     if not ok then return { reason = tostring(failed) } end
@@ -345,16 +401,43 @@ local function finish_writes(bridge, beforeRelease)
   end
 end
 
+local function release_with_retry(self, taskInfo, failure, started)
+  local remaining = self.store.shutdownWaitTimeoutSeconds
+  local deadline = math.min(self.closeDeadline or math.huge, started + remaining)
+  while self.releasingCount >= MAX_CONCURRENT_RELEASES and not failure do
+    self:_wait(SHUTDOWN_POLL_INTERVAL_SECONDS)
+    remaining = math.min(remaining - SHUTDOWN_POLL_INTERVAL_SECONDS, deadline - self:_now())
+    if remaining <= 0 then failure = { reason = "release_timeout" } end
+  end
+  local backoff = INITIAL_RELEASE_BACKOFF_SECONDS
+  local function retry(outcome)
+    remaining = math.min(remaining, deadline - self:_now())
+    print(string.format("[se-cannon100] release entry=%s error=%s retryDelay=%.2f",
+      taskInfo.entryId, tostring(outcome.error or outcome.reason), remaining > backoff and backoff or 0))
+    if remaining <= backoff then return end
+    self:_wait(backoff)
+    remaining = remaining - backoff
+    backoff = math.min(MAX_RELEASE_BACKOFF_SECONDS, backoff * 2)
+    local now = self:_now()
+    if now < deadline then return now end
+  end
+  self.releasingCount = self.releasingCount + 1
+  local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure, retry)
+  self.releasingCount = self.releasingCount - 1
+  return result
+end
+
 function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   if not cleanup or not cleanup.accountKey or not cleanup.entryId then
     safe_call(onComplete, nil)
     return nil
   end
+  local started = self:_now()
   local taskInfo = self.store:register_leave_save_task({
     accountKey = cleanup.accountKey,
     entryId = cleanup.entryId,
     actorKind = cleanup.actorKind,
-  }, self:_now())
+  }, started)
 
   if type(onComplete) == "function" then
     local listeners = self.saveCompletionListeners[taskInfo.taskKey]
@@ -374,7 +457,7 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   local function schedule_release(priorFailure)
     self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
       local failure = priorFailure or finish_writes(self, beforeRelease)
-      local result = self.store:run_leave_save_task(taskInfo.taskKey, self:_now(), failure)
+      local result = release_with_retry(self, taskInfo, failure, started)
       self.inFlightSaveTasks[taskInfo.taskKey] = nil
       self:_notify_save_listeners(taskInfo.taskKey, result)
     end)
@@ -398,60 +481,61 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   end
   self.closeBound = true
 
-  game:BindToClose(function(closeReason)
-    local activeSessions = runtimeInstance and session_registry.list_active_sessions(runtimeInstance.registry) or {}
-    for _, session in ipairs(activeSessions) do
-      local beforeRelease, prerequisite = runtimeInstance:prepare_leave(session)
-      self:schedule_leave_save({
-        accountKey = session.accountKey,
-        entryId = session.entryId,
-        actorKind = session.actorKind,
-        beforeRelease = beforeRelease, prerequisite = prerequisite,
-      })
+  local started, report
+  local maxWait = self.store.shutdownWaitTimeoutSeconds
+  local waited = 0
+  local function drain(join)
+    while (self.outstandingTasks > 0 or (join and not report)) and waited < maxWait do
+      local interval = math.min(SHUTDOWN_POLL_INTERVAL_SECONDS, maxWait - waited)
+      local nextWait = waited + interval
+      self:_wait(interval)
+      waited = math.max(waited, nextWait, self:_now() - started)
     end
+  end
 
-    local tracker = self.store:begin_shutdown_tracking(self:_now())
+  local function shutdown(closeReason)
+    if self.closing then return drain(true) end
+    self.closing = true
+    started = self:_now()
+    self.closeDeadline = started + maxWait
+    runtimeInstance:begin_shutdown()
+    -- 对账回读还可能向另一账号投递写入，先等整个任务链空闲，再冻结离场清单。
+    drain()
+    local tracker = self.store:begin_shutdown_tracking(started)
     for _, task in ipairs(tracker.pendingTasks) do
-      if not self.inFlightSaveTasks[task.taskKey] then
-        local activeLease = self.store:get_active_lease(task.accountKey)
-        self:schedule_leave_save({
-          accountKey = task.accountKey,
-          entryId = task.entryId,
-          actorKind = activeLease and activeLease.actorKind or nil,
-        })
+      if not self.inFlightSaveTasks[task.taskKey] and waited < maxWait then
+        local session = session_registry.get_session(runtimeInstance.registry, task.accountKey)
+        if session and session.entryId == task.entryId then
+          task.beforeRelease, task.prerequisite = runtimeInstance:prepare_leave(session)
+        end
+        self:schedule_leave_save(task)
       end
     end
-
-    local waitedSeconds = 0
-    local maxWaitSeconds = self.store.shutdownWaitTimeoutSeconds
-    while waitedSeconds < maxWaitSeconds do
-      local pending = self.store:list_pending_save_tasks()
-      if #pending == 0 then
-        break
-      end
-      self:_wait(SHUTDOWN_POLL_INTERVAL_SECONDS)
-      waitedSeconds = waitedSeconds + SHUTDOWN_POLL_INTERVAL_SECONDS
-    end
-
-    -- 30 秒超时后仅将仍挂起的任务记为未决项，绝不二次同步执行已在途的异步释放。
-    local report = self.store:finalize_shutdown_tracking(tracker, {
-      nowSeconds = self:_now(),
-      elapsedSeconds = waitedSeconds,
+    drain()
+    report = self.store:finalize_shutdown_tracking(tracker, {
+      nowSeconds = self:_now(), elapsedSeconds = waited,
     })
     print(string.format(
       "[se-cannon100] bind_to_close reason=%s waited=%.1fs max=%ds completed=%d unresolved=%d",
-      tostring(closeReason),
-      report.elapsedSeconds,
-      report.maxWaitSeconds,
-      report.completedCount,
-      #report.unresolved
+      tostring(closeReason), report.elapsedSeconds, report.maxWaitSeconds, report.completedCount, #report.unresolved
     ))
-  end)
+  end
+
+  if game.ServerRestartScheduled then
+    game.ServerRestartScheduled:Connect(function(_, reason) shutdown(reason) end)
+  end
+  game:BindToClose(shutdown)
 end
 
 function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   local extra = type(extraHooks) == "table" and extraHooks or {}
   local composed = host_utils.shallow_copy_hooks(extra)
+
+  composed.onRegisterPlatformCallbacks = function(runtimeInstance)
+    bridge.runtime = runtimeInstance
+    subscribe(bridge, runtimeInstance)
+    safe_call(extra.onRegisterPlatformCallbacks, runtimeInstance)
+  end
 
   composed.requiresRecovery = function(accountKey, player)
     if type(extra.requiresRecovery) == "function" then
@@ -476,8 +560,19 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
     bridge.renewalAccumulatorSeconds = bridge.renewalAccumulatorSeconds + (tonumber(deltaTimeSim) or 0)
     if bridge.renewalAccumulatorSeconds >= RENEWAL_TICK_INTERVAL_SECONDS then
       bridge.renewalAccumulatorSeconds = 0
-      bridge:_spawn(function()
-        bridge.store:tick_renewals(bridge:_now())
+      bridge.store:tick_renewals(bridge:_now(), function(accountKey, entryId, renew)
+        local taskKey = make_save_task_key(accountKey, entryId)
+        bridge.store:enqueue_account_task(accountKey, entryId, nil, function()
+          local due = not bridge.inFlightSaveTasks[taskKey] and not bridge.closing
+          local renewed = renew(due and bridge:_now())
+          if renewed and not renewed.ok then
+            local lease = bridge.store:get_active_lease(accountKey)
+            if lease and bridge:_now() >= lease.expiresAtSeconds then
+              runtimeInstance:retire_entry(accountKey, entryId)
+            end
+          end
+        end)
+        bridge:_pump_account_queue(accountKey)
       end)
     end
     safe_call(extra.onSimulationStep, runtimeInstance, deltaTimeSim)

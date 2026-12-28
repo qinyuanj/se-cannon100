@@ -30,14 +30,8 @@ local function credited(runtime, flow, lease)
   if lease.entryId ~= flow.killerEntryId then return end
   local session = registry.get_session(runtime.registry, flow.killerAccountKey)
   if not session or session.entryId ~= lease.entryId then return end
-  local earned = 0
-  for _, item in ipairs(lease.profile.reconciliation.incomingKills) do
-    if item.killerEntryId == session.entryId and item.status == settlement.INCOMING.CREDITED then
-      earned = earned + item.beri
-    end
-  end
   local showing = session.combat.killReward
-  local fields = { bountyEarned = earned }
+  local fields = { bountyEarned = lease.profile.statistics.entry.bountyEarned }
   if not showing or showing.deathId == flow.deathId then
     fields.killReward = receipt(flow, "confirmed")
     if revival.xp_forfeited(lease.profile, flow.killerVoyageId, flow.hitOrder) then

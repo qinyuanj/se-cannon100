@@ -435,7 +435,8 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     }
   end
 
-  local spawned, reason = spawn_ship_for_session(state, session, nowSeconds)
+  local restoredVoyage = session.combat.shieldUntil and profileData.revivalSpawn.voyageId
+  local spawned, reason = spawn_ship_for_session(state, session, nowSeconds, restoredVoyage)
   if not spawned then
     session.recoveryStatus = constants.RECOVERY_STATUS.FAILED
     return { action = "capacity_full", reason = reason }

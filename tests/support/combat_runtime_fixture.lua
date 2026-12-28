@@ -26,7 +26,7 @@ function fixture.player(id)
   }
 end
 
-function fixture.start(serverHooks, clientHooks, dropFirst)
+function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix)
   local player = fixture.player("alpha")
   local bus = { player = player, now = 5, sent = {}, received = {} }
   local remote = { OnServerEvent = signal(), OnClientEvent = signal() }
@@ -57,7 +57,7 @@ function fixture.start(serverHooks, clientHooks, dropFirst)
       IsLoaded = function() return true end,
       GenerateGUID = function()
         serial = serial + 1
-        return "guid" .. serial
+        return (runPrefix or "") .. "guid" .. serial
       end,
     },
     print = function() end,

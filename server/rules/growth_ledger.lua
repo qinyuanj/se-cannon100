@@ -386,6 +386,7 @@ function LedgerMethods:credit_kill_reward(params, nowSeconds)
       end
 
       entry.status = kill_settlement.INCOMING.CREDITED
+      kill_settlement.count_credit(draft, entry)
       entry.creditedAtSeconds = nowSeconds
       entry.deferredUntilRevival = deferred
       return true, {
@@ -524,6 +525,10 @@ end
 local function freeze_death(draft, params, nowSeconds)
   local delaySeconds = params.reviveDelaySeconds or growth.revive_delay_seconds(draft.growth.level)
   local reviveAtSeconds = params.reviveAtSeconds or (nowSeconds + delaySeconds)
+  local stats = draft.statistics
+  stats.history.deaths = stats.history.deaths + 1
+  stats.entry.deaths = stats.entry.deaths + 1
+  if params.frozenBounty then kill_settlement.track_bounty(draft, params.frozenBounty) end
   draft.pendingDeath = {
     deathId = params.deathId,
     status = growth_ledger.DEATH_STATUS.PENDING,

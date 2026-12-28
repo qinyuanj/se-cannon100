@@ -73,6 +73,7 @@ function runtime.start(hooks)
   local spawnPoints = read_spawn_points(world)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
   local budgets = {}
+  local retiredPlayers = setmetatable({}, { __mode = "k" })
   local weaponQueue, personalMessages = {}, {}
   local progression = activeHooks.progression
   local revival = progression and progression.revival
@@ -426,7 +427,7 @@ function runtime.start(hooks)
     if queued then flush_personal() end
   end
 
-  function instance:submit_weapon_intent(sender, payload, now, options)
+  local function submit_intent(self, sender, payload, now, options)
     if fighting and type(payload) == "table" and payload.action == "repair" then
       local repairs = {}
       local known = begin_repair(repairs, sender, payload)
@@ -457,6 +458,11 @@ function runtime.start(hooks)
       queue_personal(sender.accountKey, result.message)
     end
     return result
+  end
+
+  function instance:submit_weapon_intent(sender, payload, now, options)
+    if self.closing then return { action = "rejected", reason = "server_closing" } end
+    return submit_intent(self, sender, payload, now, options)
   end
 
   local function bind_player_signals(accountKey, player)
@@ -502,6 +508,8 @@ function runtime.start(hooks)
   end
 
   local function connect_player(player, relay)
+    if instance.closing then return { action = "rejected", reason = "server_closing" } end
+    if retiredPlayers[player] then return { action = "ignored", reason = "stale_player" } end
     if not player then return { action = "ignored", reason = "missing_player" } end
     local accountKey = tostring(player.UserId)
     local previous = instance.playersByAccount[accountKey]
@@ -593,6 +601,20 @@ function runtime.start(hooks)
     cleanup_session(accountKey, player)
   end
 
+  function instance:retire_entry(accountKey, entryId)
+    local session = session_registry.get_session(registry, accountKey)
+    if not session or session.entryId ~= entryId or session.recoveryStatus ~= constants.RECOVERY_STATUS.READY then
+      return
+    end
+    local player = self.playersByAccount[accountKey]
+    if player then
+      retiredPlayers[player] = true
+      handle_player_removing(player)
+    else
+      cleanup_session(accountKey)
+    end
+  end
+
   -- 1) 先在 ReplicatedStorage 创建或复用同名 RemoteEvent 并绑定接收
   local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
   instance.remoteEvent = remote
@@ -600,9 +622,7 @@ function runtime.start(hooks)
     local stats = instance.syncStats
     instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
       function(player, payload)
-        if not player then
-          return
-        end
+        if not player or retiredPlayers[player] then return end
         local accountKey = tostring(player.UserId)
         local bound = instance.playersByAccount[accountKey]
         if bound ~= player then
@@ -723,34 +743,45 @@ function runtime.start(hooks)
     end
   end
 
-  if runService and runService.PostSimulation then
-    instance.serviceConnections[#instance.serviceConnections + 1] = runService.PostSimulation:Connect(function()
-      simulatedThrough = server_now()
-      local batch = weaponQueue
-      weaponQueue = {}
-      safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
-      if fighting then
-        local repairs = {}
-        for _, item in ipairs(batch) do
-          if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
-        end
-        if loot then loot:retry(instance, simulatedThrough) end
-        resolve_battle(simulatedThrough, repairs)
-      end
-      local manualWeapons = {}
+  local function process_batch()
+    simulatedThrough = server_now()
+    local batch = weaponQueue
+    weaponQueue = {}
+    safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
+    if fighting then
+      local repairs = {}
       for _, item in ipairs(batch) do
-        if not fighting or item.payload.action ~= "repair" then
-          local result = instance:submit_weapon_intent(item.sender, item.payload, simulatedThrough)
-          if item.payload.weapon and result and result.action == "receipt"
-            and result.message and result.message.accepted == true then
-            manualWeapons[item.sender.accountKey] = manualWeapons[item.sender.accountKey] or {}
-            manualWeapons[item.sender.accountKey][item.payload.weapon] = true
-          end
+        if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
+      end
+      if loot then loot:retry(instance, simulatedThrough) end
+      resolve_battle(simulatedThrough, repairs)
+    end
+    local manualWeapons = {}
+    local submit = instance.closing and submit_intent or instance.submit_weapon_intent
+    for _, item in ipairs(batch) do
+      if not fighting or item.payload.action ~= "repair" then
+        local result = submit(instance, item.sender, item.payload, simulatedThrough)
+        if item.payload.weapon and result and result.action == "receipt"
+          and result.message and result.message.accepted == true then
+          manualWeapons[item.sender.accountKey] = manualWeapons[item.sender.accountKey] or {}
+          manualWeapons[item.sender.accountKey][item.payload.weapon] = true
         end
       end
-      run_auto_aim(simulatedThrough, manualWeapons)
-      if revival then revival:step(instance, simulatedThrough) end
-    end)
+    end
+    if not instance.closing then run_auto_aim(simulatedThrough, manualWeapons) end
+    if revival then revival:step(instance, simulatedThrough) end
+  end
+
+  function instance:begin_shutdown()
+    if self.closing then return end
+    self.closing = true
+    safe_call(self.hooks.onShutdown, self)
+    self:stop()
+    if #weaponQueue > 0 then process_batch() end
+  end
+
+  if runService and runService.PostSimulation then
+    instance.serviceConnections[#instance.serviceConnections + 1] = runService.PostSimulation:Connect(process_batch)
   end
 
   if runService and runService.Heartbeat then
@@ -826,6 +857,7 @@ function runtime.start(hooks)
   end
 
   function instance:register_bot(botParams)
+    if self.closing then return { action = "rejected", reason = "server_closing" } end
     if not isStudio then
       return {
         action = "rejected",

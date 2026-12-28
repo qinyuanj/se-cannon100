@@ -148,6 +148,9 @@ local function build_step7(bus)
     alphaProfile.equipment.ammoId,
     contains(alphaProfile.equipment.owned, 2),
   })
+  local expected = { kills = 2, deaths = 0, bestStreak = 2, maxBounty = 105, bountyEarned = 120 }
+  assert.are.same(expected, alphaProfile.statistics.history)
+  assert.are.same(expected, alphaProfile.statistics.entry)
   assert.are.same({ 2, 0, 600, 600, 2, 120, 105 }, {
     alphaSession.combat.growth.level,
     alphaSession.combat.growth.experience,
@@ -308,6 +311,10 @@ describe("M1-C3 反杀与 M2 交接", function()
     assert.are.equal(2, #profile.reconciliation.incomingKills)
     assert.are.equal(0, #profile.deathHistory)
     assert.is_nil(profile.pendingDeath)
+    assert.are.same({ kills = 2, deaths = 0, bestStreak = 2, maxBounty = 105, bountyEarned = 120 },
+      profile.statistics.history)
+    assert.are.same({ kills = 0, deaths = 0, bestStreak = 0, maxBounty = 70, bountyEarned = 0 },
+      profile.statistics.entry)
     local combatAfterReentry = rejoined.combat
     assert.are.same({ 2, 0, { 10, 19 }, 320, 2, 600, 600, 0, 70, 0 }, {
       combatAfterReentry.growth.level,
@@ -331,6 +338,21 @@ describe("M1-C3 反杀与 M2 交接", function()
     })
 
     counter_kill(bus, { bounty = 70, balance = 120, streak = 0, earned = 0 })
+  end)
+
+  it("无统计字段的旧档按已确认击沉、阵亡和待处理记录恢复原值", function()
+    local bus = build_step7(start_handoff_runtime())
+    local old = bus:profile("alpha")
+    old.statistics, old.lease.entryId = nil, nil
+    for _, item in ipairs(old.reconciliation.incomingKills) do item.killerLevel = nil end
+    local migrated = assert(profile_schema.upgrade_profile(old))
+    assert.are.same({ kills = 2, deaths = 0, bestStreak = 2, maxBounty = 105, bountyEarned = 120 },
+      migrated.statistics.history)
+    local victim = bus:profile("bravo")
+    victim.statistics, victim.lease.entryId = nil, nil
+    migrated = assert(profile_schema.upgrade_profile(victim))
+    assert.are.equal(2, migrated.statistics.history.deaths)
+    assert.are.same(migrated, profile_schema.upgrade_profile(migrated))
   end)
 
   it("第 7 步存档离场后，同隔离域的 M2 存储连续冷读两档两次一致且可接管甲档", function()

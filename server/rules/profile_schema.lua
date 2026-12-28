@@ -5,6 +5,8 @@ local growth_rules = require("common.m2.growth")
 local equipment_rules = require("common.m2.equipment")
 local ship_stats = require("common.m2.ship_stats")
 
+local settlement = require("server.rules.kill_settlement")
+
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
   SCHEMA_VERSION = 2,
@@ -457,6 +459,7 @@ local function validate_reconciliation_records(records)
       and (entry.killerActorKind == nil or is_non_empty_string(entry.killerActorKind))
       and (entry.victimEpoch == nil or is_non_negative_integer(entry.victimEpoch))
       and (entry.killerEpoch == nil or is_non_negative_integer(entry.killerEpoch))
+      and (entry.killerLevel == nil or (is_positive_integer(entry.killerLevel) and entry.killerLevel <= profile_schema.MAX_LEVEL))
       and (entry.victimLevel == nil or is_positive_integer(entry.victimLevel))
       and (entry.victimStreak == nil or is_non_negative_integer(entry.victimStreak))
       and (entry.frozenBounty == nil or is_non_negative_integer(entry.frozenBounty))
@@ -518,6 +521,12 @@ local function valid_shop_records(entitlements)
   return true
 end
 
+local function valid_stats(stats)
+  return type(stats) == "table" and is_non_negative_integer(stats.kills)
+    and is_non_negative_integer(stats.deaths) and is_non_negative_integer(stats.bestStreak)
+    and is_non_negative_integer(stats.maxBounty) and is_non_negative_integer(stats.bountyEarned)
+end
+
 function profile_schema.validate_profile(record)
   if type(record) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
@@ -547,6 +556,12 @@ function profile_schema.validate_profile(record)
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
   if type(record.processedOps) ~= "table" then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
+
+  local stats = record.statistics
+  if stats ~= nil and (type(stats) ~= "table" or not valid_stats(stats.entry) or not valid_stats(stats.history)
+    or (record.lease.entryId ~= nil and not is_non_empty_string(record.lease.entryId))) then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
 
@@ -726,6 +741,7 @@ function profile_schema.upgrade_profile(record)
       end
     end
   end
+  if not draft.statistics then settlement.restore_statistics(draft, profile_schema.make_event_op_id) end
   local finalValid, finalReason = profile_schema.validate_profile(draft)
   if not finalValid then return nil, finalReason end
   return draft, nil

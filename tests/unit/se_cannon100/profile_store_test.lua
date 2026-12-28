@@ -173,6 +173,61 @@ describe("server.rules.profile_schema 与 profile_store", function()
     assert.is_true(backend.calls[1].withKeyInfo)
   end)
 
+  it("两名写入者按 30 秒租期、10 秒续约竞争，三种旧操作均不能覆盖新余额和学习顺序", function()
+    for _, released in ipairs({ true, false }) do
+      for _, late in ipairs({ "write", "renew", "release" }) do
+        local backend = datastore_fixture.new()
+        local function writer(tag)
+          return profile_store.new({
+            storage = backend:open_handle("se_cannon100_m0_test", "m0_scope_a", tag),
+            isolation = base_isolation(),
+          })
+        end
+        local a, b = writer("a"), writer("b")
+        local first = { accountKey = "alpha", entryId = "first", ownerId = "a" }
+        local second = { accountKey = "alpha", entryId = "second", ownerId = "b" }
+        assert.is_true(a:acquire_entry(first, 0).ok)
+        local guard = a:create_async_guard("alpha", "first")
+        assert.are.equal(0, #a:tick_renewals(9))
+        assert.are.equal(40, a:tick_renewals(10)[1].expiresAtSeconds)
+        if released then assert.is_true(a:release_entry(first, 11).ok) end
+        local now = released and 11 or 40
+        local win
+        backend:queue_update_fault("alpha", {
+          kind = "version_conflict", onConflictMutate = function() win = b:acquire_entry(second, now) end,
+        })
+        local lose = a:acquire_entry({ accountKey = "alpha", entryId = "next", ownerId = "next" }, now)
+        assert.are.equal("waiting_lease", lose.state)
+        assert.are.equal(2, win.epoch)
+        local updated = b:apply_account_mutation({
+          accountKey = "alpha", entryId = "second", opId = "buy",
+          mutator = function(draft)
+            draft.wallet.beriBalance = 320
+            draft.growth = { level = 2, xpQuarters = 0, skills = { 10, 19 }, choices = {} }
+            return true
+          end,
+        }, now + 1)
+        assert.is_true(updated.ok)
+        local result
+        if late == "write" then
+          result = a:record_test_progress({ accountKey = "alpha", entryId = "first", opId = "old" }, now + 2)
+        elseif late == "renew" then
+          result = a:renew_lease("alpha", "first", now + 2)
+        else
+          result = a:release_entry(first, now + 2)
+        end
+        assert.are.equal("cancelled", result.status)
+        local saved = a:read_account_profile(first).record
+        assert.are.same(updated.profile, saved)
+        assert.are.equal(320, saved.wallet.beriBalance)
+        assert.are.same({ 10, 19 }, saved.growth.skills)
+        assert.is_true(b:release_entry(second, now + 3).ok)
+        assert.is_true(a:acquire_entry(first, now + 4).ok)
+        assert.is_false(a:verify_async_guard(guard, "alpha", "first"))
+      end
+    end
+  end)
+
   it("双写入者争用：甲持有有效租约时乙等待，甲定期续期，到期后乙递增代次接管，甲迟到写入与释放均被取消", function()
     local backend = datastore_fixture.new()
     local storeA = profile_store.new({

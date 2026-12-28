@@ -239,7 +239,7 @@ function BridgeMethods:_enqueue_reconcile(
     local function stale_report()
       return expectedConnectionEpoch and not active_connection(runtimeInstance, accountKey, entryId, expectedConnectionEpoch)
     end
-    if stale_report() then return end
+    if stale_report() or not store:verify_async_guard(guard, accountKey, entryId) then return end
     local targetIds = businessId and { businessId } or catalog.ORDERED_BUSINESS_IDS
     local queryPlayer = runtimeInstance.playersByAccount and runtimeInstance.playersByAccount[accountKey] or player
     local queries = {}
@@ -289,6 +289,19 @@ function BridgeMethods:reconcile_on_entry(runtimeInstance, player, session)
   self:_enqueue_reconcile(runtimeInstance, player, session.accountKey, session.entryId, nil, "EntryReconcile")
 end
 
+local function handle_notice(bridge, runtime, player, session, rec, trigger)
+  if not rec.businessId then return end
+  local accountKey = tostring(player.UserId)
+  local lease = bridge.profileBridge.store:get_active_lease(accountKey)
+  if not session or not lease or lease.entryId ~= session.entryId or lease.expiresAtSeconds <= bridge:_now() then
+    bridge.profileBridge:_spawn(function()
+      bridge.profileBridge:notify_holder(accountKey, { businessId = rec.businessId })
+    end)
+  elseif rec.action == "trigger_reconcile" then
+    bridge:_enqueue_reconcile(runtime, player, accountKey, session.entryId, rec.businessId, trigger, rec.isBringInto)
+  end
+end
+
 function BridgeMethods:register_platform_callbacks(runtimeInstance)
   self.ledger:register_platform_callbacks_once(function()
     local svc = self.commodityService
@@ -314,17 +327,7 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
             isSimulated = false,
             nowSeconds = self:_now(),
           })
-          if rec.action == "trigger_reconcile" and rec.businessId and entryId then
-            self:_enqueue_reconcile(
-              runtimeInstance,
-              player,
-              accountKey,
-              entryId,
-              rec.businessId,
-              "GoodsPurchaseCompleted",
-              nil
-            )
-          end
+          handle_notice(self, runtimeInstance, player, session, rec, "GoodsPurchaseCompleted")
         end
       )
     end
@@ -347,17 +350,7 @@ function BridgeMethods:register_platform_callbacks(runtimeInstance)
             isSimulated = false,
             nowSeconds = self:_now(),
           })
-          if rec.action == "trigger_reconcile" and rec.businessId and entryId then
-            self:_enqueue_reconcile(
-              runtimeInstance,
-              consumePlayer,
-              accountKey,
-              entryId,
-              rec.businessId,
-              "CommodityObtain",
-              isBringInto == true
-            )
-          end
+          handle_notice(self, runtimeInstance, consumePlayer, session, rec, "CommodityObtain")
         end
       )
     end
@@ -375,6 +368,7 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
   local msgType = type(payload) == "table" and payload.type
   local validate = shopRequests[msgType]
   if not validate then return false end
+  if runtimeInstance.closing then return true end
   local accountKey = sender.accountKey
   if not validate(payload, accountKey, sender.actorKind) then return true end
   local session = active_connection(runtimeInstance, accountKey, payload.entryId, payload.connectionEpoch)
@@ -434,7 +428,8 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
     local expectedEpoch = session.connectionEpoch
     local guard = store:create_async_guard(accountKey, entryId)
     store:enqueue_account_task(accountKey, entryId, payload.operationId, function()
-      if not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
+      if not store:verify_async_guard(guard, accountKey, entryId)
+        or not active_connection(runtimeInstance, accountKey, entryId, expectedEpoch) then return end
       local params = {
         accountKey = accountKey, entryId = entryId, nowSeconds = self:_now(),
         action = payload.action, businessId = payload.businessId, operationId = payload.operationId,
@@ -469,6 +464,18 @@ end
 function commodity_bridge.compose_runtime_hooks(bridge, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
   local composed = host_utils.shallow_copy_hooks(base)
+
+  composed.onShutdown = function(runtimeInstance)
+    bridge:stop()
+    safe_call(base.onShutdown, runtimeInstance)
+  end
+
+  composed.onDeliveryNotice = function(runtimeInstance, lease, businessId)
+    local player = runtimeInstance.playersByAccount[lease.accountKey]
+    if player and catalog.find_by_business_id(bridge.envCatalog, businessId) then
+      bridge:_enqueue_reconcile(runtimeInstance, player, lease.accountKey, lease.entryId, businessId, "CrossServer")
+    end
+  end
 
   composed.onRegisterPlatformCallbacks = function(runtimeInstance)
     bridge:register_platform_callbacks(runtimeInstance)
