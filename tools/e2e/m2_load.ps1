@@ -29,7 +29,8 @@ function Invoke-M2Load {
     }
     $volley = Read-M2Load "fire()"
     Save-C3Step volley $volley
-    if ([int]$volley.cannon -ne 3 * ($size - 1) -or [int]$volley.torpedo -ne $size - 1) {
+    if ([int]$volley.volleyShips -ne $size -or [int]$volley.volleyPlayers -ne 1 -or
+        [int]$volley.cannon -ne 3 * $size -or [int]$volley.torpedo -ne $size) {
       throw "初始舰齐射数不符"
     }
     $firing = Wait-Duel {
@@ -46,6 +47,9 @@ function Invoke-M2Load {
     $closed = Wait-Duel {
       $sample = Read-M2Load
       if ($sample.cleaned -eq "true") { return $sample }
+      $report.load = $sample
+      Save-Report
+      Start-Sleep -Milliseconds 500
     } "清场未完成" 90
     Save-C3Step cleared $closed
   }

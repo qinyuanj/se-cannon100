@@ -60,11 +60,8 @@ end
 local function observe_fire(instance, sender, intent, at, options)
   local result = submit(instance, sender, intent, at, options)
   local salvo = result.action == "receipt" and result.message and result.message.salvo
-  if salvo then
-    local key = salvo.weapon
-    if intent.operationId:find(":auto_aim:", 1, true) then
-      key = key == "cannon" and "autoCannon" or "autoTorpedo"
-    end
+  if salvo and intent.operationId:find(":auto_aim:", 1, true) then
+    local key = salvo.weapon == "cannon" and "autoCannon" or "autoTorpedo"
     stats[key] = stats[key] + #salvo.inFlight
   end
   return result
@@ -117,7 +114,7 @@ function probe.fire()
   assert(batch and batch.phase == "formed" and not failure)
   batch.runner:log_roster()
   firing = now()
-  batch:fire(firing)
+  for key, value in pairs(batch:fire(firing)) do stats[key] = value end
   for _, session in ipairs(registry.list_active_sessions(reg)) do enable_aim(session) end
   return probe.read()
 end
@@ -152,6 +149,7 @@ function probe.read()
     "occupied=" .. occupied, "capacity=" .. registry.get_total_capacity(reg),
     "ships=" .. #ships, "units=" .. units, "outside=" .. outside,
     "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
+    "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #store:list_unresolved_saves(),
     "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
     "motionP95=" .. p95(motionMs), "battleP95=" .. p95(battleMs), "battleSteps=" .. #battleMs,
   }

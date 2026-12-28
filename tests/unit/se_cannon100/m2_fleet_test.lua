@@ -43,18 +43,26 @@ describe("M2 样板船队", function()
     end
     batch:fire(bus.now)
     assert.is_false(batch:fire(bus.now))
-    local shots = { cannon = 0, torpedo = 0 }
+    local shots = {}
     for _, shot in pairs(bus.runtime.areaState.shotsBySalvo) do
-      shots[shot.weapon] = shots[shot.weapon] + #shot.salvo.inFlight
+      assert.equal(bus.now, shot.salvo.firedAt)
+      local key = shot.salvo.voyageId
+      shots[key] = shots[key] or {}
+      assert.is_nil(shots[key][shot.weapon])
+      shots[key][shot.weapon] = #shot.salvo.inFlight
     end
-    assert.same({ cannon = 21, torpedo = 7 }, shots)
+    for _, ship in ipairs(ships) do
+      assert.same({ cannon = 3, torpedo = 1 }, shots[ship.voyageId])
+    end
     batch:stop()
     batch:stop()
     bus:flush_tasks()
     assert.equal(1, #controls.list_ships(bus.controller))
     assert.equal(1, registry.get_occupied_capacity(reg))
     assert.equal(2, registry.get_total_capacity(reg))
-    assert.is_nil(next(bus.runtime.areaState.shotsBySalvo))
+    for _, shot in pairs(bus.runtime.areaState.shotsBySalvo) do
+      assert.equal(registry.list_active_sessions(reg)[1].voyageId, shot.salvo.voyageId)
+    end
     assert.is_true(batch:cleared())
   end)
 

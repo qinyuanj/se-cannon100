@@ -115,14 +115,31 @@ end
 
 function fleet:fire(now)
   if self.phase ~= "formed" then return false end
+  local runtime = self.runner.runtime
+  local sessions = registry.list_active_sessions(runtime.registry)
+  assert(#sessions == self.size, "船队数量变化")
   self.phase = "firing"
-  for _, boat in ipairs(self.boats) do
+  local totals = { cannon = 0, torpedo = 0, volleyShips = 0, volleyPlayers = 0 }
+  for _, session in ipairs(sessions) do
     for _, weapon in ipairs({ "cannon", "torpedo" }) do
-      local result = self.runner:submit_weapon(boat.key, weapon, { now = now })
-      assert(result.accepted, result.reason)
+      local id = session.voyageId .. ":load:" .. weapon
+      local intent = assert(combat.build_weapon_intent(session.entryId, session.voyageId, id, {
+        weapon = weapon, aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1,
+      }, session.connectionEpoch))
+      local result = runtime:submit_weapon_intent(session, intent, now)
+      local receipt = result.action == "receipt" and result.message
+      assert(receipt and receipt.accepted, receipt and receipt.reason or result.action)
+      local salvo = receipt.salvo
+      assert(salvo.voyageId == session.voyageId and salvo.firedAt == now and salvo.weapon == weapon
+        and runtime.areaState.shotsBySalvo[salvo.id] == result.shot and #salvo.inFlight > 0, "齐射回执异常")
+      totals[weapon] = totals[weapon] + #salvo.inFlight
+    end
+    totals.volleyShips = totals.volleyShips + 1
+    if session.actorKind == constants.ACTOR_KINDS.PLAYER then
+      totals.volleyPlayers = totals.volleyPlayers + 1
     end
   end
-  return true
+  return totals
 end
 
 function fleet:stop()

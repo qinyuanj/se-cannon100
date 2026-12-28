@@ -23,11 +23,19 @@ function Set-M1Stage([string]$Stage, [string]$Scope, [bool]$Join) {
   foreach ($anchor in $bridge, $flag, $start) {
     if (-not $main.Contains($anchor)) { throw "请核对默认入口 $anchor" }
   }
-  $main = $main.Replace($bridge, @"
+  if ($Scope -cmatch '^m1_contest_load[a-z0-9]+$') {
+    $main = $main.Replace($bridge, @"
+assert(game:GetService("RunService"):IsStudio())
+local profileBridge = datastore_bridge.new({ testScope = "$Scope" })
+profileBridge.store = require("server.rules.profile_store").new({ isolation = profileBridge.isolation })
+"@)
+  } else {
+    $main = $main.Replace($bridge, @"
 local profileBridge = datastore_bridge.new({
   testScope = game:GetService("RunService"):IsStudio() and "$Scope" or nil,
 })
 "@)
+  }
   if ($Join) {
     $main = $main.Replace($flag, 'local LOCAL_BOT_TEST_ENABLED = true')
     $beforeJoin = @'
