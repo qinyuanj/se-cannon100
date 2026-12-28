@@ -4,6 +4,7 @@ local battle = require("server.rules.battle")
 local combat_geometry = require("server.rules.combat_geometry")
 local pickups = require("server.rules.pickups")
 local projectile = require("server.rules.projectile")
+local combat_regression = require("tests.support.m2_combat_regression")
 local ship_stats = require("common.domain.ship_stats")
 local scene = require("common.domain.scene_config").get_scene()
 
@@ -139,6 +140,26 @@ local function move_bottle(record, x, z)
 end
 
 describe("M2 交火负载：布局缓存、弹道裁剪与局部重算", function()
+  it("满阶百舰齐射的逐发命中、击沉与回收摘要与优化前基线逐位一致", function()
+    local result = combat_regression.run()
+    assert.are.equal(200, result.accepted)
+    assert.are.equal(2000, result.firedShots)
+    assert.are.equal(2000, result.impacts)
+    assert.are.same({ ship = 2000 }, result.kinds)
+    assert.are.equal(1000, result.hitEvents)
+    assert.are.equal(1000, result.victimHits)
+    assert.are.equal(100, result.sunk)
+    assert.are.equal(0, result.alive)
+    assert.are.equal(2000, result.recovered)
+    assert.are.equal(0, result.recoverFailures)
+    assert.are.equal(0, result.remainingShots)
+    assert.are.equal(0, result.remainingObjects)
+    assert.are.equal(0, result.cachedLayouts)
+    assert.are.equal(5100, result.ledgerLines)
+    -- 黄金摘要由同一场景在冻结基线 fcc24bd 上运行得到，当前优化实现须逐位复现。
+    assert.are.equal("cf0f5f27b65fd73c", result.outcomeHash)
+  end)
+
   it("齐射布局跨帧与帧内重算只求一次偏移，并与原函数逐分量一致", function()
     local original = ballistics.projectile_offset
     local multiShotCalls = {}
