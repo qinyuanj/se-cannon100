@@ -41,6 +41,7 @@ local finalSample, matched, autoMatched, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
 local windows = {}
+local frameBounds = {}
 local stats = {
   respawns = 0, redepartures = 0,
   steadySeconds = 0, idleSeconds = 0, steadyWrites = 0, steadyReturned = 0,
@@ -50,6 +51,13 @@ local stats = {
 local probe = {}
 
 local function now() return world:GetServerTime() end
+
+-- windows 的毫秒舍入会累积漂移，保留双端可直接比较的世界时刻。
+local function record_bounds(phase, first, last)
+  if last > first then
+    frameBounds[#frameBounds + 1] = string.format("%s:%.17g:%.17g", phase, first, last)
+  end
+end
 
 local function p95(samples)
   if #samples == 0 then return 0 end
@@ -91,6 +99,7 @@ local function finish_window(at)
   stats.targetShips, stats.windowShots = targets, shots
   local active = alive >= 2 and targets > 0 and shots > 0
   if active then
+    record_bounds("autoAim", window.start, at)
     stats.steadySeconds = stats.steadySeconds + seconds
     stats.steadyWrites = stats.steadyWrites + writes.writes - window.writes
     stats.steadyReturned = stats.steadyReturned + writes.returned - window.returned
@@ -261,6 +270,7 @@ end
 function probe.aim(redeploy)
   assert(firing and not aiming and not stopped and not failure)
   aiming = now()
+  record_bounds("volley", firing, aiming)
   returnToBattle = redeploy
   stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
   stats.volleyMax = battleMs[#battleMs] or 0
@@ -314,6 +324,7 @@ function probe.fire(deferAim)
   assert(batch and batch.phase == "formed" and not failure)
   batch.runner:log_roster()
   firing = now()
+  record_bounds("sailing", started, firing)
   profile:ProfileBegin("M2.volley")
   local ok, totals = pcall(batch.fire, batch, firing)
   stats.fireMs = profile:ProfileEnd()
@@ -392,6 +403,7 @@ function read_sample()
     "firedAt=" .. (firing or 0), "volleySeconds=" .. (firing and (aiming or at) - firing or 0),
     "alive=" .. alive, "aimSeconds=" .. (steady and at - steady or 0),
     "windows=" .. (#windows > 0 and table.concat(windows, ",") or "none"),
+    "frameBounds=" .. (#frameBounds > 0 and table.concat(frameBounds, ",") or "none"),
     "cleanupSeconds=" .. (stopped and now() - stopped or 0),
     "cleanupWrites=" .. (stopped and writes.writes - stopWrites or 0),
   }
