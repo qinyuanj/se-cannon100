@@ -36,8 +36,8 @@ if run:IsClient() then
   local model = ship:ToObjectSpace(root:GetPivot())
   assert(model.Position.Magnitude < POSE_TOLERANCE and (model.LookVector - Vector3.New(0, 0, 1)).Magnitude < POSE_TOLERANCE,
     "样船模型未跟随权威枢轴")
-  local ballistics = require("common.m1.ballistics")
-  local stats = require("common.m1.ship_stats").resolve(combat)
+  local ballistics = require("common.domain.ballistics")
+  local stats = require("common.domain.ship_stats").resolve(combat)
   local pose = { position = { x = 0, y = 0, z = 0 }, headingDeg = 0 }
   local salvo = ballistics.project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0).salvo
   local function gun_error(name, index)
@@ -94,7 +94,7 @@ local calibration = appearance_for(session.combat).calibration
 local deckError = check_deck(main.shipBody:get_ship_unit(account):GetPivot(), character, calibration)
 local route = main.routeTracker:get_route()
 local progress = main.routeTracker:get_progress(account)
-local berths = require("common.m1.scene_config").get_scene().harbor.berths
+local berths = require("common.domain.scene_config").get_scene().harbor.berths
 local atBerth = false
 for _, berth in ipairs(berths) do
   if (vector(berth) - vector(pose.position)).Magnitude < BERTH_TOLERANCE_METERS then atBerth = true end
@@ -130,5 +130,5 @@ return string.format(
     .. " clearance=%s route=%s berth=%s approach=%s op=%s",
   session.entryId, pose.voyageId, pose.position.x, pose.position.z, pose.headingDeg, pose.baseSpeed, tostring(pose.isMoving),
   progress and progress.passedCount or 0, session.confirmedProgress, route.progressDelta, deckError, clearance,
-  encode(route.checkpoints), tostring(atBerth), encode(require("common.m0.route_config").get_approach()),
+  encode(route.checkpoints), tostring(atBerth), encode(require("common.domain.route_config").get_approach()),
   progress and progress.opId or "none")

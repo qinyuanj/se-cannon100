@@ -1,4 +1,4 @@
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 local catalog_validator = require("server.rules.catalog_validator")
 
 describe("common.m0.catalog 与 server.rules.catalog_validator", function()

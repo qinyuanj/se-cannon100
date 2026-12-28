@@ -1,9 +1,9 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local local_bot = require("server.rules.local_bot")
 local profile_schema = require("server.rules.profile_schema")
-local telemetry_guard = require("server.rules.m4.telemetry_guard")
-local shutdown_orchestrator = require("server.rules.m4.shutdown_orchestrator")
-local soak_window = require("server.rules.m4.soak_window")
+local telemetry_guard = require("server.rules.telemetry_guard")
+local shutdown_orchestrator = require("server.rules.shutdown_orchestrator")
+local soak_window = require("server.rules.soak_window")
 
 describe("server.rules.m4.telemetry_guard (LogService 聚合器)", function()
   it("仅聚合错误与警告，按错误签名合并计数、附构建/运行/场景/操作编号并按确定性顺序导出", function()

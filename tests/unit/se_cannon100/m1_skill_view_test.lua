@@ -1,6 +1,6 @@
-local constants = require("common.m0.constants")
-local growth = require("common.m2.growth")
-local ship_stats = require("common.m2.ship_stats")
+local constants = require("common.core.constants")
+local growth = require("common.domain.growth")
+local ship_stats = require("common.domain.ship_stats")
 local skill_view = require("client.rules.skill_view")
 
 local function make_snapshot(options)

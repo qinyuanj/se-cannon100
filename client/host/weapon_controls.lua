@@ -1,5 +1,5 @@
 -- 武器只从 EUI 取得触点，摇杆和 WASD 仍由操船输入独立采样。
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local official_catalog = require("common.assets.official_catalog")
 local weapon_gesture = require("client.rules.weapon_gesture")
 

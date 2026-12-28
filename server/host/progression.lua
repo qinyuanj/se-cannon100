@@ -1,4 +1,4 @@
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local growth_ledger = require("server.rules.growth_ledger")
 local revival_flow = require("server.host.revival_flow")
 

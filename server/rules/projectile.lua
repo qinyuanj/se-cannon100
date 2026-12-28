@@ -1,4 +1,4 @@
-local ballistics = require("common.m1.ballistics")
+local ballistics = require("common.domain.ballistics")
 local geometry = require("server.rules.combat_geometry")
 local ship_grid = require("server.rules.ship_grid")
 local projectile = {}

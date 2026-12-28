@@ -18,7 +18,7 @@ local hull, presentation, camera, previousTarget
 local hullNamePrefix
 local cleanupProblems = {}
 local growth_module, ship_stats_module, manifest_module, presentation_module
-local weapons_module, m1_weapons_module, ballistics_module
+local weapons_module, ballistics_module
 
 local function token(value)
   return tostring(value):gsub("%s+", "_"):sub(1, 160)
@@ -221,12 +221,12 @@ local function run_case()
     "cannon_count_stat", ship.cannonCount)
   check(ship.torpedoCount == expectedTorpedo and ship_stats_module.torpedo_count(ship.hullTier) == expectedTorpedo,
     "torpedo_count_stat", ship.torpedoCount)
-  check(m1_weapons_module.shot_count("cannon", ship.hullTier) == expectedCannon
-    and m1_weapons_module.shot_count("torpedo", ship.hullTier) == expectedTorpedo, "shot_count_helper")
+  check(weapons_module.shot_count("cannon", ship.hullTier) == expectedCannon
+    and weapons_module.shot_count("torpedo", ship.hullTier) == expectedTorpedo, "shot_count_helper")
   if skinKey ~= "" then check(ship.skinKey == skinKey, "stats_skin_key", tostring(ship.skinKey)) end
 
   phase = "world"
-  hullNamePrefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX .. PROBE_PREFIX
+  hullNamePrefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX .. PROBE_PREFIX
   check(count_probe_hulls(world) == 0, "pre_residual_probe_hull")
   camera = game:GetService("CameraService").LiveCamera
   previousTarget = camera.TrackingUnit
@@ -381,13 +381,12 @@ if not (okRun and runService and type(runService.IsStudio) == "function"
 end
 
 local okRunEnv, runError = pcall(function()
-  growth_module = require("common.m2.growth")
-  ship_stats_module = require("common.m2.ship_stats")
+  growth_module = require("common.domain.growth")
+  ship_stats_module = require("common.domain.ship_stats")
   manifest_module = require("common.assets.migrated_manifest")
   presentation_module = require("client.host.ship_presentation")
-  weapons_module = require("common.m2.weapons")
-  m1_weapons_module = require("common.m1.weapons")
-  ballistics_module = require("common.m1.ballistics")
+  weapons_module = require("common.domain.weapons")
+  ballistics_module = require("common.domain.ballistics")
 end)
 if not okRunEnv then
   return PREFIX .. " ok=false err=module_require_failed phase=require cleanup=ok detail=" .. token(runError)

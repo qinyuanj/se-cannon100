@@ -1,7 +1,5 @@
-local m1_ship_stats = require("common.m1.ship_stats")
-local m1_weapons = require("common.m1.weapons")
-local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m2.weapons")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 
 local function resolve_with(overrides)
   local profile = {
@@ -57,19 +55,16 @@ describe("M2 武器数值与皮肤修正", function()
     assert.is_nil(weapons.direct_damage(14, 6))
   end)
 
-  it("M1 入口保留二级标识和弹种 1、2 限制，M2 快照放行五弹且低阶共享同一结果", function()
-    assert.are.equal(2, m1_ship_stats.M1_LEVEL_CAP)
-    for _, ammoId in ipairs({ 3, 4, 5 }) do
-      local shot, reason = m1_weapons.snapshot(resolve_with({ ammoId = ammoId }), "cannon", 1)
-      assert.is_nil(shot)
-      assert.are.equal("invalid_ammo", reason)
+  it("武器单一真源识别合法武器与五弹，按舰体阶数返回齐射与鱼雷数", function()
+    assert.is_true(weapons.is_known("cannon"))
+    assert.is_true(weapons.is_known("torpedo"))
+    assert.is_false(weapons.is_known("unknown"))
+    assert.are.equal(3, weapons.shot_count("cannon", 1))
+    assert.are.equal(18, weapons.shot_count("cannon", 7))
+    assert.are.equal(2, weapons.shot_count("torpedo", 7))
+    for ammoId = 1, 5 do
+      assert.is_true(weapons.is_cannon_ammo(ammoId))
       assert.is_not_nil(weapons.snapshot(resolve_with({ ammoId = ammoId }), "cannon", 1))
-    end
-    for _, ammoId in ipairs({ 1, 2 }) do
-      assert.are.same(
-        m1_weapons.snapshot(resolve_with({ ammoId = ammoId }), "cannon", 5),
-        weapons.snapshot(resolve_with({ ammoId = ammoId }), "cannon", 5)
-      )
     end
   end)
 

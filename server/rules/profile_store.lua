@@ -1,7 +1,7 @@
 -- 服务端账号主档持久化、持有权租约、串行写入队列与幂等恢复规则（纯 Lua，零引擎依赖）。
 -- 不变式：转换函数只做纯计算且无外部副作用；仅在只读确认为新玩家空值时建档；旧持有者迟到写入与释放一律取消。
-local constants = require("common.m0.constants")
-local growth = require("common.m2.growth")
+local constants = require("common.core.constants")
+local growth = require("common.domain.growth")
 local profile_schema = require("server.rules.profile_schema")
 local settlement = require("server.rules.kill_settlement")
 

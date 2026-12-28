@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local ammo_shop = require("client.rules.ammo_shop")
 local shop_view = require("client.rules.shop_view")
 

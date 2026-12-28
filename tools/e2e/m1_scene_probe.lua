@@ -2,11 +2,11 @@
 local run = game:GetService("RunService")
 assert(run:IsStudio() and run:IsServer(), "仅限 Studio 服务端")
 local banner = require("server.main").runtime.banner
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 local manifest = require("common.assets.migrated_manifest")
-local ballistics = require("common.m1.ballistics")
-local ship = require("common.m1.ship_stats").resolve({})
-local cannon = require("common.m1.weapons").snapshot(ship, "cannon", 0)
+local ballistics = require("common.domain.ballistics")
+local ship = require("common.domain.ship_stats").resolve({})
+local cannon = require("common.domain.weapons").snapshot(ship, "cannon", 0)
 local muzzle = manifest.get_entry(manifest.DEFAULT_SHIP_KEY).calibration.muzzleOffset
 local world = game:GetService("World")
 local island = assert(world:FindFirstChild(scene.island.name), "缺少宝箱岛")
@@ -55,8 +55,8 @@ for i, shot in ipairs(scene.island.shots) do
 end
 
 -- 先命中两处实物，避免过滤器失效时把所有门误判为畅通。
-local radius = require("common.m0.constants").SHIP_COLLISION_RADIUS
-local route = require("common.m0.route_config").get_default_route()
+local radius = require("common.core.constants").SHIP_COLLISION_RADIUS
+local route = require("common.domain.route_config").get_default_route()
 local north = route.checkpoints[1]
 local approach = Vector3.New(north.x, scene.sea.y, north.z)
 assert(physics:Spherecast(approach, radius, point(route.islandCenter) - approach, params), "未命中北岸")

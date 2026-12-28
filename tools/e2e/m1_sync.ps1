@@ -39,7 +39,7 @@ function Confirm-Session {
     $report.play_session = $status.play_session
     $report.map_id = $status.map_id
     Confirm-PlaytestWorkspace $status ${function:Invoke-SyncCli} $report.preflight
-    $version = & lua -e 'local c=require("common.m0.constants"); print(c.PROTOCOL_VERSION); print(c.BUILD_TAG)'
+    $version = & lua -e 'local c=require("common.core.constants"); print(c.PROTOCOL_VERSION); print(c.BUILD_TAG)'
     if ($LASTEXITCODE -ne 0 -or $version.Count -ne 2) { throw "无法读取仓库协议与构建标记" }
     $report.protocol, $report.build = $version
   }

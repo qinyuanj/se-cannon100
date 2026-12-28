@@ -1,4 +1,4 @@
-local protocol = require("common.m0.protocol")
+local protocol = require("common.protocol.protocol")
 local registry = require("server.rules.session_registry")
 local sync = require("client.rules.sync_client")
 
@@ -25,7 +25,7 @@ end
 
 describe("本人战斗同步", function()
   it("本人、公开舰船与齐射只接受合法阶数和该阶武器的原始弹序号", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local field = area.new(100)
     local server, sender, client = join()
@@ -83,7 +83,7 @@ describe("本人战斗同步", function()
   end)
 
   it("开火只上传有编号的点按、拖动或目标点意图，拒绝夹带的身份和裁定字段", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local _, _, client = join()
     local drag = { weapon = "cannon", aimMode = "drag", direction = { x = 0.6, z = 0.8 }, rangeFraction = 0 }
     local request = sync.weapon_intent(client, drag, 0).message
@@ -237,7 +237,7 @@ describe("本人战斗同步", function()
 
   it("舰船移动触发视距重算但纯位置不补包，入视出视、重拉与状态变化附带最新位置", function()
     local area = require("server.rules.area_sync")
-    local combat_protocol = require("common.m1.combat_protocol")
+    local combat_protocol = require("common.protocol.combat_protocol")
     local field = area.new(10)
     local session = {
       entryId = "entry-observer", voyageId = "observer", connectionEpoch = 1,
@@ -347,7 +347,7 @@ describe("本人战斗同步", function()
     area.publish(field, volley)
     local request = sync.request_area(client, 5).message
     sync.handle_server_message(client, area.refresh(field, near, 5, request), 5)
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local remote = area.refresh(field, far, 5, combat.build_area_request(far, "far"))
     assert.are.same({}, remote.objects)
     ship.hp = 350
@@ -376,7 +376,7 @@ describe("本人战斗同步", function()
   end)
 
   it("宝箱移除随同一增量公布胜者，附近可见，远处与重发不重复播报", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local field = area.new(100)
     local _, _, client = join()
@@ -407,7 +407,7 @@ describe("本人战斗同步", function()
   end)
 
   it("漏收带归属的增量后版本跳号，修复快照只补原缺口且不重播命中", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local field = area.new(100)
     local _, _, client = join()
@@ -460,7 +460,7 @@ describe("本人战斗同步", function()
   end)
 
   it("心跳发现漏收归属后，丢失的修复快照可按原请求重取，应用后不再回放", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local field = area.new(100)
     local _, _, client = join()
@@ -513,7 +513,7 @@ describe("本人战斗同步", function()
   end)
 
   it("原请求、离场重进、换航次与换代连接都不回放旧归属", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local function missed_claim()
       local field = area.new(100)
@@ -568,7 +568,7 @@ describe("本人战斗同步", function()
   end)
 
   it("视距外、超过保留时限与超过数量上限的归属不补发", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
     local server, _, client = join()
     local near = registry.get_session(server, "alpha")
@@ -621,7 +621,7 @@ describe("本人战斗同步", function()
   end)
 
   it("区域请求与修复标记保持可选且拒绝伪造的修复快照", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local server, _, client = join()
     local observer = registry.get_session(server, "alpha")
     local request = combat.build_area_request(observer, "probe")
@@ -668,7 +668,7 @@ describe("本人战斗同步", function()
   end)
 
   it("拾取结果仅下发本人，拒收伪造的行号、额外字段和非法截止时间", function()
-    local combat = require("common.m1.combat_protocol")
+    local combat = require("common.protocol.combat_protocol")
     local state = {
       cooldowns = {}, boostUntil = 14, stormUntil = 17, rainUntil = 9,
       pickup = { id = "b:7", row = 17, status = "confirmed", at = 7, moved = false },

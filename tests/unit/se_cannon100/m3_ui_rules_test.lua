@@ -1,7 +1,7 @@
 -- M3-D1 UI 纯规则单测：金额进位、主屏多分辨率布局、五固定弹位、统计/活动/广播与船顶称号视图。
 
 describe("M3-D1 金额严格进位与精确明细格式化", function()
-  local currency = require("common.m3.currency_format")
+  local currency = require("common.core.currency_format")
 
   it("严格超过 10,000 才进位：覆盖万/亿/兆全部边界值", function()
     assert.are.equal("0 万贝里", currency.format_compact(0))
@@ -54,7 +54,7 @@ describe("M3-D1 金额严格进位与精确明细格式化", function()
 end)
 
 describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
-  local hud_layout = require("client.rules.m3.hud_layout")
+  local hud_layout = require("client.rules.hud_layout")
 
   it("五固定弹位顺序为实心弹(2)、霰弹(1)、链弹(3)、爆破弹(4)、燃烧弹(5)，新档默认选中第 2 格霰弹", function()
     assert.are.same({ 2, 1, 3, 4, 5 }, hud_layout.AMMO_SLOT_ORDER)
@@ -175,10 +175,10 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
 end)
 
 describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史贡献榜兜底", function()
-  local stats_view = require("client.rules.m3.stats_panel_view")
+  local stats_view = require("client.rules.stats_panel_view")
 
   it("声明实时五榜与共用九列定义，与 common.m3.bounty_rules 单一真源完全一致", function()
-    local bounty_rules = require("common.m3.bounty_rules")
+    local bounty_rules = require("common.domain.bounty_rules")
     assert.are.equal(5, #stats_view.REALTIME_TABS)
     assert.are.equal(bounty_rules.BOARDS.BOUNTY, stats_view.REALTIME_TABS[1].id)
     assert.are.equal("海贼王", stats_view.REALTIME_TABS[1].leaderTitle)
@@ -318,7 +318,7 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
 end)
 
 describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/粉丝团）", function()
-  local activity_view = require("client.rules.m3.activity_panel_view")
+  local activity_view = require("client.rules.activity_panel_view")
 
   it("七日签到、赞藏订与邀新五档奖励数值与策划真源完全一致", function()
     assert.are.same({ 100, 200, 300, 500, 700, 1000, 1500 }, activity_view.SIGN_IN_REWARDS)
@@ -450,10 +450,10 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
 end)
 
 describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", function()
-  local broadcast_view = require("client.rules.m3.broadcast_banner_view")
+  local broadcast_view = require("client.rules.broadcast_banner_view")
 
   it("船顶五榜称号按固定顺序排列后再排临时称号，且严格比名字大 3 字号、红字金边并显式区分体积与单轴缩放", function()
-    local bounty_rules = require("common.m3.bounty_rules")
+    local bounty_rules = require("common.domain.bounty_rules")
     assert.are.equal(1.5, broadcast_view.GODLIKE_VOLUME_FACTOR)
     assert.is_near(bounty_rules.GODLIKE_AXIS_SCALE, broadcast_view.GODLIKE_AXIS_SCALE, 1e-12)
     assert.is_nil(broadcast_view.GODLIKE_SCALE_MULTIPLIER)
@@ -518,7 +518,7 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
   end)
 
   it("32 级甲终结 11 连杀乙时先播终结广播（绿击沉者红目标）再播新连杀广播", function()
-    local bounty_rules = require("common.m3.bounty_rules")
+    local bounty_rules = require("common.domain.bounty_rules")
     local banners = broadcast_view.build_kill_broadcasts({
       killerName = "甲",
       killerStreak = 5,
@@ -552,7 +552,7 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
   end)
 
   it("覆盖单边边界（1 杀榜首无广播、无榜首 5 杀仅终结广播、10/11 杀超神模板）与走马灯队列步进", function()
-    local bounty_rules = require("common.m3.bounty_rules")
+    local bounty_rules = require("common.domain.bounty_rules")
     local noBanner = broadcast_view.build_kill_broadcasts({
       killerName = "新手",
       killerStreak = 1,
@@ -604,15 +604,15 @@ describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", func
 end)
 
 describe("M3 前后端零契约漂移集成校验（真实服务端/公共输出直传客户端视图）", function()
-  local bounty_rules = require("common.m3.bounty_rules")
-  local history_rank_schema = require("common.m3.history_rank_schema")
-  local activity_catalog = require("common.m3.activity_catalog")
-  local live_leaderboard = require("server.rules.m3.live_leaderboard")
-  local activity_ledger = require("server.rules.m3.activity_ledger")
-  local hud_layout = require("client.rules.m3.hud_layout")
-  local stats_view = require("client.rules.m3.stats_panel_view")
-  local broadcast_view = require("client.rules.m3.broadcast_banner_view")
-  local activity_view = require("client.rules.m3.activity_panel_view")
+  local bounty_rules = require("common.domain.bounty_rules")
+  local history_rank_schema = require("common.domain.history_rank_schema")
+  local activity_catalog = require("common.domain.activity_catalog")
+  local live_leaderboard = require("server.rules.live_leaderboard")
+  local activity_ledger = require("server.rules.activity_ledger")
+  local hud_layout = require("client.rules.hud_layout")
+  local stats_view = require("client.rules.stats_panel_view")
+  local broadcast_view = require("client.rules.broadcast_banner_view")
+  local activity_view = require("client.rules.activity_panel_view")
 
   it("live_leaderboard 真实榜单行、玩家快照与双广播载荷零转译直传三大客户端视图", function()
     local lb = live_leaderboard.new()

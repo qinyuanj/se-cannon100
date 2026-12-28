@@ -1,9 +1,9 @@
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local sync_client = require("client.rules.sync_client")
 
-local ship_stats = require("common.m2.ship_stats")
+local ship_stats = require("common.domain.ship_stats")
 local shop_view = {}
 
 local STATUS_LABELS = {
@@ -477,8 +477,8 @@ shop_view.AMMO_SHOP_ORDER = ammo_shop.ORDER
 shop_view.AMMO_SHOP_NAMES = ammo_shop.NAMES
 shop_view.AMMO_SHOP_PRICES = ammo_shop.PRICES
 
-function shop_view.new_ammo_shop()
-  return ammo_shop.new()
+function shop_view.new_ammo_shop(opts)
+  return ammo_shop.new(opts)
 end
 
 function shop_view.apply_ammo_shop_snapshot(state, snapshot, now)

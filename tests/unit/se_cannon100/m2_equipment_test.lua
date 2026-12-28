@@ -1,7 +1,6 @@
-local growth = require("common.m2.growth")
-local equipment = require("common.m2.equipment")
-local ship_stats = require("common.m2.ship_stats")
-local m1_ship_stats = require("common.m1.ship_stats")
+local growth = require("common.domain.growth")
+local equipment = require("common.domain.equipment")
+local ship_stats = require("common.domain.ship_stats")
 
 local function first_index(minimum)
   return minimum
@@ -224,11 +223,9 @@ describe("M2 28 件配件与整船属性", function()
     assert.are.equal(3750, ship_stats.adjust_hp(3000, bare, withArmor))
   end)
 
-  it("M1 封顶时沿用同一套血量、舰体与技能计算", function()
-    assert.are.equal(2, m1_ship_stats.M1_LEVEL_CAP)
+  it("低阶封顶时沿用同一套血量、舰体与技能计算", function()
     local profile = { level = 2, skills = { 10, 19 }, ammoId = 2 }
-    local ship = m1_ship_stats.resolve(profile)
-    assert.are.same(ship_stats.resolve(profile), ship)
+    local ship = ship_stats.resolve(profile)
     assert.are.same({ 600, 1, 3, 1 }, { ship.maxHp, ship.hullTier, ship.cannonCount, ship.torpedoCount })
   end)
 end)

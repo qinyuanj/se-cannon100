@@ -1,6 +1,6 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local scene_config = require("common.m1.scene_config")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local scene_config = require("common.domain.scene_config")
 local session_registry = require("server.rules.session_registry")
 
 local HULL_RADIUS = constants.SHIP_COLLISION_RADIUS

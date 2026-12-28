@@ -1,9 +1,9 @@
 -- 服务端商品目录与平台回调薄装配层（仅宿主胶水，不含模拟发货后门）。
 -- 不变式：全服仅注册一次 GoodsPurchaseCompleted 与 CommodityObtain；
 -- 回调与客户端上报只触发服务端查询核对；真实玩家严格走 CommodityService，机器人模拟返回值仅限 LOCAL_BOT。
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local profile_schema = require("server.rules.profile_schema")

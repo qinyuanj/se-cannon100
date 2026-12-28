@@ -1,8 +1,8 @@
 -- 服务端 Studio 本地机器人薄装配层：读取 RunService:IsStudio() 与显式测试开关，
 -- 仅在双条件满足时经真实 runtime/ship_body/datastore_bridge/route_tracker/commodity_bridge 接入机器人。
-local constants = require("common.m0.constants")
-local combat = require("common.m1.combat_protocol")
-local scene_config = require("common.m1.scene_config")
+local constants = require("common.core.constants")
+local combat = require("common.protocol.combat_protocol")
+local scene_config = require("common.domain.scene_config")
 local host_utils = require("server.host.host_utils")
 local autonomous_bot = require("server.rules.autonomous_bot")
 local duel_bot = require("server.rules.duel_bot")

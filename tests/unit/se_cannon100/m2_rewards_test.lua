@@ -1,5 +1,5 @@
-local growth = require("common.m2.growth")
-local rewards = require("common.m2.rewards")
+local growth = require("common.domain.growth")
+local rewards = require("common.domain.rewards")
 
 local expectedPools = {
   chest = {

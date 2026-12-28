@@ -1,7 +1,7 @@
 local profile_schema = require("server.rules.profile_schema")
-local growth = require("common.m2.growth")
-local equipment = require("common.m2.equipment")
-local weapons = require("common.m2.weapons")
+local growth = require("common.domain.growth")
+local equipment = require("common.domain.equipment")
+local weapons = require("common.domain.weapons")
 local revival_rules = require("server.rules.revival")
 local kill_settlement = require("server.rules.kill_settlement")
 

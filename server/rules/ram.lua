@@ -1,4 +1,4 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 
 local ram = {}
 

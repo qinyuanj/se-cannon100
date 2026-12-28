@@ -1,10 +1,10 @@
 -- 服务端引擎薄装配层：严格按「建 RemoteEvent 并绑定接收 → 平台回调 → 玩家加入/离开 → GetPlayers 补齐」启动。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local battle = require("server.rules.battle")
 local auto_aim_rule = require("server.rules.auto_aim")
 local pickup_flow = require("server.host.pickup_flow")

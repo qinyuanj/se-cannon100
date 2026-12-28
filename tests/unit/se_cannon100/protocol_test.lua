@@ -1,5 +1,5 @@
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 
 describe("common.m0.protocol 双端启动信息与消息契约", function()
   it("双端启动横幅包含仓库标识、构建标记、协议版本、所在端、试玩会话与运行编号", function()

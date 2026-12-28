@@ -179,8 +179,8 @@ if ($Resume) {
 } else {
   if (Test-Path -LiteralPath $indexPath) { throw "已存在 $indexPath，使用 -Resume 或另选结果目录" }
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-  $build = & lua -e 'print(require("common.m0.constants").BUILD_TAG)'
-  $protocol = & lua -e 'print(require("common.m0.constants").PROTOCOL_VERSION)'
+  $build = & lua -e 'print(require("common.core.constants").BUILD_TAG)'
+  $protocol = & lua -e 'print(require("common.core.constants").PROTOCOL_VERSION)'
   $suite = [ordered]@{
     head = $head; sourceHash = $sourceHash; build = $build; protocol = $protocol; map = $map; mode = "SE Studio PC"
     manualReview = [ordered]@{ pacing = "pending"; impact = "pending"; controls = "pending" }

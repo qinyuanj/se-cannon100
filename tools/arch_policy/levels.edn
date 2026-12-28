@@ -1,0 +1,7 @@
+; 架构层序与同层分组唯一真源（由内向外，6 层标准名，外锚 spoke/data 于 host 层）。
+{:levels [[:common.assets :common.core]
+          [:common.domain]
+          [:common.protocol]
+          [:client.rules :server.rules]
+          [:client.host :server.host :common.packages.spoke :data]
+          [:client.main :server.main]]}

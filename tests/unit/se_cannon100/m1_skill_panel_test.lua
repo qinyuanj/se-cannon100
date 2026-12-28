@@ -1,5 +1,5 @@
 local signal = require("tests.support.ordered_signal")
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local skill_view = require("client.rules.skill_view")
 
 local vec = function(x, y)

@@ -1,6 +1,6 @@
 -- 客户端引擎薄装配层：先注册 RemoteEvent 监听再请求本人快照，场景/角色/网络独立就绪。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
 local sync_client = require("client.rules.sync_client")
 
 local runtime = {}

@@ -1,5 +1,13 @@
 {:sources [{:lang :lua :root "client" :prefix "client"}
-          {:lang :lua :root "common" :prefix "common"}
-          {:lang :lua :root "server" :prefix "server"}]
+           {:lang :lua :root "common" :prefix "common" :exclude ["packages"]}
+           {:lang :lua :root "server" :prefix "server"}]
+ :exclude ["_trigger"]
+ :foreign [:common.packages.spoke.api :data.CustomAsset]
  :hierarchical true
+ :levels [[:common.assets :common.core]
+          [:common.domain]
+          [:common.protocol]
+          [:client.rules :server.rules]
+          [:client.host :server.host :common.packages.spoke :data]
+          [:client.main :server.main]]
  :out "docs/uml/se-cannon100.edn"}

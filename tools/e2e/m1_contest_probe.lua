@@ -102,12 +102,12 @@ local function state_fields(current, add)
   add("moved", pickup and pickup.moved)
   add("wallet", state.growth and state.growth.balance)
   add("progress", state.growth and state.growth.experience)
-  add("goal", state.growth and require("common.m2.growth").level_info(state.growth.level).xpToNext)
+  add("goal", state.growth and require("common.domain.growth").level_info(state.growth.level).xpToNext)
   add("diamondView", current.entitlements and current.entitlements.diamondBalance)
   add("cannon", state.cooldowns.cannon)
   add("torpedo", state.cooldowns.torpedo)
-  local ship = require("common.m1.ship_stats").resolve(state)
-  add("reload", require("common.m2.weapons").cooldown("cannon", ship.level, ship.learned))
+  local ship = require("common.domain.ship_stats").resolve(state)
+  add("reload", require("common.domain.weapons").cooldown("cannon", ship.level, ship.learned))
   add("chosen", state.growth and table.concat(state.growth.skills, ","))
   add("choices", state.growth and table.concat(state.growth.choices, ","))
 end
@@ -204,10 +204,10 @@ function probe.read(side)
 end
 
 function probe.island_mark(heading, state)
-  local center = require("common.m1.scene_config").get_scene().island.chest
+  local center = require("common.domain.scene_config").get_scene().island.chest
   local pose = { headingDeg = heading, position = { x = 0, y = 0, z = 0 } }
-  local stats = require("common.m1.ship_stats").resolve(state)
-  local shot = require("common.m1.ballistics").project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0)
+  local stats = require("common.domain.ship_stats").resolve(state)
+  local shot = require("common.domain.ballistics").project(stats, pose, { weapon = "cannon", aimMode = "tap" }, 0)
   local angle = math.rad(heading)
   local dx, dz = math.sin(angle), math.cos(angle)
   -- 满程前 1.75 米时炮弹下降到箱体高度。
@@ -260,7 +260,7 @@ if not server then
   local purchaseObserver
   function probe.replay_purchase()
     local request = assert(main.shopProbe.lastPurchase, "先用配件商店购买实心弹")
-    local receiptType = require("common.m0.constants").MESSAGE_TYPES.SHIP_ACTION_RECEIPT
+    local receiptType = require("common.core.constants").MESSAGE_TYPES.SHIP_ACTION_RECEIPT
     probe.purchaseReply = "pending"
     purchaseObserver = runtime.remoteEvent.OnClientEvent:Connect(function(message)
       if type(message) == "table" and message.type == receiptType and message.operationId == request.operationId
@@ -302,7 +302,7 @@ end
 local store = main.profileStore
 local area = require("server.rules.area_sync")
 local sea = runtime.pickups
-local combat_protocol = require("common.m1.combat_protocol")
+local combat_protocol = require("common.protocol.combat_protocol")
 local originalMutation = store.apply_account_mutation
 local override = rawget(store, "apply_account_mutation")
 local originalRng = main.progression.ledger.rng
@@ -488,7 +488,7 @@ function probe.hp(side, amount)
   require_debug_scope()
   local current = session(side)
   assert(amount > 0 and amount <= current.combat.maxHp and not current.combat.death)
-  local state = require("common.m1.combat_protocol").copy(current.combat)
+  local state = require("common.protocol.combat_protocol").copy(current.combat)
   state.hp = amount
   assert(runtime:update_combat_state(current, state))
   return probe.read(side)

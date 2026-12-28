@@ -1,6 +1,6 @@
 -- 客户端只输出瞄准意图，具体射程和发射条件由战斗规则解释。
 local input_mapper = require("client.rules.input_mapper")
-local weapons = require("common.m1.weapons")
+local weapons = require("common.domain.weapons")
 local weapon_gesture = {}
 weapon_gesture.__index = weapon_gesture
 

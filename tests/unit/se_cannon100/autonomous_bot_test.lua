@@ -1,5 +1,5 @@
-local route_config = require("common.m0.route_config")
-local scene_config = require("common.m1.scene_config")
+local route_config = require("common.domain.route_config")
+local scene_config = require("common.domain.scene_config")
 local autonomous_bot = require("server.rules.autonomous_bot")
 
 local scene = scene_config.get_scene()

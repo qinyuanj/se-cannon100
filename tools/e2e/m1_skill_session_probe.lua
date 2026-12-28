@@ -140,10 +140,10 @@ local runtime = main.runtime
 local world = game:GetService("World")
 local pickups = runtime.pickups
 local pickup_sea = require("server.rules.pickup_sea")
-local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m2.weapons")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 local effects = require("server.rules.continuous_effects")
-local growth = require("common.m2.growth")
+local growth = require("common.domain.growth")
 
 local probe = {}
 local playerKey, botKey

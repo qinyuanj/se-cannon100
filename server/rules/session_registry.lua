@@ -1,12 +1,12 @@
 -- 服务端唯一入场、出船、身份去重与泊位分配规则（纯 Lua，零引擎依赖）。
 -- 同一 accountKey 始终最多拥有一个有效入场与一艘船。玩家席位由本图出生点配置决定。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local combat = require("common.m1.combat_protocol")
-local ship_stats = require("common.m1.ship_stats")
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local combat = require("common.protocol.combat_protocol")
+local ship_stats = require("common.domain.ship_stats")
 local revival = require("server.rules.revival")
 local berth_allocator = require("server.rules.berth_allocator")
-local harbor_geometry = require("common.m1.harbor_geometry")
+local harbor_geometry = require("common.domain.harbor_geometry")
 local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}

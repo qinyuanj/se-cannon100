@@ -1,5 +1,5 @@
-local equipment = require("common.m2.equipment")
-local weapons = require("common.m2.weapons")
+local equipment = require("common.domain.equipment")
+local weapons = require("common.domain.weapons")
 local combat_view = require("client.rules.combat_view")
 
 local ammo_shop = {}
@@ -15,7 +15,6 @@ local categoryNames = {
   ammo = "弹药", sail = "船帆", armor = "装甲", cannon = "火炮", torpedo = "鱼雷", ram = "撞角",
 }
 ammo_shop.CATEGORIES = {}
-local icons = {}
 ammo_shop.NAMES = {}
 ammo_shop.PRICES = {}
 for _, id in ipairs(ammo_shop.ORDER) do
@@ -27,7 +26,7 @@ for _, id in ipairs(ammo_shop.ORDER) do
   end
   group.ids[#group.ids + 1] = id
   ammo_shop.PRICES[id] = info.price
-  ammo_shop.NAMES[id], icons[id] = combat_view.accessory(id)
+  ammo_shop.NAMES[id] = combat_view.accessory(id)
 end
 
 local REASON_TEXTS = {
@@ -131,8 +130,9 @@ local function clear_transient(state)
   state.lastConfirmedPurchase = nil
 end
 
-function ammo_shop.new()
+function ammo_shop.new(opts)
   return {
+    customImages = opts and opts.customImages or nil,
     open = false,
     deathShopNotified = false,
     hasSnapshot = false,
@@ -609,10 +609,11 @@ local function project_item(state, ammoId, active)
   end
   local switchLabel = selected and "已装配" or (selectPending and "切换中" or "切弹")
 
+  local _, icon = combat_view.accessory(ammoId, state.customImages)
   return {
     ammoId = ammoId,
     name = ammo_shop.NAMES[ammoId],
-    icon = icons[ammoId],
+    icon = icon,
     detail = item_detail(info, quote, disabled, active, state.skin),
     price = price,
     available = available,

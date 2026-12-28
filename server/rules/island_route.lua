@@ -1,6 +1,6 @@
 -- 服务端绕「海岛2」测试航线跟踪与确定性操作编号派生规则（纯 Lua，零引擎依赖）。
 -- 不变式：按 (accountKey, entryId, voyageId) 严格有序推进检查点；同一次出船仅首次完成派生唯一 opId。
-local route_config = require("common.m0.route_config")
+local route_config = require("common.domain.route_config")
 local session_registry = require("server.rules.session_registry")
 
 local island_route = {

@@ -1,12 +1,12 @@
 -- 服务端本地机器人自主决策状态机（纯 Lua，零引擎依赖）。
 -- 只读取权威位姿、战斗状态与海域对象，输出操控或武器意图；不直接改血、瞬移、发奖或记账。
-local constants = require("common.m0.constants")
-local route_config = require("common.m0.route_config")
-local ballistics = require("common.m1.ballistics")
-local combat_protocol = require("common.m1.combat_protocol")
-local harbor_geometry = require("common.m1.harbor_geometry")
-local ship_stats = require("common.m1.ship_stats")
-local weapons = require("common.m2.weapons")
+local constants = require("common.core.constants")
+local route_config = require("common.domain.route_config")
+local ballistics = require("common.domain.ballistics")
+local combat_protocol = require("common.protocol.combat_protocol")
+local harbor_geometry = require("common.domain.harbor_geometry")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 local continuous_effects = require("server.rules.continuous_effects")
 
 local autonomous_bot = {}

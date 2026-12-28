@@ -1,5 +1,5 @@
 local run = require("tools.e2e.m1_scene")
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 local vector = require("tests.support.ship_probe_fixture").vector
 local function quaternion(x, y, z, w)
   return setmetatable({ x = x, y = y, z = z, w = w }, { __mul = function(_, value) return value end })

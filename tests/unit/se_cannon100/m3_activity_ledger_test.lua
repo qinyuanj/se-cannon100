@@ -1,7 +1,7 @@
-local activity_catalog = require("common.m3.activity_catalog")
-local commerce_catalog = require("common.m3.commerce_catalog")
-local activity_ledger = require("server.rules.m3.activity_ledger")
-local commerce_audit = require("server.rules.m3.commerce_audit")
+local activity_catalog = require("common.domain.activity_catalog")
+local commerce_catalog = require("common.domain.commerce_catalog")
+local activity_ledger = require("server.rules.activity_ledger")
+local commerce_audit = require("server.rules.commerce_audit")
 
 -- 基准时刻：2026-01-01 00:00:00 UTC+8（即 2025-12-31 16:00:00 UTC = 1767196800）
 local DAY1_START_UTC8 = 1767196800

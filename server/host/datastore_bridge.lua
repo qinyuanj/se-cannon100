@@ -1,5 +1,5 @@
 -- 服务端 DataStore 薄装配层：桥接 SE DataStoreService、BindToClose 30 秒汇合与本地快照降级标注。
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local host_utils = require("server.host.host_utils")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")

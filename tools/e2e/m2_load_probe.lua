@@ -8,13 +8,13 @@ if main.loadProbe then return main.loadProbe.read() end
 local fleet = require("server.host.bot_fleet")
 local runner = require("server.host.bot_runner")
 local registry = require("server.rules.session_registry")
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local aim = require("server.rules.auto_aim")
 local selectTarget = aim.select_target
 local battle = require("server.rules.battle")
-local geometry = require("common.m1.harbor_geometry")
-local catalog = require("common.m0.catalog")
-local prefix = require("common.m0.constants").SHIP_UNIT_NAME_PREFIX
+local geometry = require("common.domain.harbor_geometry")
+local catalog = require("common.core.catalog")
+local prefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX
 local utils = require("server.host.host_utils")
 local world = game:GetService("World")
 local profile = game:GetService("ProfileService")
@@ -29,7 +29,7 @@ local hits, autoSalvos = {}, {}
 local WINDOW_SECONDS = 3
 local returnToBattle
 local RETURN_DISTANCE = 40
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local knownReasons = {
   leave_write_timeout = true, release_timeout = true, shutdown_timeout = true,
   killer_lease_changed = true, update_error_unknown = true, conflict_exhausted = true,

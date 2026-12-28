@@ -7,7 +7,7 @@ if main.m1Helm then return main.m1Helm.read() end
 local runtime = main.runtime
 local world = game:GetService("World")
 local helm = { points = {}, index = 1 }
-local harbor = require("common.m1.scene_config").get_scene().harbor
+local harbor = require("common.domain.scene_config").get_scene().harbor
 local disconnect
 
 function helm.read()
@@ -32,8 +32,8 @@ function helm.course(x, z, heading, delivery)
   else
     position = main.shipPresentation:get_bound_ship_unit():GetPivot().Position
   end
-  if require("common.m1.harbor_geometry").in_harbor(harbor, { x = position.x, z = position.z }) then
-    local approach = require("common.m0.route_config").get_approach()
+  if require("common.domain.harbor_geometry").in_harbor(harbor, { x = position.x, z = position.z }) then
+    local approach = require("common.domain.route_config").get_approach()
     if position.x > harbor.center.x then
       points[1] = { x = position.x, z = 7 }
       points[2] = { x = approach[1].x, z = 7 }

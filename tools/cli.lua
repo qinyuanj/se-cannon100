@@ -5,7 +5,7 @@
 --   lua tools/cli.lua --help | -h
 --
 -- 退出码：0 成功 / 1 业务失败 / 2 用法错误（未知子命令、模块加载失败、未知参数）/
---         3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check 缺失）。
+--         3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check / uml-viewer 缺失）。
 
 -- 解释器预检必须最先做；整个文件只用 5.1 也能解析的语法，否则旧解释器连提示都打不出来。
 if _VERSION ~= "Lua 5.4" then
@@ -24,6 +24,7 @@ M.commands = {
   { name = "editor", mod = "tools.editor", summary = "管理编辑器与地图：editor [open|status|stop]；editor export-model-prefabs [--apply] 导出模型预设" },
   { name = "screenshot", mod = "tools.screenshot", summary = "抓画面存 PNG（缺省后台 PrintWindow，窗口被遮挡也能取当前帧）；--info 只报显示路径与选中的窗口" },
   { name = "emmylua", mod = "tools.emmylua", summary = "EmmyLua 诊断门禁：emmylua [--update-baseline]（基线外诊断失败）" },
+  { name = "arch-parity", mod = "tools.arch_parity", summary = "核验纯 Lua 架构扫描器与 uml-viewer ir 的图口径一致性（--uml-viewer / --policy / --root）" },
   { name = "git-hook-init", mod = "tools.git_hooks", summary = "安装本地 pre-commit（提交前依次运行 test fast --compact 与 emmylua 门禁；幂等且不覆盖其他 hook）" },
   { name = "worktree-init", mod = "tools.worktree_init", summary = "把新 worktree 补齐到能跑 test full（安装 pre-commit；幂等）" },
 }
@@ -69,7 +70,7 @@ local function usage()
   lines[#lines + 1] = "  0 成功"
   lines[#lines + 1] = "  1 业务失败（含测试失败：busted 的任何非 0 退出码都收成 1）"
   lines[#lines + 1] = "  2 用法错误（未知子命令、模块加载失败、未知参数）"
-  lines[#lines + 1] = "  3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check 缺失）"
+  lines[#lines + 1] = "  3 外部工具不可用（busted / git / editor-cli / pwsh / curl / emmylua_check / uml-viewer 缺失）"
   lines[#lines + 1] = ""
   lines[#lines + 1] = "  lua tools/cli.lua <子命令> --help   子命令帮助"
   return table.concat(lines, "\n") .. "\n"

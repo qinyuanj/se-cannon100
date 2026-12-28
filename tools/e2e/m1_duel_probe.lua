@@ -25,8 +25,8 @@ if existing then
   end
 end
 
-local constants = require("common.m0.constants")
-local scene_config = require("common.m1.scene_config")
+local constants = require("common.core.constants")
+local scene_config = require("common.domain.scene_config")
 local bot_runner = require("server.host.bot_runner")
 local duel_bot = require("server.rules.duel_bot")
 local local_bot = require("server.rules.local_bot")

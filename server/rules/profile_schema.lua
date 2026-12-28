@@ -1,9 +1,9 @@
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
-local combat_protocol = require("common.m1.combat_protocol")
-local growth_rules = require("common.m2.growth")
-local equipment_rules = require("common.m2.equipment")
-local ship_stats = require("common.m2.ship_stats")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
+local combat_protocol = require("common.protocol.combat_protocol")
+local growth_rules = require("common.domain.growth")
+local equipment_rules = require("common.domain.equipment")
+local ship_stats = require("common.domain.ship_stats")
 
 local settlement = require("server.rules.kill_settlement")
 

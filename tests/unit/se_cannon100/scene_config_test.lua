@@ -1,4 +1,4 @@
-local scene_config = require("common.m1.scene_config")
+local scene_config = require("common.domain.scene_config")
 
 describe("右上岛与右侧港", function()
   it("AH9 处两个独立泊位可容纳两艘初始舰，港界四角都有宽于双船的门线", function()
@@ -6,7 +6,7 @@ describe("右上岛与右侧港", function()
     local harbor = scene.harbor
     assert.are.same({ x = 187.5, y = 0, z = 0 }, harbor.center)
     assert.are.equal(2, #harbor.berths)
-    local diameter = 2 * require("common.m0.constants").SHIP_COLLISION_RADIUS
+    local diameter = 2 * require("common.core.constants").SHIP_COLLISION_RADIUS
     local left, right = table.unpack(harbor.berths)
     assert.is_true(right.x - left.x >= diameter)
     for _, berth in ipairs(harbor.berths) do

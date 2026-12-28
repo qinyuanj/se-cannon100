@@ -1,5 +1,5 @@
 -- 服务端绕「海岛2」测试航线薄装配层：衔接 ship_body 步进回调、datastore_bridge 串行记账与交付检查表日志输出。
-local route_config = require("common.m0.route_config")
+local route_config = require("common.domain.route_config")
 local host_utils = require("server.host.host_utils")
 local island_route = require("server.rules.island_route")
 local session_registry = require("server.rules.session_registry")

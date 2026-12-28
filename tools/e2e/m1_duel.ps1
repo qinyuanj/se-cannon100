@@ -224,7 +224,7 @@ function Test-DuelInputs {
         $x = [double]$hit.Groups[1].Value
         $z = [double]$hit.Groups[2].Value
         $check = Invoke-DuelCode server @"
-local gate = require('common.m1.scene_config').get_scene().harbor.gates[1]
+local gate = require('common.domain.scene_config').get_scene().harbor.gates[1]
 local p,q = gate.a,gate.b
 return tostring(math.abs(($x-p.x)*(q.z-p.z)-($z-p.z)*(q.x-p.x))<0.01 and $x>=p.x and $x<=q.x)
 "@

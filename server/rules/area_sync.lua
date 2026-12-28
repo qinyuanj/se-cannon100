@@ -1,7 +1,7 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local manifest = require("common.assets.migrated_manifest")
-local combat = require("common.m1.combat_protocol")
-local ballistics = require("common.m1.ballistics")
+local combat = require("common.protocol.combat_protocol")
+local ballistics = require("common.domain.ballistics")
 local area = {}
 
 area.CLAIM_REPLAY_SECONDS = constants.SYNC_RETRY_INTERVAL_SECONDS * constants.SYNC_MAX_RETRY_COUNT

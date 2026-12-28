@@ -1,9 +1,9 @@
 -- 服务端简化船体权威操控、超时停船与碰撞校正规则（纯 Lua，零引擎依赖）。
 -- 不变式：同一步所有船体基于步起始位姿统一计算候选位姿并经确定性碰撞校正后写回；
 -- 历史已关闭入场/出船、旧连接代次及同代次非严格递增输入序号一律拒绝，不污染当前船位与航向。
-local constants = require("common.m0.constants")
-local protocol = require("common.m0.protocol")
-local sprint = require("common.m1.ship_stats").resolve({}).sprint
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local sprint = require("common.domain.ship_stats").resolve({}).sprint
 local continuous_effects = require("server.rules.continuous_effects")
 
 local ship_control = {}

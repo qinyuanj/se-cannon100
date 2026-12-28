@@ -1,12 +1,12 @@
-local combat = require("common.m1.combat_protocol")
+local combat = require("common.protocol.combat_protocol")
 local combat_view = require("client.rules.combat_view")
-local scene = require("common.m1.scene_config").get_scene()
+local scene = require("common.domain.scene_config").get_scene()
 local fixture = require("tests.support.combat_runtime_fixture")
 local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local control = require("server.rules.ship_control")
 local effects = require("server.rules.continuous_effects")
-local protocol = require("common.m0.protocol")
+local protocol = require("common.protocol.protocol")
 
 local function start()
   local receipts = {}
@@ -38,7 +38,7 @@ describe("战舰动作", function()
     local restored = assert(schema.upgrade_profile(record))
     local data = schema.to_session_profile_data(restored)
     assert.are.equal("integer", math.type(data.confirmedProgress))
-    assert.are.equal(11, require("common.m2.ship_stats").resolve(data).speed)
+    assert.are.equal(11, require("common.domain.ship_stats").resolve(data).speed)
     bus.server:complete_recovery("alpha", data)
     local snapshot = bus.client.syncState.currentSnapshot
     local combatState = snapshot.combat

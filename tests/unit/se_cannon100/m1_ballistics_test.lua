@@ -1,5 +1,5 @@
-local ship_stats = require("common.m1.ship_stats")
-local ballistics = require("common.m1.ballistics")
+local ship_stats = require("common.domain.ship_stats")
+local ballistics = require("common.domain.ballistics")
 
 local function point(x, y, z)
   return { x = x, y = y, z = z }
@@ -101,7 +101,7 @@ describe("M1 齐射投射与回放", function()
   end)
 
   it("三处固定试射坐标是基准炮口的投影，船心按左右舷反向退让", function()
-    local island = require("common.m1.scene_config").get_scene().island
+    local island = require("common.domain.scene_config").get_scene().island
     local ship = ship_stats.resolve({})
     for i, center in ipairs({ { 133.9, 134.453 }, { 166.1, 134.453 }, { 138.9, 129.453 } }) do
       local source = pose(0)

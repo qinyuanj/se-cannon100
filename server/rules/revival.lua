@@ -1,11 +1,11 @@
 local profile_schema = require("server.rules.profile_schema")
 local settlement = require("server.rules.kill_settlement")
-local catalog = require("common.m0.catalog")
+local catalog = require("common.core.catalog")
 local diamond_ledger = require("server.rules.diamond_ledger")
-local growth = require("common.m2.growth")
-local equipment_rules = require("common.m2.equipment")
-local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m2.weapons")
+local growth = require("common.domain.growth")
+local equipment_rules = require("common.domain.equipment")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 
 local revival = {
   ROUTE = {

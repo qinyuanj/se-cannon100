@@ -1,4 +1,4 @@
-local scene_config = require("common.m1.scene_config")
+local scene_config = require("common.domain.scene_config")
 local geometry = require("server.rules.combat_geometry")
 
 local SIZE = { x = 3.2, y = 1.4, z = 5.6 }
@@ -226,7 +226,7 @@ end)
 describe("战斗步空间筛选", function()
   it("跨格移动和十杀舰体擦边各入选一次，按原船序返回，远船排除", function()
     local grid = require("server.rules.ship_grid")
-    local stats = require("common.m2.ship_stats")
+    local stats = require("common.domain.ship_stats")
     local moving = { index = 1, minX = -40, maxX = 40, minZ = 0, maxZ = 0, hull = stats.hull(1) }
     local large = { index = 2, minX = -10, maxX = -10, minZ = 4, maxZ = 4, hull = stats.hull(7, 10) }
     local far = { index = 3, minX = -10, maxX = -10, minZ = 20, maxZ = 20, hull = stats.hull(1) }

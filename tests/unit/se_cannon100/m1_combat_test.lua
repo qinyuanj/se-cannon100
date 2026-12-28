@@ -1,7 +1,7 @@
 local fixture = require("tests.support.combat_runtime_fixture")
 local registry = require("server.rules.session_registry")
-local combat = require("common.m1.combat_protocol")
-local scene = require("common.m1.scene_config").get_scene()
+local combat = require("common.protocol.combat_protocol")
+local scene = require("common.domain.scene_config").get_scene()
 
 local function pos(x, z, y)
   return { x = x, y = y or 0, z = z }

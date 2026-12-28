@@ -1,8 +1,10 @@
--- 工程机械契约：检查可观察的目录、配置、运行时依赖方向与上游镜像。
+-- 工程机械契约：检查可观察的目录、配置、运行时依赖方向、分层架构与上游镜像。
 local json = require("dkjson")
 local lfs = require("lfs")
 local fs = require("tests.support.fs_fixture")
 local sha256 = require("tools.sha256")
+local arch_policy = require("tools.arch_policy")
+local arch_scan = require("tools.arch_policy.scan")
 
 local ROOT = fs.repo_root()
 local REALMS = { "client", "common", "server" }
@@ -27,7 +29,7 @@ local function walk(path, files, skip)
 end
 
 local function generated(path)
-  return path:match("/packages$") or path == "server/_trigger" or path == "docs/uml"
+  return path:match("/packages$") or path:match("/_trigger$") or path == "docs/uml"
 end
 
 local function text_violations(path, body, hits)
@@ -36,76 +38,25 @@ local function text_violations(path, body, hits)
   if body ~= "" and body:sub(-1) ~= "\n" then hits[#hits + 1] = path .. "：缺少末尾换行" end
 end
 
--- 只提取标识符、标点和字符串字面量。不把注释与字符串中的伪代码当作真实 require。
-local function tokens(src)
-  local out, i = {}, 1
-  local function long_end(pos)
-    local eq = src:match("^%[(=*)%[", pos)
-    if eq then return select(2, src:find("]" .. eq .. "]", pos + 2 + #eq, true)) or #src end
-  end
-  local function push(value, string_literal)
-    out[#out + 1] = { value = value, string_literal = string_literal }
-  end
-  while i <= #src do
-    local c = src:sub(i, i)
-    if c:match("%s") then
-      i = i + 1
-    elseif src:sub(i, i + 1) == "--" then
-      local finish = long_end(i + 2)
-      i = finish and (finish + 1) or (src:find("\n", i + 2, true) or (#src + 1))
-    elseif c == '"' or c == "'" or c == "[" then
-      local finish = c == "[" and long_end(i) or nil
-      if c ~= "[" then
-        local j = i + 1
-        while j <= #src do
-          local ch = src:sub(j, j)
-          if ch == c then finish = j; break end
-          j = j + (ch == string.char(92) and 2 or 1)
-        end
-      end
-      if finish then
-        local decode = load("return " .. src:sub(i, finish), "=lua string", "t", {})
-        push(decode and decode() or "", true)
-      else
-        push(c)
-      end
-      i = (finish or i) + 1
-    else
-      local word = src:match("^[%a_][%w_]*", i) or c
-      push(word)
-      i = i + #word
-    end
-  end
-  return out
-end
-
 local SANDBOX_LIBS = { os = true, io = true, package = true, debug = true }
 local FORBIDDEN = { client = { server = true }, server = { client = true },
   common = { client = true, server = true, EggyAPI = true, EggyEditorAPI = true } }
 
+-- 复用 tools.arch_policy.scan 唯一词法器（JUD-1），校验静态跨层依赖、pcall/xpcall 与沙箱库调用。
 local function dependency_violations(path, src, hits)
-  local parts = tokens(src)
   local realm = path:match("^([^/]+)/")
   local runtime = FORBIDDEN[realm]
-  local function is(i, value)
-    local token = parts[i]
-    return token and not token.string_literal and token.value == value
+  if runtime then
+    for _, hit in ipairs(arch_scan.scan_sandbox_globals(src)) do
+      hits[#hits + 1] = path .. "：禁止调用沙箱裁剪库 " .. hit.name
+    end
   end
-  for i, token in ipairs(parts) do
-    local name = token.value
-    local bare = not token.string_literal and not is(i - 1, ".") and not is(i - 1, ":")
-    if bare and runtime and SANDBOX_LIBS[name] and (is(i + 1, ".") or is(i + 1, "[")) then
-      hits[#hits + 1] = path .. "：禁止调用沙箱裁剪库 " .. name
-    elseif bare and name == "require" then
-      local target = parts[i + (is(i + 1, "(") and 2 or 1)]
-      if target and target.string_literal then
-        local module = target.value:gsub("/", ".")
-        local layer = module:match("^[^.]+")
-        if (runtime and (runtime[layer] or SANDBOX_LIBS[module] or layer == "tools"))
-          or (module:match("^common%.packages%.spoke%.") and module ~= "common.packages.spoke.api") then
-          hits[#hits + 1] = path .. "：禁止 require " .. module
-        end
-      end
+  local extracted = arch_scan.scan_source(src)
+  for _, module in ipairs(extracted.requires) do
+    local layer = module:match("^[^.]+")
+    if (runtime and (runtime[layer] or SANDBOX_LIBS[module] or layer == "tools"))
+      or (module:match("^common%.packages%.spoke%.") and module ~= "common.packages.spoke.api") then
+      hits[#hits + 1] = path .. "：禁止 require " .. module
     end
   end
 end
@@ -141,7 +92,7 @@ describe("仓库机械契约", function()
     end
   end)
 
-  it("三端边界、SE 裁剪库与 spoke 门面不被字面调用绕开", function()
+  it("三端分层、单向依赖、投影环、policy.edn 与 spoke 门面零违规", function()
     local files, hits = {}, {}
     for _, realm in ipairs(REALMS) do
       local old_count = #files
@@ -153,6 +104,14 @@ describe("仓库机械契约", function()
       if path:match("%.lua$") then dependency_violations(path, read(path), hits) end
     end
     assert.are.same({}, hits, table.concat(hits, "\n"))
+
+    local report = arch_policy.check_repo(ROOT)
+    local messages = {}
+    for _, v in ipairs(report.violations or {}) do
+      messages[#messages + 1] = string.format("[%s] %s", tostring(v.kind), tostring(v.message))
+    end
+    assert.is_true(report.ok, table.concat(messages, "\n"))
+    assert.are.same({}, messages)
   end)
 
   it("每个测试文件恰好由一个 AgNesse 门禁页面运行，单独列出的文件也在 inputs 中", function()
@@ -195,14 +154,16 @@ describe("仓库机械契约", function()
 -- require('server.fake')
 local text = [=[require 'client.fake' io.open()]=]
 --[=[ os.time() ]=]
-return require -- 行注释不改变调用
+local ok = pcall(require, 'client.pcall_leak')
+return ok, require -- 行注释不改变调用
   ('server/real'), io['open'], require [[debug]]
 ]==]
     dependency_violations("common/sample.lua", sample, hits)
     assert.are.same({
-      "common/sample.lua：禁止 require server.real",
       "common/sample.lua：禁止调用沙箱裁剪库 io",
+      "common/sample.lua：禁止 require client.pcall_leak",
       "common/sample.lua：禁止 require debug",
+      "common/sample.lua：禁止 require server.real",
     }, hits)
   end)
 

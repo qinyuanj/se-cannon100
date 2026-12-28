@@ -2,9 +2,9 @@ local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local growth_ledger = require("server.rules.growth_ledger")
 local revival = require("server.rules.revival")
-local growth = require("common.m2.growth")
-local equipment = require("common.m2.equipment")
-local combat_protocol = require("common.m1.combat_protocol")
+local growth = require("common.domain.growth")
+local equipment = require("common.domain.equipment")
+local combat_protocol = require("common.protocol.combat_protocol")
 local datastore_fixture = require("tests.support.datastore_fixture")
 
 local DS_NAME = "se_cannon100_m2_revive_unit"

@@ -1,8 +1,8 @@
 -- 永久自瞄纯规则：只读取会话已确认权益，按水平距离与稳定平局选择射程内可伤害目标。
-local constants = require("common.m0.constants")
-local ballistics = require("common.m1.ballistics")
-local combat_protocol = require("common.m1.combat_protocol")
-local ship_stats = require("common.m2.ship_stats")
+local constants = require("common.core.constants")
+local ballistics = require("common.domain.ballistics")
+local combat_protocol = require("common.protocol.combat_protocol")
+local ship_stats = require("common.domain.ship_stats")
 local geometry = require("server.rules.combat_geometry")
 local projectile = require("server.rules.projectile")
 local continuous_effects = require("server.rules.continuous_effects")

@@ -1,7 +1,7 @@
 -- 服务端商品目录运行时 GetGoods() 校验、开窗前置校验与编辑态回读漂移对比（纯 Lua，零引擎依赖）。
 -- 不变式：严禁按展示名回退匹配；未通过价格、币种、可见性、道具内容或限购校验的商品一律禁止打开购买面板。
-local catalog = require("common.m0.catalog")
-local constants = require("common.m0.constants")
+local catalog = require("common.core.catalog")
+local constants = require("common.core.constants")
 
 local catalog_validator = {}
 

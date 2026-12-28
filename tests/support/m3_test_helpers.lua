@@ -1,6 +1,6 @@
 -- M3 测试共享辅助模块：确定性全排列生成器与 OrderedDataStore 离线替身。
 -- 注意：tests/support/ 下仅使用纯 Lua assert(...)，不依赖 busted 断言扩展。
-local history_schema = require("common.m3.history_rank_schema")
+local history_schema = require("common.domain.history_rank_schema")
 
 local m3_test_helpers = {}
 

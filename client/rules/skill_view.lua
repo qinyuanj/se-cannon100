@@ -1,10 +1,8 @@
-local constants = require("common.m0.constants")
+local constants = require("common.core.constants")
 local official_catalog = require("common.assets.official_catalog")
-local hasAssets, assets = pcall(require, "data.CustomAsset")
-local customImages = hasAssets and assets.image
-local growth = require("common.m2.growth")
-local ship_stats = require("common.m2.ship_stats")
-local weapons = require("common.m2.weapons")
+local growth = require("common.domain.growth")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
 
 local skill_view = {}
 
@@ -190,7 +188,7 @@ local function default_description(info)
   return defaultDescriptions[info.id]
 end
 
-function skill_view.skill_meta(skillId)
+function skill_view.skill_meta(skillId, customImages)
   local info = growth.skill_info(skillId)
   if not info then
     return nil
@@ -223,8 +221,9 @@ function skill_view.reason_text(reason, action)
   return "操作被拒绝"
 end
 
-function skill_view.new()
+function skill_view.new(opts)
   return {
+    customImages = opts and opts.customImages or nil,
     snapshot = nil,
     runtimeStatus = constants.RECOVERY_STATUS.RECOVERING,
     scopeKey = nil,
@@ -413,7 +412,7 @@ function skill_view.project(state, nowSeconds)
     experienceLabel = normalized.level == growth.MAX_LEVEL and "满级"
       or format_amount(normalized.experience) .. "/" .. tostring(levelInfo.xpToNext)
     for index = 1, #normalized.skills do
-      local meta = skill_view.skill_meta(normalized.skills[index])
+      local meta = skill_view.skill_meta(normalized.skills[index], state.customImages)
       if meta then
         learned[#learned + 1] = {
           skillId = meta.id,
@@ -478,7 +477,7 @@ function skill_view.project(state, nowSeconds)
     locksHarbor = ready and firstChoice
     for slot = 1, #normalized.choices do
       local skillId = normalized.choices[slot]
-      local meta = skill_view.skill_meta(skillId)
+      local meta = skill_view.skill_meta(skillId, state.customImages)
       if meta then
         choices[slot] = {
           index = slot,

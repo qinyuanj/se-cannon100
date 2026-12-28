@@ -31,13 +31,13 @@ function Assert-Target {
 }
 
 # 编辑态没有地图运行时的 require，注入同一份纯 Lua 配置和清单中已选配的 URI。
-$scene = Get-Content -Raw -LiteralPath "$root/common/m1/scene_config.lua"
+$scene = Get-Content -Raw -LiteralPath "$root/common/domain/scene_config.lua"
 $script = Get-Content -Raw -LiteralPath "$PSScriptRoot/m1_scene.lua"
 $assets = & lua -e '
   local m = require("common.assets.migrated_manifest")
   local gate = require("common.assets.official_catalog").get_entry("scene_harbor_forcefield_gate")
   local muzzle = m.get_entry(m.DEFAULT_SHIP_KEY).calibration.muzzleOffset
-  local ballistics = require("common.m1.ballistics")
+  local ballistics = require("common.domain.ballistics")
   local ARC_SEGMENTS = 200
   local arc = {}
   for i = 0, ARC_SEGMENTS do arc[i + 1] = ballistics.cannon_arc(i / ARC_SEGMENTS) end

@@ -25,10 +25,10 @@ if existing then
   end
 end
 
-local constants = require("common.m0.constants")
-local combat = require("common.m1.combat_protocol")
-local harbor_geometry = require("common.m1.harbor_geometry")
-local scene_config = require("common.m1.scene_config")
+local constants = require("common.core.constants")
+local combat = require("common.protocol.combat_protocol")
+local harbor_geometry = require("common.domain.harbor_geometry")
+local scene_config = require("common.domain.scene_config")
 local bot_runner = require("server.host.bot_runner")
 local local_bot = require("server.rules.local_bot")
 

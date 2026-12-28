@@ -1,7 +1,7 @@
-local constants = require("common.m0.constants")
-local harbor_geometry = require("common.m1.harbor_geometry")
-local sea_map = require("common.m3.sea_map")
-local harbor_router = require("server.rules.m3.harbor_router")
+local constants = require("common.core.constants")
+local harbor_geometry = require("common.domain.harbor_geometry")
+local sea_map = require("common.domain.sea_map")
+local harbor_router = require("server.rules.harbor_router")
 
 local HULL = constants.SHIP_HULL_SIZE
 local HULL_RADIUS = math.sqrt((HULL.x / 2) ^ 2 + (HULL.z / 2) ^ 2)
@@ -277,7 +277,7 @@ describe("M3 四港均衡分流与港内多边形安全泊位", function()
   end)
 
   it("支持港内移位避让、解堵自动按序出队及兼容 M1 单港场景扩容至 >=25 泊位", function()
-    local m1Scene = require("common.m1.scene_config").get_scene()
+    local m1Scene = require("common.domain.scene_config").get_scene()
     local singleRouter = harbor_router.new(m1Scene)
     local slots = harbor_router.compute_safe_berths(m1Scene.harbor)
     assert.is_true(#slots >= 25)
@@ -314,7 +314,7 @@ describe("M3 四港均衡分流与港内多边形安全泊位", function()
   end)
 
   it("已出船在港内移离原出生泊位后释放旧泊位，且排队更新出船号时同步刷新尺寸与朝向", function()
-    local m1Scene = require("common.m1.scene_config").get_scene()
+    local m1Scene = require("common.domain.scene_config").get_scene()
     local singleRouter = harbor_router.new(m1Scene)
     local slots = harbor_router.compute_safe_berths(m1Scene.harbor)
 
@@ -373,7 +373,7 @@ describe("M3 四港均衡分流与港内多边形安全泊位", function()
   end)
 
   it("支持十杀超神缩放（scale = 1.5^(1/3)）泊位安全边界与双船防重叠约束", function()
-    local bounty_rules = require("common.m3.bounty_rules")
+    local bounty_rules = require("common.domain.bounty_rules")
     local scene = sea_map.get_scene()
     local router = harbor_router.new(scene)
     local godlikeScale = bounty_rules.GODLIKE_AXIS_SCALE

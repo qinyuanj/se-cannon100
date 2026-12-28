@@ -1,4 +1,4 @@
-local radius = require("common.m0.constants").SHIP_COLLISION_RADIUS
+local radius = require("common.core.constants").SHIP_COLLISION_RADIUS
 local berth_allocator = {}
 
 local function overlap(a, b)
