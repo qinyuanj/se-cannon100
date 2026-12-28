@@ -5,55 +5,103 @@ function Wait-C3Counter([string]$Side, [string]$Call, [string]$Prefix) {
   } "$Side $Call" 25
 }
 
+function ConvertTo-C3LuaLiteral($Value) {
+  if ($null -eq $Value) { return "nil" }
+  if ($Value -is [bool]) {
+    if ($Value) { return "true" } else { return "false" }
+  }
+  if ($Value -is [int] -or $Value -is [long]) {
+    return $Value.ToString([Globalization.CultureInfo]::InvariantCulture)
+  }
+  if ($Value -is [double]) {
+    return $Value.ToString("R", [Globalization.CultureInfo]::InvariantCulture)
+  }
+  if ($Value -is [System.Collections.IDictionary]) {
+    $parts = foreach ($key in $Value.Keys) {
+      if ($key -notmatch '^[a-zA-Z_][a-zA-Z0-9_]*$') { throw "非法 Lua 字段名 $key" }
+      $key + "=" + (ConvertTo-C3LuaLiteral $Value[$key])
+    }
+    return "{" + ($parts -join ", ") + "}"
+  }
+  $text = [string]$Value
+  if ($text -match '[\x00-\x1f\x7f]') { throw "Lua 参数含控制字符" }
+  return '"' + $text.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+function ConvertFrom-C3Double([string]$Value) {
+  $number = 0.0
+  if (-not [double]::TryParse($Value, [Globalization.NumberStyles]::Float,
+      [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+      [double]::IsNaN($number) -or [double]::IsInfinity($number)) {
+    throw "无效的真实包数值 $Value"
+  }
+  return $number
+}
+
+function Invoke-C3SaveBeforeLeave {
+  $last = $report.contest.steps[-1].A
+  $a = Wait-Contest A @{
+    entry = $last.entry; voyage = $last.voyage; level = 2; skills = "10,19"; balance = 320
+    ammo = 2; streak = 2; bounty = 105; hull = "true"
+  }
+  $b = Wait-Contest B @{ balance = 50; hp = 500; level = 1; hull = "true"; history = 2 }
+  foreach ($side in "client", "server") { Read-DuelProbe $side m1_counter_probe | Out-Null }
+  $watch = Wait-C3Counter client "watch('$($last.voyage)')" M1_WATCH
+  if ($watch.own -ne "true" -or $watch.bar -ne "not_applicable" -or $watch.voyage -cne $last.voyage) {
+    throw "离场前 PC 甲未绑定第七步航次 $($watch | ConvertTo-Json -Compress)"
+  }
+  Save-C3Step "before_leave" @{ watch = $watch; A = $a; B = $b }
+  $recorded = Wait-C3Counter server "record_old()" M1_OLD
+  if ($recorded.entry -cne $last.entry -or $recorded.voyage -cne $last.voyage -or
+      $recorded.weaponEntry -cne $last.entry -or $recorded.weaponVoyage -cne $last.voyage -or
+      $recorded.controlSeq -notmatch '^\d+$' -or [int64]$recorded.controlSeq -lt 1 -or
+      $a.operations.Split(",") -cnotcontains $recorded.op) {
+    throw "第七步旧信息或真实包记录不符 $($recorded | ConvertTo-Json -Compress)"
+  }
+  $profiles = Read-ContestGrowth
+  Save-C3Step "saved" @{ old = $recorded; A = $a; B = $b; profiles = $profiles }
+}
+
 function Invoke-C3Rejoin {
+  if ($Ending -ne "After" -or $PlayerSide -ne "B") { throw "同局离场重进对照仅用于 After 的机器人甲" }
   $old = $report.contest.steps[-1].A
   $other = Wait-Contest B @{ balance = 50; hp = 500; hull = "true" }
   foreach ($side in "client", "server") { Read-DuelProbe $side m1_counter_probe | Out-Null }
   $watch = Wait-C3Counter client "watch('$($old.voyage)')" M1_WATCH
-  $bar = if ($PlayerSide -eq "B") { "true" } else { "not_applicable" }
-  if ($watch.bar -ne $bar -or $watch.voyage -cne $old.voyage) {
-    throw "离场前未见甲的血条或航次不符"
+  if ($watch.bar -ne "true" -or $watch.own -ne "false" -or $watch.voyage -cne $old.voyage) {
+    throw "离场前 PC 乙未见机器人甲血条或航次不符"
   }
   Save-C3Step "watch" @{ old = $watch; B = $other }
   $counter = "require('server.main').contestProbe.counter"
-  Invoke-DuelCode server "return $counter.leave('$($old.voyage)')" | Out-Null
+  Invoke-DuelCode server "return $counter.leave_bot()" | Out-Null
   $released = Wait-C3Counter server "released()" M1_RELEASE
-  if ($released.entry -cne $old.entry -or $released.voyage -cne $old.voyage) { throw "离场的船与甲不符" }
-  if ($PlayerSide -eq "B") { $null = Wait-C3Counter client "cleared()" M1_CLEARED }
+  if ($released.entry -cne $old.entry -or $released.voyage -cne $old.voyage) { throw "离场的船与机器人甲不符" }
+  $null = Wait-C3Counter client "cleared()" M1_CLEARED
   Save-C3Step "release" $released
-  Invoke-DuelCode server "return $counter.join()" | Out-Null
-  if ($PlayerSide -eq "A") {
-    Invoke-DuelCode client "return require('client.main').runtime:retry_sync().action" | Out-Null
-  }
+  Invoke-DuelCode server "return $counter.join_bot()" | Out-Null
   $fresh = Wait-C3Counter server "restored()" M1_RESTORED
-  if ($PlayerSide -eq "A") {
-    $serverEntry, $serverVoyage = $fresh.entry, $fresh.voyage
-  } else {
-    $report.contest.botEntry = $fresh.entry
-  }
+  $report.contest.botEntry = $fresh.entry
   $cleared = Wait-C3Counter client "cleared()" M1_CLEARED
-  $controlSeq = $null
-  if ($PlayerSide -eq "A") {
-    $controlSeq = [int](Invoke-DuelCode client "return require('client.main').contestProbe.replay_control()")
-  }
-  $stale = Wait-C3Counter server "replay()" M1_STALE
-  if ($stale.reason -cne "stale_entry" -or $stale.moving -ne "false" -or ($controlSeq -and [int]$stale.seq -ge $controlSeq) -or
+  $stale = Wait-C3Counter server "replay_bot()" M1_STALE
+  if ($stale.reason -cne "stale_entry" -or $stale.controlReason -cne "stale_entry" -or
+      $stale.authReason -cne "stale_entry" -or $stale.action -cne "reject" -or
+      $stale.moving -ne "false" -or $stale.unchanged -ne "true" -or $stale.noReceipt -ne "true" -or
+      $stale.controlSeq -notmatch '^\d+$' -or [int64]$stale.controlSeq -lt 1 -or
       $old.operations.Split(",") -cnotcontains $stale.op) {
-    throw "旧输入或武器操作未失效 $($stale | ConvertTo-Json -Compress)"
+    throw "旧操控包或旧武器操作未失效 $($stale | ConvertTo-Json -Compress)"
   }
   $a = Wait-Contest A @{
     entry = $fresh.entry; voyage = $fresh.voyage; level = 2; skills = "10,19"; balance = 320
     hp = 600; maxHp = 600; ammo = 2; xp = 0; goal = 150; streak = 0; bounty = 70; reload = 5; hull = "true"
   }
   $b = Wait-Contest B @{ entry = $other.entry; voyage = $other.voyage; balance = 50; hp = 500; hull = "true" }
-  $self = if ($PlayerSide -eq "A") { $a } else { $b }
   $pc = Wait-Contest PC @{
-    entry = $self.entry; voyage = $self.voyage; hp = [int]$self.hp; wallet = $self.balance
-    chosen = $self.skills; bounty = $self.bounty; streak = $self.streak; controllable = "true"
+    entry = $b.entry; voyage = $b.voyage; hp = [int]$b.hp; wallet = $b.balance
+    chosen = $b.skills; bounty = $b.bounty; streak = $b.streak; controllable = "true"
   }
   $profiles = Read-ContestGrowth
   Save-C3Step "rejoin" @{
-    A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; oldInputSeq = $controlSeq; profiles = $profiles
+    A = $a; B = $b; PC = $pc; old = $cleared; replay = $stale; profiles = $profiles
   }
 }
 
@@ -118,7 +166,8 @@ function Invoke-C3Ending {
   $report.contest.ending = $Ending
   $bSide = if ($PlayerSide -eq "A") { "server" } else { "client" }
   Move-Contest 'return' $bSide
-  if ($Ending -ne "Before") { Invoke-C3Rejoin }
+  if ($Ending -eq "Rejoin") { Invoke-C3SaveBeforeLeave }
+  if ($Ending -eq "After") { Invoke-C3Rejoin }
   if ($Ending -eq "After") {
     Move-Contest redeploy server
     Move-Contest close client
@@ -128,13 +177,71 @@ function Invoke-C3Ending {
 }
 
 function Confirm-C3Handoff {
-  $report.contest = @{ initial = $report.runtime.server }
+  if (-not $PreviousSummary -or -not (Test-Path -LiteralPath $PreviousSummary -PathType Leaf)) {
+    throw "Handoff 需要 -PreviousSummary 指向 Rejoin 的 summary.json"
+  }
+  $before = Get-Content -LiteralPath $PreviousSummary -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+  $savedStep = @($before.c3.steps | Where-Object { $_.name -eq "saved" })[0]
+  if (-not $savedStep -or $before.editor_state -ne "idle" -or $before.exitCheck.passed -ne $true -or
+      $before.exitCheck.dirty -eq $true) {
+    throw "Rejoin 前场未完成真实 stop --wait-idle 落盘或缺少 saved 回执"
+  }
+  if ($report.play_session -ceq $before.play_session -or
+      $report.runtime.server.run -ceq $before.runtime.server.run -or
+      $report.runtime.client.run -ceq $before.runtime.client.run -or
+      $report.runtime.server.scope -cne $before.contest.initial.scope) {
+    throw "Handoff 必须是同隔离域的全新会话与双端运行号"
+  }
+  $savedOld = $savedStep.data.old
+  $report.contest = [ordered]@{
+    steps = @(); passed = $false; playerSide = "A"; botSide = "B"
+    initial = @{ run = $report.runtime.server.run; scope = $report.runtime.server.scope }
+  }
   $buttons = Read-ProbeFields (Read-DuelProbe client m1_weapon_probe) M1_A3
   try {
-    foreach ($side in "server", "client") { Read-DuelProbe $side m1_contest_probe | Out-Null }
-    $a = Wait-Contest A @{ balance = 320; level = 2; xp = 0; goal = 150; skills = "10,19"; streak = 0; bounty = 70 }
-    $b = Wait-Contest B @{ balance = 50; history = 2; hp = 500 } 25
-    $pc = Wait-Contest PC @{ chosen = "10,19"; wallet = 320; goal = 150; progress = 0; hp = 600 }
+    foreach ($side in "server", "client") {
+      Read-DuelProbe $side m1_contest_probe | Out-Null
+      Invoke-DuelCode $side "require('$side.main').contestProbe.set_player_side('A') return 'bound'" | Out-Null
+    }
+    $a = Wait-Contest A @{
+      balance = 320; level = 2; xp = 0; progress = 0; goal = 150; skills = "10,19"; chosen = "10,19"
+      ammo = 2; streak = 0; bounty = 70; hp = 600; maxHp = 600; hull = "true"; history = 0; death = "nil"
+    } 25
+    if ($a.owned.Split(",") -notcontains "2" -or $a.entry -ceq $savedOld.entry -or $a.voyage -ceq $savedOld.voyage) {
+      throw "Handoff PC 甲未分配新入场/新航次或装备未恢复"
+    }
+    $report.contest.botEntry = (Read-Contest B).entry
+    $b = Wait-Contest B @{ balance = 50; history = 2; hp = 500; level = 1; hull = "true" } 25
+    $pc = Wait-Contest PC @{
+      entry = $a.entry; voyage = $a.voyage; chosen = "10,19"; wallet = 320; goal = 150; progress = 0
+      hp = 600; maxHp = 600; ammo = 2; streak = 0; bounty = 70; controllable = "true"; ownVisual = "true"
+    } 25
+    foreach ($side in "client", "server") { Read-DuelProbe $side m1_counter_probe | Out-Null }
+    $oldVoyageLua = ConvertTo-C3LuaLiteral $savedOld.voyage
+    $oldEntryLua = ConvertTo-C3LuaLiteral $savedOld.entry
+    $cleared = Wait-C3Counter client "cleared($oldVoyageLua)" M1_CLEARED
+    $serverClean = Wait-C3Counter server "server_clean($oldVoyageLua, $oldEntryLua)" M1_SERVER_CLEAN
+    if ($cleared.old -cne $savedOld.voyage -or $cleared.bound -cne $a.voyage -or
+        $cleared.oldHull -ne "false" -or $cleared.oldBar -ne "false" -or $cleared.oldText -ne "false" -or
+        $serverClean.oldArea -ne "false" -or $serverClean.oldView -ne "false" -or
+        $serverClean.oldUnit -ne "false") {
+      throw "Handoff 旧船或头顶 UI 未清理干净"
+    }
+    $spec = [ordered]@{
+      entry = [string]$savedOld.entry; voyage = [string]$savedOld.voyage; op = [string]$savedOld.op
+      epoch = [int64]$savedOld.epoch; weapon = [string]$savedOld.weapon; aimMode = [string]$savedOld.aimMode
+      hasTarget = ($savedOld.hasTarget -eq "true")
+      dx = ConvertFrom-C3Double $savedOld.dx; dz = ConvertFrom-C3Double $savedOld.dz
+      range = ConvertFrom-C3Double $savedOld.range
+      tx = ConvertFrom-C3Double $savedOld.tx; ty = ConvertFrom-C3Double $savedOld.ty
+      tz = ConvertFrom-C3Double $savedOld.tz
+    }
+    $specLua = ConvertTo-C3LuaLiteral $spec
+    $stale = Wait-C3Counter server "replay_recorded($specLua)" M1_STALE
+    if ($stale.action -ne "reject" -or $stale.reason -cne "stale_entry" -or $stale.unchanged -ne "true" -or
+        $stale.noReceipt -ne "true" -or $stale.op -cne $savedOld.op) {
+      throw "上一局真实武器操作重放未失效 $($stale | ConvertTo-Json -Compress)"
+    }
     $first = Read-ContestGrowth
     $second = Read-ContestGrowth
     foreach ($role in "A", "B") {
@@ -145,7 +252,11 @@ function Confirm-C3Handoff {
         }
       }
     }
-    Save-C3Step "handoff" @{ A = $a; B = $b; PC = $pc; first = $first; second = $second }
+    Save-C3Step "handoff" @{
+      A = $a; B = $b; PC = $pc; old = @{ entry = $savedOld.entry; voyage = $savedOld.voyage }
+      clean = $cleared; serverClean = $serverClean; replay = $stale; first = $first; second = $second
+    }
+    $report.contest.passed = $true
     $report.c3.passed = $true
   } finally {
     Invoke-DuelCode client "local m=require('client.main') if m.contestProbe then m.contestProbe.stop() end return m.weaponProbe.stop()" | Out-Null

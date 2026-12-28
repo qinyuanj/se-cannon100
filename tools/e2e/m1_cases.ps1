@@ -2,9 +2,9 @@ function Get-M1Cases {
   return [ordered]@{
     Duel = @{}
     Rejoin = @{
-      screenshots = "watch rejoin"
+      screenshots = "before_leave"
       side = "A"; ending = "Rejoin"; script = "m1_counter.ps1"
-      steps = "watch release rejoin"
+      steps = "before_leave saved"
     }
     Handoff = @{
       screenshots = "handoff"

@@ -520,7 +520,7 @@ function runtime.start(hooks)
     return connect_player(player, true)
   end
 
-  function instance.on_player_added(player)
+  local function handle_player_added(player)
     return connect_player(player, false)
   end
 
@@ -549,7 +549,7 @@ function runtime.start(hooks)
     return cleanup
   end
 
-  function instance.on_player_removing(player)
+  local function handle_player_removing(player)
     if not player then
       return
     end
@@ -682,13 +682,13 @@ function runtime.start(hooks)
 
   -- 3) 注册玩家加入与离开事件
   if playersService then
-    instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerAdded:Connect(instance.on_player_added)
-    instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerRemoving:Connect(instance.on_player_removing)
+    instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerAdded:Connect(handle_player_added)
+    instance.serviceConnections[#instance.serviceConnections + 1] = playersService.PlayerRemoving:Connect(handle_player_removing)
 
     -- 4) 用 GetPlayers() 按 UserId 确定性顺序补齐已在线玩家并由 session_registry 去重
     local existingPlayers = host_utils.iter_players_sorted(playersService)
     for index = 1, #existingPlayers do
-      instance.on_player_added(existingPlayers[index])
+      handle_player_added(existingPlayers[index])
     end
   end
 

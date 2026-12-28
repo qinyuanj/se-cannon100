@@ -18,6 +18,7 @@ param(
   [ValidateSet("A", "B")][string]$PlayerSide = "A",
   [string]$Scenario,
   [string]$TestScope,
+  [string]$PreviousSummary = "",
   [switch]$Growth,
   [switch]$Hulls,
   [switch]$KeepPlaying
