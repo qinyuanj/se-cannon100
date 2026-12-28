@@ -1,5 +1,9 @@
 local constants = require("common.m0.constants")
+local local_bot = require("server.rules.local_bot")
+local profile_schema = require("server.rules.profile_schema")
 local telemetry_guard = require("server.rules.m4.telemetry_guard")
+local shutdown_orchestrator = require("server.rules.m4.shutdown_orchestrator")
+local soak_window = require("server.rules.m4.soak_window")
 
 describe("server.rules.m4.telemetry_guard (LogService 聚合器)", function()
   it("仅聚合错误与警告，按错误签名合并计数、附构建/运行/场景/操作编号并按确定性顺序导出", function()
@@ -146,6 +150,87 @@ describe("server.rules.m4.telemetry_guard (LogService 聚合器)", function()
     assert.are.equal(3, stats.blockedReentryCount)
     assert.are.equal(1, stats.callbackErrorCount)
   end)
+
+  it("显式 ctx.signature 按日志级别隔离防串并，且自定义 signatureResolver 受防重入锁与 pcall 隔离", function()
+    local reentryFromResolver = nil
+    local throwInResolver = false
+    local aggregator
+    aggregator = telemetry_guard.new_log_aggregator({
+      runId = "srv-m4-sig",
+      scene = "harbor",
+      signatureResolver = function(messageType, message, _ctx)
+        reentryFromResolver = aggregator:on_message_out(
+          "reentry inside resolver",
+          telemetry_guard.MESSAGE_TYPES.ERROR,
+          {},
+          30.1
+        )
+        if throwInResolver then
+          error("resolver crashed")
+        end
+        return "custom_" .. tostring(messageType) .. ":" .. tostring(message)
+      end,
+    })
+
+    -- 相同显式签名在 WARNING 与 ERROR 下必须分桶，绝不串并
+    local w = aggregator:on_message_out(
+      "shared warning msg",
+      telemetry_guard.MESSAGE_TYPES.WARNING,
+      { signature = "db_slow" },
+      30.0
+    )
+    local e = aggregator:on_message_out(
+      "shared error msg",
+      telemetry_guard.MESSAGE_TYPES.ERROR,
+      { signature = "db_slow" },
+      30.5
+    )
+    assert.is_true(w.accepted)
+    assert.is_true(e.accepted)
+    assert.are_not.equal(w.signature, e.signature)
+    assert.are.equal("warning:db_slow", w.signature)
+    assert.are.equal("error:db_slow", e.signature)
+    assert.are.equal(1, w.count)
+    assert.are.equal(1, e.count)
+
+    -- 自定义 signatureResolver 内触发重入必须被阻断
+    local customOk = aggregator:on_message_out(
+      "normal custom msg",
+      telemetry_guard.MESSAGE_TYPES.ERROR,
+      {},
+      31.0
+    )
+    assert.is_true(customOk.accepted)
+    assert.are.equal("custom_3:normal custom msg", customOk.signature)
+    assert.is_table(reentryFromResolver)
+    assert.is_false(reentryFromResolver.accepted)
+    assert.is_true(reentryFromResolver.blocked)
+    assert.are.equal("reentrant_log_blocked", reentryFromResolver.reason)
+
+    -- 自定义 signatureResolver 抛错必须经 pcall 隔离、回退默认签名并复位重入锁
+    throwInResolver = true
+    local fallbackRes = aggregator:on_message_out(
+      "resolver crash msg 42",
+      telemetry_guard.MESSAGE_TYPES.ERROR,
+      {},
+      32.0
+    )
+    assert.is_true(fallbackRes.accepted)
+    assert.is_true(fallbackRes.callbackErrored)
+    assert.are.equal("error:resolver crash msg <num>", fallbackRes.signature)
+
+    -- 锁已复位，后续正常日志可继续处理
+    throwInResolver = false
+    local afterCrash = aggregator:on_message_out(
+      "recovered msg",
+      telemetry_guard.MESSAGE_TYPES.WARNING,
+      {},
+      33.0
+    )
+    assert.is_true(afterCrash.accepted)
+    assert.is_false(afterCrash.callbackErrored)
+    assert.are.equal("custom_2:recovered msg", afterCrash.signature)
+  end)
 end)
 
 local function make_fake_analytics(options)
@@ -212,7 +297,7 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
     })
     assert.is_true(resOk.ok)
     assert.is_true(resOk.sent)
-    assert.is_false(resOk.settlementBlocked)
+    assert.is_nil(resOk.settlementBlocked)
     assert.are.same({ "CustomField04", "extraKey" }, resOk.droppedFields)
 
     assert.are.equal(1, #fakeAnalytics.calls)
@@ -228,13 +313,36 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
     assert.is_nil(call1.customData.CustomField04)
     assert.is_nil(call1.customData.extraKey)
 
+    -- UTF-8 多字节（中文与 4 字节 Emoji）按字符数安全截断至 256 字符，不劈断码点；非法字节也不劈断合法多字节
+    local cjk260 = string.rep("海", 260)
+    local emojiMixed = string.rep("⚓", 100) .. string.rep("炮", 200)
+    local invalidBytesMixed = string.rep("船", 255) .. "\255" .. "港"
+    local utf8Res = guard:log_custom_event({
+      player = realPlayer,
+      accountKey = "u_1001",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      eventName = telemetry_guard.EVENTS.ENTRY,
+      customData = {
+        CustomField01 = cjk260,
+        CustomField02 = emojiMixed,
+        CustomField03 = invalidBytesMixed,
+      },
+    })
+    assert.is_true(utf8Res.ok)
+    local utf8Call = fakeAnalytics.calls[2]
+    assert.are.equal(256, utf8.len(utf8Call.customData.CustomField01))
+    assert.are.equal(string.rep("海", 256), utf8Call.customData.CustomField01)
+    assert.are.equal(256, utf8.len(utf8Call.customData.CustomField02))
+    assert.are.equal(string.rep("⚓", 100) .. string.rep("炮", 156), utf8Call.customData.CustomField02)
+    assert.are.equal(string.rep("船", 255) .. "\255", utf8Call.customData.CustomField03)
+
     -- 丢弃 NaN / Inf / table 等非法 customData 值
     local nanValue = 0 / 0
     local cleanRes = guard:log_custom_event({
       player = realPlayer,
       accountKey = "u_1001",
       actorKind = constants.ACTOR_KINDS.PLAYER,
-      eventName = "first_combat",
+      eventName = telemetry_guard.EVENTS.FIRST_COMBAT,
       customData = {
         CustomField01 = nanValue,
         CustomField02 = math.huge,
@@ -242,7 +350,7 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
       },
     })
     assert.is_true(cleanRes.ok)
-    assert.are.same({}, fakeAnalytics.calls[2].customData)
+    assert.are.same({}, fakeAnalytics.calls[3].customData)
     assert.are.same({ "CustomField01", "CustomField02", "CustomField03" }, cleanRes.droppedFields)
 
     -- 51 字符、含连字符、含空格或空串一律拒绝
@@ -256,12 +364,12 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
       assert.is_false(bad.ok)
       assert.is_false(bad.sent)
       assert.are.equal("invalid_event_name", bad.reason)
-      assert.is_false(bad.settlementBlocked)
+      assert.is_nil(bad.settlementBlocked)
     end
-    assert.are.equal(2, #fakeAnalytics.calls)
+    assert.are.equal(3, #fakeAnalytics.calls)
   end)
 
-  it("严格校验经济事件 amount 截断 Int 后 >0、endingBalance >=0 与已确认流水守卫", function()
+  it("严格校验经济事件 amount 截断 Int 后 >0、endingBalance >=0、itemSku 防注入与 confirmed fail-closed", function()
     local fakeAnalytics = make_fake_analytics()
     local guard = telemetry_guard.new_analytics_guard({
       analytics = fakeAnalytics,
@@ -284,8 +392,24 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
     assert.are.equal("invalid_amount", fracZero.reason)
     assert.are.equal(0, #fakeAnalytics.calls)
 
-    -- 未确认经济流水必须阻断
-    local unconfirmed = guard:log_economy_event({
+    -- 未确认或漏传 confirmed（nil / false / 非 true）必须 fail-closed 阻断
+    for _, confirmedVal in ipairs({ false, "yes", 1 }) do
+      local unconfirmed = guard:log_economy_event({
+        player = realPlayer,
+        accountKey = "u_2001",
+        actorKind = constants.ACTOR_KINDS.PLAYER,
+        flowType = telemetry_guard.FLOW_TYPES.SOURCE,
+        currencyType = "berry",
+        amount = 10,
+        endingBalance = 110,
+        transactionType = "Gameplay",
+        confirmed = confirmedVal,
+      })
+      assert.is_false(unconfirmed.ok)
+      assert.is_true(unconfirmed.blocked)
+      assert.are.equal("unconfirmed_economy_event", unconfirmed.reason)
+    end
+    local missingConfirmed = guard:log_economy_event({
       player = realPlayer,
       accountKey = "u_2001",
       actorKind = constants.ACTOR_KINDS.PLAYER,
@@ -294,12 +418,44 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
       amount = 10,
       endingBalance = 110,
       transactionType = "Gameplay",
-      confirmed = false,
     })
-    assert.is_false(unconfirmed.ok)
-    assert.is_true(unconfirmed.blocked)
-    assert.are.equal("unconfirmed_economy_event", unconfirmed.reason)
+    assert.is_false(missingConfirmed.ok)
+    assert.is_true(missingConfirmed.blocked)
+    assert.are.equal("unconfirmed_economy_event", missingConfirmed.reason)
     assert.are.equal(0, #fakeAnalytics.calls)
+
+    -- 负 endingBalance 必须被拒
+    local negBalance = guard:log_economy_event({
+      player = realPlayer,
+      accountKey = "u_2001",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      flowType = telemetry_guard.FLOW_TYPES.SINK,
+      currencyType = "berry",
+      amount = 10,
+      endingBalance = -1,
+      transactionType = "Shop",
+      confirmed = true,
+    })
+    assert.is_false(negBalance.ok)
+    assert.are.equal("invalid_ending_balance", negBalance.reason)
+
+    -- 非法 itemSku（空串、超 50 字符、含逗号/引号/换行分隔符）必须被拒
+    for _, badSku in ipairs({ "", string.rep("s", 51), "sku,inject", 'sku"quote', "sku\nnewline", "sku\rcr" }) do
+      local badSkuRes = guard:log_economy_event({
+        player = realPlayer,
+        accountKey = "u_2001",
+        actorKind = constants.ACTOR_KINDS.PLAYER,
+        flowType = telemetry_guard.FLOW_TYPES.SINK,
+        currencyType = "diamond",
+        amount = 10,
+        endingBalance = 90,
+        transactionType = "Shop",
+        itemSku = badSku,
+        confirmed = true,
+      })
+      assert.is_false(badSkuRes.ok)
+      assert.are.equal("invalid_item_sku", badSkuRes.reason)
+    end
 
     -- amount = 1.9 截断为 1，endingBalance = 120.7 截断为 120 后正常上报
     local validEcon = guard:log_economy_event({
@@ -317,6 +473,7 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
     })
     assert.is_true(validEcon.ok)
     assert.is_true(validEcon.sent)
+    assert.is_nil(validEcon.settlementBlocked)
     assert.are.equal(1, #fakeAnalytics.calls)
     local call = fakeAnalytics.calls[1]
     assert.are.equal("LogEconomyEvent", call.method)
@@ -342,19 +499,26 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
     assert.are.equal("invalid_flow_type", badFlow.reason)
   end)
 
-  it("100% 阻断本地机器人与模拟交付写正式埋点，且底层缺失或抛异常时绝不阻断业务结算", function()
+  it("100% 阻断本地机器人与模拟交付写正式埋点，兼容非 table 引擎对象并证明异常绝不阻断真实业务结算", function()
     local fakeAnalytics = make_fake_analytics()
     local guard = telemetry_guard.new_analytics_guard({
       analytics = fakeAnalytics,
     })
     local realPlayer = { userId = "u_3001", accountKey = "u_3001" }
 
-    -- 1. 多种本地机器人特征均 100% 拦截
+    -- 1. 多种本地机器人特征均 100% 拦截（含大小写逃逸、player.UserId/accountKey、非 player actorKind 白名单）
     local botCases = {
       { player = realPlayer, accountKey = "u_3001", actorKind = constants.ACTOR_KINDS.LOCAL_BOT },
-      { player = realPlayer, accountKey = "bot_alpha", actorKind = constants.ACTOR_KINDS.PLAYER },
+      { player = realPlayer, accountKey = "u_3001", actorKind = "LOCAL_BOT" },
+      { player = realPlayer, accountKey = "u_3001", actorKind = "npc" },
+      { player = realPlayer, accountKey = local_bot.BOT_ACCOUNT_PREFIX .. "alpha", actorKind = constants.ACTOR_KINDS.PLAYER },
+      { player = realPlayer, accountKey = "BOT_UPPER", actorKind = constants.ACTOR_KINDS.PLAYER },
       { player = realPlayer, accountKey = "u_3001", isLocalBot = true },
-      { player = { userId = "bot_1", isLocalBot = true }, accountKey = "u_3001" },
+      { player = { UserId = "bot_engine_01" }, accountKey = "u_3001" },
+      { player = { userId = "BOT_lower_02" }, accountKey = "u_3001" },
+      { player = { accountKey = "bot_field_03" }, accountKey = "u_3001" },
+      { player = { userId = "u_3001", actorKind = "bot" }, accountKey = "u_3001" },
+      { player = { userId = "u_3001", isLocalBot = true }, accountKey = "u_3001" },
     }
     for _, botCase in ipairs(botCases) do
       local res = guard:log_custom_event({
@@ -362,20 +526,35 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
         accountKey = botCase.accountKey,
         actorKind = botCase.actorKind,
         isLocalBot = botCase.isLocalBot,
-        eventName = "first_spawn",
+        eventName = telemetry_guard.EVENTS.FIRST_SPAWN,
       })
       assert.is_false(res.ok)
       assert.is_true(res.blocked)
       assert.are.equal("local_bot_blocked", res.reason)
-      assert.is_false(res.settlementBlocked)
+      assert.is_nil(res.settlementBlocked)
     end
 
-    -- 2. 多种模拟交付特征均 100% 拦截
+    -- 缺失真实玩家对象时拦截
+    local missingPlayerRes = guard:log_custom_event({
+      player = nil,
+      accountKey = "u_3001",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      eventName = telemetry_guard.EVENTS.ENTRY,
+    })
+    assert.is_false(missingPlayerRes.ok)
+    assert.is_true(missingPlayerRes.blocked)
+    assert.are.equal("missing_real_player", missingPlayerRes.reason)
+
+    -- 2. 多种模拟交付特征均 100% 拦截（覆盖 entitlement_ledger 的 source 与 local_bot.PROVIDER_KIND）
     local simCases = {
       { isSimulated = true },
-      { simulated = true },
+      { source = "simulated_callback" },
+      { source = "simulated_reconcile" },
+      { source = "SIMULATED_TEST" },
       { deliverySource = "simulated" },
-      { providerKind = "local_bot_mock" },
+      { deliverySource = "mock" },
+      { deliverySource = "test" },
+      { providerKind = local_bot.PROVIDER_KIND },
     }
     for _, simCase in ipairs(simCases) do
       local res = guard:log_economy_event({
@@ -389,76 +568,138 @@ describe("server.rules.m4.telemetry_guard (AnalyticsService 正式埋点守卫)"
         transactionType = "Shop",
         confirmed = true,
         isSimulated = simCase.isSimulated,
-        simulated = simCase.simulated,
+        source = simCase.source,
         deliverySource = simCase.deliverySource,
         providerKind = simCase.providerKind,
       })
       assert.is_false(res.ok)
       assert.is_true(res.blocked)
       assert.are.equal("simulated_delivery_blocked", res.reason)
-      assert.is_false(res.settlementBlocked)
+      assert.is_nil(res.settlementBlocked)
     end
     assert.are.equal(0, #fakeAnalytics.calls)
 
-    -- 3. 底层服务缺失时照常完成业务结算
-    local missingGuard = telemetry_guard.new_analytics_guard({ analytics = nil })
-    local settledBalance = 0
-    local missingRes = missingGuard:log_economy_event({
+    -- 3. 兼容真实 SE AnalyticsService（非 table：使用 userdata/proxy 模拟引擎 Unit 对象）
+    local userdataCalls = {}
+    local engineProxy = io.tmpfile()
+    -- 使用独立 userdata 无法直接设元表，改为 newproxy 替代方案：通过覆盖 metatable 或带自定义 __index 的代理验证，
+    -- 同时覆盖 Lua userdata（无方法 -> sink_unavailable）和 __index 抛错代理（-> sink_error）
+    local userdataGuard = telemetry_guard.new_analytics_guard({ analytics = engineProxy })
+    local userdataRes = userdataGuard:log_custom_event({
       player = realPlayer,
       accountKey = "u_3001",
       actorKind = constants.ACTOR_KINDS.PLAYER,
-      flowType = telemetry_guard.FLOW_TYPES.SOURCE,
-      currencyType = "berry",
-      amount = 50,
-      endingBalance = 50,
-      transactionType = "Gameplay",
-      confirmed = true,
+      eventName = telemetry_guard.EVENTS.ENTRY,
     })
-    settledBalance = settledBalance + 50
-    assert.is_false(missingRes.ok)
-    assert.are.equal("sink_unavailable", missingRes.reason)
-    assert.is_false(missingRes.settlementBlocked)
-    assert.are.equal(50, settledBalance)
+    engineProxy:close()
+    assert.is_false(userdataRes.ok)
+    assert.are.equal("sink_unavailable", userdataRes.reason)
 
-    -- 4. 底层抛异常时经 pcall 隔离，业务结算不中断
+    -- 验证自定义非 table 类型（模拟 SE 覆盖 type() 返回 "AnalyticsService"）可正常调用
+    local rawType = _G.type
+    local customTypeSink = {
+      LogCustomEvent = function(_self, player, eventName, value, customData)
+        userdataCalls[#userdataCalls + 1] = {
+          player = player,
+          eventName = eventName,
+          value = value,
+          customData = customData,
+        }
+      end,
+    }
+    _G.type = function(v)
+      if v == customTypeSink then
+        return "AnalyticsService"
+      end
+      return rawType(v)
+    end
+    local okEngineCall, engineCallRes = pcall(function()
+      local engineGuard = telemetry_guard.new_analytics_guard({ analytics = customTypeSink })
+      return engineGuard:log_custom_event({
+        player = realPlayer,
+        accountKey = "u_3001",
+        actorKind = constants.ACTOR_KINDS.PLAYER,
+        eventName = telemetry_guard.EVENTS.ENTRY,
+        value = 1,
+      })
+    end)
+    _G.type = rawType
+    assert.is_true(okEngineCall)
+    assert.is_true(engineCallRes.ok)
+    assert.is_true(engineCallRes.sent)
+    assert.are.equal(1, #userdataCalls)
+    assert.are.equal(telemetry_guard.EVENTS.ENTRY, userdataCalls[1].eventName)
+
+    -- 验证 __index 抛错的引擎代理对象不会击穿守卫
+    local brokenIndexSink = setmetatable({}, {
+      __index = function()
+        error("engine object destroyed on __index")
+      end,
+    })
+    local brokenIndexGuard = telemetry_guard.new_analytics_guard({ analytics = brokenIndexSink })
+    local brokenIndexRes = brokenIndexGuard:log_custom_event({
+      player = realPlayer,
+      accountKey = "u_3001",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      eventName = telemetry_guard.EVENTS.REVIVE,
+    })
+    assert.is_false(brokenIndexRes.ok)
+    assert.are.equal("sink_error", brokenIndexRes.reason)
+    assert.is_truthy(brokenIndexRes.error:find("engine object destroyed", 1, true))
+
+    -- 4. 真实模拟业务结算函数：无论底层缺失、__index 抛错还是方法抛错，业务结算都完整提交并返回更新后余额
+    local wallet = { berry = 100 }
+    local function settle_kill_reward(activeGuard, rewardBerry)
+      wallet.berry = wallet.berry + rewardBerry
+      local telemetryResult = activeGuard:log_economy_event({
+        player = realPlayer,
+        accountKey = "u_3001",
+        actorKind = constants.ACTOR_KINDS.PLAYER,
+        flowType = telemetry_guard.FLOW_TYPES.SOURCE,
+        currencyType = "berry",
+        amount = rewardBerry,
+        endingBalance = wallet.berry,
+        transactionType = "Gameplay",
+        confirmed = true,
+      })
+      return true, wallet.berry, telemetryResult
+    end
+
+    local missingGuard = telemetry_guard.new_analytics_guard({ analytics = nil })
+    local ok1, bal1, res1 = settle_kill_reward(missingGuard, 50)
+    assert.is_true(ok1)
+    assert.are.equal(150, bal1)
+    assert.is_false(res1.ok)
+    assert.are.equal("sink_unavailable", res1.reason)
+
     local crashingGuard = telemetry_guard.new_analytics_guard({
       analytics = make_fake_analytics({
         throwOnCustom = "analytics backend timeout",
         throwOnEconomy = "economy quota exceeded",
       }),
     })
+    local ok2, bal2, res2 = settle_kill_reward(crashingGuard, 25)
+    assert.is_true(ok2)
+    assert.are.equal(175, bal2)
+    assert.is_false(res2.ok)
+    assert.are.equal("sink_error", res2.reason)
+    assert.is_truthy(res2.error:find("economy quota exceeded", 1, true))
+
     local crashCustom = crashingGuard:log_custom_event({
       player = realPlayer,
       accountKey = "u_3001",
       actorKind = constants.ACTOR_KINDS.PLAYER,
-      eventName = "player_revive",
+      eventName = telemetry_guard.EVENTS.REVIVE,
     })
     assert.is_false(crashCustom.ok)
     assert.are.equal("sink_error", crashCustom.reason)
-    assert.is_false(crashCustom.settlementBlocked)
     assert.is_truthy(crashCustom.error:find("analytics backend timeout", 1, true))
 
-    local crashEcon = crashingGuard:log_economy_event({
-      player = realPlayer,
-      accountKey = "u_3001",
-      actorKind = constants.ACTOR_KINDS.PLAYER,
-      flowType = telemetry_guard.FLOW_TYPES.SINK,
-      currencyType = "berry",
-      amount = 10,
-      endingBalance = 40,
-      transactionType = "Shop",
-      confirmed = true,
-    })
-    assert.is_false(crashEcon.ok)
-    assert.are.equal("sink_error", crashEcon.reason)
-    assert.is_false(crashEcon.settlementBlocked)
     assert.are.equal(2, crashingGuard:get_stats().sinkErrorCount)
-    assert.are.equal(4, guard:get_stats().blockedLocalBotCount)
-    assert.are.equal(4, guard:get_stats().blockedSimulatedCount)
+    assert.are.equal(11, guard:get_stats().blockedLocalBotCount)
+    assert.are.equal(8, guard:get_stats().blockedSimulatedCount)
   end)
 end)
-
-local shutdown_orchestrator = require("server.rules.m4.shutdown_orchestrator")
 
 describe("server.rules.m4.shutdown_orchestrator (关服排空与 BindToClose 30 秒编排器)", function()
   it("收到 ServerRestartScheduled 后立即停收新操作，先排空在途结算，再按确定性顺序错峰释放账号", function()
@@ -468,7 +709,7 @@ describe("server.rules.m4.shutdown_orchestrator (关服排空与 BindToClose 30 
     })
 
     assert.is_true(orch:accepting_new_operations())
-    local allowedBefore, reasonBefore = orch:check_operation_allowed("combat_fire")
+    local allowedBefore, reasonBefore = orch:check_operation_allowed()
     assert.is_true(allowedBefore)
     assert.is_nil(reasonBefore)
 
@@ -494,7 +735,7 @@ describe("server.rules.m4.shutdown_orchestrator (关服排空与 BindToClose 30 
     assert.is_true(scheduled.ok)
     assert.are.equal(shutdown_orchestrator.PHASES.DRAINING, orch:get_phase())
     assert.is_false(orch:accepting_new_operations())
-    local allowedAfter, reasonAfter = orch:check_operation_allowed("combat_fire")
+    local allowedAfter, reasonAfter = orch:check_operation_allowed()
     assert.is_false(allowedAfter)
     assert.are.equal("server_restarting", reasonAfter)
 
@@ -638,9 +879,190 @@ describe("server.rules.m4.shutdown_orchestrator (关服排空与 BindToClose 30 
     assert.is_false(late.updated)
     assert.are.equal("already_finalized", late.reason)
   end)
-end)
 
-local soak_window = require("server.rules.m4.soak_window")
+  it("支持 ServerRestartScheduled 到 BindToClose 两阶段衔接，且未完成 SETTLEMENT 超时前持续阻断释放", function()
+    assert.are.equal(
+      profile_schema.DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS,
+      shutdown_orchestrator.BIND_TO_CLOSE_TIMEOUT_SECONDS
+    )
+
+    -- 场景 A：两阶段衔接（DRAINING 完成部分后转 CLOSING 完成剩余并保留元数据）
+    local orch = shutdown_orchestrator.new({
+      staggerBatchSize = 1,
+      staggerIntervalSeconds = 1.0,
+    })
+    orch:register_inflight_settlement({ taskId = "s_1", accountKey = "u_01" })
+    orch:register_account_release({ accountKey = "u_01" })
+    orch:register_account_release({ accountKey = "u_02" })
+
+    orch:on_server_restart_scheduled(500.0, 1, { ticket = "maint-99" }, 400.0)
+    local drainStep = orch:step_drain(400.0, function()
+      return { status = profile_schema.COMMIT_STATUS.COMMITTED }
+    end)
+    assert.is_false(drainStep.allFinished)
+
+    local reportA = orch:run_bind_to_close({
+      closeReason = 1,
+      startSeconds = 405.0,
+      stepSeconds = 1.0,
+      executor = function()
+        return { status = profile_schema.COMMIT_STATUS.COMMITTED }
+      end,
+    })
+    assert.are.equal(shutdown_orchestrator.PHASES.CLOSED, reportA.phase)
+    assert.are.equal(500.0, reportA.restartTime)
+    assert.are.equal("maint-99", reportA.restartAttributes.ticket)
+    assert.are.equal(3, reportA.totalTasks)
+    assert.are.equal(3, reportA.succeeded)
+    assert.are.equal(0, reportA.timedOut)
+    assert.is_false(reportA.timedOutReached)
+
+    -- 场景 B：在途结算始终挂起直至 30 秒超时，期间所有账号释放严格 0 次调用
+    local blockedOrch = shutdown_orchestrator.new({
+      staggerBatchSize = 5,
+      staggerIntervalSeconds = 0.5,
+    })
+    blockedOrch:register_inflight_settlement({ taskId = "stuck_settle", accountKey = "u_01" })
+    blockedOrch:register_account_release({ accountKey = "u_01" })
+    blockedOrch:register_account_release({ accountKey = "u_02" })
+
+    local releaseCalls = 0
+    local reportB = blockedOrch:run_bind_to_close({
+      closeReason = 2,
+      startSeconds = 100.0,
+      stepSeconds = 5.0,
+      executor = function(task)
+        if task.kind == shutdown_orchestrator.TASK_KINDS.SETTLEMENT then
+          return { status = "in_flight" }
+        end
+        releaseCalls = releaseCalls + 1
+        return { status = "succeeded" }
+      end,
+    })
+    assert.are.equal(0, releaseCalls)
+    assert.are.equal(3, reportB.totalTasks)
+    assert.are.equal(3, reportB.timedOut)
+    assert.is_true(reportB.timedOutReached)
+  end)
+
+  it("小数错峰间隔 0.3s 绝不因 IEEE-754 减法漂移跳批，且显式 status 优先于 reason 并覆盖 profile_schema 取消原因", function()
+    local orch = shutdown_orchestrator.new({
+      staggerBatchSize = 1,
+      staggerIntervalSeconds = 0.3,
+    })
+    for _, acct in ipairs({ "u_01", "u_02", "u_03", "u_04", "u_05" }) do
+      orch:register_account_release({ accountKey = acct })
+    end
+
+    local dispatchTimes = {}
+    local report = orch:run_bind_to_close({
+      closeReason = 3,
+      startSeconds = 0.0,
+      stepSeconds = 0.1,
+      executor = function(task, nowSeconds)
+        dispatchTimes[#dispatchTimes + 1] = { acct = task.accountKey, at = nowSeconds }
+        if task.accountKey == "u_01" then
+          -- 显式 status = unknown 不得被 reason = lease_lost 覆盖成 cancelled
+          return {
+            status = profile_schema.COMMIT_STATUS.UNKNOWN,
+            reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+          }
+        elseif task.accountKey == "u_02" then
+          -- 显式 status = succeeded 优先于 reason
+          return {
+            status = "succeeded",
+            reason = profile_schema.CANCEL_REASON.EPOCH_MISMATCH,
+          }
+        elseif task.accountKey == "u_03" then
+          -- 未给显式 status 时参考 profile_schema.CANCEL_REASON
+          return { ok = false, reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED }
+        elseif task.accountKey == "u_04" then
+          return { ok = false, reason = profile_schema.CANCEL_REASON.LEASE_HELD_BY_OTHER }
+        end
+        return { status = profile_schema.COMMIT_STATUS.COMMITTED }
+      end,
+    })
+
+    assert.are.equal(5, #dispatchTimes)
+    local expectedTimes = { 0.0, 0.3, 0.6, 0.9, 1.2 }
+    for index = 1, 5 do
+      assert.is_true(
+        math.abs(dispatchTimes[index].at - expectedTimes[index]) < 1e-9,
+        string.format("batch %d expected %.3f got %.6f", index, expectedTimes[index], dispatchTimes[index].at)
+      )
+    end
+    assert.are.equal(2, report.succeeded)      -- u_02, u_05
+    assert.are.equal(2, report.cancelled)      -- u_03, u_04
+    assert.are.equal(1, report.pendingReview)  -- u_01 (显式 status=unknown 优先)
+    assert.are.equal(0, report.timedOut)
+    assert.is_false(report.timedOutReached)
+  end)
+
+  it("CLOSED 态幂等不可篡改、恰好 30.0s 全完成不误判超时、onTick 抛错仍收敛至四态守恒报表", function()
+    -- 1. 恰好在 30.0s 完成所有任务：timedOutReached 必须为 false，且二次 finalize/run_bind_to_close 幂等
+    local orch = shutdown_orchestrator.new({
+      staggerBatchSize = 1,
+      staggerIntervalSeconds = 1.0,
+    })
+    orch:register_account_release({ accountKey = "u_01" })
+    orch:begin_bind_to_close(2, 100.0)
+    orch:step_drain(100.0, function()
+      return { status = "in_flight" }
+    end)
+    orch:complete_task("release:u_01", { status = "committed" }, 130.0)
+
+    local report1 = orch:finalize_bind_to_close(130.0)
+    assert.are.equal(shutdown_orchestrator.PHASES.CLOSED, report1.phase)
+    assert.are.equal(30.0, report1.elapsedSeconds)
+    assert.are.equal(1, report1.succeeded)
+    assert.are.equal(0, report1.timedOut)
+    assert.is_false(report1.timedOutReached)
+
+    -- 再次调用 finalize_bind_to_close 与 run_bind_to_close 必须幂等返回原快照，绝不篡改完成时间或超时标记
+    local report2 = orch:finalize_bind_to_close(200.0)
+    assert.are.equal(30.0, report2.elapsedSeconds)
+    assert.is_false(report2.timedOutReached)
+    local report3 = orch:run_bind_to_close({
+      closeReason = 5,
+      startSeconds = 250.0,
+      stepSeconds = 1.0,
+    })
+    assert.are.equal(2, report3.closeReason)
+    assert.are.equal(30.0, report3.elapsedSeconds)
+    assert.is_false(report3.timedOutReached)
+
+    -- 2. onTick 抛错经 pcall 隔离，仍能继续执行并收敛到 CLOSED 四态守恒报表
+    local tickOrch = shutdown_orchestrator.new({
+      staggerBatchSize = 2,
+      staggerIntervalSeconds = 0.5,
+    })
+    tickOrch:register_account_release({ accountKey = "u_a" })
+    tickOrch:register_account_release({ accountKey = "u_b" })
+
+    local tickCount = 0
+    local tickReport = tickOrch:run_bind_to_close({
+      closeReason = 2,
+      startSeconds = 10.0,
+      stepSeconds = 0.5,
+      onTick = function()
+        tickCount = tickCount + 1
+        error("simulated onTick crash #" .. tostring(tickCount))
+      end,
+      executor = function()
+        return { status = "succeeded" }
+      end,
+    })
+    assert.are.equal(shutdown_orchestrator.PHASES.CLOSED, tickReport.phase)
+    assert.are.equal(2, tickReport.totalTasks)
+    assert.are.equal(2, tickReport.succeeded)
+    assert.are.equal(0, tickReport.timedOut)
+    assert.is_true(tickReport.tickErrorCount >= 1)
+    assert.are.equal(
+      tickReport.totalTasks,
+      tickReport.succeeded + tickReport.cancelled + tickReport.timedOut + tickReport.pendingReview
+    )
+  end)
+end)
 
 local function make_bot_ids(count)
   local ids = {}
@@ -682,11 +1104,17 @@ local function drive_full_window_activity(window, botIds, startSeconds, options)
       end
     end
 
-    local attacker = activeBots[((seg - 1) % #activeBots) + 1]
+    local attackerIndex = ((seg - 1) % #activeBots) + 1
+    local attacker = activeBots[attackerIndex]
+    local target = activeBots[(attackerIndex % #activeBots) + 1]
     if seg == skipHitSegment then
       window:record_hit({ attackerBotId = attacker, targetKind = "chest" }, segTime + 0.1)
     else
-      window:record_hit({ attackerBotId = attacker, targetKind = "ship" }, segTime + 0.1)
+      window:record_hit({
+        attackerBotId = attacker,
+        targetBotId = target,
+        targetKind = "ship",
+      }, segTime + 0.1)
     end
   end
 end
@@ -724,7 +1152,7 @@ describe("server.rules.m4.soak_window (百船 600 秒 60×10s 连续交火窗口
     assert.is_true(left.interrupted)
     assert.are.equal(soak_window.STATES.WAITING_ASSEMBLY, left.state)
     assert.are.equal(1, left.interruptionCount)
-    assert.is_true(math.abs(left.interruption.elapsedBeforeInterrupt - 599.8) < 1e-9)
+    assert.is_true(math.abs(left.interruption.elapsedBeforeInterruptSeconds - 599.8) < 1e-9)
 
     -- 第 599.9s 该机器人返回并重新出港，从 599.9s 重新起算完整 600 秒
     assert.is_true(window:register_bot("bot_050", 599.9).ok)
@@ -904,5 +1332,202 @@ describe("server.rules.m4.soak_window (百船 600 秒 60×10s 连续交火窗口
     assert.are.equal(2, #finalReport.interruptions)
     assert.are.equal("bot_010", finalReport.interruptions[1].botId)
     assert.are.equal("bot_099", finalReport.interruptions[2].botId)
+  end)
+
+  it("运行期回港（十杀过门入港或阵亡复活回港）绝不中断 600 秒窗口", function()
+    local botIds = make_bot_ids(4)
+    local window = soak_window.new({ requiredBotCount = 4 })
+    window:set_bots_ready(botIds, 0.0)
+
+    -- 运行期 bot_002 阵亡复活回港，随后再出港，窗口必须连续不中断
+    local backToHarbor = window:set_bot_harbor_state("bot_002", false, 15.0)
+    assert.is_true(backToHarbor.ok)
+    assert.is_false(backToHarbor.interrupted)
+    assert.is_nil(backToHarbor.interruption)
+    assert.are.equal(0, backToHarbor.interruptionCount)
+    assert.are.equal(soak_window.STATES.RUNNING, backToHarbor.state)
+    assert.are.equal(0.0, backToHarbor.windowStartSeconds)
+
+    local sailOutAgain = window:set_bot_harbor_state("bot_002", true, 18.0)
+    assert.is_true(sailOutAgain.ok)
+    assert.is_false(sailOutAgain.interrupted)
+    assert.are.equal(soak_window.STATES.RUNNING, sailOutAgain.state)
+    assert.are.equal(0.0, sailOutAgain.windowStartSeconds)
+
+    -- 完整跑满 600 秒结算通过（注意时间已推进到 18.0，这里验证从新窗口 0.0 完整驱动）
+    local fullWindow = soak_window.new({ requiredBotCount = 4 })
+    fullWindow:set_bots_ready(botIds, 0.0)
+    for seg = 1, soak_window.SEGMENT_COUNT do
+      local segTime = (seg - 1) * soak_window.SEGMENT_DURATION_SECONDS + 0.5
+      if seg == 20 then
+        local harborRes = fullWindow:set_bot_harbor_state("bot_003", false, segTime - 0.2)
+        assert.is_false(harborRes.interrupted)
+      elseif seg == 21 then
+        fullWindow:set_bot_harbor_state("bot_003", true, segTime - 0.2)
+      end
+      local actor = botIds[((seg - 1) % #botIds) + 1]
+      local target = botIds[(seg % #botIds) + 1]
+      assert.is_true(fullWindow:record_fire({ botId = actor, accepted = true }, segTime).recorded)
+      assert.is_true(fullWindow:record_hit({
+        attackerBotId = actor,
+        targetBotId = target,
+        targetKind = "ship",
+      }, segTime + 0.1).recorded)
+    end
+    local report = fullWindow:evaluate(600.0)
+    assert.are.equal(soak_window.STATES.COMPLETED_PASS, report.state)
+    assert.are.equal(0, report.interruptionCount)
+  end)
+
+  it("支持 100 主席位 + 10 候补超员：候补离场不中断，活跃席位离场中断并可由候补出港补位重算", function()
+    local allBots = make_bot_ids(110)
+    local window = soak_window.new({ requiredBotCount = 100 })
+
+    -- 全部 110 名在线，前 100 名出港，后 10 名候补在港待命
+    for index = 1, 110 do
+      assert.is_true(window:register_bot(allBots[index], 10.0).ok)
+    end
+    for index = 1, 99 do
+      assert.are.equal(soak_window.STATES.WAITING_ASSEMBLY, window:set_bot_harbor_state(allBots[index], true, 10.0).state)
+    end
+    local started = window:set_bot_harbor_state(allBots[100], true, 20.0)
+    assert.are.equal(soak_window.STATES.RUNNING, started.state)
+    assert.are.equal(20.0, started.windowStartSeconds)
+
+    -- 候补 bot_105 出港后发起开火/命中应被拒收，且其离场绝不中断窗口
+    window:set_bot_harbor_state("bot_105", true, 25.0)
+    local backupFire = window:record_fire({ botId = "bot_105", accepted = true }, 26.0)
+    assert.is_false(backupFire.recorded)
+    assert.are.equal("bot_not_in_window", backupFire.reason)
+    local backupHit = window:record_hit({
+      attackerBotId = "bot_105",
+      targetBotId = "bot_001",
+      targetKind = "ship",
+    }, 26.5)
+    assert.is_false(backupHit.recorded)
+    assert.are.equal("bot_not_in_window", backupHit.reason)
+
+    local backupLeave = window:remove_bot("bot_105", 30.0, "backup_left")
+    assert.is_true(backupLeave.ok)
+    assert.is_false(backupLeave.interrupted)
+    assert.are.equal(soak_window.STATES.RUNNING, backupLeave.state)
+
+    -- 活跃席位 bot_050 离场触发中断
+    local activeLeave = window:remove_bot("bot_050", 40.0, "active_left")
+    assert.is_true(activeLeave.ok)
+    assert.is_true(activeLeave.interrupted)
+    assert.are.equal(soak_window.STATES.WAITING_ASSEMBLY, activeLeave.state)
+    assert.are.equal(20.0, activeLeave.interruption.elapsedBeforeInterruptSeconds)
+
+    -- 候补 bot_101 出港凑满 100 名已出港机器人，立即从 t=45.0 重算新 600 秒窗口
+    local resumed = window:set_bot_harbor_state("bot_101", true, 45.0)
+    assert.are.equal(soak_window.STATES.RUNNING, resumed.state)
+    assert.are.equal(45.0, resumed.windowStartSeconds)
+    assert.are.equal(645.0, resumed.windowEndSeconds)
+
+    -- 验证新阵容含 bot_101 且不含 bot_050
+    local snap = window:evaluate(46.0)
+    assert.are.equal(100, #snap.activeRosterIds)
+    local has101 = false
+    local has050 = false
+    for _, id in ipairs(snap.activeRosterIds) do
+      if id == "bot_101" then has101 = true end
+      if id == "bot_050" then has050 = true end
+    end
+    assert.is_true(has101)
+    assert.is_false(has050)
+  end)
+
+  it("record_hit 严拒缺目标/自伤/非活跃目标及 shipToShip 矛盾参数，record_fire 支持 operated=false 拒收", function()
+    local window = soak_window.new({ requiredBotCount = 2 })
+    window:set_bots_ready({ "bot_001", "bot_002" }, 0.0)
+    window:register_bot("bot_003", 1.0)
+    window:set_bot_harbor_state("bot_003", true, 1.0)
+
+    -- operated = false 拒计操船开火
+    local notOperated = window:record_fire({ botId = "bot_001", accepted = true, operated = false }, 2.0)
+    assert.is_true(notOperated.ok)
+    assert.is_false(notOperated.recorded)
+    assert.are.equal("bot_not_operated", notOperated.reason)
+
+    -- 缺 targetBotId 拒计
+    local missingTarget = window:record_hit({ attackerBotId = "bot_001", targetKind = "ship" }, 3.0)
+    assert.is_false(missingTarget.recorded)
+    assert.are.equal("invalid_target_bot", missingTarget.reason)
+
+    -- 自伤拒计
+    local selfHit = window:record_hit({
+      attackerBotId = "bot_001",
+      targetBotId = "bot_001",
+      targetKind = "ship",
+    }, 3.1)
+    assert.is_false(selfHit.recorded)
+    assert.are.equal("self_hit_ignored", selfHit.reason)
+
+    -- 目标不在活跃阵容（候补 bot_003）拒计
+    local nonActiveTarget = window:record_hit({
+      attackerBotId = "bot_001",
+      targetBotId = "bot_003",
+      targetKind = "ship",
+    }, 3.2)
+    assert.is_false(nonActiveTarget.recorded)
+    assert.are.equal("target_not_in_window", nonActiveTarget.reason)
+
+    -- 矛盾参数 targetKind="chest" + shipToShip=true 只认 targetKind，绝不误算舰对舰命中
+    local conflictHit = window:record_hit({
+      attackerBotId = "bot_001",
+      targetBotId = "bot_002",
+      targetKind = "chest",
+      shipToShip = true,
+    }, 3.3)
+    assert.is_false(conflictHit.recorded)
+    assert.are.equal("non_ship_target", conflictHit.reason)
+
+    local snap = window:evaluate(5.0)
+    assert.are.equal(0, snap.segments[1].acceptedFires)
+    assert.are.equal(0, snap.segments[1].shipToShipHits)
+  end)
+
+  it("失败调用绝不污染时钟与业务状态，且到期边界未先 evaluate 就调用 register_bot/set_bots_ready/remove_bot 会先结算", function()
+    -- 1. 失败调用不推进 _lastTimestampSeconds 也不半写入 _bots
+    local w1 = soak_window.new({ requiredBotCount = 2 })
+    local badReady = w1:set_bots_ready({ "bot_001", "" }, 50.0)
+    assert.is_false(badReady.ok)
+    assert.are.equal("invalid_bot_id", badReady.reason)
+
+    -- 时钟未污染到 50.0，且 bot_001 未被半写入
+    local unknownCheck = w1:set_bot_harbor_state("bot_001", true, 10.0)
+    assert.is_false(unknownCheck.ok)
+    assert.are.equal("unknown_bot", unknownCheck.reason)
+
+    -- unknown_bot 失败后同样绝不推进时钟（传入 500.0 失败，随后 20.0 仍成功）
+    local unknownFuture = w1:set_bot_harbor_state("ghost_bot", true, 500.0)
+    assert.is_false(unknownFuture.ok)
+    assert.are.equal("unknown_bot", unknownFuture.reason)
+    assert.is_true(w1:register_bot("bot_001", 20.0).ok)
+
+    -- 2. 到期边界未先 evaluate，直接 register_bot / set_bots_ready / remove_bot 均先触发结算通过
+    local bots = make_bot_ids(4)
+    local wReg = soak_window.new({ requiredBotCount = 4 })
+    wReg:set_bots_ready(bots, 0.0)
+    drive_full_window_activity(wReg, bots, 0.0)
+    local regAtEnd = wReg:register_bot("bot_005", 600.0)
+    assert.is_true(regAtEnd.ok)
+    assert.are.equal(soak_window.STATES.COMPLETED_PASS, regAtEnd.state)
+
+    local wReady = soak_window.new({ requiredBotCount = 4 })
+    wReady:set_bots_ready(bots, 0.0)
+    drive_full_window_activity(wReady, bots, 0.0)
+    local readyAtEnd = wReady:set_bots_ready({ "bot_005" }, 600.0)
+    assert.is_true(readyAtEnd.ok)
+    assert.are.equal(soak_window.STATES.COMPLETED_PASS, readyAtEnd.state)
+
+    local wRemove = soak_window.new({ requiredBotCount = 4 })
+    wRemove:set_bots_ready(bots, 0.0)
+    drive_full_window_activity(wRemove, bots, 0.0)
+    local removeAtEnd = wRemove:remove_bot("bot_001", 600.0, "leave_at_boundary")
+    assert.is_true(removeAtEnd.ok)
+    assert.is_false(removeAtEnd.interrupted)
+    assert.are.equal(soak_window.STATES.COMPLETED_PASS, removeAtEnd.state)
   end)
 end)
