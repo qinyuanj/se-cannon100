@@ -13,6 +13,7 @@ local OUTER_METERS, SPACING_METERS = 64, 8
 local INNER_METERS = OUTER_METERS - (GRID_SIDE - 1) * SPACING_METERS
 local ARRIVAL_METERS = 0.35
 local BRAKING_METERS = constants.SHIP_BASE_SPEED * constants.SHIP_MAX_STEP_SECONDS
+local FIRST_CHOICE_TIMEOUT_SECONDS = 30
 
 -- 每道门外从远到近逐排停船，最内侧的转弯航道最后才占用。
 local function course(batch, position)
@@ -93,8 +94,18 @@ function fleet:step(now)
       if not session.shipPosition or geometry.in_harbor(reg.harbor, session.shipPosition) then
         canSpawn = false
       end
-      if session.shipPosition and not combat.needs_first_choice(session.combat) then
-        steer(self, boat, session.shipPosition, now)
+      if session.shipPosition then
+        if not combat.needs_first_choice(session.combat) then
+          steer(self, boat, session.shipPosition, now)
+        else
+          boat.firstChoiceDeadline = boat.firstChoiceDeadline or now + FIRST_CHOICE_TIMEOUT_SECONDS
+          assert(now < boat.firstChoiceDeadline, "first_choice_timeout")
+          if now >= (boat.firstChoicePollAt or now) then
+            local result = self.runner:choose_first_skill(boat.key, now)
+            assert(result.pending or result.accepted or result.retryAtSeconds, result.reason)
+            boat.firstChoicePollAt = result.retryAtSeconds or now + constants.SYNC_RETRY_INTERVAL_SECONDS
+          end
+        end
       end
       formed = formed and boat.arrived
     end

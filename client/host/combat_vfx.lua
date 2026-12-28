@@ -694,7 +694,11 @@ function combat_vfx.new(deps)
                     visual.hpBar.Percent = percent
                     visual.hpLabel.Text = label
                 end)
-                if applied then visual.barHp, visual.barMaxHp = hp, maxHp end
+                if applied then
+                    visual.barHp, visual.barMaxHp = hp, maxHp
+                else
+                    visual.barHp, visual.barMaxHp = nil, nil
+                end
             end
         end
         if visual.shieldLabel then

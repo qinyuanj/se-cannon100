@@ -29,11 +29,22 @@ function Read-M2Load([string]$Command = "read()") {
 
 function Read-M2LoadStats {
   $json = Invoke-M2Query server "return require('server.main').loadProbe.readStats()"
-  $report.readStats = $json | ConvertFrom-Json -AsHashtable
-  if ($report.readStats.budget.clients -ne 1 -or $report.readStats.budget.limit -le 0 -or
-      $report.readStats.budget.windowSeconds -le 0 -or !$report.readStats.byStage) {
+  $readStats = $json | ConvertFrom-Json -AsHashtable
+  if ($readStats.budget.clients -ne 1 -or $readStats.budget.limit -le 0 -or
+      $readStats.budget.windowSeconds -le 0 -or !$readStats.byStage -or !$readStats.periods.steady) {
     throw "读预算回执缺少单实连预算或阶段统计"
   }
+  $report.readStats = $readStats
+}
+
+function Assert-M2SteadyReadBudget {
+  if (!$Persistent) { return }
+  $steady = $report.readStats.periods.steady
+  if ($steady.withinLimit -eq $true) { return }
+  $report.c3.passed = $false
+  Save-Report
+  if (!$steady) { throw "缺少稳态读预算回执 $($report.readStatsError)" }
+  throw "单实连稳态滚动读峰值 $($steady.rolling60sPeakReads) 超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
 }
 
 function Get-M2FrameWindows($Sample, $View) {
@@ -90,12 +101,16 @@ function Invoke-M2Load {
   $report.loadStages = [ordered]@{}
   $report.loadReadTimeouts = 0
   $report.manualReview = @{ steering = "pending"; impact = "pending" }
-  Start-C3Helm
-  Move-C3Ship A 123.5 64
-  Read-DuelProbe server m2_load_probe | Out-Null
-  Read-M2Load | Out-Null
-  Read-DuelProbe client m2_load_client | Out-Null
+  $serverProbeLoaded = $false
+  $clientProbeLoaded = $false
   try {
+    Start-C3Helm
+    Move-C3Ship A 123.5 64
+    Read-DuelProbe server m2_load_probe | Out-Null
+    $serverProbeLoaded = $true
+    Read-M2Load | Out-Null
+    Read-DuelProbe client m2_load_client | Out-Null
+    $clientProbeLoaded = $true
     $report.loadWindows.departure = Read-M1Metrics $metricsHandle -Split
     $started = Read-M2Load "start($size)"
     $formed = Wait-Duel {
@@ -195,59 +210,68 @@ function Invoke-M2Load {
     }
   } catch {
     $report.loadFailure = @{ phase = $report.phase; error = [string]$_ }
-    Save-Report
     throw
   } finally {
     try {
-      if ($FullTier -and $report.loadFailure -and $report.loadStages.aimRequested) {
-        $report.interruptedFiring = Wait-Duel {
-          $sample = Read-M2Load "firing()"
-          if ($sample.stopReason -or [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
-          Start-Sleep -Seconds 1
-        } "等待服务端自主停火超时" 120
-        Save-Report
-      }
-      $report.stopRequested = Read-M2Load "stop()"
-      $frameSample = $firing ?? $report.interruptedFiring ?? $report.stopRequested
-      if (-not $started -and $report.stopRequested.phase -eq "idle") { throw "船队启动失败，无需等待清场" }
-      $closed = Wait-Duel {
-        $sample = Read-M2Load
-        $view = Read-M2View -Sample $frameSample
-        if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0") { $report.waitingPool = $view }
-        if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
-        Save-Report
-        Start-Sleep -Milliseconds 500
-      } "双端清场未完成" 90
-      $endMetrics = Read-M1Metrics $metricsHandle -Split
-      if ($report.loadWindows.autoAim -or $report.loadWindows.autoAimMixed) {
-        $report.loadWindows.cleanup = $endMetrics
-      } else {
-        $report.loadWindows.aimThroughCleanup = $endMetrics
-      }
-      $closed.view = $report.loadView
-      Read-M2LoadStats
-      Save-C3Step cleared $closed
-      if ($report.loadFailure) {
-        $report.lateHits = [ordered]@{}
-        foreach ($field in "sample", "latest") {
-          $hit = $closed.view[$field]
-          if ($hit -and $hit -ne "none" -and $hit -cmatch '^[a-zA-Z0-9_:{}.-]+$') {
-            $checked = Read-M2Load "read('$hit')"
-            $report.lateHits[$field] = @{ matched = $checked.matched; autoMatched = $checked.autoMatched }
-          }
+      if ($serverProbeLoaded) {
+        if ($FullTier -and $report.loadFailure -and $report.loadStages.aimRequested) {
+          $report.interruptedFiring = Wait-Duel {
+            $sample = Read-M2Load "firing()"
+            if ($sample.stopReason -or [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
+            Start-Sleep -Seconds 1
+          } "等待服务端自主停火超时" 120
+          Save-Report
         }
-        $report.load = $closed
-        Save-Report
+        $report.stopRequested = Read-M2Load "stop()"
+        $frameSample = $firing ?? $report.interruptedFiring ?? $report.stopRequested
+        if (-not $started -and $report.stopRequested.phase -eq "idle") { throw "船队启动失败，无需等待清场" }
+        $closed = Wait-Duel {
+          $sample = Read-M2Load
+          $view = Read-M2View -Sample $frameSample
+          if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0") { $report.waitingPool = $view }
+          if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
+          Save-Report
+          Start-Sleep -Milliseconds 500
+        } "双端清场未完成" 90
+        $endMetrics = Read-M1Metrics $metricsHandle -Split
+        if ($report.loadWindows.autoAim -or $report.loadWindows.autoAimMixed) {
+          $report.loadWindows.cleanup = $endMetrics
+        } else {
+          $report.loadWindows.aimThroughCleanup = $endMetrics
+        }
+        $closed.view = $report.loadView
+        Save-C3Step cleared $closed
+        if ($report.loadFailure) {
+          $report.lateHits = [ordered]@{}
+          foreach ($field in "sample", "latest") {
+            $hit = $closed.view[$field]
+            if ($hit -and $hit -ne "none" -and $hit -cmatch '^[a-zA-Z0-9_:{}.-]+$') {
+              $checked = Read-M2Load "read('$hit')"
+              $report.lateHits[$field] = @{ matched = $checked.matched; autoMatched = $checked.autoMatched }
+            }
+          }
+          $report.load = $closed
+          Save-Report
+        }
       }
+    } catch {
+      $report.loadCleanupFailure = [string]$_
+      if (!$report.loadFailure) { throw }
     } finally {
-      Read-M2View stop | Out-Null
+      if ($serverProbeLoaded) {
+        try { Read-M2LoadStats } catch { $report.readStatsError = [string]$_ }
+      }
+      try {
+        if ($clientProbeLoaded) { Read-M2View stop | Out-Null }
+      } catch {
+        $report.loadViewStopFailure = [string]$_
+        if (!$report.loadFailure -and !$report.loadCleanupFailure) { throw }
+      } finally {
+        try { Save-Report } catch { Write-Warning "[M2] 保存读预算和清场回执失败 $_" }
+      }
     }
   }
   $report.load = $closed
   $report.c3.passed = $closed.capacity -eq "2" -and $closed.occupied -eq "1" -and $closed.error -eq "none"
-  if ($Persistent -and !$report.readStats.budget.withinLimit) {
-    $report.c3.passed = $false
-    Save-Report
-    throw "单实连滚动读峰值 $($report.readStats.rolling60sPeakReads) 超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
-  }
+  Assert-M2SteadyReadBudget
 }

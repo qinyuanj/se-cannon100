@@ -8,6 +8,7 @@ local combat = require("common.protocol.combat_protocol")
 local battle = require("server.rules.battle")
 local auto_aim_rule = require("server.rules.auto_aim")
 local pickup_flow = require("server.host.pickup_flow")
+local schema = require("server.rules.profile_schema")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -271,8 +272,8 @@ function runtime.start(hooks)
     end
   end
 
-  local function complete_intent(sender, payload, decision)
-    local result = session_registry.finish_intent(registry, sender, payload, decision)
+  local function complete_intent(sender, payload, decision, options)
+    local result = session_registry.finish_intent(registry, sender, payload, decision, options)
     if result.message then queue_personal(sender.accountKey, result.message) end
     return result
   end
@@ -455,11 +456,18 @@ function runtime.start(hooks)
       return repairs[1].result
     end
     if progression and type(payload) == "table" and progression.handles(payload.action) then
-      local known, session = session_registry.begin_intent(registry, sender, payload)
+      local known, session = session_registry.begin_intent(registry, sender, payload, now)
       if known then return known end
       local result
       progression:submit(self, session, payload, function(decision)
-        result = complete_intent(sender, payload, decision)
+        local retry
+        if not decision.accepted and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
+          and payload.action == "choose_skill" and payload.operationId == session.voyageId .. ":first"
+          and (decision.retryable or decision.reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
+          retry = { retryAtSeconds = server_now()
+            + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, decision.retryAfterSeconds or 0) }
+        end
+        result = complete_intent(sender, payload, decision, retry)
       end)
       return result or { action = "pending" }
     end

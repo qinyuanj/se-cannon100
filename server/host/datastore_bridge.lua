@@ -146,6 +146,9 @@ function datastore_bridge.new(config)
     getWriteDeadline = function(accountKey)
       return bridge:_effective_write_deadline(bridge.leaveWriteDeadlines[accountKey])
     end,
+    writeClock = function()
+      return bridge:_write_now()
+    end,
   })
   return bridge
 end

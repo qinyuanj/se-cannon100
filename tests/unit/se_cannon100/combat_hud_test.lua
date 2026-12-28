@@ -737,6 +737,24 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_true(replacement.ModelVisible)
   end)
 
+  local function fail_setter_once(target, field)
+    local mt = getmetatable(target)
+    local value = target[field]
+    rawset(target, field, nil)
+    local failed = false
+    setmetatable(target, {
+      __index = function(node, key)
+        if key == field then return value end
+        return mt.__index[key] or rawget(node, key)
+      end,
+      __newindex = function(node, key, nextValue)
+        if key ~= field then return mt.__newindex(node, key, nextValue) end
+        if not failed then failed = true error("瞬时 setter 失败") end
+        value = nextValue
+      end,
+    })
+  end
+
   it("血条位置和生命文案 setter 瞬时失败后仍用相同输入补写", function()
     local s = make_scene()
     local ship = { kind = "ship", id = "v2", position = vec(1, 0, 1), hp = 350, maxHp = 500 }
@@ -744,25 +762,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.hooks.onAreaChanged(s.runtime, area)
     local bar = assert(find_scene_node(s.state, "hud_舰船血条"))
     local label = assert(bar:FindFirstChild("label_生命"))
-    local function fail_once(target, field)
-      local mt = getmetatable(target)
-      local value = target[field]
-      rawset(target, field, nil)
-      local failed = false
-      setmetatable(target, {
-        __index = function(node, key)
-          if key == field then return value end
-          return mt.__index[key] or rawget(node, key)
-        end,
-        __newindex = function(node, key, nextValue)
-          if key ~= field then return mt.__newindex(node, key, nextValue) end
-          if not failed then failed = true error("瞬时 setter 失败") end
-          value = nextValue
-        end,
-      })
-    end
-    fail_once(bar, "Position")
-    fail_once(label, "Text")
+    fail_setter_once(bar, "Position")
+    fail_setter_once(label, "Text")
     ship.hp = 250
     ship.position = vec(5, 0, 1)
     s.hooks.onAreaChanged(s.runtime, area)
@@ -771,6 +772,26 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.tick(0.1)
     assert.are.equal(5, bar.Position.x)
     assert.are.equal("250 / 500", label.Text)
+  end)
+
+  it("血条文案失败后生命回到原值时，已改变的进度条也恢复", function()
+    local s = make_scene()
+    local ship = { kind = "ship", id = "v2", position = vec(1, 0, 1), hp = 350, maxHp = 500 }
+    local area = { v2 = ship }
+    s.hooks.onAreaChanged(s.runtime, area)
+    local bar = assert(find_scene_node(s.state, "hud_舰船血条"))
+    local label = assert(bar:FindFirstChild("label_生命"))
+    local progress = assert(bar:FindFirstChild("bar_生命"))
+    assert.are.equal(70, progress.Percent)
+    fail_setter_once(label, "Text")
+    ship.hp = 250
+    s.hooks.onAreaChanged(s.runtime, area)
+    assert.are.equal(50, progress.Percent)
+    assert.are.equal("350 / 500", label.Text)
+    ship.hp = 350
+    s.hooks.onAreaChanged(s.runtime, area)
+    assert.are.equal(70, progress.Percent)
+    assert.are.equal("350 / 500", label.Text)
   end)
 
   it("血条按差值写入，hp 原地归零与复活重建不残留旧缓存", function()

@@ -265,6 +265,11 @@ local function write_deadline(store, options)
   return math.min(options.deadlineSeconds or math.huge, globalDeadline or math.huge)
 end
 
+local function write_deadline_reached(store, options, nowSeconds)
+  local dispatchNow = store.writeClock and math.max(nowSeconds, store.writeClock()) or nowSeconds
+  return dispatchNow >= write_deadline(store, options)
+end
+
 local function write_timeout()
   return {
     status = profile_schema.COMMIT_STATUS.UNKNOWN,
@@ -283,11 +288,11 @@ local function execute_update_with_retry(store, storageKey, runTransform, option
     local lastDecision = nil
     local transformRan = false
     local gate = opts.writeGate
-    if resolve_now(store, opts.nowSeconds) >= write_deadline(store, opts) then return write_timeout() end
+    if write_deadline_reached(store, opts, resolve_now(store, opts.nowSeconds)) then return write_timeout() end
     if gate and gate.acquire(write_deadline(store, opts)) == false then return write_timeout() end
     -- 平台可能在同一次调用内重入转换，只有显式冲突重试才重新取时。
     local attemptNow = resolve_now(store, opts.nowSeconds)
-    if attemptNow >= write_deadline(store, opts) then
+    if write_deadline_reached(store, opts, attemptNow) then
       if gate then gate.release() end
       return write_timeout()
     end
@@ -644,7 +649,8 @@ local function matching_release_receipt(record, params)
   local receipt = lease.releaseReceipt
   if lease.ownerId == nil and lease.epoch == params.expectedEpoch and type(receipt) == "table"
     and receipt.ownerId == params.ownerId and receipt.entryId == params.entryId
-    and receipt.opId == params.opId then
+    and (receipt.requestId or receipt.opId or receipt.entryId) == (params.requestId or params.opId or params.entryId)
+    and (params.opId == nil or receipt.opId == params.opId) then
     return receipt
   end
 end
@@ -724,6 +730,7 @@ function profile_store.compute_release_transition(currentRecord, params)
   draft.lease.releaseReceipt = {
     ownerId = params.ownerId,
     entryId = params.entryId,
+    requestId = params.requestId,
     opId = opId,
     opResult = profile_schema.deep_copy(opResult),
   }
@@ -766,6 +773,7 @@ function profile_store.new(config)
       profile_schema.DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SECONDS
     ),
     getWriteDeadline = config.getWriteDeadline,
+    writeClock = config.writeClock,
     activeLeases = {},
     queuesByAccount = {},
     taskSeq = 0,
@@ -1104,7 +1112,8 @@ end
 function StoreMethods:get_confirmed_lease(accountKey, nowSeconds)
   local lease = self.activeLeases[accountKey]
   if lease and (lease.writesInFlight or 0) == 0 and not lease.profileUnconfirmed
-    and not lease.renewUnconfirmedUntilSeconds and nowSeconds < lease.expiresAtSeconds then
+    and not lease.releaseUnconfirmed and not lease.renewUnconfirmedUntilSeconds
+    and nowSeconds < lease.expiresAtSeconds then
     return self:get_active_lease(accountKey)
   end
 end
@@ -1653,6 +1662,25 @@ function StoreMethods:record_test_progress(params, nowSeconds)
   }, nowSeconds)
 end
 
+local function released_result(record, receipt, attempts, recovered)
+  return {
+    ok = true,
+    status = profile_schema.COMMIT_STATUS.COMMITTED,
+    released = true,
+    opId = receipt.opId,
+    opResult = profile_schema.deep_copy(receipt.opResult),
+    revision = record.revision,
+    attempts = attempts,
+    recoveredFromUnknown = recovered,
+    profile = record,
+  }
+end
+
+local function release_lost()
+  return { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
+    reason = profile_schema.CANCEL_REASON.LEASE_LOST }
+end
+
 function StoreMethods:release_entry(params, nowSeconds, options)
   assert(type(params) == "table", "release params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -1661,26 +1689,36 @@ function StoreMethods:release_entry(params, nowSeconds, options)
   local opts = type(options) == "table" and options or {}
 
   local active = self.activeLeases[params.accountKey]
-  if not active or active.entryId ~= params.entryId then
-    return {
-      ok = false,
-      status = profile_schema.COMMIT_STATUS.CANCELLED,
-      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
-    }
-  end
-
   local retryKey = params.accountKey .. ":release:" .. params.entryId
   local releaseRequest = {
-    ownerId = active.ownerId,
+    ownerId = params.ownerId,
     entryId = params.entryId,
-    expectedEpoch = active.epoch,
+    expectedEpoch = params.expectedEpoch,
+    requestId = params.requestId,
     opId = params.opId,
     opType = params.opType,
     finalMutator = params.finalMutator,
   }
+  if not active or active.entryId ~= params.entryId
+    or (params.ownerId ~= nil and params.ownerId ~= active.ownerId)
+    or (params.expectedEpoch ~= nil and params.expectedEpoch ~= active.epoch) then
+    if not is_non_empty_string(params.ownerId) or type(params.expectedEpoch) ~= "number" then return release_lost() end
+    local storageKey = profile_schema.build_storage_key(params.accountKey, params.actorKind or constants.ACTOR_KINDS.PLAYER)
+    local ok, record, _, reason, metadata = read_without_cache(self, storageKey, {
+      nowSeconds = nowSeconds, readKind = "unknown_readback", retryKey = retryKey,
+    })
+    if not ok then
+      return { ok = false, status = profile_schema.COMMIT_STATUS.UNKNOWN, reason = reason,
+        throttled = metadata and metadata.throttled, retryAfterSeconds = metadata and metadata.retryAfterSeconds }
+    end
+    local receipt = record and matching_release_receipt(record, releaseRequest)
+    return receipt and released_result(record, receipt, 0) or release_lost()
+  end
+  releaseRequest.ownerId, releaseRequest.expectedEpoch = active.ownerId, active.epoch
   local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue, attemptNow)
     return profile_store.compute_release_transition(currentValue, {
       ownerId = releaseRequest.ownerId, entryId = releaseRequest.entryId, expectedEpoch = releaseRequest.expectedEpoch,
+      requestId = releaseRequest.requestId,
       opId = releaseRequest.opId, opType = releaseRequest.opType, finalMutator = releaseRequest.finalMutator,
       nowSeconds = attemptNow,
     })
@@ -1693,6 +1731,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
   })
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
+    if outcome.transformRan then active.releaseUnconfirmed = true end
     local deferredNow = resolve_now(self, nowSeconds)
     local unknownResult = {
       ok = false,
@@ -1717,6 +1756,13 @@ function StoreMethods:release_entry(params, nowSeconds, options)
       if recOk and type(record) == "table" and type(record.lease) == "table" then
         local lease = record.lease
         if lease.ownerId == active.ownerId and lease.epoch == active.epoch then
+          if record.revision >= active.profile.revision then
+            active.profile = record
+            active.expiresAtSeconds = lease.expiresAtSeconds
+            active.renewedAtSeconds = lease.renewedAtSeconds
+            active.profileUnconfirmed = nil
+          end
+          active.releaseUnconfirmed = nil
           return unknownResult
         end
         local receipt = matching_release_receipt(record, releaseRequest)
@@ -1735,17 +1781,7 @@ function StoreMethods:release_entry(params, nowSeconds, options)
         if self.activeLeases[params.accountKey] == active then
           self.activeLeases[params.accountKey] = nil
         end
-        return {
-          ok = true,
-          status = profile_schema.COMMIT_STATUS.COMMITTED,
-          recoveredFromUnknown = true,
-          released = true,
-          opId = params.opId,
-          opResult = profile_schema.deep_copy(receipt.opResult),
-          revision = record.revision,
-          attempts = outcome.attempts,
-          profile = record,
-        }
+        return released_result(record, receipt, outcome.attempts, true)
       end
       if not recOk and readMetadata and readMetadata.throttled then
         unknownResult.throttled = true
@@ -1772,18 +1808,8 @@ function StoreMethods:release_entry(params, nowSeconds, options)
     }
   end
 
-  local lastDecision = outcome.decision
   local releasedProfile = outcome.record
-  return {
-    ok = true,
-    status = profile_schema.COMMIT_STATUS.COMMITTED,
-    released = true,
-    opId = params.opId,
-    opResult = profile_schema.deep_copy(lastDecision and lastDecision.opResult or nil),
-    revision = releasedProfile.revision,
-    attempts = outcome.attempts,
-    profile = releasedProfile,
-  }
+  return released_result(releasedProfile, releasedProfile.lease.releaseReceipt, outcome.attempts)
 end
 
 function StoreMethods:enqueue_account_task(accountKey, entryId, opId, taskFn)

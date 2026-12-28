@@ -262,6 +262,7 @@ local function enable_aim(session)
     stats.enabled = stats.enabled + 1
     if stats.enabled == batch.size then
       steady = now()
+      bridge.setLoadReadPhase("steady")
       stats.rampSeconds = steady - aiming
       print("M2_LOAD STEADY enabled=" .. stats.enabled .. " ramp=" .. stats.rampSeconds)
       begin_window(steady)
@@ -298,7 +299,7 @@ function probe.aim(redeploy)
   stats.volleyMax = battleMs[#battleMs] or 0
   print("M2_LOAD AIM volleyHits=" .. stats.volleyHits .. " inFlight=" .. in_flight())
   local sessions = registry.list_active_sessions(reg)
-  if redeploy and batch.size > 8 then
+  if batch.size > 8 then
     aimQueue, stats.requested = sessions, 0
     advance_aim(aiming)
   else
@@ -363,6 +364,7 @@ end
 function probe.stop()
   if batch and not stopped then
     stopped, stopWrites = now(), writes.writes
+    bridge.setLoadReadPhase("cleanup")
     aimQueue, aimRetries = nil, {}
     if guard and not firingSample then guard:Disconnect() end
     aim.select_target = selectTarget
@@ -455,11 +457,19 @@ end
 
 function probe.readStats()
   local record = bridge.readLoadStats()
+  local function json_string(value)
+    local escaped = value:gsub('[%z\1-\31\127\\"]', function(char)
+      if char == "\\" or char == '"' then return string.format("%q", char):sub(2, -2) end
+      return string.format("\\u%04x", char:byte())
+    end)
+    return '"' .. escaped .. '"'
+  end
   local function json_object(value)
     local fields = {}
     for key, item in pairs(value) do
-      local encoded = type(item) == "table" and json_object(item) or tostring(item)
-      fields[#fields + 1] = string.format('"%s":%s', key, encoded)
+      local kind = type(item)
+      local encoded = kind == "table" and json_object(item) or kind == "string" and json_string(item) or tostring(item)
+      fields[#fields + 1] = json_string(key) .. ":" .. encoded
     end
     table.sort(fields)
     return "{" .. table.concat(fields, ",") .. "}"

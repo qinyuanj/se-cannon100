@@ -123,4 +123,67 @@ describe("负载客户端真实帧率", function()
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
     assert.equal(0, code, out)
   end)
+
+  it("持久负载门禁允许冷启动超额，拒绝稳态超额或缺少稳态回执", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $Persistent = $true;
+      function Save-Report { $report.saved = $true }
+      $report = @{c3 = @{passed = $true}; readStats = @{
+        budget = @{limit = 100; windowSeconds = 60; withinLimit = $false};
+        periods = @{coldStart = @{rolling60sPeakReads = 160; withinLimit = $false};
+          steady = @{rolling60sPeakReads = 100; withinLimit = $true}}
+      }};
+      Assert-M2SteadyReadBudget;
+      if (!$report.c3.passed) { throw 'cold start blocked' }
+      $report.readStats.periods.steady = @{rolling60sPeakReads = 101; withinLimit = $false};
+      try { Assert-M2SteadyReadBudget; throw 'missing steady gate' } catch {
+        if ($_.Exception.Message -notmatch '101.*100') { throw }
+      }
+      if ($report.c3.passed -or !$report.saved) { throw 'gate result missing' }
+      $report.readStats.periods.steady = $null;
+      try { Assert-M2SteadyReadBudget; throw 'missing receipt gate' } catch {
+        if ($_.Exception.Message -notmatch '缺少稳态读预算回执') { throw }
+      };
+      exit 0
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("清场和读预算采集失败时保留原始异常，能读取时仍保存失败现场的预算", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $Scenario = 'Load32';
+      function Start-C3Helm {}
+      function Move-C3Ship {}
+      function Read-DuelProbe {}
+      function Read-M1Metrics {}
+      function Read-M2View { throw 'view-failure' }
+      function Save-Report { $report.saved = $true }
+      function Read-M2Load($command) { return @{phase = 'formed'} }
+      function Wait-Duel($predicate, $message) { throw $message }
+      function Read-M2LoadStats {
+        $report.collects++;
+        if ($rejectStats) { throw 'stats-failure' }
+        $report.readStats = @{totalReads = 137};
+      }
+      foreach ($rejectStats in $false, $true) {
+        $report = @{phase = 'load'; collects = 0};
+        try { Invoke-M2Load; throw 'expected failure' } catch {
+          if ($_.Exception.Message -ne '分泊出港未完成') { throw }
+        }
+        if (!$report.saved -or $report.collects -ne 1 -or !$report.loadCleanupFailure -or !$report.loadViewStopFailure) {
+          throw 'missing failure receipt'
+        }
+        if ($rejectStats -and $report.readStatsError -ne 'stats-failure') { throw 'missing read error' }
+        if (!$rejectStats -and $report.readStats.totalReads -ne 137) { throw 'missing read stats' }
+      };
+      exit 0
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
 end)
