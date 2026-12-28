@@ -351,6 +351,7 @@ local function validate_growth_fields(growth)
     and growth.xpQuarters <= growth_rules.level_info(growth.level).xpToNext * 4
     and is_unique_positive_integer_sequence(growth.skills)
     and is_unique_positive_integer_sequence(growth.choices)
+    and growth_rules.valid_selection(growth)
 end
 
 local function validate_post_death_rewards(rewards)
@@ -381,11 +382,7 @@ local function validate_pending_death(pending)
   return type(pending) == "table"
     and combat_protocol.valid_identifier(pending.deathId)
     and pending.status == "pending"
-    and is_positive_integer(pending.level)
-    and pending.level <= profile_schema.MAX_LEVEL
-    and is_non_negative_integer(pending.xpQuarters)
-    and is_unique_positive_integer_sequence(pending.skills)
-    and is_unique_positive_integer_sequence(pending.choices)
+    and validate_growth_fields(pending)
     and (pending.growthSnapshot == nil or validate_growth_fields(pending.growthSnapshot))
     and (pending.postDeathRewards == nil or validate_post_death_rewards(pending.postDeathRewards))
     and (pending.reviveAtSeconds == nil or is_finite_number(pending.reviveAtSeconds))
@@ -414,6 +411,13 @@ local function validate_death_history(history)
       and (entry.settledAtSeconds == nil or is_finite_number(entry.settledAtSeconds))
       and (entry.receiveSeq == nil or is_non_negative_integer(entry.receiveSeq))
       and (entry.hitOrder == nil or is_non_negative_integer(entry.hitOrder))
+      and (entry.beforePenalty == nil or (type(entry.beforePenalty) == "table"
+        and is_positive_integer(entry.beforePenalty.level) and entry.beforePenalty.level <= profile_schema.MAX_LEVEL
+        and (entry.beforePenalty.retainedSkill == nil or (entry.beforePenalty.level == 1
+          and is_positive_integer(entry.beforePenalty.retainedSkill)
+          and growth_rules.is_legal(math.floor(entry.beforePenalty.retainedSkill), {}, 1)))
+        and is_non_negative_integer(entry.beforePenalty.xpQuarters)
+        and entry.beforePenalty.xpQuarters <= growth_rules.level_info(entry.beforePenalty.level).xpToNext * 4))
       and (entry.removedSkill == nil or is_positive_integer(entry.removedSkill))
       and (entry.spentReviveCount == nil or is_non_negative_integer(entry.spentReviveCount))
   end)
@@ -435,6 +439,7 @@ local function validate_revival_spawn(value)
     and combat_protocol.valid_identifier(value.voyageId)
     and is_non_empty_string(value.settlementMode)
     and type(value.spawnedConfirmed) == "boolean"
+    and (value.voyageEnded == nil or type(value.voyageEnded) == "boolean")
     and is_finite_number(value.committedAtSeconds)
     and (value.shieldDurationSeconds == nil or is_non_negative_number(value.shieldDurationSeconds))
     and (value.firstSpawnAtSeconds == nil or is_finite_number(value.firstSpawnAtSeconds))
@@ -464,6 +469,7 @@ local function validate_reconciliation_records(records)
       and (entry.victimStreak == nil or is_non_negative_integer(entry.victimStreak))
       and (entry.frozenBounty == nil or is_non_negative_integer(entry.frozenBounty))
       and (entry.reviveAtSeconds == nil or is_finite_number(entry.reviveAtSeconds))
+      and (entry.bountyPending == nil or type(entry.bountyPending) == "boolean")
       and (entry.deferredUntilRevival == nil or type(entry.deferredUntilRevival) == "boolean")
       and (entry.cancelReason == nil or is_non_empty_string(entry.cancelReason))
       and (entry.confirmedAtSeconds == nil or is_finite_number(entry.confirmedAtSeconds))
@@ -684,6 +690,10 @@ function profile_schema.upgrade_profile(record)
 
   if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then
     fill_missing(draft, "wallet", profile_schema.default_wallet())
+    local progress = draft.growth
+    if progress and type(progress.skills) == "table" and #progress.skills > 0 and progress.choices == nil then
+      progress.choices = {}
+    end
     fill_missing(draft, "growth", growth_rules.new())
     fill_missing(draft, "equipment", equipment_rules.new())
     fill_missing(draft, "reconciliation", profile_schema.default_reconciliation())
@@ -729,6 +739,10 @@ function profile_schema.upgrade_profile(record)
     end
   end
   for _, death in ipairs(draft.deathHistory) do
+    if death.beforePenalty then
+      death.beforePenalty.level = math.floor(death.beforePenalty.level)
+      death.beforePenalty.xpQuarters = math.floor(death.beforePenalty.xpQuarters)
+    end
     if death.hitOrder then death.hitOrder = math.floor(death.hitOrder) end
   end
   for _, field in ipairs({ "incomingKills", "outgoingDeaths" }) do

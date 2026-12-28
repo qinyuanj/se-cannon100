@@ -310,6 +310,16 @@ end
 local function already_delivered(draft, businessId, deliveryId)
   local evidence = draft.entitlements.deliveryEvidence[businessId]
   if evidence and evidence.deliveries and evidence.deliveries[deliveryId] then return true end
+  -- 旧批次号含未转义的逗号，只按回执中的实际入账清单认领。
+  local prefix = businessId .. ":dlv:"
+  for opId, op in pairs(draft.processedOps) do
+    if type(opId) == "string" and opId:sub(1, #prefix) == prefix
+      and type(op) == "table" and type(op.result) == "table" and type(op.result.appliedDeliveryIds) == "table" then
+      for _, id in ipairs(op.result.appliedDeliveryIds) do
+        if id == deliveryId then return true end
+      end
+    end
+  end
   if not profile_schema.is_revive_business_id(businessId) then return false end
   -- 旧版复活次数只在操作回执中保留逐笔凭据。
   local old = draft.processedOps["revive_credit:delivery:" .. deliveryId]
@@ -340,6 +350,10 @@ function diamond_ledger.apply_unique_delivery(draft, item, delivery, sourceKey, 
   return result
 end
 
+local function encode_id(id)
+  return #id .. ":" .. id
+end
+
 local function reconcile_unique_deliveries(ctx, params)
   local profile = ctx.profile
   local platformQuery = ctx.platformQuery
@@ -360,9 +374,9 @@ local function reconcile_unique_deliveries(ctx, params)
 
   local opIds = {}
   for index = 1, #deliveries do
-    opIds[index] = deliveries[index].deliveryId
+    opIds[index] = encode_id(deliveries[index].deliveryId)
   end
-  local opId = ctx.item.businessId .. ":dlv:" .. table.concat(opIds, ",")
+  local opId = ctx.item.businessId .. ":dlv2:" .. table.concat(opIds)
 
   local commitRes = ctx.store:apply_account_mutation({
     accountKey = ctx.accountKey,
@@ -440,35 +454,25 @@ local function reconcile_unique_deliveries(ctx, params)
   }
 end
 
-local function find_pending_verification(list, verificationId)
-  if type(list) ~= "table" or not is_non_empty_string(verificationId) then
-    return nil, nil
-  end
-  for index = 1, #list do
-    local entry = list[index]
-    if type(entry) == "table" and entry.verificationId == verificationId then
-      return entry, index
+local function find_pending_verification(profile, key)
+  for _, entry in ipairs(profile.entitlements.pendingVerifications) do
+    if type(entry) == "table" and entry.businessId == key.businessId then
+      if entry.verificationId == key.verificationId then return entry end
+      if key.bySnapshot and entry.sourceKey == key.sourceKey and entry.commodityVersion == key.commodityVersion then
+        local sameCount = entry.observedInventoryCount == key.observedInventoryCount
+        local credited = entry.creditedUnitsAtObservation
+        if entry.resolved then
+          local resolvedCount = entry.creditedUnitsAtResolution or (credited and credited + (entry.resolvedDeltaUnits or 0))
+          if key.passive and sameCount and resolvedCount == key.creditedUnitsAtObservation then
+            return entry
+          end
+        elseif not credited or credited == key.creditedUnitsAtObservation then
+          if sameCount then return entry end
+          if entry.automatic and entry.observedInventoryCount == 0 then return entry, true end
+        end
+      end
     end
   end
-  return nil, nil
-end
-
-local function find_unresolved_pending_by_snapshot(list, sourceKey, versionKey, observedCount, creditedUnits)
-  if type(list) ~= "table" then
-    return nil, nil
-  end
-  for index = 1, #list do
-    local entry = list[index]
-    if type(entry) == "table"
-      and entry.resolved ~= true
-      and entry.sourceKey == sourceKey
-      and entry.commodityVersion == versionKey
-      and entry.observedInventoryCount == observedCount
-      and (entry.creditedUnitsAtObservation == nil or entry.creditedUnitsAtObservation == creditedUnits) then
-      return entry, index
-    end
-  end
-  return nil, nil
 end
 
 local function reconcile_mutable_inventory(ctx, params)
@@ -496,8 +500,7 @@ local function reconcile_mutable_inventory(ctx, params)
     and platformQuery.externalEvidence
     or ctx.externalEvidence
   local hasEvidence = type(rawEvidence) == "table" and next(rawEvidence) ~= nil
-  local notified = ctx.trigger == "GoodsPurchaseCompleted" or ctx.trigger == "CommodityObtain"
-  if observedCount == 0 and not hasEvidence and not notified then
+  if observedCount == 0 and not hasEvidence and not ctx.notified then
     return {
       ok = true,
       mutated = false,
@@ -521,26 +524,20 @@ local function reconcile_mutable_inventory(ctx, params)
       creditedUnits
     )
 
-  local existing = find_pending_verification(profile.entitlements.pendingVerifications, verificationId)
-  if not existing and explicitVerificationId == nil then
-    existing = find_unresolved_pending_by_snapshot(
-      profile.entitlements.pendingVerifications,
-      params.sourceKey,
-      params.versionKey,
-      observedCount,
-      creditedUnits
-    )
-    if existing then
-      verificationId = existing.verificationId
-    end
-  end
-  if existing then
+  local key = {
+    businessId = ctx.item.businessId, verificationId = verificationId,
+    bySnapshot = not explicitVerificationId and not hasEvidence, passive = not ctx.notified,
+    sourceKey = params.sourceKey, commodityVersion = params.versionKey,
+    observedInventoryCount = observedCount, creditedUnitsAtObservation = creditedUnits,
+  }
+  local existing, updateCount = find_pending_verification(profile, key)
+  if existing and not updateCount then
     return {
       ok = true,
       mutated = false,
       deltaUnits = 0,
       deltaDiamonds = 0,
-      verificationId = verificationId,
+      verificationId = existing.verificationId,
       grantOutcome = existing.resolved == true and "already_resolved_noop" or "pending_verification_exists",
       deliveryBasis = basis,
       profileRevision = profile.revision,
@@ -556,20 +553,16 @@ local function reconcile_mutable_inventory(ctx, params)
     opId = opId,
     opType = ctx.item.businessId .. "_pending_verification",
     mutator = function(draft)
-      local found = find_pending_verification(draft.entitlements.pendingVerifications, verificationId)
-      if not found and explicitVerificationId == nil then
-        found = find_unresolved_pending_by_snapshot(
-          draft.entitlements.pendingVerifications,
-          params.sourceKey,
-          params.versionKey,
-          observedCount,
-          profile_schema.get_credited_count(draft, ctx.item.businessId)
-        )
+      local found, refresh = find_pending_verification(draft, key)
+      if refresh then
+        found.observedInventoryCount = observedCount
+        return true, { verificationId = found.verificationId, observedInventoryCount = observedCount }
       end
       if found then
         return false, found.resolved == true and "already_resolved_noop" or "pending_verification_exists"
       end
       local pendingRecord = {
+        automatic = key.bySnapshot,
         verificationId = verificationId,
         businessId = ctx.item.businessId,
         status = "pending_verification",
@@ -617,7 +610,7 @@ local function reconcile_mutable_inventory(ctx, params)
     mutated = not isReplay,
     deltaUnits = 0,
     deltaDiamonds = 0,
-    verificationId = verificationId,
+    verificationId = commitRes.opResult and commitRes.opResult.verificationId or verificationId,
     grantOutcome = isReplay and "pending_verification_exists" or "pending_verification_recorded",
     deliveryBasis = basis,
     opId = opId,
@@ -913,11 +906,7 @@ function LedgerMethods:settle_pending_verification(params)
     return { ok = false, reason = "invalid_business_id" }
   end
 
-  local opId = string.format(
-    id .. ":settle:%s:%s",
-    params.verificationId,
-    credential.credentialId
-  )
+  local opId = id .. ":settle2:" .. encode_id(params.verificationId) .. encode_id(credential.credentialId)
   local credentialEvidence = type(credential.evidence) == "table"
     and profile_schema.deep_copy(credential.evidence)
     or nil
@@ -928,8 +917,8 @@ function LedgerMethods:settle_pending_verification(params)
     opId = opId,
     opType = id .. "_settle_pending_verification",
     mutator = function(draft)
-      local pending = find_pending_verification(draft.entitlements.pendingVerifications, params.verificationId)
-      if not pending or pending.businessId ~= id then
+      local pending = find_pending_verification(draft, { businessId = id, verificationId = params.verificationId })
+      if not pending then
         return false, "verification_not_found"
       end
       if pending.resolved == true then
@@ -939,36 +928,22 @@ function LedgerMethods:settle_pending_verification(params)
       local basis = diamond_ledger.DELIVERY_BASIS.UNIQUE_DELIVERY_ID
       local lockedBasis = get_locked_source_basis(draft, id, pending.sourceKey)
       if lockedBasis and lockedBasis ~= basis then return false, "basis_conflict_rejected" end
-      if already_delivered(draft, id, credential.credentialId) then
-        return false, "duplicate_delivery_noop"
-      end
-
-      local versionKey = is_non_empty_string(credential.commodityVersion)
-        and credential.commodityVersion
-        or (is_non_empty_string(pending.commodityVersion) and pending.commodityVersion or resolve_commodity_version(item, nil))
-
-      local creditRes = apply_credit_in_draft(draft, item, {
-        versionKey = versionKey,
-        sourceKey = pending.sourceKey,
-        basis = basis,
-        units = confirmedUnits,
-        nowSeconds = nowSeconds,
-      })
-      if not creditRes.applied then
+      local creditRes = diamond_ledger.apply_unique_delivery(draft, item, {
+        deliveryId = credential.credentialId, units = confirmedUnits,
+        commodityVersion = is_non_empty_string(credential.commodityVersion) and credential.commodityVersion
+          or pending.commodityVersion,
+      }, pending.sourceKey, nowSeconds)
+      if creditRes.applied then
+        local proof = draft.entitlements.deliveryEvidence[id].deliveries[credential.credentialId]
+        proof.basis = credential.credentialType
+        proof.verificationId = params.verificationId
+        proof.evidence = credentialEvidence
+      elseif creditRes.reason == "duplicate_delivery_noop" then
+        creditRes.deltaUnits, creditRes.deltaDiamonds = 0, 0
+        creditRes.totalCredited = profile_schema.get_credited_count(draft, id)
+      else
         return false, creditRes.reason
       end
-
-      local ev = draft.entitlements.deliveryEvidence[id]
-      ev.deliveries[credential.credentialId] = {
-        deliveryId = credential.credentialId,
-        basis = credential.credentialType,
-        verificationId = params.verificationId,
-        commodityVersion = versionKey,
-        units = creditRes.deltaUnits,
-        diamonds = creditRes.deltaDiamonds,
-        evidence = credentialEvidence,
-        creditedAtSeconds = nowSeconds,
-      }
 
       pending.resolved = true
       pending.status = "resolved"
@@ -978,6 +953,7 @@ function LedgerMethods:settle_pending_verification(params)
       pending.resolvedDeltaDiamonds = creditRes.deltaDiamonds
       pending.resolvedOpId = opId
       pending.resolvedBy = credential.credentialType
+      pending.creditedUnitsAtResolution = creditRes.totalCredited
 
       return true, {
         deltaUnits = creditRes.deltaUnits,

@@ -195,7 +195,7 @@ local function subscribe(bridge, runtime)
         if not bridge.closing then runtime:retire_entry(notice.accountKey, lease.entryId) end
       end)
     elseif notice.businessId then
-      safe_call(runtime.hooks.onDeliveryNotice, runtime, lease, notice.businessId)
+      safe_call(runtime.hooks.onDeliveryNotice, runtime, lease, notice.businessId, notice.trigger, notice.isBringInto)
     end
   end
   local subscribed, connection = pcall(messages.SubscribeAsync, messages, ACCOUNT_TOPIC, receive)
@@ -385,25 +385,45 @@ function BridgeMethods:on_leave_save_settled(accountKey, entryId, callback)
   listeners[#listeners + 1] = callback
 end
 
-local function finish_writes(bridge, beforeRelease)
+local function finish_writes(bridge, taskInfo, writer, beforeRelease)
   if not beforeRelease then return end
-  local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
-  local remaining = bridge.store.shutdownWaitTimeoutSeconds
-  local deadline = bridge.closeDeadline or (bridge:_now() + remaining)
-  while true do
-    local ok, failed = pcall(beforeRelease, bridge:_now())
-    if not ok then return { reason = tostring(failed) } end
-    if not failed then return end
+  local deadline = taskInfo.deadline
+  local remaining = deadline - bridge:_now()
+  local failure, renewing
+  while remaining > 0 do
+    if not renewing then
+      local ok, failed = pcall(beforeRelease, bridge:_now())
+      if not ok then return { reason = tostring(failed) } end
+      bridge.store:set_pending_leave_write(taskInfo.taskKey, failed and failed.opId)
+      if not failed then return end
+      failure = failed
+      renewing = failed.reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
+      if not renewing and (profile_store.is_lease_lost_reason(failed.reason)
+        or failed.reason == "killer_lease_changed") then return failed end
+    end
+    local interval = constants.SYNC_RETRY_INTERVAL_SECONDS
+    if renewing then
+      local renewed = bridge.store:renew_lease(writer.accountKey, writer.entryId, bridge:_now())
+      if renewed.status == profile_schema.COMMIT_STATUS.CANCELLED then
+        return { opId = failure.opId, reason = renewed.reason }
+      end
+      renewing = not renewed.ok
+      interval = renewed.retryAfterSeconds or 0
+    end
     remaining = math.min(remaining, deadline - bridge:_now())
-    if remaining <= interval then return failed end
-    bridge:_wait(interval)
-    remaining = remaining - interval
+    if remaining <= interval then return failure end
+    if interval > 0 then
+      bridge:_wait(interval)
+      remaining = math.min(remaining - interval, deadline - bridge:_now())
+    end
   end
+  return { opId = failure and failure.opId, reason = bridge.closing and "shutdown_timeout" or "leave_write_timeout" }
 end
 
-local function release_with_retry(self, taskInfo, failure, started)
-  local remaining = self.store.shutdownWaitTimeoutSeconds
-  local deadline = math.min(self.closeDeadline or math.huge, started + remaining)
+local function release_with_retry(self, taskInfo, failure)
+  local deadline = taskInfo.deadline
+  local remaining = deadline - self:_now()
+  if remaining <= 0 and not failure then failure = { reason = "release_timeout" } end
   while self.releasingCount >= MAX_CONCURRENT_RELEASES and not failure do
     self:_wait(SHUTDOWN_POLL_INTERVAL_SECONDS)
     remaining = math.min(remaining - SHUTDOWN_POLL_INTERVAL_SECONDS, deadline - self:_now())
@@ -454,10 +474,11 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
   local beforeRelease, prerequisite = cleanup.beforeRelease, cleanup.prerequisite
+  taskInfo.deadline = math.min(self.closeDeadline or math.huge, started + self.store.shutdownWaitTimeoutSeconds)
   local function schedule_release(priorFailure)
     self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
-      local failure = priorFailure or finish_writes(self, beforeRelease)
-      local result = release_with_retry(self, taskInfo, failure, started)
+      local failure = priorFailure or finish_writes(self, taskInfo, cleanup, beforeRelease)
+      local result = release_with_retry(self, taskInfo, failure)
       self.inFlightSaveTasks[taskInfo.taskKey] = nil
       self:_notify_save_listeners(taskInfo.taskKey, result)
     end)
@@ -466,7 +487,7 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   if prerequisite then
     -- 互杀时先各自完成登记，再投递对方的离场任务，两个账号队列互不等待。
     self.store:enqueue_account_task(prerequisite.accountKey, prerequisite.entryId, taskInfo.taskKey, function()
-      schedule_release(finish_writes(self, prerequisite.write))
+      schedule_release(finish_writes(self, taskInfo, prerequisite, prerequisite.write))
     end)
     self:_pump_account_queue(prerequisite.accountKey)
   else

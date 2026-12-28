@@ -223,7 +223,7 @@ function session_registry.respawn(state, accountKey, entryId, spawn, nowSeconds,
   nextSession.combat.hp = nextSession.combat.maxHp
   nextSession.combat.streak = 0
   nextSession.combat.shieldUntil = nowSeconds + spawn.shieldDurationSeconds
-  nextSession.combat.bountyEarned = previous.combat.bountyEarned or 0
+  nextSession.combat.bountyEarned = spawn.profile.statistics.entry.bountyEarned
   if nextSession.combat.growth then
     nextSession.combat.bounty = kill_settlement.current_bounty(nextSession.combat.growth.level, 0)
   end
@@ -435,7 +435,8 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     }
   end
 
-  local restoredVoyage = session.combat.shieldUntil and profileData.revivalSpawn.voyageId
+  local spawn = profileData and profileData.revivalSpawn
+  local restoredVoyage = session.combat.shieldUntil and not spawn.voyageEnded and spawn.voyageId or nil
   local spawned, reason = spawn_ship_for_session(state, session, nowSeconds, restoredVoyage)
   if not spawned then
     session.recoveryStatus = constants.RECOVERY_STATUS.FAILED

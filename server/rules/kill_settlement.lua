@@ -42,7 +42,7 @@ end
 
 local function count_kill(stats, item, streak)
   stats.kills = stats.kills + 1
-  stats.bountyEarned = stats.bountyEarned + (item.beri or 0)
+  if not item.bountyPending then stats.bountyEarned = stats.bountyEarned + (item.beri or 0) end
   stats.bestStreak = math.max(stats.bestStreak, streak)
 end
 
@@ -104,6 +104,18 @@ function kill_settlement.count_credit(draft, item)
   if item.killerEntryId == draft.lease.entryId then
     count_kill(stats.entry, item, streak)
     stats.entry.maxBounty = math.max(stats.entry.maxBounty, bounty)
+  end
+end
+
+function kill_settlement.pay_deferred_bounty(draft, reward)
+  if reward.eventType ~= kill_settlement.EVENT_TYPE.CREDIT then return end
+  local item = kill_settlement.find_record(draft.reconciliation.incomingKills, reward.businessId)
+  if not item or not item.bountyPending then return end
+  item.bountyPending = nil
+  local stats = draft.statistics
+  stats.history.bountyEarned = stats.history.bountyEarned + reward.beri
+  if item.killerEntryId == draft.lease.entryId then
+    stats.entry.bountyEarned = stats.entry.bountyEarned + reward.beri
   end
 end
 

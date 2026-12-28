@@ -9,6 +9,8 @@ local profile_store = {}
 local StoreMethods = {}
 StoreMethods.__index = StoreMethods
 
+local MAX_RENEW_BASE_DELAY_SECONDS = 4
+
 local LOCAL_SNAPSHOT_FALLBACK_NOTICE =
   "宿主缺少跨次存储能力，已降级为本地隔离快照恢复，不代表真实 DataStore 跨次读回"
 
@@ -211,9 +213,12 @@ function profile_store.compute_claim_transition(currentRecord, params)
   end
 
   local lease = draft.lease
+  local spawn = draft.revivalSpawn
+  if spawn and spawn.spawnedConfirmed and not lease.ownerId then spawn.voyageEnded = true end
   local progress = draft.growth
-  if not draft.pendingDeath and progress.level < growth.MAX_LEVEL
-    and progress.xpQuarters == growth.level_info(progress.level).xpToNext * 4 then
+  local full = progress.level < growth.MAX_LEVEL
+    and progress.xpQuarters == growth.level_info(progress.level).xpToNext * 4
+  if not draft.pendingDeath and (full or (growth.pending_count(progress) > 0 and #progress.choices == 0)) then
     draft.growth = growth.grant_xp(progress, 0, params.choiceRng).growth
   end
   settlement.begin_entry(draft, params.entryId)
@@ -460,6 +465,7 @@ function profile_store.compute_release_transition(currentRecord, params)
     }
   end
 
+  if draft.revivalSpawn and draft.revivalSpawn.spawnedConfirmed then draft.revivalSpawn.voyageEnded = true end
   draft.lease.ownerId = nil
   draft.lease.expiresAtSeconds = 0
   draft.lease.releasedAtSeconds = params.nowSeconds
@@ -726,11 +732,23 @@ function StoreMethods:get_active_lease(accountKey)
   }
 end
 
-local function is_lease_lost_reason(reason)
+function profile_store.is_lease_lost_reason(reason)
   return reason == profile_schema.CANCEL_REASON.LEASE_LOST
     or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
     or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
     or reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
+end
+
+local function defer_renewal(active, nowSeconds)
+  local previous = active.renewRetry
+  local base = previous and math.min(MAX_RENEW_BASE_DELAY_SECONDS, previous.baseSeconds * 2)
+    or constants.SYNC_RETRY_INTERVAL_SECONDS
+  local stagger = active.accountKey:byte(-1) % base
+  local lastChance = active.expiresAtSeconds - constants.SYNC_RETRY_INTERVAL_SECONDS
+  local limit = nowSeconds < lastChance and lastChance or active.expiresAtSeconds
+  local retryAt = math.min(nowSeconds + base + stagger, limit)
+  active.renewRetry = { atSeconds = retryAt, baseSeconds = base }
+  return math.max(0, retryAt - nowSeconds)
 end
 
 function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
@@ -741,6 +759,16 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       status = profile_schema.COMMIT_STATUS.CANCELLED,
       reason = profile_schema.CANCEL_REASON.LEASE_LOST,
     }
+  end
+
+  local retry = active.renewRetry
+  if retry and nowSeconds >= active.expiresAtSeconds then
+    return { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED }
+  end
+  if retry and nowSeconds < retry.atSeconds then
+    return { ok = false, status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED, retryAfterSeconds = retry.atSeconds - nowSeconds }
   end
 
   local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue)
@@ -769,7 +797,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         active.profile = profile_schema.clone_profile(latestRecord)
         active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
         active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
-        active.renewFailed = false
+        active.renewRetry = nil
         return {
           ok = true,
           status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -783,10 +811,10 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         }
       end
     end
-    active.renewFailed = true
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.UNKNOWN,
+      retryAfterSeconds = defer_renewal(active, nowSeconds),
       reason = outcome.reason,
       error = outcome.error,
       attempts = outcome.attempts,
@@ -795,7 +823,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
 
   if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
     local reason = outcome.decision and outcome.decision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
-    if is_lease_lost_reason(reason) and self.activeLeases[accountKey] == active then
+    if profile_store.is_lease_lost_reason(reason) and self.activeLeases[accountKey] == active then
       self.activeLeases[accountKey] = nil
     end
     return {
@@ -809,7 +837,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   active.profile = outcome.record
   active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
   active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
-  active.renewFailed = false
+  active.renewRetry = nil
 
   return {
     ok = true,
@@ -823,6 +851,11 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   }
 end
 
+local function renewal_due(store, active, now)
+  if active.renewRetry then return now >= active.renewRetry.atSeconds end
+  return now - active.renewedAtSeconds >= store.leaseRenewIntervalSeconds
+end
+
 function StoreMethods:tick_renewals(nowSeconds, schedule)
   local keys = {}
   for accountKey in pairs(self.activeLeases) do
@@ -833,13 +866,12 @@ function StoreMethods:tick_renewals(nowSeconds, schedule)
   local results = {}
   for _, accountKey in ipairs(keys) do
     local active = self.activeLeases[accountKey]
-    if active and not active.renewQueued and nowSeconds - active.renewedAtSeconds >= self.leaseRenewIntervalSeconds then
+    if active and not active.renewQueued and renewal_due(self, active, nowSeconds) then
       if schedule then
         active.renewQueued = true
         schedule(accountKey, active.entryId, function(now)
           local result
-          if now and self.activeLeases[accountKey] == active
-            and now - active.renewedAtSeconds >= self.leaseRenewIntervalSeconds then
+          if now and self.activeLeases[accountKey] == active and renewal_due(self, active, now) then
             result = self:renew_lease(accountKey, active.entryId, now)
           end
           active.renewQueued = nil
@@ -868,7 +900,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
       reason = profile_schema.CANCEL_REASON.LEASE_LOST,
     }
   end
-  if active.renewFailed == true then
+  if active.renewRetry then
     return {
       ok = false,
       status = profile_schema.COMMIT_STATUS.CANCELLED,
@@ -975,7 +1007,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         sessionProfileData = profile_schema.to_session_profile_data(existingRecord),
       }
     end
-    if is_lease_lost_reason(reason) and self.activeLeases[params.accountKey] == active then
+    if profile_store.is_lease_lost_reason(reason) and self.activeLeases[params.accountKey] == active then
       self.activeLeases[params.accountKey] = nil
     end
     return {
@@ -1285,7 +1317,7 @@ local function record_unresolved_save(store, task, reason, nowSeconds)
     accountKey = task.accountKey,
     entryId = task.entryId,
     storageKey = task.storageKey,
-    opId = task.opId,
+    opId = task.pendingWriteOpId or task.opId,
     reason = reason or "unknown",
     recordedAtSeconds = nowSeconds,
   }
@@ -1334,6 +1366,12 @@ function StoreMethods:register_leave_save_task(params, nowSeconds)
     opId = task.opId,
     reused = false,
   }
+end
+
+-- 关服可在补写等待期间结束。保留待写编号用于追踪，释放本身不能用它登记成功。
+function StoreMethods:set_pending_leave_write(taskKey, opId)
+  local task = self.pendingSaveTasks[taskKey]
+  if task then task.pendingWriteOpId = opId end
 end
 
 function StoreMethods:list_pending_save_tasks()

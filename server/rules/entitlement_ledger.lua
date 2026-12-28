@@ -85,8 +85,7 @@ end
 
 local function await_ownership(ctx)
   local id = ctx.item.businessId
-  local notified = ctx.trigger == "GoodsPurchaseCompleted" or ctx.trigger == "CommodityObtain"
-  if not notified or count_pending_verifications_for(ctx.profile, id) > 0 then
+  if not ctx.notified or count_pending_verifications_for(ctx.profile, id) > 0 then
     return {
       ok = true, mutated = false, grantOutcome = "not_owned_noop", deliveryBasis = "none",
       profileRevision = ctx.profile.revision, profile = ctx.profile,
@@ -668,6 +667,7 @@ function LedgerMethods:reconcile_business_item(params)
       countBefore = countBefore,
       externalEvidence = params.externalEvidence,
       trigger = params.trigger or "Reconcile",
+      notified = params.trigger == "GoodsPurchaseCompleted" or params.trigger == "CommodityObtain",
       isBringInto = params.isBringInto,
       nowSeconds = params.nowSeconds or 0,
     })

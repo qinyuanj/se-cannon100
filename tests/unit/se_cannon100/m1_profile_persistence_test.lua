@@ -1179,6 +1179,39 @@ describe("M1-B1 主档升级、成长账本与持久化", function()
     assert.are.equal(13, require("common.m2.ship_stats").resolve(persisted).speed)
   end)
 
+  it("旧版主档已有已学项但缺少候选字段时保留学习顺序，补升后再发牌", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "recovery")
+    local old = acquire(store, "u_legacy", "old", "m1", 0).profile
+    old.schemaVersion = 1
+    old.growth = { level = 2, xpQuarters = 600, skills = { 10, 19 } }
+    backend:seed_raw(old.isolation.dataStoreName, old.isolation.testScope, "u_legacy", old)
+    local result = acquire(store, "u_legacy", "new", "m2", 100)
+    assert.is_true(result.ok)
+    assert.are.same({ 10, 19 }, result.profile.growth.skills)
+    assert.are.equal(3, result.profile.growth.level)
+    assert.are.equal(27, result.profile.growth.choices[3])
+  end)
+
+  it("接管前拒绝越界、缺前置、已学冲突或超出卡槽的旧技能，保留原档", function()
+    local backend = datastore_fixture.new()
+    local store = open_test_store(backend, "recovery")
+    local account = "u_bad_skill"
+    local old = acquire(store, account, "old", "m1", 0).profile
+    local ds, scope = old.isolation.dataStoreName, old.isolation.testScope
+    for _, row in ipairs({
+      { { 10 }, { 33 } }, { { 33 }, { 1 } }, { { 10 }, { 10 } }, { { 10 }, { 27 } },
+      { { 10 }, { 3 } }, { { 10, 20 }, {} }, { { 10 }, { 1, 2, 6, 19 } },
+    }) do
+      old.growth = { level = 2, xpQuarters = 600, skills = row[1], choices = row[2] }
+      backend:seed_raw(ds, scope, account, old)
+      local result = acquire(store, account, "next", "m2", 100)
+      assert.is_false(result.allowSpawn)
+      assert.are.equal("invalid_profile", result.reason)
+      assert.are.same(old, backend:peek_raw(ds, scope, account))
+    end
+  end)
+
   it("接管拒绝超出等级门槛的损坏经验并原样保留旧档", function()
     local backend = datastore_fixture.new()
     local store = open_test_store(backend, "recovery")

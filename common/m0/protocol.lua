@@ -302,7 +302,7 @@ function protocol.validate_control_input(payload, authorityAccountKey, authority
 end
 
 local function valid_panel_context(payload)
-  return (payload.operationId == nil or (is_non_empty_string(payload.operationId) and #payload.operationId <= 160))
+  return (payload.operationId == nil or combat.valid_identifier(payload.operationId))
     and (payload.deathId == nil or (is_non_empty_string(payload.deathId) and payload.operationId ~= nil))
 end
 
@@ -467,7 +467,7 @@ function protocol.validate_shop_action_request(payload, accountKey, actorKind)
     and payload.protocolVersion == constants.PROTOCOL_VERSION
     and is_non_empty_string(accountKey) and check_spoofed_identity(payload, accountKey, actorKind)
     and is_non_empty_string(payload.entryId) and is_positive_integer(payload.connectionEpoch)
-    and is_non_empty_string(payload.operationId) and #payload.operationId <= 160
+    and combat.valid_identifier(payload.operationId)
     and catalog.valid_shop_action(payload.action, payload.businessId)
 end
 

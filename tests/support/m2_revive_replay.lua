@@ -150,6 +150,7 @@ local function expected_history(expected, entryId, settledAt, deferredReward)
     entryId = entryId,
     receiveSeq = expected.receiveSeq,
     hitOrder = 100,
+    beforePenalty = expected.route ~= "revive_safe" and { level = 8, xpQuarters = 300 } or nil,
     previousVoyageId = M.SUNK_VOYAGE_ID,
     newVoyageId = M.NEW_VOYAGE_ID,
     settledAtSeconds = settledAt,
@@ -189,7 +190,7 @@ local function check_settled_profile(profile, expected, check, prefix)
   return summary
 end
 
-local function check_revival_spawn(profile, expected, settledAt, confirmed, check, prefix)
+local function check_revival_spawn(profile, expected, settledAt, confirmed, check, prefix, voyageEnded)
   local expectedSpawn = {
     deathId = M.DEATH_ID,
     voyageId = M.NEW_VOYAGE_ID,
@@ -197,6 +198,7 @@ local function check_revival_spawn(profile, expected, settledAt, confirmed, chec
     settlementMode = expected.route,
     committedAtSeconds = settledAt,
     spawnedConfirmed = confirmed,
+    voyageEnded = voyageEnded,
     shieldDurationSeconds = revival.SHIELD_SECONDS,
   }
   if confirmed then
@@ -623,8 +625,8 @@ function M.run_group(spec)
   check_settled_profile(profileC, expected, check, "c_returned")
   check_settled_profile(rawC, expected, check, "c_persisted")
   check(deep_equal(rawC.deathHistory[1], expectedHistory), "c_persisted_history_full")
-  check_revival_spawn(profileC, expected, expectedSettledAt, true, check, "c_returned")
-  check_revival_spawn(rawC, expected, expectedSettledAt, true, check, "c_persisted")
+  check_revival_spawn(profileC, expected, expectedSettledAt, true, check, "c_returned", true)
+  check_revival_spawn(rawC, expected, expectedSettledAt, true, check, "c_persisted", true)
   local settleOps = 0
   for opId in pairs(rawC.processedOps or {}) do
     if opId:match("^revive_settle:") then settleOps = settleOps + 1 end
@@ -635,7 +637,7 @@ function M.run_group(spec)
   local spawnAfter = revival.get_spawn_state(rawC, M.SPAWN_CONFIRM_T + 1)
   check(spawnAfter.state == "spawned" and spawnAfter.needsSpawn == false
     and spawnAfter.voyageId == M.NEW_VOYAGE_ID and spawnAfter.shieldUntil == expectedShieldUntil,
-    "after_build_rejoin_keeps_voyage_and_shield", spawnAfter.state)
+    "after_leave_keeps_spawn_receipt_and_shield", spawnAfter.state)
   local combatC = revival.build_combat_state(rawC, { shieldUntilSeconds = spawnAfter.shieldUntil })
   local expectedCombatGrowth = {
     level = expected.growth.level,
@@ -687,7 +689,7 @@ function M.run_group(spec)
   end
   check(lateCommitted == 0, "late_confirm_zero_committed_writes", lateCommitted)
   check_settled_profile(rawAfterC, expected, check, "final_c_persisted")
-  check_revival_spawn(rawAfterC, expected, expectedSettledAt, true, check, "final_c_persisted")
+  check_revival_spawn(rawAfterC, expected, expectedSettledAt, true, check, "final_c_persisted", true)
 
   local deathEntry = rawAfterC.deathHistory and rawAfterC.deathHistory[1]
   local historyCountForDeath = 0
