@@ -640,9 +640,11 @@ return table.concat({
   Assert-C3 ([math]::Abs([double]$gate.next - $nextExpected) -lt 0.01) "宝箱下次刷新不是领取后 180 秒 next=$($gate.next) 预期 $nextExpected"
 
   Read-DuelProbe client m1_contest_probe | Out-Null
+  Start-C3Helm
   Read-DuelProbe server m1_join_probe | Out-Null
   Read-DuelProbe client m1_join_probe | Out-Null
   Invoke-DuelCode client "game:GetService('CameraService').LiveCamera.Yaw = 0 return 'north'" | Out-Null
+  Move-C3Ship A 150 124 0
   $island = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').joinProbe.island()") "M1_ISLAND"
   Assert-C3 ($island.entry -ceq $gate.playerEntry -and $island.before -eq "1" -and $island.batch -ceq $gate.batch -and $island.active -eq "false") `
     "岛前批次回执异常 $($island | ConvertTo-Json -Compress)"
@@ -663,6 +665,11 @@ return "M1_C3_AREA chests=" .. chests .. " version=" .. area.version
     areaChests = 0; claim = $null; respawnAt = [double]$gate.next
   })
 
+  $mark = Read-ProbeFields (Invoke-DuelCode server "return require('server.main').joinProbe.approach_point()") M1_APPROACH
+  $outside = if ([double]$mark.botX -lt 150) { 120 } else { 180 }
+  Move-C3Ship B $outside 88
+  Move-C3Ship B 10 60 90
+  Move-C3Ship A $mark.x $mark.z 270
   Invoke-DuelCode server "return require('server.main').joinProbe.arm()" | Out-Null
   $approach = Read-ProbeFields (Invoke-DuelCode client "return require('client.main').joinProbe.approach()") "M1_JOIN"
   Assert-C3 ([int]$approach.initial -gt 0) "客户端入视观察未启动 initial=$($approach.initial)"
@@ -711,6 +718,7 @@ return table.concat({ "M1_C3_PULL", "pending=" .. tostring(area.pending ~= nil),
       if ($f.pending -eq "false" -and [int]$f.splashes -ge 3) { return $f }
     } "第 $round 次落水重拉未结算完或 pending 未清空" 20 | Out-Null
     if ($round -eq 1) {
+      Move-C3Ship A 150 124 0
       Invoke-DuelCode server "return require('server.main').joinProbe.island()" | Out-Null
       Start-Sleep -Milliseconds 500
     }

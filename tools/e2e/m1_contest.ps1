@@ -287,6 +287,7 @@ function Invoke-Contest {
     foreach ($side in "server", "client") {
       Read-DuelProbe $side m1_contest_probe | Out-Null
       Invoke-DuelCode $side "require('$side.main').contestProbe.set_player_side('$PlayerSide') return 'bound'" | Out-Null
+      Read-DuelProbe $side m1_helm_probe | Out-Null
       Read-DuelProbe $side m1_story_probe | Out-Null
     }
     $initial = @{ chosen = "10"; level = 1; hp = 500; xp = 0; balance = 0; streak = 0; hull = "true" }

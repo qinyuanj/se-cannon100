@@ -276,7 +276,7 @@ if not server then
 end
 
 local scope = main.profileBridge.isolation.testScope
-assert(scope and scope:match("^m1_contest_%w+$"), "请先绑定争夺测试域")
+assert(scope and scope:match("^m1_contest_%w+$") and not scope:match("^m1_contest_gm"), "请先绑定争夺验收域")
 assert(session().voyageId and not session("B"), "需先出船并留一个空泊位")
 local runner = require("server.host.bot_runner").new({
   runtime = runtime, shipBody = main.shipBody, profileBridge = main.profileBridge, routeTracker = main.routeTracker,

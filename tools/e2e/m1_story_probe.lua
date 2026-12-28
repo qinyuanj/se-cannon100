@@ -9,7 +9,8 @@ if contest.story then return contest.story.read() end
 local world = game:GetService("World")
 local camera = not server and game:GetService("CameraService").LiveCamera
 local originalYaw = camera and camera.Yaw
-local story = { leg = "idle", index = 1, waypoints = {} }
+local helm = assert(main.m1Helm, "请先加载航行探针")
+local story = { leg = "idle" }
 local trace = {}
 local cleanup
 local role = server and contest.bot_side or contest.pc_side
@@ -63,56 +64,25 @@ end
 
 function story.read()
   return table.concat({
-    "M1_STORY", "run=" .. main.runtime.banner.runId, "leg=" .. story.leg, "index=" .. story.index,
-    "done=" .. tostring(story.index > #story.waypoints), "error=" .. tostring(story.error),
+    "M1_STORY", "run=" .. main.runtime.banner.runId, "leg=" .. story.leg, "index=" .. helm.index,
+    "done=" .. tostring(helm.index > #helm.points), "error=" .. tostring(helm.error),
     "fired=" .. #trace, "sunkAt=" .. tostring(story.sunkAt),
     "role=" .. role,
   }, " ")
 end
 
 function story.sail(leg, ax, az, crossGap)
-  assert(story.index > #story.waypoints, "请先等上一航段结束")
-  story.waypoints = course(leg, ax, az, crossGap)
+  helm.follow(course(leg, ax, az, crossGap))
   if camera then
     camera.Yaw = leg == "island" and (role == "A" and 45 or -45) or 90
   end
-  story.leg, story.index, story.deadline = leg, 1, world:GetServerTime() + 45
+  story.leg = leg
   return story.read()
-end
-
-local function steer(position)
-  if world:GetServerTime() > story.deadline then
-    story.error = "navigation_timeout"
-    story.index = #story.waypoints + 1
-    return
-  end
-  while story.index <= #story.waypoints do
-    local point = story.waypoints[story.index]
-    local dx, dz = point.x - position.x, point.z - position.z
-    local distance = math.sqrt(dx * dx + dz * dz)
-    if point.dx then
-      distance = dx * point.dx + dz * point.dz
-      dx, dz = point.dx, point.dz
-    end
-    if distance > (server and 0.01 or 0.1) then
-      local throttle = math.min(1, distance / (server and 2.5 or 4))
-      return dx, dz, server and throttle or math.max(0.07, throttle)
-    end
-    story.index = story.index + 1
-  end
 end
 
 if server then
   local runtime = main.runtime
-  local pickups = runtime.pickups
-  local originalRandom = pickups.random
-  local xy, other = { 160, 70 }, 0
-  pickups.random = function()
-    if #xy > 0 then return table.remove(xy, 1) end
-    other = other + 1
-    if other % 2 == 1 then return -200 + other end
-    return -150
-  end
+  helm.bottles("160,70")
   contest.roll("chest", 1)
   contest.roll("bottle", 1)
   local fire, sunk = runtime.hooks.onWeaponIntent, runtime.hooks.onShipSunk
@@ -136,61 +106,26 @@ if server then
   end
   function story.shots() return table.concat(trace, "\n") end
   local connection = run.PreSimulation:Connect(function()
-    local ship = contest.session("B")
-    if ship and ship.shipPosition and not (ship.combat and ship.combat.death)
-      and story.index <= #story.waypoints then
-      local dx, dz, throttle = steer(ship.shipPosition)
-      local result
-      if dx then
-        result = contest.runner:submit_turn(contest.botId, dx, dz, throttle)
-      else
-        result = contest.runner:submit_stop(contest.botId)
-      end
-      if not result.accepted then
-        story.error = result.reason
-        story.index = #story.waypoints + 1
-      end
-    end
     if replyAt and world:GetServerTime() >= replyAt then
       replyAt = nil
-      if not contest.fire():find(":salvo:", 1, true) then story.error = "reply_rejected" end
+      if not contest.fire():find(":salvo:", 1, true) then helm.error = "reply_rejected" end
     end
   end)
   cleanup = function()
     connection:Disconnect()
     runtime.hooks.onWeaponIntent, runtime.hooks.onShipSunk = fire, sunk
-    pickups.random = originalRandom
     contest.roll("chest")
     contest.roll("bottle")
   end
 else
-  local mapper = require("client.rules.input_mapper")
-  local sample = mapper.sample
-  local presentation = main.shipPresentation
-  mapper.sample = function(state, raw, now)
-    local snapshot = main.runtime.syncState.currentSnapshot
-    local alive = snapshot and snapshot.voyageId == presentation.state.boundVoyageId
-      and not (snapshot.combat and snapshot.combat.death)
-    if state == presentation.state.mapper and alive and story.index <= #story.waypoints then
-      local dx, dz, throttle = steer(presentation:get_bound_ship_unit():GetPivot().Position)
-      if dx then
-        local rx, rz = mapper.world_direction(raw, 1, 0)
-        local fx, fz = mapper.world_direction(raw, 0, 1)
-        raw.joystick = { x = rx * dx + rz * dz, y = fx * dx + fz * dz, length = throttle }
-      else
-        raw.forceStop = true
-      end
-    end
-    return sample(state, raw, now)
-  end
   cleanup = function()
-    mapper.sample = sample
     if camera then camera.Yaw = originalYaw end
   end
 end
 
 function story.stop()
   cleanup()
+  helm.stop()
   contest.story = nil
 end
 
