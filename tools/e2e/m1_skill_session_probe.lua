@@ -117,7 +117,7 @@ local contest = assert(main.contestProbe, "请先注入 m1_contest_probe.lua")
 local runtime = main.runtime
 local world = game:GetService("World")
 local pickups = runtime.pickups
-local pickups_rule = require("server.rules.pickups")
+local pickup_sea = require("server.rules.pickup_sea")
 local ship_stats = require("common.m2.ship_stats")
 local weapons = require("common.m2.weapons")
 local effects = require("server.rules.continuous_effects")
@@ -299,33 +299,73 @@ function probe.prepare(firstSkill, targetSkill)
   return "C3_PREPARE first=" .. firstSkill .. " target=" .. targetSkill .. " draws=" .. table.concat(draws, ",")
 end
 
-function probe.place(side, x, z, heading)
-  return contest.place(side, x, z, heading)
+-- 经 bot_runner 构造正式武器意图，模拟乙拖动瞄准甲附近海面后实射。
+function probe.bot_fire_at(weapon, x, z)
+  assert(weapon == "cannon" or weapon == "torpedo", "未知武器 " .. tostring(weapon))
+  local current = actor("B")
+  assert(current.voyageId and current.shipPosition and current.combat and not current.combat.death,
+    "乙当前不可开火")
+  local resolved = ship_stats.resolve(current.combat)
+  local spec = assert(weapons.snapshot(resolved, weapon, 0), "武器参数缺失")
+  local pos = current.shipPosition
+  local dx, dz = x - pos.x, z - pos.z
+  local length = math.sqrt(dx * dx + dz * dz)
+  assert(length > 0.01, "乙开火目标过近")
+  local distance = math.max(1, spec.range - 3)
+  local target = {
+    x = pos.x + dx / length * distance,
+    y = (pickups and pickups.obstacles and pickups.obstacles.sea.y) or 0,
+    z = pos.z + dz / length * distance,
+  }
+  local result = contest.runner:submit_weapon(contest.botId, {
+    weapon = weapon, aimMode = "drag", target = target,
+  })
+  local salvo = result.message and result.message.salvo
+  return "C3_BOT_FIRE accepted=" .. tostring(result.accepted == true)
+    .. " reason=" .. tostring(result.reason or "nil")
+    .. " salvo=" .. tostring(salvo and salvo.id or "nil")
 end
 
-function probe.hp(side, amount)
-  return contest.hp(side, amount)
-end
+local driftInset = pickup_sea.HULL_RADIUS + pickup_sea.SHIP_BUFFER / 2
+local driftMinX = math.ceil(pickups.obstacles.sea.minX + driftInset - 1e-9)
+local driftMaxX = math.floor(pickups.obstacles.sea.maxX - driftInset + 1e-9)
+local driftMinZ = math.ceil(pickups.obstacles.sea.minZ + driftInset - 1e-9)
+local driftMaxZ = math.floor(pickups.obstacles.sea.maxZ - driftInset + 1e-9)
+local driftArm
 
-function probe.expire_chest_respawn_timer()
-  local site = assert(pickups and pickups.sites and pickups.sites[1], "没有宝箱位点")
-  assert(not site.active and type(site.respawnAt) == "number", "宝箱仍在刷新倒计时外")
-  site.respawnAt = world:GetServerTime() - 0.01
-  return "C3_CHEST_ARM batch=" .. tostring(site.batch)
-end
-
-function probe.stock_bottles(count)
-  assert(type(count) == "number" and count >= 1 and count <= 40, "瓶子样本数必须为 1..40")
-  local attempts = 0
-  while pickups.bottleCount < count and attempts < 256 do
-    attempts = attempts + 1
-    pickups_rule.spawn_bottle(pickups, world:GetServerTime())
+-- 只接管迷航搜索的随机源，其他随机抽样（含刷瓶坐标）原样转交先前随机源。
+function probe.arm_drift_rng(x, z)
+  assert(math.type(x) == "integer" and math.type(z) == "integer", "迷航落点坐标需为整数")
+  assert(x >= driftMinX and x <= driftMaxX and z >= driftMinZ and z <= driftMaxZ,
+    "迷航落点超出海域抽样范围")
+  probe.disarm_drift_rng()
+  local previous = pickups.random
+  local pendingZ = false
+  local function hooked(first, last)
+    if first == driftMinX and last == driftMaxX then
+      pendingZ = true
+      return x
+    elseif pendingZ and first == driftMinZ and last == driftMaxZ then
+      pendingZ = false
+      return z
+    end
+    return previous(first, last)
   end
-  assert(pickups.bottleCount >= count, "刷瓶不足 预期 " .. tostring(count) .. " 实际 " .. tostring(pickups.bottleCount))
-  return "C3_STOCK bottles=" .. tostring(pickups.bottleCount) .. " attempts=" .. tostring(attempts)
+  driftArm = { previous = previous, fn = hooked }
+  pickups.random = hooked
+  return "C3_DRIFT_RNG x=" .. x .. " z=" .. z
+end
+
+function probe.disarm_drift_rng()
+  if driftArm and pickups.random == driftArm.fn then
+    pickups.random = driftArm.previous
+  end
+  driftArm = nil
+  return "C3_DRIFT_RNG stopped=true"
 end
 
 function probe.stop()
+  probe.disarm_drift_rng()
   if registry.finish_intent == finish_intent_and_record_receipt then registry.finish_intent = originalFinish end
   if main.progression.ledger.rng == installedRng then main.progression.ledger.rng = originalRng end
   installedRng = nil
