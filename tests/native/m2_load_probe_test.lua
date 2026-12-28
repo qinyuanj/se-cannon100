@@ -536,6 +536,48 @@ describe("样板负载 PC 探针", function()
     assert.equal(baseline.dispatches.failed, after.dispatches.failed)
   end)
 
+  it("J 续租待重试导致未派发取消时保留真实失败，后续重派 Update 计作变更重试", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadrenewwait"
+    local bus = fixture.start_bus({ scope = scope })
+    local storage = datastore:open_handle("m2_load_stage_renewwait", scope, "world")
+    local bridge = bus.modules.datastore_bridge.new({ testScope = scope, storage = storage })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store, stats = bridge.store, bridge.loadStats
+    bus.now = 50
+    local alpha = {
+      accountKey = "alpha", entryId = "renew-wait-a", ownerId = "owner-renew-wait",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    assert.is_true(store:acquire_entry(alpha, bus.now).ok)
+    local function submit()
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "renew-wait-a", opType = "test_progress", opId = "renew-wait-op",
+        mutator = function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, bus.now)
+    end
+    datastore:queue_update_fault("alpha", { kind = "before_transform_error", message = "temporary_write_error" })
+    local first = submit()
+    assert.is_false(first.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.UNKNOWN, first.status)
+    local active = store.activeLeases["alpha"]
+    active.renewRetry = { atSeconds = bus.now + 5, baseSeconds = 1 }
+    local waiting = submit()
+    assert.is_false(waiting.ok)
+    assert.equal(profile_schema.COMMIT_STATUS.CANCELLED, waiting.status)
+    assert.equal(profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED, waiting.reason)
+    assert.is_true(waiting.notDispatched)
+    local retriesBefore = stats.mutationRetries
+    active.renewRetry = nil
+    local third = submit()
+    assert.is_true(third.ok)
+    assert.equal(retriesBefore + 1, stats.mutationRetries)
+    assert.is_true(stats.mutationRetries > 0)
+  end)
+
   it("J 延后入场核对计入回读而非显式读，确认建档回执保留 createdNew 与 KeyInfo", function()
     local datastore = require("tests.support.datastore_fixture").new()
     local scope = "m1_contest_loadacquirestats"

@@ -349,6 +349,8 @@ return function(engine, bridge, full, persistent)
         and (first.recoveredFromUnknown == true or first.recoveredCommittedOp == true)
       local explicitlyCancelled = type(first) == "table"
         and first.status == schema.COMMIT_STATUS.CANCELLED
+        and first.reason == schema.CANCEL_REASON.ABORTED_BY_MUTATOR
+        and first.notDispatched ~= true
       if key and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
         failed[key] = nil
       end

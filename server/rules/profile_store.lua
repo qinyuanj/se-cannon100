@@ -1048,6 +1048,7 @@ function StoreMethods:acquire_entry(params, nowSeconds)
       renewedAtSeconds = recoveredProfile.lease.renewedAtSeconds,
       isolation = isolation,
       profile = recoveredProfile,
+      keyInfo = profile_schema.deep_copy(latestKeyInfo),
       recoverySource = recoverySource,
     }
     local unresolvedReadback = reconcile_unresolved_on_readback(self, storageKey, recoveredProfile, readbackAt)
@@ -1351,9 +1352,19 @@ function StoreMethods:get_confirmed_lease(accountKey, nowSeconds)
   local lease = self.activeLeases[accountKey]
   if lease and (lease.writesInFlight or 0) == 0 and not lease.profileUnconfirmed
     and not lease.releaseUnconfirmed and not lease.renewUnconfirmedUntilSeconds
+    and not (type(lease.pendingReadbacks) == "table" and next(lease.pendingReadbacks) ~= nil)
+    and not (type(lease.renewAttempts) == "table" and next(lease.renewAttempts) ~= nil)
     and nowSeconds < lease.expiresAtSeconds then
     return self:get_active_lease(accountKey)
   end
+end
+
+local function clear_profile_unconfirmed_if_settled(active)
+  if type(active.pendingReadbacks) == "table" and next(active.pendingReadbacks) ~= nil then
+    return false
+  end
+  active.profileUnconfirmed = nil
+  return true
 end
 
 function profile_store.is_lease_lost_reason(reason)
@@ -1383,6 +1394,65 @@ local function defer_renewal(active, nowSeconds, throttle)
   return math.max(0, retryAt - nowSeconds)
 end
 
+local function renew_tokens(active)
+  if type(active.renewAttempts) ~= "table" then active.renewAttempts = {} end
+  return active.renewAttempts
+end
+
+local function refresh_renew_tracking(active)
+  local tokens = renew_tokens(active)
+  local unconfirmedUntil = nil
+  local readbackDeferred = false
+  for _, token in pairs(tokens) do
+    if token.transformed and token.unconfirmedUntilSeconds then
+      unconfirmedUntil = math.max(unconfirmedUntil or token.unconfirmedUntilSeconds, token.unconfirmedUntilSeconds)
+    end
+    if token.readbackDeferred then readbackDeferred = true end
+  end
+  active.renewUnconfirmedUntilSeconds = unconfirmedUntil
+  active.renewReadbackRequired = readbackDeferred or nil
+  return tokens
+end
+
+local function drop_renew_token(active, token)
+  local tokens = renew_tokens(active)
+  if tokens[token.id] ~= token then return false end
+  tokens[token.id] = nil
+  refresh_renew_tracking(active)
+  return true
+end
+
+local function select_renew_token(active, requireDeferred)
+  local selected = nil
+  for _, token in pairs(renew_tokens(active)) do
+    if token.transformed and (not requireDeferred or token.readbackDeferred)
+      and (selected == nil or token.id > selected.id) then
+      selected = token
+    end
+  end
+  return selected
+end
+
+local function settle_covered_renew_tokens(active, confirmedProfile)
+  local tokens = renew_tokens(active)
+  local lease = confirmedProfile.lease
+  local dropped = false
+  for id, token in pairs(tokens) do
+    if token.status == "uncertain" and not token.reading and token.transformed
+      and confirmedProfile.revision > token.startRevision
+      and lease.ownerId == active.ownerId and lease.epoch == active.epoch
+      and (lease.expiresAtSeconds > token.startExpiresAtSeconds
+        or (lease.renewedAtSeconds or -math.huge) >= (token.attemptAtSeconds or math.huge)) then
+      tokens[id] = nil
+      dropped = true
+    end
+  end
+  if dropped then
+    refresh_renew_tracking(active)
+    if next(tokens) == nil then active.renewRetry = nil end
+  end
+end
+
 function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   local active = self.activeLeases[accountKey]
   if not active or active.entryId ~= entryId then
@@ -1401,7 +1471,18 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     return { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
       reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED, transformRan = false }
   end
-  local function apply_renew_readback(latestRecord, attempts, requireExtended)
+  local function apply_renew_readback(token, latestRecord, attempts, latestKeyInfo)
+    if self.activeLeases[accountKey] ~= active then
+      return {
+        ok = false,
+        status = profile_schema.COMMIT_STATUS.CANCELLED,
+        reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+        recoveredFromUnknown = true,
+        attempts = attempts,
+      }
+    end
+    local tokens = renew_tokens(active)
+    if not token or tokens[token.id] ~= token then return nil end
     -- 回读可能迟到；较旧的快照不能把本地档案或租约退回到它之前的修订。
     local observedIsBaseline = type(active.profile) ~= "table"
       or latestRecord.revision >= active.profile.revision
@@ -1418,6 +1499,26 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       }
     end
     if lease.expiresAtSeconds <= readbackNow then
+      local hasOtherAttempts = false
+      for _, other in pairs(tokens) do
+        if other ~= token then hasOtherAttempts = true end
+      end
+      if hasOtherAttempts then
+        -- 另一笔尚未确认的续租可能已延长远端租约，旧快照不足以判定整份租约到期。
+        drop_renew_token(active, token)
+        return {
+          ok = false,
+          status = profile_schema.COMMIT_STATUS.UNKNOWN,
+          reason = profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED,
+          retryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+          sharedRetryAfterSeconds = datastore_governor.QUEUE_RETRY_AFTER_SECONDS,
+          transformRan = false,
+          notDispatched = true,
+          queued = true,
+          readbackRequired = true,
+          leaseUnconfirmed = true,
+        }
+      end
       if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
       return {
         ok = false,
@@ -1426,24 +1527,30 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
         recoveredFromUnknown = true,
       }
     end
-    local extended = lease.expiresAtSeconds > active.expiresAtSeconds
     if observedIsBaseline then
       active.profile = profile_schema.clone_profile(latestRecord)
       active.expiresAtSeconds = lease.expiresAtSeconds
       active.renewedAtSeconds = lease.renewedAtSeconds
+      if latestKeyInfo ~= nil then
+        active.keyInfo = profile_schema.deep_copy(latestKeyInfo)
+      end
     end
-    active.renewReadbackRequired = nil
-    active.renewRetry = nil
-    if not extended and requireExtended then
+    local confirmed = baseline.revision > token.startRevision
+      and (lease.expiresAtSeconds > token.startExpiresAtSeconds
+        or (lease.renewedAtSeconds or -math.huge) >= (token.attemptAtSeconds or math.huge))
+    drop_renew_token(active, token)
+    local hasOtherAttempts = next(renew_tokens(active)) ~= nil
+    if not hasOtherAttempts then active.renewRetry = nil end
+    if not confirmed then
       return nil
     end
-    active.renewUnconfirmedUntilSeconds = nil
-    active.profileUnconfirmed = nil
-    if readbackNow + constants.SYNC_RETRY_INTERVAL_SECONDS >= active.expiresAtSeconds then
+    clear_profile_unconfirmed_if_settled(active)
+    if not hasOtherAttempts
+      and readbackNow + constants.SYNC_RETRY_INTERVAL_SECONDS >= active.expiresAtSeconds then
       -- 回读确认的远端租约已无下一次 tick 余量，立即落一次真实续期，避免卡在到期边界。
       return "renew_now"
     end
-    active.renewalPhaseApplied = true
+    if not hasOtherAttempts then active.renewalPhaseApplied = true end
     return {
       ok = true,
       status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -1492,23 +1599,34 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     return expire()
   end
   if active.renewReadbackRequired then
-    local recOk, latestRecord, _, _, readMetadata = read_without_cache(self, active.storageKey, {
+    local token = select_renew_token(active, true)
+    token.readbackDeferred = false
+    token.reading = true
+    refresh_renew_tracking(active)
+    local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
       nowSeconds = currentNow,
       readKind = "unknown_readback",
       retryKey = retryKey,
       priority = datastore_governor.PRIORITY.RENEWAL,
     })
+    token.reading = false
     currentNow = resolve_now(self, currentNow)
     if currentNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
     if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table" then
-      local recovered = apply_renew_readback(latestRecord, 1, true)
+      local recovered = apply_renew_readback(token, latestRecord, 1, latestKeyInfo)
       if recovered == "renew_now" then
         return self:renew_lease(accountKey, entryId, currentNow)
       elseif recovered then
         return recovered
       end
-      retry = nil
+      retry = active.renewRetry
     else
+      if recOk then
+        drop_renew_token(active, token)
+      else
+        token.readbackDeferred = true
+        refresh_renew_tracking(active)
+      end
       local metadata = readMetadata or {}
       local previousBase = active.renewRetry and active.renewRetry.baseSeconds
         or constants.SYNC_RETRY_INTERVAL_SECONDS
@@ -1539,23 +1657,31 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   end
   if currentNow >= active.expiresAtSeconds then
     if not is_read_cooling_down(self, currentNow) then
-      local recOk, latestRecord, _, _, readMetadata = read_without_cache(self, active.storageKey, {
+      local token = select_renew_token(active, false)
+      if token then token.reading = true end
+      local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
         nowSeconds = currentNow,
         readKind = "unknown_readback",
         retryKey = retryKey,
         priority = datastore_governor.PRIORITY.RENEWAL,
       })
+      if token then token.reading = false end
       currentNow = resolve_now(self, currentNow)
       if currentNow >= active.renewUnconfirmedUntilSeconds then return expire() end
       if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table" then
-        local recovered = apply_renew_readback(latestRecord, 1, false)
+        local recovered = apply_renew_readback(token, latestRecord, 1, latestKeyInfo)
         if recovered == "renew_now" then
           return self:renew_lease(accountKey, entryId, currentNow)
         end
         if recovered then return recovered end
       end
-      if recOk then
-        active.renewReadbackRequired = nil
+      if token then
+        if recOk then
+          drop_renew_token(active, token)
+        else
+          token.readbackDeferred = true
+          refresh_renew_tracking(active)
+        end
       end
       local delay = defer_renewal(active, currentNow, readMetadata and readMetadata.throttled)
       return {
@@ -1599,7 +1725,22 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
       leaseUnconfirmed = active.renewUnconfirmedUntilSeconds ~= nil }
   end
 
+  local tokens = renew_tokens(active)
+  active.renewAttemptSeq = (active.renewAttemptSeq or 0) + 1
+  local attemptToken = {
+    id = active.renewAttemptSeq,
+    startRevision = active.profile.revision,
+    startExpiresAtSeconds = active.expiresAtSeconds,
+    status = "writing",
+    transformed = false,
+    readbackDeferred = false,
+  }
+  tokens[attemptToken.id] = attemptToken
   local outcome = execute_update_with_retry(self, active.storageKey, function(currentValue, attemptNow)
+    attemptToken.attemptAtSeconds = attemptNow
+    attemptToken.unconfirmedUntilSeconds = attemptNow + self.leaseTtlSeconds
+    attemptToken.transformed = true
+    refresh_renew_tracking(active)
     return profile_store.compute_renew_transition(currentValue, {
       ownerId = active.ownerId,
       expectedEpoch = active.epoch,
@@ -1612,12 +1753,26 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     accountKey = accountKey,
     priority = datastore_governor.PRIORITY.RENEWAL,
   })
+  if self.activeLeases[accountKey] ~= active then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = profile_schema.CANCEL_REASON.LEASE_LOST,
+      attempts = outcome.attempts,
+    }
+  end
 
   if outcome.status == profile_schema.COMMIT_STATUS.UNKNOWN then
     local readbackNow = resolve_now(self, nowSeconds)
+    attemptToken.status = "uncertain"
     if outcome.transformRan and outcome.attemptAtSeconds then
-      active.renewUnconfirmedUntilSeconds = math.max(active.renewUnconfirmedUntilSeconds or 0,
-        outcome.attemptAtSeconds + self.leaseTtlSeconds)
+      attemptToken.attemptAtSeconds = outcome.attemptAtSeconds
+      attemptToken.unconfirmedUntilSeconds = outcome.attemptAtSeconds + self.leaseTtlSeconds
+    end
+    if not attemptToken.transformed then
+      drop_renew_token(active, attemptToken)
+    else
+      refresh_renew_tracking(active)
     end
     if outcome.notDispatched then
       return {
@@ -1646,34 +1801,52 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     if outcome.readbackRequired and not outcome.conflictExhausted
       then
       if is_read_cooling_down(self, readbackNow) then
-        active.renewReadbackRequired = true
+        attemptToken.readbackDeferred = true
+        refresh_renew_tracking(active)
       else
-        local recOk, latestRecord, _, _, readMetadata = read_without_cache(self, active.storageKey, {
+        attemptToken.reading = true
+        local recOk, latestRecord, latestKeyInfo, _, readMetadata = read_without_cache(self, active.storageKey, {
           nowSeconds = readbackNow,
           readKind = "unknown_readback",
           retryKey = retryKey,
           priority = datastore_governor.PRIORITY.RENEWAL,
         })
+        attemptToken.reading = false
         if recOk and type(latestRecord) == "table" and type(latestRecord.lease) == "table" then
-          local recovered = apply_renew_readback(latestRecord, outcome.attempts, true)
+          local recovered = apply_renew_readback(attemptToken, latestRecord, outcome.attempts, latestKeyInfo)
           if recovered == "renew_now" then
             return self:renew_lease(accountKey, entryId, resolve_now(self, readbackNow))
           elseif recovered then
             return recovered
           end
-          active.renewReadbackRequired = nil
+          if tokens[attemptToken.id] ~= attemptToken then
+            outcome.readbackRequired = false
+            outcome.readbackDeferred = false
+          end
         elseif not recOk and readMetadata and readMetadata.notDispatched then
-          active.renewReadbackRequired = true
+          attemptToken.readbackDeferred = true
+          refresh_renew_tracking(active)
         elseif not recOk and readMetadata and readMetadata.throttled then
-          active.renewReadbackRequired = true
+          attemptToken.readbackDeferred = true
+          refresh_renew_tracking(active)
           outcome.readThrottled = true
           outcome.retryAfterSeconds = readMetadata.retryAfterSeconds
           outcome.sharedRetryAfterSeconds = readMetadata.sharedRetryAfterSeconds
           outcome.retryAtSeconds = readMetadata.retryAtSeconds
         else
-          active.renewReadbackRequired = not (recOk and latestRecord == nil)
+          if recOk and latestRecord == nil then
+            drop_renew_token(active, attemptToken)
+            outcome.readbackRequired = false
+            outcome.readbackDeferred = false
+          else
+            attemptToken.readbackDeferred = true
+            refresh_renew_tracking(active)
+          end
         end
       end
+    elseif attemptToken.transformed and tokens[attemptToken.id] == attemptToken then
+      attemptToken.readbackDeferred = true
+      refresh_renew_tracking(active)
     end
     local deferredNow = resolve_now(self, nowSeconds)
     if deferredNow >= (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds) then return expire() end
@@ -1735,6 +1908,7 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
 
   if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
     local reason = outcome.decision and outcome.decision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
+    drop_renew_token(active, attemptToken)
     if profile_store.is_lease_lost_reason(reason) and self.activeLeases[accountKey] == active then
       self.activeLeases[accountKey] = nil
     end
@@ -1746,13 +1920,16 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
     }
   end
 
-  active.profile = outcome.record
-  active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
-  active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
-  active.renewRetry = nil
-  active.renewReadbackRequired = nil
-  active.renewUnconfirmedUntilSeconds = nil
-  active.profileUnconfirmed = nil
+  drop_renew_token(active, attemptToken)
+  if outcome.record.revision >= active.profile.revision then
+    active.profile = outcome.record
+    active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
+    active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+    active.keyInfo = profile_schema.deep_copy(outcome.keyInfo)
+    settle_covered_renew_tokens(active, active.profile)
+  end
+  if next(renew_tokens(active)) == nil then active.renewRetry = nil end
+  clear_profile_unconfirmed_if_settled(active)
   active.renewalPhaseApplied = true
 
   return {
@@ -2031,10 +2208,12 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         end
         if recovered.revision >= active.profile.revision then
           active.profile = recovered
-          active.profileUnconfirmed = nil
           active.expiresAtSeconds = recovered.lease.expiresAtSeconds
           active.renewedAtSeconds = recovered.lease.renewedAtSeconds
+          active.keyInfo = profile_schema.deep_copy(latestKeyInfo)
+          settle_covered_renew_tokens(active, active.profile)
         end
+        clear_profile_unconfirmed_if_settled(active)
         local currentProfile = active.profile
         -- 旧操作确认落盘后更新基线，但不能把它的回执交给新操作。
         if pending.opId ~= params.opId then
@@ -2049,7 +2228,7 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
           opResult = profile_schema.deep_copy(committedOp.result),
           revision = currentProfile.revision,
           attempts = pending.attempts,
-          keyInfo = latestKeyInfo,
+          keyInfo = profile_schema.deep_copy(active.keyInfo),
           profile = profile_schema.clone_profile(currentProfile),
           sessionProfileData = profile_schema.to_session_profile_data(currentProfile),
         }, readMetadata
@@ -2155,10 +2334,15 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     local reason = lastDecision and lastDecision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
     if reason == profile_schema.CANCEL_REASON.DUPLICATE_OP then
       local existingRecord = profile_schema.clone_profile(lastDecision.existingRecord)
-      active.profile = existingRecord
-      active.profileUnconfirmed = nil
-      active.expiresAtSeconds = existingRecord.lease.expiresAtSeconds
-      active.renewedAtSeconds = existingRecord.lease.renewedAtSeconds
+      if existingRecord.revision >= active.profile.revision then
+        active.profile = existingRecord
+        active.expiresAtSeconds = existingRecord.lease.expiresAtSeconds
+        active.renewedAtSeconds = existingRecord.lease.renewedAtSeconds
+        active.keyInfo = profile_schema.deep_copy(outcome.keyInfo)
+        settle_covered_renew_tokens(active, active.profile)
+      end
+      clear_profile_unconfirmed_if_settled(active)
+      local currentProfile = active.profile
       return {
         ok = true,
         status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -2166,10 +2350,10 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         retriedAfterReconcile = retriedAfterReconcile,
         opId = params.opId,
         opResult = profile_schema.deep_copy(lastDecision.opResult),
-        revision = existingRecord.revision,
+        revision = currentProfile.revision,
         attempts = outcome.attempts,
-        profile = profile_schema.clone_profile(existingRecord),
-        sessionProfileData = profile_schema.to_session_profile_data(existingRecord),
+        profile = profile_schema.clone_profile(currentProfile),
+        sessionProfileData = profile_schema.to_session_profile_data(currentProfile),
       }
     end
     if profile_store.is_lease_lost_reason(reason) and self.activeLeases[params.accountKey] == active then
@@ -2186,10 +2370,14 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
   end
 
   local lastDecision = outcome.decision
-  active.profile = outcome.record
-  active.profileUnconfirmed = nil
-  active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
-  active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+  if outcome.record.revision >= active.profile.revision then
+    active.profile = outcome.record
+    active.expiresAtSeconds = active.profile.lease.expiresAtSeconds
+    active.renewedAtSeconds = active.profile.lease.renewedAtSeconds
+    active.keyInfo = profile_schema.deep_copy(outcome.keyInfo)
+    settle_covered_renew_tokens(active, active.profile)
+  end
+  clear_profile_unconfirmed_if_settled(active)
 
   return {
     ok = true,
@@ -2391,8 +2579,8 @@ function StoreMethods:release_entry(params, nowSeconds, options)
           active.profile = record
           active.expiresAtSeconds = lease.expiresAtSeconds
           active.renewedAtSeconds = lease.renewedAtSeconds
-          active.profileUnconfirmed = nil
         end
+        clear_profile_unconfirmed_if_settled(active)
         active.releaseUnconfirmed = nil
       else
         local receipt = matching_release_receipt(record, releaseRequest)
@@ -2512,8 +2700,8 @@ function StoreMethods:release_entry(params, nowSeconds, options)
             active.profile = record
             active.expiresAtSeconds = lease.expiresAtSeconds
             active.renewedAtSeconds = lease.renewedAtSeconds
-            active.profileUnconfirmed = nil
           end
+          clear_profile_unconfirmed_if_settled(active)
           active.releaseUnconfirmed = nil
           return unknownResult
         end
