@@ -340,7 +340,7 @@ return "pending"
     param($ctx)
     $b = Read-C3ContestServer "B"
     $ctx.last = "botHp=$($b.hp)"
-    if ([double]$b.hp -lt 500) { return $b }
+    if ($b.salvos -eq "0" -and [double]$b.hp -lt [double]$mst.hpBefore) { return $b }
     return $null
   }
   $cCd = Wait-C3 -Label "快照带回双武器装填截止" -Check {
@@ -353,7 +353,8 @@ return "pending"
   }
   Save-C3Step "manual_auto_same_step" ([ordered]@{
     now = $sameStep.mc.now; placedAt = $mst.placedAt; manualOp = $sameStep.mc.op; autoOp = $sameStep.at.op
-    manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo; botHp = $bHit.hp
+    manualSalvo = $sameStep.mc.salvo; autoSalvo = $sameStep.at.salvo
+    hpBefore = $mst.hpBefore; botHp = $bHit.hp
     cannonCount = $sameStep.cannonCount; cannonCd = $cCd.snapCannonCd; torpedoCd = $cCd.snapTorpedoCd
   }) -Screenshot
 

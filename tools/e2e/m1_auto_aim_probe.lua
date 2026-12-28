@@ -422,6 +422,7 @@ if sideServer then
         if runtime.hooks and runtime.hooks.onPostSimulation == arm.hookFn then
           runtime.hooks.onPostSimulation = previous_post
         end
+        arm.hpBefore = contest.session("B").combat.hp
         contest.place("B", arm.x, arm.z, arm.heading)
         arm.placedAt = string.format("%.3f", at)
       end
@@ -438,8 +439,8 @@ if sideServer then
     if not arm then
       return TAG .. "_MANUAL present=false active=false op=none placedAt=none"
     end
-    return string.format("%s_MANUAL present=true active=%s op=%s placedAt=%s",
-      TAG, tostring(arm.active), clean(arm.op), tostring(arm.placedAt))
+    return string.format("%s_MANUAL present=true active=%s op=%s placedAt=%s hpBefore=%s",
+      TAG, tostring(arm.active), clean(arm.op), tostring(arm.placedAt), tostring(arm.hpBefore))
   end
 
   function probe.duel()

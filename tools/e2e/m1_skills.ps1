@@ -70,7 +70,7 @@ function Wait-C3State($Expected, [string]$Side = "A", [int]$Seconds = 15) {
   return Wait-C3Condition {
     $actual = Get-C3State $Side
     foreach ($name in $Expected.Keys) {
-      if (-not (Test-C3ValueEqual $actual[$name] ([string]$Expected[$name]))) { return $null }
+      if (-not (Test-C3ValueEqual $actual[$name] ([string]$Expected[$name]))) { throw "$name=$($actual[$name])" }
     }
     return $actual
   } "服务端 $Side $(($Expected.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')" $Seconds
@@ -80,7 +80,7 @@ function Wait-C3Client($Expected, [int]$Seconds = 12) {
   return Wait-C3Condition {
     $actual = Get-C3Client
     foreach ($name in $Expected.Keys) {
-      if (-not (Test-C3ValueEqual $actual[$name] ([string]$Expected[$name]))) { return $null }
+      if (-not (Test-C3ValueEqual $actual[$name] ([string]$Expected[$name]))) { throw "$name=$($actual[$name])" }
     }
     return $actual
   } "客户端 $(($Expected.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')" $Seconds
@@ -125,35 +125,20 @@ function Wait-C3NewReceipt([string]$Kind, [int]$AfterCount, [int]$Seconds = 6) {
 }
 
 function Invoke-C3Ram {
-  $before = Wait-C3Condition {
-    $a = Get-C3State "A"
-    $b = Get-C3State "B"
-    if ($a.dead -ne "false" -or $b.dead -ne "false" -or $a.skills -cne "1" -or
-        $a.hp -notmatch '^500(\.0+)?$' -or $b.hp -notmatch '^500(\.0+)?$') { return $null }
-    return @{ A = $a; B = $b }
-  } "撞角前双方满血且 PC 已学 1" 8
-  # 两船同向，甲正对乙的船艉；间隔 3.5 米小于 5 米接触直径，只有甲处于有效艏向锥。
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('A',120,60,270)" | Out-Null
-  Invoke-DuelCode server "return require('server.main').c3SkillProbe.place('B',116.5,60,270)" | Out-Null
-  $hit = Wait-C3Condition {
-    $a = Get-C3State "A"
-    $b = Get-C3State "B"
-    if ($a.hp -notmatch '^350(\.0+)?$' -or $b.hp -notmatch '^300(\.0+)?$') { return $null }
-    return @{ A = $a; B = $b }
-  } "撞角后甲 350、乙 300" 4
-  $ui = Wait-C3Client @{ hp = "350"; maxHp = "500" } 4
-  Assert-C3Close $hit.A.ramCooldown 2 0.001 "撞角配置冷却"
-  Assert-C3Close $hit.A.ramRemain 2 0.75 "撞角实际冷却余量"
-  Assert-C3Close $hit.A.ramDamage 200 0.001 "撞角对外伤害应为甲最大生命 40%"
-  Assert-C3Close $hit.A.ramSelfDamage 150 0.001 "撞角自损应为甲最大生命 30%"
+  $pair = Set-C3Arena 120 108
+  Assert-C3 ([double]$pair.A.hp -eq 500 -and [double]$pair.B.hp -eq 500 -and $pair.A.skills -eq "1") "撞角前双船或技能不符"
+  Send-ShipInput W 820
+  $a = Wait-C3State @{ hp = 350; ramCooldown = 2; ramDamage = 200; ramSelfDamage = 150 } A 5
+  $b = Wait-C3State @{ hp = 300 } B 5
+  $ui = Wait-C3Client @{ hp = 350; maxHp = 500; hudHp = 350 } 4
+  $gap = [math]::Sqrt([math]::Pow([double]$a.x - [double]$b.x, 2) + [math]::Pow([double]$a.z - [double]$b.z, 2))
+  Assert-C3Close $gap 5 0.05 "撞击时双船中心距"
+  Assert-C3 ([double]$a.ramRemain -gt 0 -and [double]$a.ramRemain -le 2) "撞击没有进入冷却 $($a.ramRemain)"
   Save-C3Step "ram_hit" ([ordered]@{
-    skill = 1; hp = $hit.A.hp; maxHp = $hit.A.maxHp; targetHp = $hit.B.hp
-    targetDamage = 500 - (ConvertTo-C3Number $hit.B.hp)
-    selfDamage = 500 - (ConvertTo-C3Number $hit.A.hp)
-    cooldown = $hit.A.ramCooldown; remaining = $hit.A.ramRemain; hudHp = $ui.hudHp
+    skill = 1; hp = $a.hp; maxHp = $a.maxHp; targetHp = $b.hp; gap = $gap
+    targetDamage = [double]$pair.B.hp - [double]$b.hp; selfDamage = [double]$pair.A.hp - [double]$a.hp
+    cooldown = $a.ramCooldown; remaining = $a.ramRemain; hudHp = $ui.hudHp
   }) -Screenshot
-  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
-  Start-Sleep -Milliseconds 350
 }
 
 function Wait-C3BotRestored([int]$Seconds = 25) {
@@ -176,9 +161,10 @@ function Invoke-C3KillBotForXp([int]$Ordinal) {
     if ((ConvertTo-C3Number $a.cannonRemain) -gt 0.05 -or (ConvertTo-C3Number $ui.hudCannonCd) -gt 0.05) { return $null }
     return $true
   } "第 $Ordinal 次击杀前炮已装填、目标无护盾" 12
-  Set-C3Arena 120 108 | Out-Null
+  Invoke-DuelCode server "return require('server.main').contestProbe.duel()" | Out-Null
   Invoke-DuelCode server "return require('server.main').c3SkillProbe.hp('B',40)" | Out-Null
   $target = Wait-C3State @{ hp = "40" } "B" 3
+  Assert-C3Close $target.x 89.35 0.05 "沿用争宝对射位的满射程落点"
   Send-C3Tap $script:c3Buttons.cannon_px
   $receipt = Wait-C3NewReceipt "cannon" $beforeCount 6
   Assert-C3 ($receipt.accepted -eq "true") "第 $Ordinal 次击杀炮击未被服务端受理，实际 $($receipt | ConvertTo-Json -Compress)"
