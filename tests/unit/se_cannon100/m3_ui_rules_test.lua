@@ -98,6 +98,26 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
     assert.is_true(fallbackSelected.slots[2].selected)
   end)
 
+  it("#79 正常入口的赏格前五与货币条避开系统控件、默认商城和奖励区", function()
+    -- 1185×889 首帧中的占用范围，坐标从左上角起算。
+    local leftControls = { x = 0, y = 0, right = 244, bottom = 113 }
+    local mall = { x = 29, y = 198, right = 82, bottom = 251 }
+    local performance = { x = 1023, y = 3, right = 1178, bottom = 38 }
+    local warning = { x = 1119, y = 46, right = 1157, bottom = 83 }
+    local rewards = { x = 889, y = 121, right = 1175, bottom = 168 }
+    for _, collapsed in ipairs({ false, true }) do
+      local layout = hud_layout.compute_layout(1185, 889, { top5Collapsed = collapsed })
+      local top = layout.topLevel
+      assert.is_false(hud_layout.rects_overlap(top.top5Bounty, leftControls, 4))
+      assert.is_false(hud_layout.rects_overlap(top.top5Bounty, mall, 4))
+      assert.is_false(hud_layout.rects_overlap(top.currencyBar, performance, 4))
+      assert.is_false(hud_layout.rects_overlap(top.currencyBar, warning, 4))
+      assert.is_false(hud_layout.rects_overlap(top.currencyBar, rewards, 4))
+      local ok, violations = hud_layout.validate_layout(layout, 4)
+      assert.is_true(ok, table.concat(violations, "; "))
+    end
+  end)
+
   it("在 STANDARD_RESOLUTIONS 全部标准分辨率下展开与收起态均无任何重叠且在安全边距内", function()
     assert.are.equal(3, #hud_layout.STANDARD_RESOLUTIONS)
     assert.are.equal(20, hud_layout.SAFE_INSET_BASE)
