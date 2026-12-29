@@ -14,6 +14,8 @@ function helm.read()
   return table.concat({
     "M1_HELM", "done=" .. tostring(helm.index > #helm.points), "index=" .. helm.index,
     "error=" .. tostring(helm.error), "x=" .. tostring(helm.x), "z=" .. tostring(helm.z),
+    "inputSeq=" .. (helm.lastControl and helm.lastControl.inputSeq or -1), "key=" .. (helm.key or "none"),
+    "forwardX=" .. tostring(helm.forwardX), "forwardZ=" .. tostring(helm.forwardZ),
   }, " ")
 end
 
@@ -170,6 +172,13 @@ else
     local result = sample(state, raw, now)
     if result.action == "send_control_input" and not result.message.isStop then
       helm.lastControl = result.message
+      -- 重开地图后镜头可能朝向任意方位，操船验收用这次采样的水平前向。
+      local keys = raw.keys
+      helm.key = nil
+      if keys and keys.forward ~= keys.backward and not keys.left and not keys.right then
+        helm.key = keys.forward and "W" or "S"
+        helm.forwardX, helm.forwardZ = mapper.world_direction(raw, 0, 1)
+      end
     end
     return result
   end

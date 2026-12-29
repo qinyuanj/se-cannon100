@@ -537,8 +537,16 @@ describe("负载客户端真实帧率", function()
       $before = @{playerX = 120; playerZ = 67; steadySeconds = 15; autoHits = 123};
       $after = @{playerX = 116; playerZ = 67; steadySeconds = 18; autoHits = 135; phase = 'firing'};
       $client = @{x = 116; z = 67};
+      $helm = @{inputSeq = 11; key = 'W'; forwardX = -1; forwardZ = 0};
+      $script:pressed = $false;
+      function Read-M2Helm {
+        if (!$script:pressed) { return @{inputSeq = 10} }
+        $script:pressed = $false;
+        return $helm;
+      }
       function Send-ShipInput($key, $millis) {
-        if ($key -ne 'W' -or $millis -ne 350) { throw 'input' }
+        if ($key -notin 'W','S' -or $millis -ne 350) { throw 'input' }
+        $script:pressed = $true;
       }
       function Read-M2Load { return $after }
       function Read-ShipPose($platform) { if ($platform -ne 'client') { throw 'platform' } return $client }
@@ -550,14 +558,29 @@ describe("负载客户端真实帧率", function()
       $result = Invoke-M2Steering W $before;
       if ($result.beforeX -ne 120 -or $result.afterX -ne 116 -or $result.clientX -ne 116 -or
           $result.steadySeconds -ne 15 -or $result.autoHits -ne 135) { throw 'incomplete receipt' }
-      foreach ($fault in 'position','direction','stopped') {
+      $helm.forwardX = 0.6; $helm.forwardZ = 0.8;
+      $after.playerX = $client.x = 123; $after.playerZ = $client.z = 71;
+      $result = Invoke-M2Steering W $before;
+      if ($result.inputSeq -ne 11 -or $result.alongMeters -ne 5) { throw 'camera forward' }
+      $helm.key = 'S';
+      $after.playerX = $client.x = 117; $after.playerZ = $client.z = 63;
+      $result = Invoke-M2Steering S $before;
+      if ($result.alongMeters -ne 5) { throw 'camera reverse' }
+      $after.playerZ = 67; $helm.forwardX = -1; $helm.forwardZ = 0;
+      foreach ($fault in 'position','direction','lateral','stale','wrongKey','stopped') {
+        $helm.key = 'W'; $helm.inputSeq = 11;
         $after.playerX = $client.x = 116;
         if ($fault -eq 'position') { $client.z = 68 } else { $client.z = 67 }
         if ($fault -eq 'direction') { $after.playerX = $client.x = 124 }
+        if ($fault -eq 'lateral') { $after.playerX = $client.x = 120; $after.playerZ = $client.z = 70 }
+        if ($fault -eq 'stale') { $helm.inputSeq = 10 }
+        if ($fault -eq 'wrongKey') { $helm.key = 'S' }
         if ($fault -eq 'stopped') { $after.phase = 'stopped' }
         try { Invoke-M2Steering W $before; throw 'unexpected pass' } catch {
           if ($_.Exception.Message -notmatch '操船') { throw }
         }
+        $after.playerZ = 67;
+        $script:pressed = $false;
       }
       exit 0
     ]]

@@ -155,23 +155,35 @@ function Confirm-M2VolleyHit([string]$Hit) {
   $report.c3.volleyHit = $Hit
 }
 
+function Read-M2Helm {
+  $line = Invoke-DuelCode client "return require('client.main').m1Helm.read()"
+  return Read-ProbeFields $line M1_HELM
+}
+
 function Invoke-M2Steering([ValidateSet("W", "S")][string]$Key, $Before) {
   $holdMs = 350
   $positionToleranceMeters = 0.1
-  $directionX = if ($Key -eq "W") { -1 } else { 1 }
+  $direction = if ($Key -eq "W") { 1 } else { -1 }
   if (!$Before.playerX -or $Before.playerX -eq "none") { throw "操船前缺少实连船" }
+  $previousSeq = [int](Read-M2Helm).inputSeq
   Send-ShipInput $Key $holdMs
   Wait-Duel {
+    $helm = Read-M2Helm
+    if ($helm.key -cne $Key -or [int]$helm.inputSeq -le $previousSeq) { return }
     $after = Read-M2Load
     if ($after.phase -ne "firing" -or $after.stopReason -or $after.playerX -eq "none") {
       throw "操船期间停火或实连船已离场"
     }
-    if (([double]$after.playerX - [double]$Before.playerX) * $directionX -le $positionToleranceMeters) { return }
+    $dx = [double]$after.playerX - [double]$Before.playerX
+    $dz = [double]$after.playerZ - [double]$Before.playerZ
+    $along = $direction * ($dx * [double]$helm.forwardX + $dz * [double]$helm.forwardZ)
+    if ($along -le $positionToleranceMeters) { return }
     $client = Read-ShipPose client
     if ([Math]::Abs([double]$after.playerX - [double]$client.x) -gt $positionToleranceMeters -or
         [Math]::Abs([double]$after.playerZ - [double]$client.z) -gt $positionToleranceMeters) { return }
     return [ordered]@{
       key = $Key; milliseconds = $holdMs; steadySeconds = [double]$Before.steadySeconds
+      inputSeq = [int]$helm.inputSeq; forwardX = $helm.forwardX; forwardZ = $helm.forwardZ; alongMeters = $along
       beforeX = $Before.playerX; beforeZ = $Before.playerZ; afterX = $after.playerX; afterZ = $after.playerZ
       clientX = $client.x; clientZ = $client.z; autoHits = [int]$after.autoHits
     }
