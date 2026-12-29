@@ -11,7 +11,7 @@ param(
   [Parameter(ParameterSetName="Prepare")][Parameter(ParameterSetName="Check")][Nullable[int]]$HullTo
 )
 $ErrorActionPreference = "Stop"
-$plan = & lua -e 'print(require("dkjson").encode(require("tools.e2e.m3_verify_probe").plan()))'
+$plan = & lua -e "print(require('dkjson').encode(require('tools.e2e.m3_verify_probe').plan()))"
 if ($LASTEXITCODE -ne 0) { throw "生成 M3 预检清单失败" }
 if (-not $Prepare -and -not $VerifyOnly) { return $plan }
 
