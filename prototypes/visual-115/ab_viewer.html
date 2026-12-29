@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>#115 实机 A/B 视觉对比看板 — 海面降噪、浅滩柔和与海域硬边雾化/浮标</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --panel: #121c2e;
+    --panel2: #18253d;
+    --border: #253654;
+    --text: #e6edf7;
+    --muted: #93a7c4;
+    --accent: #38bdf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5; padding-bottom: 84px;
+  }
+  header {
+    padding: 18px 24px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #101a2d, #0b1220);
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  header h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  header p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .tab {
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+  }
+  .tab.active { background: var(--accent); color: #061322; border-color: var(--accent); }
+  main { max-width: 1460px; margin: 0 auto; padding: 18px 24px; }
+  .bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+  }
+  .btn-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .btn-label { font-size: 12px; color: var(--muted); margin-right: 4px; }
+  .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 12px; border-radius: 7px; cursor: pointer; font-size: 13px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; font-weight: 600; }
+  .badge {
+    display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: rgba(52, 211, 153, 0.16); color: var(--good); border: 1px solid rgba(52, 211, 153, 0.4); margin-left: 6px;
+  }
+  .stage-single {
+    position: relative; background: #000; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .stage-single img { width: 100%; display: block; }
+  .caption {
+    position: absolute; left: 14px; top: 14px; background: rgba(7, 13, 24, 0.82);
+    border: 1px solid rgba(255,255,255,0.16); padding: 8px 12px; border-radius: 8px; font-size: 13px;
+    backdrop-filter: blur(6px);
+  }
+  .caption strong { color: var(--accent); }
+  .grid-compare {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .card img { width: 100%; display: block; cursor: zoom-in; }
+  .card-body { padding: 10px 14px; }
+  .card-title { font-size: 14px; font-weight: 700; margin: 0 0 4px; }
+  .card-desc { font-size: 12px; color: var(--muted); margin: 0; }
+  .slider-wrap {
+    position: relative; overflow: hidden; border-radius: 10px; border: 1px solid var(--border); user-select: none;
+  }
+  .slider-wrap img { width: 100%; display: block; }
+  .slider-overlay {
+    position: absolute; inset: 0; overflow: hidden; border-right: 2px solid var(--accent);
+  }
+  .slider-overlay img { width: 100%; height: 100%; object-fit: cover; max-width: none; }
+  .slider-input { width: 100%; margin-top: 10px; accent-color: var(--accent); }
+  .slider-tags {
+    position: absolute; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; pointer-events: none;
+  }
+  .slider-tags span {
+    background: rgba(7, 13, 24, 0.82); padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    border: 1px solid rgba(255,255,255,0.16);
+  }
+  .info-box {
+    margin-top: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px;
+  }
+  .info-box h3 { margin: 0 0 8px; font-size: 14px; color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .floating-switcher {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(15, 23, 42, 0.94); border: 1px solid var(--accent);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.55); border-radius: 999px;
+    padding: 8px 16px; display: flex; align-items: center; gap: 14px; z-index: 50;
+    backdrop-filter: blur(8px);
+  }
+  .floating-switcher button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    width: 30px; height: 30px; border-radius: 50%; cursor: pointer; font-weight: 700;
+  }
+  .floating-switcher button:hover { background: var(--accent); color: #061322; }
+  .floating-switcher .cur { font-size: 13px; font-weight: 700; min-width: 240px; text-align: center; }
+  .hidden { display: none; }
+  .modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.88); display: flex; align-items: center; justify-content: center;
+    z-index: 100; padding: 20px; cursor: zoom-out;
+  }
+  .modal img { max-width: 96vw; max-height: 92vh; border-radius: 8px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>#115 隔离样板实机 A/B 对比看板</h1>
+    <p>海面降噪、浅滩柔和 &amp; 海域硬边延伸雾化 / 边界浮标密度（SE 编辑器真实玩家视角固定机位 1280×720）</p>
+  </div>
+  <div class="tabs">
+    <button class="tab active" data-tab="water">1. 海面降噪与浅滩 A/B/C</button>
+    <button class="tab" data-tab="edge">2. 海域硬边雾化与浮标 A/B/C</button>
+    <button class="tab" data-tab="calib">3. 浮标方块尺标定 &amp; 参数表</button>
+  </div>
+</header>
+
+<main>
+  <!-- TAB 1: WATER -->
+  <section id="tab-water">
+    <div class="bar">
+      <div class="btn-group" id="water-cams">
+        <span class="btn-label">固定机位:</span>
+      </div>
+      <div class="btn-group" id="water-modes">
+        <span class="btn-label">显示模式:</span>
+        <button class="btn active" data-wmode="single">单图切变体 (←/→)</button>
+        <button class="btn" data-wmode="slider">A vs 选中 滑块对比</button>
+        <button class="btn" data-wmode="grid">A / B / C 三列并排</button>
+      </div>
+    </div>
+
+    <div id="water-single" class="stage-single">
+      <img id="water-single-img" src="" alt="" />
+      <div class="caption" id="water-single-cap"></div>
+    </div>
+
+    <div id="water-slider" class="hidden">
+      <div class="slider-wrap" id="water-slider-wrap">
+        <img id="water-slider-right" src="" alt="" />
+        <div class="slider-overlay" id="water-slider-overlay" style="width:50%">
+          <img id="water-slider-left" src="" alt="" />
+        </div>
+        <div class="slider-tags">
+          <span id="water-tag-l">左：Water-A 基线</span>
+          <span id="water-tag-r">右：Water-B</span>
+        </div>
+      </div>
+      <input type="range" min="0" max="100" value="50" class="slider-input" id="water-range" />
+    </div>
+
+    <div id="water-grid" class="grid-compare hidden"></div>
+
+    <div class="info-box">
+      <h3>实机观察要点（海面 &amp; 浅滩）</h3>
+      <table>
+        <thead><tr><th>方案</th><th>定位</th><th>核心参数差异</th><th>实机观感结论</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Water-A</strong></td><td>当前现状基线</td><td><code>RippleDensity=1.15</code>（超上限），<code>Reflect=0.68</code>，<code>WaveLightDensity=0.45</code>，高白高光 <code>(142,190,245)/(242,248,255)</code>，暖黄沙浅滩</td><td>中远景存在密集高频亮白横纹噪点（搓衣板感），近岸浅滩偏亮暖</td></tr>
+          <tr><td><strong>Water-B</strong> <span class="badge">推荐</span></td><td>深蓝沉稳降噪 -35% + 柔浅滩</td><td>保深蓝 <code>(10,56,98)</code>，高光收敛至 <code>(96,138,182)/(178,206,228)</code>，<code>Ripple=0.55</code>、<code>Reflect=0.42</code>、<code>WaveLightDensity=0.28</code>，<code>DepthContrast=0.42</code>、<code>FoamWidth=0.85</code>、青灰沙浅滩</td><td>高频横纹噪点大幅消除，保留深海厚重感；东北岛与礁石主体立刻凸显，浅滩过渡自然不刺眼</td></tr>
+          <tr><td><strong>Water-C</strong></td><td>略提亮低对比柔纹</td><td>主色提亮 <code>(18,76,122)/(44,138,162)</code>，<code>Ripple=0.38</code>、<code>Reflect=0.32</code>、<code>WaveLightDensity=0.20</code>，<code>OpacityMax=0.85</code></td><td>最干净通透、小物件对比最高，但海面偏明亮青蓝，深海厚重感略弱于 B</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: EDGE -->
+  <section id="tab-edge" class="hidden">
+    <div class="bar">
+      <div class="btn-group" id="edge-cams">
+        <span class="btn-label">固定机位:</span>
+      </div>
+      <div class="btn-group" id="edge-modes">
+        <span class="btn-label">显示模式:</span>
+        <button class="btn active" data-emode="single">单图切变体 (←/→)</button>
+        <button class="btn" data-emode="grid">全方案并排对比</button>
+      </div>
+    </div>
+
+    <div id="edge-single" class="stage-single">
+      <img id="edge-single-img" src="" alt="" />
+      <div class="caption" id="edge-single-cap"></div>
+    </div>
+
+    <div id="edge-grid" class="grid-compare hidden"></div>
+
+    <div class="info-box">
+      <h3>关键实机发现（海域硬边 &amp; 浮标密度）</h3>
+      <table>
+        <thead><tr><th>方案</th><th>外海视觉延伸</th><th>远景大气雾</th><th>红白浮标密度</th><th>实机结论</th></tr></thead>
+        <tbody>
+          <tr><td><strong>E0（现状）</strong></td><td>无（600×525）</td><td>关</td><td>无</td><td>机位 5（距东边界仅 30m）水面悬崖断崖截断，右侧大片灰白虚空极其出戏</td></tr>
+          <tr><td><strong>EA（无延伸纯雾）</strong></td><td>无（600×525）</td><td>Start=135, End=500, Density=4</td><td>无</td><td>远景海角柔化，但<strong>30m 近距水面断崖完全遮不住</strong>（证伪“仅靠雾消硬边”）</td></tr>
+          <tr><td><strong>CA（延伸 + 纯雾）</strong></td><td>延伸至 1600×1525（纯视觉）</td><td>Start=150, End=480, Density=6</td><td>无</td><td><strong>海天一色硬切 100% 消失</strong>！但玩家贴近空气墙前缺少可航行边界视觉提示</td></tr>
+          <tr><td><strong>CB（延伸 + 雾 + 稀疏浮标）</strong> <span class="badge">推荐</span></td><td>延伸至 1600×1525（纯视觉）</td><td>Start=150, End=480, Density=6</td><td>每 <strong>65 m</strong> 一枚</td><td>海天无硬切 + 3~4 枚精致红白航海浮标自然勾勒边界并随雾渐淡，<strong>无栅栏噪点</strong></td></tr>
+          <tr><td><strong>CC（延伸 + 雾 + 中密浮标）</strong></td><td>延伸至 1600×1525（纯视觉）</td><td>Start=150, End=480, Density=6</td><td>每 <strong>28 m</strong> 一枚</td><td>长排点状队列出现明显“栅栏噪点”，削弱大洋开阔感</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:12px;color:var(--warn);margin:10px 0 0;">
+        注：<code>combo_CB_cam1_berth</code> 中 `Density=6.0 / Start=150` 使远处 187~265 m 的中央岛与北港略有薄雾；若你希望远岛更清透，正式落地可将大气雾微调至 <code>Start=165~180, End=520~600, Density=4.5~5.0</code>（或补拍一档确认）。
+      </p>
+    </div>
+  </section>
+
+  <!-- TAB 3: CALIB -->
+  <section id="tab-calib" class="hidden">
+    <div class="card" style="max-width: 980px; margin: 0 auto;">
+      <img src="img/buoy_calib.png" alt="浮标方块尺标定" onclick="openModal(this.src)" />
+      <div class="card-body">
+        <h3 class="card-title">1×1×1 m 方块尺同框标定：57704 素模路锥 vs 基础几何红白航海浮标</h3>
+        <p class="card-desc">
+          左：<code>official://mesh/59268</code> 黄色 1×1×1 m 标准方块尺。<br/>
+          中：<code>official://mesh/57704</code>（<code>UGC_路锥</code> + 默认 <code>57704_0</code> 皮肤）实机为纯灰白素模、无红白环带，不推荐使用。<br/>
+          右：<strong>基础几何拼装红白航海浮标</strong>（<code>59273</code> 红底浮筒 + <code>59273</code> 白腰环 + <code>59271</code> 红锥帽 + <code>59274</code> 暖黄顶球），全纯 <code>RenderUnit</code> 零碰撞/关阴影，水上高约 3.5 m、底径 2.25 m，零外部贴图依赖，可纳入 <code>sea_visual_layer/sea_boundaries</code> 静态优化白名单。
+        </p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="floating-switcher" id="switcher">
+  <button id="prev-btn" title="上一个方案 (←)">←</button>
+  <span class="cur" id="switcher-label">Water-A</span>
+  <button id="next-btn" title="下一个方案 (→)">→</button>
+</div>
+
+<div class="modal hidden" id="modal" onclick="this.classList.add('hidden')">
+  <img id="modal-img" src="" alt="" />
+</div>
+
+<script>
+const WATER_CAMS = [
+  { id: 'cam1_berth', name: '① 东港泊位朝西北门' },
+  { id: 'cam2_gate_out', name: '② 西北门外 12m' },
+  { id: 'cam3_approach60', name: '③ 距东北岛 60m' },
+  { id: 'cam4_orbit36', name: '④ 东北岛 36m 环轨' },
+  { id: 'cam5_east270', name: '⑤ 东港以东 X=270' },
+];
+const WATER_VARS = [
+  { id: 'A', name: 'Water-A（现状基线：深蓝高对比）' },
+  { id: 'B', name: 'Water-B（推荐：深蓝降噪 -35% + 柔浅滩）' },
+  { id: 'C', name: 'Water-C（略提亮低对比柔纹）' },
+];
+
+const EDGE_CAMS = [
+  { id: 'cam5_east270', name: '⑤ 东港以东 X=270 望东北（主验证）' },
+  { id: 'cam5b_edge_depth', name: '⑤-B 东边界纵深（栅栏噪点检视）' },
+  { id: 'cam1_berth', name: '① 东港泊位朝西北门（远景雾感）' },
+  { id: 'cam2_gate_out', name: '② 西北门外 12m（中远景通透度）' },
+];
+const EDGE_VARS = [
+  { id: 'E0', prefix: 'edge_E0', name: 'E0（现状：无延伸、无雾、无浮标）', cams: ['cam5_east270','cam1_berth'] },
+  { id: 'EA', prefix: 'edge_EA', name: 'EA（无延伸 + 纯雾：近距硬边仍在）', cams: ['cam5_east270','cam1_berth'] },
+  { id: 'CA', prefix: 'combo_CA', name: 'CA（外海延伸 + Water-B + 纯雾）', cams: ['cam5_east270','cam5b_edge_depth','cam1_berth','cam2_gate_out'] },
+  { id: 'CB', prefix: 'combo_CB', name: 'CB（推荐：外海延伸 + 雾 + 65m 稀疏浮标）', cams: ['cam5_east270','cam5b_edge_depth','cam1_berth','cam2_gate_out'] },
+  { id: 'CC', prefix: 'combo_CC', name: 'CC（外海延伸 + 雾 + 28m 中密浮标）', cams: ['cam5_east270','cam5b_edge_depth','cam1_berth','cam2_gate_out'] },
+];
+
+let activeTab = 'water';
+let wCam = 'cam3_approach60', wVarIdx = 1, wMode = 'single';
+let eCam = 'cam5_east270', eVarIdx = 3, eMode = 'single';
+
+function openModal(src) {
+  document.getElementById('modal-img').src = src;
+  document.getElementById('modal').classList.remove('hidden');
+}
+
+function renderWater() {
+  const v = WATER_VARS[wVarIdx];
+  const camObj = WATER_CAMS.find(c => c.id === wCam);
+  document.getElementById('water-single').classList.toggle('hidden', wMode !== 'single');
+  document.getElementById('water-slider').classList.toggle('hidden', wMode !== 'slider');
+  document.getElementById('water-grid').classList.toggle('hidden', wMode !== 'grid');
+
+  if (wMode === 'single') {
+    document.getElementById('water-single-img').src = `img/water_${v.id}_${wCam}.png`;
+    document.getElementById('water-single-cap').innerHTML = `<strong>${v.name}</strong> · ${camObj.name}`;
+  } else if (wMode === 'slider') {
+    const comp = v.id === 'A' ? WATER_VARS[1] : v;
+    document.getElementById('water-slider-left').src = `img/water_A_${wCam}.png`;
+    document.getElementById('water-slider-right').src = `img/water_${comp.id}_${wCam}.png`;
+    document.getElementById('water-tag-l').textContent = `左：Water-A 基线`;
+    document.getElementById('water-tag-r').textContent = `右：${comp.name}`;
+    syncSliderSize();
+  } else {
+    const g = document.getElementById('water-grid');
+    g.innerHTML = WATER_VARS.map(item => `
+      <div class="card">
+        <img src="img/water_${item.id}_${wCam}.png" onclick="openModal(this.src)" />
+        <div class="card-body"><p class="card-title">${item.name}</p><p class="card-desc">${camObj.name}（点击放大）</p></div>
+      </div>`).join('');
+  }
+  updateSwitcher();
+}
+
+function syncSliderSize() {
+  const wrap = document.getElementById('water-slider-wrap');
+  const leftImg = document.getElementById('water-slider-left');
+  if (wrap && leftImg && wrap.clientWidth > 0) {
+    leftImg.style.width = wrap.clientWidth + 'px';
+  }
+}
+window.addEventListener('resize', syncSliderSize);
+document.getElementById('water-range').addEventListener('input', e => {
+  document.getElementById('water-slider-overlay').style.width = e.target.value + '%';
+});
+
+function availableEdgeVars() {
+  return EDGE_VARS.filter(v => v.cams.includes(eCam));
+}
+
+function renderEdge() {
+  const list = availableEdgeVars();
+  if (eVarIdx >= list.length) eVarIdx = list.length - 1;
+  const v = list[eVarIdx];
+  const camObj = EDGE_CAMS.find(c => c.id === eCam);
+  document.getElementById('edge-single').classList.toggle('hidden', eMode !== 'single');
+  document.getElementById('edge-grid').classList.toggle('hidden', eMode !== 'grid');
+
+  if (eMode === 'single') {
+    document.getElementById('edge-single-img').src = `img/${v.prefix}_${eCam}.png`;
+    document.getElementById('edge-single-cap').innerHTML = `<strong>${v.name}</strong> · ${camObj.name}`;
+  } else {
+    const g = document.getElementById('edge-grid');
+    g.innerHTML = list.map(item => `
+      <div class="card">
+        <img src="img/${item.prefix}_${eCam}.png" onclick="openModal(this.src)" />
+        <div class="card-body"><p class="card-title">${item.name}</p><p class="card-desc">${camObj.name}（点击放大）</p></div>
+      </div>`).join('');
+  }
+  updateSwitcher();
+}
+
+function updateSwitcher() {
+  const sw = document.getElementById('switcher');
+  sw.classList.toggle('hidden', activeTab === 'calib');
+  if (activeTab === 'water') {
+    document.getElementById('switcher-label').textContent = WATER_VARS[wVarIdx].name;
+  } else if (activeTab === 'edge') {
+    const list = availableEdgeVars();
+    document.getElementById('switcher-label').textContent = list[eVarIdx].name;
+  }
+}
+
+function step(delta) {
+  if (activeTab === 'water') {
+    wVarIdx = (wVarIdx + delta + WATER_VARS.length) % WATER_VARS.length;
+    renderWater();
+  } else if (activeTab === 'edge') {
+    const list = availableEdgeVars();
+    eVarIdx = (eVarIdx + delta + list.length) % list.length;
+    renderEdge();
+  }
+}
+
+// Init buttons
+const wCamsEl = document.getElementById('water-cams');
+WATER_CAMS.forEach(c => {
+  const b = document.createElement('button');
+  b.className = 'btn' + (c.id === wCam ? ' active' : '');
+  b.textContent = c.name;
+  b.onclick = () => {
+    wCam = c.id;
+    wCamsEl.querySelectorAll('.btn').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderWater();
+  };
+  wCamsEl.appendChild(b);
+});
+
+document.querySelectorAll('[data-wmode]').forEach(b => {
+  b.onclick = () => {
+    wMode = b.dataset.wmode;
+    document.querySelectorAll('[data-wmode]').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderWater();
+  };
+});
+
+const eCamsEl = document.getElementById('edge-cams');
+EDGE_CAMS.forEach(c => {
+  const b = document.createElement('button');
+  b.className = 'btn' + (c.id === eCam ? ' active' : '');
+  b.textContent = c.name;
+  b.onclick = () => {
+    eCam = c.id;
+    const list = availableEdgeVars();
+    eVarIdx = Math.max(0, list.findIndex(v => v.id === 'CB'));
+    eCamsEl.querySelectorAll('.btn').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderEdge();
+  };
+  eCamsEl.appendChild(b);
+});
+
+document.querySelectorAll('[data-emode]').forEach(b => {
+  b.onclick = () => {
+    eMode = b.dataset.emode;
+    document.querySelectorAll('[data-emode]').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderEdge();
+  };
+});
+
+document.querySelectorAll('.tab').forEach(t => {
+  t.onclick = () => {
+    activeTab = t.dataset.tab;
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+    t.classList.add('active');
+    ['water','edge','calib'].forEach(id => {
+      document.getElementById('tab-' + id).classList.toggle('hidden', id !== activeTab);
+    });
+    if (activeTab === 'water') renderWater();
+    else if (activeTab === 'edge') renderEdge();
+    else updateSwitcher();
+  };
+});
+
+document.getElementById('prev-btn').onclick = () => step(-1);
+document.getElementById('next-btn').onclick = () => step(1);
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') step(-1);
+  if (e.key === 'ArrowRight') step(1);
+});
+
+renderWater();
+</script>
+</body>
+</html>
