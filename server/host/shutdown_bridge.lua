@@ -1,5 +1,4 @@
--- M4-B1 关服薄桥接层：封装 ServerRestartScheduled 停收与 BindToClose 30 秒排空，委托 shutdown_orchestrator 编排。
--- 与 datastore_bridge 共存时由 datastore_bridge 持有唯一 BindToClose 绑定，本层经 onShutdown 共享同一截止时间，不重复等待。
+-- M4-B1 关服薄桥接层：独立模式封装 BindToClose 30 秒排空；委托模式由 datastore_bridge 持有唯一绑定与真实任务报告，本层只转发并保留同一份报告。
 local shutdown_orchestrator = require("server.rules.shutdown_orchestrator")
 
 local shutdown_bridge = {}
@@ -86,6 +85,9 @@ function shutdown_bridge.new(config)
     closeDeadline = nil,
     finalizing = false,
     lastReport = nil,
+    listenersInstalled = false,
+    previousCloseReportListener = nil,
+    previousCloseRestartListener = nil,
   }
   state.orchestrator = shutdown_orchestrator.new({
     maxCloseWaitSeconds = maxCloseWaitSeconds,
@@ -126,10 +128,22 @@ function BridgeMethods:_wait(seconds)
 end
 
 function BridgeMethods:get_phase()
+  if self.mode == shutdown_bridge.MODES.DELEGATED then
+    if self.lastReport ~= nil then
+      return shutdown_orchestrator.PHASES.CLOSED
+    end
+    if self.profileBridge ~= nil and self.profileBridge.closing == true then
+      return shutdown_orchestrator.PHASES.CLOSING
+    end
+    return shutdown_orchestrator.PHASES.RUNNING
+  end
   return self.orchestrator:get_phase()
 end
 
 function BridgeMethods:accepting_new_operations()
+  if self.mode == shutdown_bridge.MODES.DELEGATED then
+    return self:get_phase() == shutdown_orchestrator.PHASES.RUNNING
+  end
   return self.orchestrator:accepting_new_operations()
 end
 
@@ -189,44 +203,43 @@ function BridgeMethods:_bind_engine_close()
   return ok
 end
 
-function BridgeMethods:_hook_runtime_shutdown()
-  local runtimeInstance = self.runtime
-  if type(runtimeInstance) ~= "table" then
-    return false
-  end
-  local hooks = runtimeInstance.hooks
-  if type(hooks) ~= "table" then
-    return false
-  end
-  local previous = hooks.onShutdown
-  hooks.onShutdown = function(instance)
-    if type(previous) == "function" then
-      previous(instance)
-    end
-    self:bind_to_close(nil)
-  end
-  return true
-end
-
 function BridgeMethods:attach()
   if self.attached then
     return self.attachResult
   end
   self.attached = true
-  self:_connect_restart_signal()
   local profileBridge = self.profileBridge
   if profileBridge ~= nil and type(profileBridge.bind_to_close) == "function" then
     self.mode = shutdown_bridge.MODES.DELEGATED
-    -- datastore_bridge 持有唯一 BindToClose 绑定；本层只记录重启并接管 onShutdown 中的统一排空。
-    profileBridge:bind_to_close(self.runtime)
-    self:_hook_runtime_shutdown()
+    -- datastore_bridge 唯一持有 BindToClose/ServerRestartScheduled 与真实排空报告。
+    self.previousCloseReportListener = profileBridge.closeReportListener
+    self.previousCloseRestartListener = profileBridge.closeRestartListener
+    self.listenersInstalled = true
+    profileBridge.closeReportListener = function(report)
+      self.lastReport = report
+    end
+    profileBridge.closeRestartListener = function(restartTime, closeReason, attributes)
+      self.restartScheduled = true
+      self.restartInfo = {
+        restartTime = restartTime,
+        closeReason = closeReason,
+        attributes = copy_shallow(attributes),
+      }
+    end
+    local bindResult = profileBridge:bind_to_close(self.runtime)
+    local bound = type(bindResult) ~= "table" or bindResult.ok ~= false
+    if profileBridge.lastCloseReport ~= nil then
+      self.lastReport = profileBridge.lastCloseReport
+    end
     self.attachResult = {
-      ok = true,
+      ok = bound,
       mode = self.mode,
       bindToCloseOwner = "datastore_bridge",
+      alreadyBound = type(bindResult) == "table" and bindResult.alreadyBound == true,
     }
   else
     self.mode = shutdown_bridge.MODES.STANDALONE
+    self:_connect_restart_signal()
     local bound = self:_bind_engine_close()
     self.attachResult = {
       ok = bound,
@@ -238,6 +251,13 @@ function BridgeMethods:attach()
 end
 
 function BridgeMethods:bind_to_close(closeReason)
+  local delegatedBridge = self.profileBridge
+  if self.mode == shutdown_bridge.MODES.DELEGATED and delegatedBridge ~= nil
+    and type(delegatedBridge.trigger_close) == "function" then
+    local report = delegatedBridge:trigger_close(closeReason)
+    self.lastReport = report
+    return report
+  end
   if self.lastReport ~= nil then
     return self.lastReport
   end
@@ -294,6 +314,26 @@ function BridgeMethods:dispose()
     disconnect_connection(self.connections[index])
     self.connections[index] = nil
   end
+  local profileBridge = self.profileBridge
+  if self.mode == shutdown_bridge.MODES.DELEGATED and profileBridge ~= nil
+    and type(profileBridge.dispose_close) == "function" then
+    if self.listenersInstalled then
+      profileBridge.closeReportListener = self.previousCloseReportListener
+      profileBridge.closeRestartListener = self.previousCloseRestartListener
+      self.listenersInstalled = false
+      self.previousCloseReportListener = nil
+      self.previousCloseRestartListener = nil
+    end
+    profileBridge:dispose_close()
+  end
+  self.attached = false
+  self.attachResult = nil
+  self.lastReport = nil
+  self.restartScheduled = false
+  self.restartInfo = nil
+  self.closeStartedAt = nil
+  self.closeDeadline = nil
+  self.finalizing = false
 end
 
 return shutdown_bridge

@@ -1,25 +1,21 @@
 -- M4-B1 ConfigService 薄桥接层：读取引擎服务并委托 config_snapshot_guard 做冻结快照、刷新与试玩覆盖。
 local config_snapshot_guard = require("server.rules.config_snapshot_guard")
+local profile_schema = require("server.rules.profile_schema")
 
 local config_bridge = {}
 
 config_bridge.SNAPSHOT_SOURCE = config_snapshot_guard.SNAPSHOT_SOURCE
 config_bridge.REASONS = config_snapshot_guard.REASONS
 
-config_bridge.DEFAULT_SCHEMA = {
-  configVersion = { type = "integer", required = true, min = 1, default = 1 },
-  cannonReloadSeconds = { type = "number", required = true, min = 0.5, max = 10.0, default = 2.0 },
-  bountyMultiplier = { type = "number", required = true, min = 0.5, max = 5.0, default = 1.0 },
-  reviveBaseSeconds = { type = "integer", required = true, min = 5, max = 60, default = 10 },
-  enableNewHarborBanner = { type = "boolean", required = false, default = false },
-}
-
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
-local function resolve_service(name)
+local function resolve_service(gameObject, name)
+  if gameObject == nil then
+    return nil
+  end
   local ok, service = pcall(function()
-    return game:GetService(name)
+    return gameObject:GetService(name)
   end)
   if ok then
     return service
@@ -27,33 +23,34 @@ local function resolve_service(name)
   return nil
 end
 
-local function resolve_is_studio()
-  local runService = resolve_service("RunService")
-  if runService ~= nil and type(runService.IsStudio) == "function" then
-    local ok, value = pcall(function()
-      return runService:IsStudio()
-    end)
-    return ok and value == true
-  end
-  return false
-end
-
 function config_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
+  assert(type(cfg.schema) == "table", "config_bridge requires explicit schema")
+  local gameObject = cfg.game
+  if gameObject == nil then
+    gameObject = game
+  end
   local configService = cfg.configService
   if configService == nil then
-    configService = resolve_service("ConfigService")
+    configService = resolve_service(gameObject, "ConfigService")
   end
-  local isStudio = cfg.isStudio
-  if isStudio == nil then
-    isStudio = resolve_is_studio()
+  local testGates = cfg.testGates
+  if type(testGates) ~= "table" then
+    testGates = profile_schema.resolve_test_gates({
+      mode = cfg.mode or profile_schema.DEFAULT_TEST_GATE_MODE,
+      isStudio = cfg.isStudio,
+      hostIdentity = cfg.hostIdentity,
+      storageScope = cfg.storageScope,
+    })
   end
-  isStudio = isStudio == true
+  local testEntriesEnabled = testGates.testEntriesEnabled == true
 
   local state = {
     configService = configService,
-    isStudio = isStudio,
-    schema = cfg.schema or config_bridge.DEFAULT_SCHEMA,
+    isStudio = cfg.isStudio == true,
+    testGates = testGates,
+    testEntriesEnabled = testEntriesEnabled,
+    schema = cfg.schema,
     loadCount = 0,
     refreshCount = 0,
     lastLoad = nil,
@@ -63,7 +60,9 @@ function config_bridge.new(config)
     configService = configService,
     schema = state.schema,
     defaults = cfg.defaults,
-    isStudio = isStudio,
+    isStudio = function()
+      return state.testEntriesEnabled == true
+    end,
     autoRefreshOnUpdate = cfg.autoRefreshOnUpdate ~= false,
     onSnapshotChanged = cfg.onSnapshotChanged,
     compatibilityValidator = cfg.compatibilityValidator,
@@ -99,19 +98,55 @@ function BridgeMethods:get_stats()
   return self.guard:get_stats()
 end
 
+local function gate_blocked_reason(state)
+  local reason = state.testGates.reason or profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED
+  if reason == profile_schema.TEST_GATE_REASONS.NOT_STUDIO then
+    return "not_in_studio"
+  end
+  return reason
+end
+
 function BridgeMethods:set_testing_value(key, value, nowSeconds)
+  if not self.testEntriesEnabled then
+    return {
+      ok = false,
+      applied = false,
+      snapshot = self.guard:get_active_snapshot(),
+      reason = gate_blocked_reason(self),
+    }
+  end
   return self.guard:set_testing_value(key, value, nowSeconds)
 end
 
 function BridgeMethods:clear_testing_value(key, nowSeconds)
+  if not self.testEntriesEnabled then
+    return {
+      ok = false,
+      applied = false,
+      snapshot = self.guard:get_active_snapshot(),
+      reason = gate_blocked_reason(self),
+    }
+  end
   return self.guard:clear_testing_value(key, nowSeconds)
 end
 
 function BridgeMethods:clear_all_testing_values(nowSeconds)
+  if not self.testEntriesEnabled then
+    return {
+      ok = false,
+      applied = false,
+      snapshot = self.guard:get_active_snapshot(),
+      reason = gate_blocked_reason(self),
+    }
+  end
   return self.guard:clear_all_testing_values(nowSeconds)
 end
 
 function BridgeMethods:dispose()
+  if self.disposed then
+    return
+  end
+  self.disposed = true
   self.guard:dispose()
 end
 

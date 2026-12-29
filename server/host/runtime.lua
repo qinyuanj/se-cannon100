@@ -2,6 +2,7 @@
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
 local release_manifest = require("common.domain.release_manifest")
+local boot_context = require("server.host.boot_context")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
@@ -67,18 +68,17 @@ local function read_spawn_points(world)
   return list
 end
 
-function runtime.start(hooks)
+function runtime.start(hooks, bootContextInput)
   local activeHooks = type(hooks) == "table" and hooks or {}
-  local world = game:GetService("World")
-  local playersService = game:GetService("Players")
-  local runService = game:GetService("RunService")
-  local isStudio = runService ~= nil
-    and type(runService.IsStudio) == "function"
-    and runService:IsStudio() == true
+  local context = boot_context.resolve(bootContextInput or activeHooks.bootContext, activeHooks.game or game)
+  local world = context.world
+  local playersService = context:get_service("Players")
+  local runService = context.runService
+  local isStudio = context.isStudio == true
 
-  local jobId = game.JobId
-  local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or game:GenerateGUID()
-  local runId = "srv-" .. game:GenerateGUID()
+  local jobId = context:job_id()
+  local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or context:generate_guid()
+  local runId = "srv-" .. context:generate_guid()
   local banner = protocol.build_runtime_banner({
     side = constants.SIDES.SERVER,
     playSessionId = playSessionId,
@@ -87,20 +87,34 @@ function runtime.start(hooks)
   local releaseHandshake = release_manifest.attach_to_banner(banner, constants.SIDES.SERVER)
   local requireReleaseHandshake = activeHooks.requireReleaseHandshake == true
   local configuredGates = type(activeHooks.testGates) == "table" and activeHooks.testGates or nil
+  local storageScope = type(activeHooks.storageScope) == "table" and activeHooks.storageScope or nil
   local testGates
   if configuredGates ~= nil then
-    -- 关测开关接入后，机器人与故障/观察入口必须同时满足显式 test 模式与 Studio 运行。
-    testGates = {
+    local expectedGates = schema.resolve_test_gates({
       mode = configuredGates.mode,
-      productionScope = configuredGates.productionScope == true,
-      testEntriesEnabled = configuredGates.testEntriesEnabled == true,
-      localBotEnabled = configuredGates.localBotEnabled == true and isStudio,
-      faultInjectionEnabled = configuredGates.faultInjectionEnabled == true and isStudio,
-      observerModeEnabled = configuredGates.observerModeEnabled == true and isStudio,
-      reason = configuredGates.reason,
+      isStudio = context.isStudio,
+      hostIdentity = context.hostIdentity,
+      storageScope = storageScope,
+    })
+    local gateFields = {
+      "mode", "productionScope", "testEntriesEnabled", "localBotEnabled",
+      "faultInjectionEnabled", "observerModeEnabled", "reason",
     }
-  else
-    -- 兼容未接入关测开关的旧宿主与离线夹具：保持原有 Studio 机器人行为，故障注入与观察模式默认关闭。
+    for _, field in ipairs(gateFields) do
+      if configuredGates[field] ~= expectedGates[field] then
+        error("inconsistent test gates field: " .. field)
+      end
+    end
+    testGates = expectedGates
+  elseif storageScope ~= nil then
+    testGates = schema.resolve_test_gates({
+      mode = activeHooks.testGateMode,
+      isStudio = context.isStudio,
+      hostIdentity = context.hostIdentity,
+      storageScope = storageScope,
+    })
+  elseif activeHooks.legacyTestGatesOptIn == true then
+    -- 旧离线夹具显式 opt-in；server/main 生产路径永不设置此标志。
     testGates = {
       mode = "legacy",
       productionScope = false,
@@ -110,6 +124,13 @@ function runtime.start(hooks)
       observerModeEnabled = false,
       reason = nil,
     }
+  else
+    testGates = schema.resolve_test_gates({
+      mode = activeHooks.testGateMode,
+      isStudio = context.isStudio,
+      hostIdentity = context.hostIdentity,
+      storageScope = nil,
+    })
   end
   print(protocol.format_runtime_banner(banner))
 
@@ -155,18 +176,19 @@ function runtime.start(hooks)
       mode = requireReleaseHandshake and "strict" or "compat",
     },
     testGates = testGates,
-    faultInjectors = {},
-    observerMode = false,
-    observerOptions = nil,
+    bootContext = context,
+    storageScope = storageScope,
     registry = registry,
     areaState = field,
     effectsByAccount = fighting and fighting.effects.byAccount,
     pickups = fighting and fighting.pickups,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     autoAimLog = {},
-    autoAimLogEnabled = runService and runService.IsStudio and runService:IsStudio() == true or false,
+    autoAimLogEnabled = isStudio,
     hooks = activeHooks,
     playersByAccount = {},
+    pendingConnections = {},
+    verifiedConnections = setmetatable({}, { __mode = "k" }),
     playerConnections = {},
     serviceConnections = {},
     remoteEvent = nil,
@@ -183,41 +205,29 @@ function runtime.start(hooks)
     return verdict
   end
 
-  -- 故障注入入口与本地机器人共用同一关测门控；正式模式下拒绝且不留下任何注入器状态。
-  function instance:register_fault_injector(name, injector)
-    if self.testGates.faultInjectionEnabled ~= true then
-      return {
-        ok = false,
-        applied = false,
-        reason = self.testGates.reason or "test_disabled",
-      }
-    end
-    if type(name) ~= "string" or #name == 0 or type(injector) ~= "function" then
-      return { ok = false, applied = false, reason = "invalid_fault_injector" }
-    end
-    if self.faultInjectors[name] ~= nil then
-      return { ok = false, applied = false, reason = "duplicate_fault_injector" }
-    end
-    self.faultInjectors[name] = injector
-    return { ok = true, applied = true, name = name }
-  end
-
-  function instance:set_observer_mode(enabled, options)
-    if self.testGates.observerModeEnabled ~= true then
-      return {
-        ok = false,
-        applied = false,
-        enabled = self.observerMode,
-        reason = self.testGates.reason or "test_disabled",
-      }
-    end
-    self.observerMode = enabled == true
-    self.observerOptions = self.observerMode and (type(options) == "table" and options or {}) or nil
-    return { ok = true, applied = true, enabled = self.observerMode }
-  end
-
   local function server_now()
     return host_utils.server_now(world)
+  end
+
+  local function resolve_sync_retry_interval(hooksTable)
+    local configured = safe_call(
+      hooksTable and hooksTable.getConfigValue,
+      "syncRetryIntervalSeconds",
+      constants.SYNC_RETRY_INTERVAL_SECONDS
+    )
+    if type(configured) == "number" and configured == configured
+      and configured > 0 and configured ~= math.huge then
+      return configured
+    end
+    return constants.SYNC_RETRY_INTERVAL_SECONDS
+  end
+
+  local function sync_retry_interval()
+    return resolve_sync_retry_interval(activeHooks)
+  end
+
+  function instance:sync_retry_interval()
+    return resolve_sync_retry_interval(self.hooks)
   end
 
   function instance:allows_session_actions(accountKey, entryId, now)
@@ -570,7 +580,7 @@ function runtime.start(hooks)
           and payload.action == "choose_skill" and payload.operationId == session_registry.bot_first_choice_id(session)
           and (decision.retryable or decision.reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
           retry = { retryAtSeconds = server_now()
-            + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, decision.retryAfterSeconds or 0) }
+            + math.max(sync_retry_interval(), decision.retryAfterSeconds or 0) }
         end
         result = complete_intent(sender, payload, decision, retry)
       end)
@@ -584,6 +594,11 @@ function runtime.start(hooks)
     )
     if result.action == "receipt" and result.message.salvo then
       area.publish(field, result.message.salvo, result.shot)
+    end
+    if result.action == "receipt" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT
+      and result.message and result.message.accepted == true then
+      local session = session_registry.get_session(registry, sender.accountKey) or sender
+      safe_call(self.hooks.onWeaponAccepted, self, session, sender, result.message, now)
     end
     if result.action == "receipt" and self.playersByAccount[sender.accountKey]
       and not (options and options.skipReceiptMessage == true) then
@@ -639,20 +654,17 @@ function runtime.start(hooks)
     return disc
   end
 
-  local function connect_player(player, relay)
+  local function connect_player_admitted(player, relay, generation)
     if instance.closing then return { action = "rejected", reason = "server_closing" } end
     if retiredPlayers[player] then return { action = "ignored", reason = "stale_player" } end
     if not player then return { action = "ignored", reason = "missing_player" } end
     local accountKey = tostring(player.UserId)
     local previous = instance.playersByAccount[accountKey]
-    if relay and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
     local existing = session_registry.get_session(registry, accountKey)
     local same = not relay and previous == player and existing and existing.state ~= constants.SESSION_STATE.DISCONNECTED
     local connectionId = same and existing.connectionId
-    if not connectionId then
-      instance.connectionSeq = instance.connectionSeq + 1
-      connectionId = string.format("%s:conn:%d", runId, instance.connectionSeq)
-    end
+      or string.format("%s:conn:%d", runId, generation or instance.connectionSeq)
     instance.playersByAccount[accountKey] = player
     if not same or not instance.playerConnections[accountKey] then
       bind_player_signals(accountKey, player)
@@ -687,6 +699,60 @@ function runtime.start(hooks)
       end
     end
     return result
+  end
+
+  local function connect_player(player, relay)
+    if instance.closing then return { action = "rejected", reason = "server_closing" } end
+    if retiredPlayers[player] then return { action = "ignored", reason = "stale_player" } end
+    if not player then return { action = "ignored", reason = "missing_player" } end
+    local accountKey = tostring(player.UserId)
+    local previous = instance.playersByAccount[accountKey]
+    if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if not requireReleaseHandshake then
+      instance.connectionSeq = instance.connectionSeq + 1
+      return connect_player_admitted(player, relay, instance.connectionSeq)
+    end
+    local existingPending = instance.pendingConnections[accountKey]
+    if existingPending and existingPending.player == player and existingPending.verified ~= true and not relay then
+      return { action = "pending_release_verification", accountKey = accountKey }
+    end
+    instance.connectionSeq = instance.connectionSeq + 1
+    local generation = instance.connectionSeq
+    instance.verifiedConnections[player] = nil
+    instance.pendingConnections[accountKey] = {
+      accountKey = accountKey,
+      player = player,
+      relay = relay,
+      generation = generation,
+      verified = false,
+    }
+    return { action = "pending_release_verification", accountKey = accountKey }
+  end
+
+  local function admit_verified_player(player, owner)
+    local target = owner or instance
+    local accountKey = tostring(player.UserId)
+    local pending = target.pendingConnections[accountKey]
+    if not pending or pending.player ~= player or pending.verified == true then
+      return nil
+    end
+    local result = connect_player_admitted(player, pending.relay == true, pending.generation)
+    pending.verified = true
+    target.verifiedConnections[player] = pending.generation
+    return result
+  end
+
+  function instance:admit_verified_connection(player)
+    return admit_verified_player(player, self)
+  end
+
+  local function is_verified_connection(player)
+    if not requireReleaseHandshake then return true end
+    local accountKey = tostring(player.UserId)
+    local pending = instance.pendingConnections[accountKey]
+    local generation = instance.verifiedConnections[player]
+    return pending ~= nil and pending.player == player and pending.verified == true
+      and generation == pending.generation and instance.playersByAccount[accountKey] == player
   end
 
   function instance.relay_client(_, player)
@@ -731,6 +797,11 @@ function runtime.start(hooks)
       return
     end
     local accountKey = tostring(player.UserId)
+    local pending = instance.pendingConnections[accountKey]
+    if pending and pending.player == player then
+      instance.pendingConnections[accountKey] = nil
+    end
+    instance.verifiedConnections[player] = nil
     if instance.playersByAccount[accountKey] ~= player then return end
     disconnect_list(instance.playerConnections[accountKey])
     instance.playerConnections[accountKey] = nil
@@ -740,7 +811,9 @@ function runtime.start(hooks)
   end
 
   local function handle_player_removing(player)
-    safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    if not requireReleaseHandshake or is_verified_connection(player) then
+      safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    end
     unbind_player(player)
   end
 
@@ -772,6 +845,14 @@ function runtime.start(hooks)
         if peerHandshake ~= nil or requireForThisMessage then
           local verdict = instance:verify_peer_release(peerHandshake)
           if not verdict.ok then
+            if payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST then
+              local rejectedAccount = tostring(player.UserId)
+              local rejectedPending = instance.pendingConnections[rejectedAccount]
+              if rejectedPending and rejectedPending.player == player then
+                rejectedPending.verified = false
+              end
+              instance.verifiedConnections[player] = nil
+            end
             safe_call(instance.hooks.onReleaseRejected, instance, player, verdict, payload)
             if payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST and type(payload.requestId) == "string"
               and #payload.requestId > 0 then
@@ -784,6 +865,32 @@ function runtime.start(hooks)
           end
         end
         local accountKey = tostring(player.UserId)
+        if requireReleaseHandshake then
+          if payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST then
+            local pending = instance.pendingConnections[accountKey]
+            if not pending or pending.player ~= player then
+              local bound = instance.playersByAccount[accountKey]
+              if bound and bound ~= player then return end
+              if not bound and (not playersService or playersService:GetPlayerByUserId(accountKey) ~= player) then
+                return
+              end
+              instance.connectionSeq = instance.connectionSeq + 1
+              pending = {
+                accountKey = accountKey,
+                player = player,
+                relay = false,
+                generation = instance.connectionSeq,
+                verified = false,
+              }
+              instance.pendingConnections[accountKey] = pending
+            end
+            if not is_verified_connection(player) then
+              admit_verified_player(player)
+            end
+          elseif not is_verified_connection(player) then
+            return
+          end
+        end
         local bound = instance.playersByAccount[accountKey]
         if bound ~= player then
           -- 首包可以比 PlayerAdded 早，旧连接和已正式离场的玩家不能靠发包重新绑定。
@@ -969,12 +1076,12 @@ function runtime.start(hooks)
   end
 
   if runService and runService.Heartbeat then
-    local nextCheck = server_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+    local nextCheck = server_now() + sync_retry_interval()
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
       local now = server_now()
       local due = now >= nextCheck
       if due then
-        nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+        nextCheck = now + sync_retry_interval()
         local waiting = session_registry.waiting_recovery(registry)
         if waiting then instance:complete_recovery(waiting) end
       end
@@ -1053,16 +1160,16 @@ function runtime.start(hooks)
 
   function instance:register_bot(botParams)
     if self.closing then return { action = "rejected", reason = "server_closing" } end
-    if not isStudio then
-      return {
-        action = "rejected",
-        reason = "not_studio",
-      }
-    end
     if self.testGates.localBotEnabled ~= true then
+      local reason = self.testGates.reason or "test_disabled"
+      if context.hostIdentity == "unknown" then
+        reason = "host_identity_unknown"
+      elseif context.hostIdentity ~= "studio" then
+        reason = "not_studio"
+      end
       return {
         action = "rejected",
-        reason = self.testGates.reason or "test_disabled",
+        reason = reason,
       }
     end
     local result = session_registry.register_player(self.registry, {

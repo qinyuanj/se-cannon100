@@ -144,14 +144,16 @@ local function make_fake_config_service(initialPublished, options)
   return service
 end
 
-local function make_combat_config()
+local function make_config_schema()
   return {
-    configVersion = 1,
-    cannonReloadSeconds = 2.0,
-    bountyMultiplier = 1.0,
-    reviveBaseSeconds = 10,
-    enableNewHarborBanner = false,
+    syncRetryIntervalSeconds = {
+      type = "number", required = true, min = 0.5, max = 10.0, default = 2.0,
+    },
   }
+end
+
+local function make_combat_config()
+  return { syncRetryIntervalSeconds = 2.0 }
 end
 
 describe("server.host.config_bridge (M4-B1 ConfigService 薄桥接)", function()
@@ -165,48 +167,44 @@ describe("server.host.config_bridge (M4-B1 ConfigService 薄桥接)", function()
     local env = make_host_env(gameObject)
     local config_bridge = load_host_module("server/host/config_bridge.lua", env)
 
-    local bridge = config_bridge.new({})
+    local bridge = config_bridge.new({ schema = make_config_schema() })
     assert.are.equal(service, bridge.configService)
     local loaded = bridge:load(10)
     assert.is_true(loaded.ok, tostring(loaded.reason))
     assert.are.equal(1, service._calls.getConfig)
-    assert.are.equal(1.0, bridge:get_value("bountyMultiplier"))
-    assert.are.equal(2.0, bridge:get_value("cannonReloadSeconds"))
+    assert.are.equal(2.0, bridge:get_value("syncRetryIntervalSeconds"))
     assert.are.equal(config_bridge.SNAPSHOT_SOURCE.INITIAL, bridge:get_active_snapshot().source)
 
     local updated = make_combat_config()
-    updated.configVersion = 2
-    updated.bountyMultiplier = 1.5
+    updated.syncRetryIntervalSeconds = 1.5
     service:publish_backend_update(updated)
-    assert.are.equal(1.5, bridge:get_value("bountyMultiplier"))
+    assert.are.equal(1.5, bridge:get_value("syncRetryIntervalSeconds"))
     assert.are.equal(config_bridge.SNAPSHOT_SOURCE.REFRESH, bridge:get_active_snapshot().source)
-    assert.are.equal(2, bridge:get_active_snapshot().configVersion)
 
     local failing = make_combat_config()
-    failing.configVersion = 3
-    failing.bountyMultiplier = 2.5
+    failing.syncRetryIntervalSeconds = 2.5
     service:keep_outdated_once()
     service:publish_backend_update(failing)
-    assert.are.equal(1.5, bridge:get_value("bountyMultiplier"))
+    assert.are.equal(1.5, bridge:get_value("syncRetryIntervalSeconds"))
     local stats = bridge:get_stats()
     assert.is_true(stats.usingLastKnownGood)
     assert.are.equal(1, stats.refreshFailureCount)
     assert.are.equal("outdated_remained_true_after_refresh", stats.lastError)
 
-    service:publish_value("bountyMultiplier", 1.8)
+    service:publish_value("syncRetryIntervalSeconds", 1.8)
     local refreshed = bridge:refresh(20)
     assert.is_true(refreshed.ok, tostring(refreshed.reason))
-    assert.are.equal(1.8, bridge:get_value("bountyMultiplier"))
+    assert.are.equal(1.8, bridge:get_value("syncRetryIntervalSeconds"))
     assert.are.equal(false, bridge:get_stats().usingLastKnownGood)
 
     bridge:dispose()
     local refreshCalls = service._calls.refresh
     service:publish_backend_update(make_combat_config())
     assert.are.equal(refreshCalls, service._calls.refresh)
-    assert.are.equal(1.8, bridge:get_value("bountyMultiplier"))
+    assert.are.equal(1.8, bridge:get_value("syncRetryIntervalSeconds"))
   end)
 
-  it("Studio 下覆盖/清除测试值同步到 ConfigService 并避免被刷新覆盖，非 Studio 严格 noop", function()
+  it("测试覆盖由统一关测门控决定，Studio 正式模式与非 Studio 均不触达平台写接口", function()
     local published = make_combat_config()
     local studioService = make_fake_config_service(published, { isStudio = true })
     local studioGame = {
@@ -216,34 +214,55 @@ describe("server.host.config_bridge (M4-B1 ConfigService 薄桥接)", function()
       end,
     }
     local config_bridge = load_host_module("server/host/config_bridge.lua", make_host_env(studioGame))
-    local studioBridge = config_bridge.new({ isStudio = true })
+    local studioBridge = config_bridge.new({
+      schema = make_config_schema(),
+      isStudio = true,
+      mode = "test",
+      storageScope = { production = false, environment = "studio_test", testScope = "m0_test" },
+    })
     assert.is_true(studioBridge:load(10).ok)
 
-    local applied = studioBridge:set_testing_value("cannonReloadSeconds", 0.9, 20)
+    local applied = studioBridge:set_testing_value("syncRetryIntervalSeconds", 0.9, 20)
     assert.is_true(applied.ok)
     assert.is_true(applied.applied)
     assert.are.equal(1, studioService._calls.setTesting)
-    assert.are.equal(0.9, studioBridge:get_value("cannonReloadSeconds"))
-    assert.are.same({ "cannonReloadSeconds" }, studioBridge:get_stats().testingOverrideKeys)
+    assert.are.equal(0.9, studioBridge:get_value("syncRetryIntervalSeconds"))
+    assert.are.same({ "syncRetryIntervalSeconds" }, studioBridge:get_stats().testingOverrideKeys)
     assert.are.equal(config_bridge.SNAPSHOT_SOURCE.TESTING_OVERRIDE, studioBridge:get_active_snapshot().source)
 
-    studioService:publish_value("cannonReloadSeconds", 2.4)
+    studioService:publish_value("syncRetryIntervalSeconds", 2.4)
     local refreshed = studioBridge:refresh(30)
     assert.is_true(refreshed.ok, tostring(refreshed.reason))
-    assert.are.equal(0.9, studioBridge:get_value("cannonReloadSeconds"))
-    assert.are.equal(2.4, studioService:published_value("cannonReloadSeconds"))
+    assert.are.equal(0.9, studioBridge:get_value("syncRetryIntervalSeconds"))
+    assert.are.equal(2.4, studioService:published_value("syncRetryIntervalSeconds"))
 
-    local invalid = studioBridge:set_testing_value("cannonReloadSeconds", 99, 35)
+    local invalid = studioBridge:set_testing_value("syncRetryIntervalSeconds", 99, 35)
     assert.is_false(invalid.ok)
     assert.are.equal("validation_failed", invalid.reason)
     assert.are.equal(1, studioService._calls.setTesting)
-    assert.are.equal(0.9, studioBridge:get_value("cannonReloadSeconds"))
+    assert.are.equal(0.9, studioBridge:get_value("syncRetryIntervalSeconds"))
 
-    local cleared = studioBridge:clear_testing_value("cannonReloadSeconds", 40)
+    local cleared = studioBridge:clear_testing_value("syncRetryIntervalSeconds", 40)
     assert.is_true(cleared.ok)
     assert.are.equal(1, studioService._calls.clearTesting)
-    assert.are.equal(2.4, studioBridge:get_value("cannonReloadSeconds"))
+    assert.are.equal(2.4, studioBridge:get_value("syncRetryIntervalSeconds"))
     assert.are.same({}, studioBridge:get_stats().testingOverrideKeys)
+
+    local studioProduction = config_bridge.new({
+      schema = make_config_schema(),
+      isStudio = true,
+      mode = "production",
+    })
+    assert.is_true(studioProduction:load(10).ok)
+    assert.are.equal(2.4, studioProduction:get_value("syncRetryIntervalSeconds"))
+    local productionSet = studioProduction:set_testing_value("syncRetryIntervalSeconds", 0.9, 20)
+    assert.is_false(productionSet.ok)
+    assert.are.equal("test_mode_disabled", productionSet.reason)
+    local productionClear = studioProduction:clear_testing_value("syncRetryIntervalSeconds", 20)
+    assert.is_false(productionClear.ok)
+    assert.are.equal("test_mode_disabled", productionClear.reason)
+    assert.are.equal(1, studioService._calls.setTesting)
+    assert.are.equal(1, studioService._calls.clearTesting)
 
     local serverService = make_fake_config_service(published, { isStudio = false })
     local serverGame = {
@@ -253,14 +272,19 @@ describe("server.host.config_bridge (M4-B1 ConfigService 薄桥接)", function()
       end,
     }
     local serverEnv = make_host_env(serverGame)
-    local serverBridge = load_host_module("server/host/config_bridge.lua", serverEnv).new({})
+    local serverBridge = load_host_module("server/host/config_bridge.lua", serverEnv).new({
+      schema = make_config_schema(),
+      isStudio = false,
+      mode = "test",
+      storageScope = { production = false, environment = "server_test", testScope = "m0_test" },
+    })
     assert.is_true(serverBridge:load(10).ok)
-    local blocked = serverBridge:set_testing_value("cannonReloadSeconds", 0.9, 20)
+    local blocked = serverBridge:set_testing_value("syncRetryIntervalSeconds", 0.9, 20)
     assert.is_false(blocked.ok)
     assert.are.equal("not_in_studio", blocked.reason)
     assert.are.equal(0, serverService._calls.setTesting)
-    assert.are.equal(2.0, serverBridge:get_value("cannonReloadSeconds"))
-    local blockedClear = serverBridge:clear_testing_value("cannonReloadSeconds", 20)
+    assert.are.equal(2.0, serverBridge:get_value("syncRetryIntervalSeconds"))
+    local blockedClear = serverBridge:clear_testing_value("syncRetryIntervalSeconds", 20)
     assert.is_false(blockedClear.ok)
     assert.are.equal("not_in_studio", blockedClear.reason)
     assert.are.equal(0, serverService._calls.clearTesting)
@@ -269,12 +293,14 @@ describe("server.host.config_bridge (M4-B1 ConfigService 薄桥接)", function()
   it("ConfigService 缺失时降级默认快照且不阻断主流程", function()
     local gameObject = { GetService = function() return nil end }
     local config_bridge = load_host_module("server/host/config_bridge.lua", make_host_env(gameObject))
-    local bridge = config_bridge.new({})
+    local bridge = config_bridge.new({ schema = make_config_schema() })
     assert.is_nil(bridge.configService)
     local loaded = bridge:load(10)
     assert.is_false(loaded.ok)
-    assert.are.equal(1.0, bridge:get_value("bountyMultiplier"))
-    assert.are.equal(2.0, bridge:get_value("cannonReloadSeconds"))
+    assert.are.equal(2.0, bridge:get_value("syncRetryIntervalSeconds"))
+    assert.has_error(function()
+      config_bridge.new({})
+    end)
   end)
 end)
 
@@ -525,20 +551,39 @@ describe("server.host.telemetry_bridge (M4-B1 日志聚合与正式埋点薄桥�
     assert.is_nil(bridge.logService)
     assert.is_nil(bridge.analyticsService)
     assert.are.equal(0, bridge:get_log_stats().totalCaptured)
+    assert.is_true(bridge:get_log_stats().connectionErrorCount >= 1)
+    assert.is_not_nil(bridge:get_log_stats().lastConnectionError)
     local realPlayer = { UserId = "1001" }
     local result = bridge:log_custom_event({ player = realPlayer, eventName = "player_entry" })
     assert.are.equal("sink_unavailable", result.reason)
     bridge:dispose()
+
+    local failingLogService = {
+      MessageOut = {
+        Connect = function()
+          error("log_connect_down")
+        end,
+      },
+    }
+    local failingGame = { GetService = function(_, name) return name == "LogService" and failingLogService or nil end }
+    local failingModule = load_host_module("server/host/telemetry_bridge.lua", make_host_env(failingGame))
+    local failingBridge = failingModule.new({})
+    assert.are.equal(1, failingBridge:get_log_stats().connectionErrorCount)
+    assert.matches("log_connect_down", failingBridge:get_log_stats().lastConnectionError)
+    failingBridge:dispose()
   end)
 end)
 
-local function make_shutdown_game()
+local function make_shutdown_game(options)
+  local opts = options or {}
   local state = {
     clock = 0,
     totalWait = 0,
     bindToCloseCallbacks = {},
     bindToCloseRegistrations = 0,
     restartSignal = ordered_signal(),
+    taskQueue = {},
+    deferSpawn = opts.deferSpawn == true,
   }
   local gameObject = { PlaceId = "place-m4-test", ServerRestartScheduled = state.restartSignal }
   local world = { GetServerTime = function() return state.clock end }
@@ -546,9 +591,19 @@ local function make_shutdown_game()
     Wait = function(_, seconds)
       state.clock = state.clock + seconds
       state.totalWait = state.totalWait + seconds
+      if type(state.onWait) == "function" then
+        state.onWait(state)
+      end
     end,
-    Spawn = function(_, fn) fn() end,
+    Spawn = function(_, fn)
+      if state.deferSpawn then
+        state.taskQueue[#state.taskQueue + 1] = fn
+      else
+        fn()
+      end
+    end,
   }
+  state.taskService = taskService
   local runService = { IsStudio = function() return false end }
   function gameObject:GetService(name)
     if name == "World" then return world end
@@ -768,12 +823,190 @@ describe("server.host.shutdown_bridge (M4-B1 重启排空与 BindToClose 30 秒�
     assert.is_true(state.totalWait <= 30 + 1e-9)
     assert.are.equal("closed", bridge:get_phase())
   end)
+
+  it("委托模式真实未决主档与离场任务按成功/取消/超时/待查守恒统计且受 30 秒上限约束", function()
+    local gameObject, state = make_shutdown_game({ deferSpawn = true })
+    local stubs = { ["server.host.host_utils"] = make_minimal_host_utils() }
+    local env = make_host_env(gameObject, { __stubs = stubs })
+    local datastore_bridge = load_host_module("server/host/datastore_bridge.lua", env)
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", env)
+    local buckets = {}
+    local failKeys = {}
+    local storage = {
+      get = function(key) return deep_copy(buckets[key]) end,
+      update = function(key, transform)
+        if failKeys[key] then
+          error("forced_update_failure")
+        end
+        local nextValue = transform(deep_copy(buckets[key]), nil)
+        if nextValue ~= nil then
+          buckets[key] = deep_copy(nextValue)
+        end
+        return deep_copy(nextValue)
+      end,
+    }
+    local profileBridge = datastore_bridge.new({
+      game = gameObject,
+      storage = storage,
+      shutdownWaitTimeoutSeconds = 60,
+    })
+    local store = profileBridge.store
+    local accounts = {
+      { accountKey = "a_success", entryId = "entry-a", ownerId = "owner-a" },
+      { accountKey = "b_cancel", entryId = "entry-b", ownerId = "owner-b" },
+      { accountKey = "c_review", entryId = "entry-c", ownerId = "owner-c" },
+      { accountKey = "d_timeout", entryId = "entry-d", ownerId = "owner-d" },
+    }
+    for _, account in ipairs(accounts) do
+      local acquired = store:acquire_entry({
+        accountKey = account.accountKey,
+        entryId = account.entryId,
+        ownerId = account.ownerId,
+        actorKind = "player",
+      }, state.clock)
+      assert.is_true(acquired.ok, account.accountKey)
+      store:register_leave_save_task({
+        accountKey = account.accountKey,
+        entryId = account.entryId,
+      }, state.clock)
+    end
+    store.activeLeases["b_cancel"] = nil
+    failKeys["c_review"] = true
+
+    local runtimeInstance = make_fake_shutdown_runtime()
+    local bridge = shutdown_bridge.new({
+      game = gameObject,
+      runtime = runtimeInstance,
+      profileBridge = profileBridge,
+    })
+    local attached = bridge:attach()
+    assert.is_true(attached.ok)
+    assert.are.equal("delegated", attached.mode)
+    assert.are.equal(1, state.bindToCloseRegistrations)
+
+    local ran = 0
+    state.onWait = function(clockState)
+      if ran >= 2 then
+        return
+      end
+      local remaining = {}
+      for _, task in ipairs(clockState.taskQueue) do
+        if ran < 2 then
+          ran = ran + 1
+          task()
+        else
+          remaining[#remaining + 1] = task
+        end
+      end
+      clockState.taskQueue = remaining
+    end
+
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    local report = bridge.lastReport
+    assert.is_not_nil(report)
+    assert.are.equal(profileBridge.lastCloseReport, report)
+    assert.are.equal("restart", report.closeReason)
+    assert.are.equal(30, report.maxWaitSeconds)
+    assert.is_true(report.elapsedSeconds <= 30 + 1e-9)
+    assert.is_true(state.totalWait <= 30 + 1e-9)
+    assert.is_true(report.timedOutReached)
+    assert.are.equal(4, report.totalTasks)
+    assert.are.equal(1, report.succeeded)
+    assert.are.equal(1, report.cancelled)
+    assert.are.equal(1, report.timedOut)
+    assert.are.equal(1, report.pendingReview)
+    assert.are.equal(
+      report.totalTasks,
+      report.succeeded + report.cancelled + report.timedOut + report.pendingReview
+    )
+    assert.are.equal("restart", bridge.restartInfo.closeReason)
+    assert.are.equal(1, runtimeInstance.beginShutdownCalls)
+  end)
+
+  it("委托模式绑定失败如实返回 ok=false，dispose 清理连接后允许重新绑定", function()
+    local failedGame, failedState = make_shutdown_game()
+    failedGame.BindToClose = nil
+    local failedStubs = { ["server.host.host_utils"] = make_minimal_host_utils() }
+    local failedEnv = make_host_env(failedGame, { __stubs = failedStubs })
+    local failedDatastore = load_host_module("server/host/datastore_bridge.lua", failedEnv)
+    local failedShutdown = load_host_module("server/host/shutdown_bridge.lua", failedEnv)
+    local failedProfileBridge = failedDatastore.new({ storage = make_in_memory_storage() })
+    local failedBridge = failedShutdown.new({
+      game = failedGame,
+      runtime = make_fake_shutdown_runtime(),
+      profileBridge = failedProfileBridge,
+    })
+    local failedAttach = failedBridge:attach()
+    assert.is_false(failedAttach.ok)
+    assert.are.equal("delegated", failedAttach.mode)
+    assert.is_true(failedProfileBridge.closeBound)
+    local failedAttachAgain = failedBridge:attach()
+    assert.is_false(failedAttachAgain.ok)
+    assert.are.equal(failedAttach, failedAttachAgain)
+    assert.are.equal(0, failedState.bindToCloseRegistrations)
+
+    local gameObject, state = make_shutdown_game()
+    local stubs = { ["server.host.host_utils"] = make_minimal_host_utils() }
+    local env = make_host_env(gameObject, { __stubs = stubs })
+    local datastore_bridge = load_host_module("server/host/datastore_bridge.lua", env)
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", env)
+    local profileBridge = datastore_bridge.new({ storage = make_in_memory_storage() })
+    local previousReportListener = function() end
+    local previousRestartListener = function() end
+    profileBridge.closeReportListener = previousReportListener
+    profileBridge.closeRestartListener = previousRestartListener
+    local bridge = shutdown_bridge.new({
+      game = gameObject,
+      runtime = make_fake_shutdown_runtime(),
+      profileBridge = profileBridge,
+    })
+    assert.is_true(bridge:attach().ok)
+    assert.is_true(profileBridge.closeBound)
+    assert.is_true(#profileBridge.closeConnections >= 1)
+    assert.are_not.equal(previousReportListener, profileBridge.closeReportListener)
+    assert.are_not.equal(previousRestartListener, profileBridge.closeRestartListener)
+    bridge:dispose()
+    assert.is_false(bridge.attached)
+    assert.is_false(profileBridge.closeBound)
+    assert.are.equal(0, #profileBridge.closeConnections)
+    assert.are.equal(previousReportListener, profileBridge.closeReportListener)
+    assert.are.equal(previousRestartListener, profileBridge.closeRestartListener)
+    assert.is_false(profileBridge.closing)
+    assert.is_nil(bridge.lastReport)
+    assert.is_true(bridge:attach().ok)
+    assert.is_true(profileBridge.closeBound)
+    assert.are.equal(2, state.bindToCloseRegistrations)
+    bridge:dispose()
+  end)
 end)
 
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
 local release_manifest = require("common.domain.release_manifest")
 local profile_schema = require("server.rules.profile_schema")
+local sea_protocol = require("common.protocol.sea_protocol")
+local combat_protocol = require("common.protocol.combat_protocol")
+
+local function make_seed_profile_record(accountKey, testProgress, diamondBalance)
+  local record = profile_schema.create_new_profile({
+    accountKey = accountKey,
+    actorKind = "player",
+    ownerId = "seed-owner",
+    nowSeconds = 0,
+    isolation = profile_schema.build_isolation_metadata({
+      mapId = profile_schema.DEFAULT_MAP_ID,
+      environment = profile_schema.PRODUCTION_ENVIRONMENT,
+      dataStoreName = profile_schema.DEFAULT_DATASTORE_NAME,
+      testScope = profile_schema.PRODUCTION_DATASTORE_SCOPE,
+      testAccountAlias = profile_schema.DEFAULT_TEST_ACCOUNT_ALIAS,
+    }),
+  })
+  record.lease.ownerId = nil
+  record.lease.releasedAtSeconds = 0
+  record.testProgress = testProgress
+  record.wallet.diamondBalance = diamondBalance
+  return record
+end
 
 local function make_m4_host_game(options)
   local opts = options or {}
@@ -789,6 +1022,8 @@ local function make_m4_host_game(options)
     restartSignal = ordered_signal(),
     datastoreBindToCloseRegistrations = 0,
     datastoreConfig = nil,
+    players = {},
+    playersById = {},
   }
   local remote = {
     OnServerEvent = ordered_signal(),
@@ -806,6 +1041,7 @@ local function make_m4_host_game(options)
   }
   function player:GetName() return "alpha" end
   state.player = player
+  state.playersById[tostring(player.UserId)] = player
   local spawnUnit = {
     Name = "Spawn",
     Capacity = 3,
@@ -820,12 +1056,10 @@ local function make_m4_host_game(options)
     PlayerRemoving = ordered_signal(),
     LocalPlayer = opts.withLocalPlayer and player or nil,
   }
-  function playersService:GetPlayers() return {} end
+  state.playersService = playersService
+  function playersService:GetPlayers() return state.players end
   function playersService:GetPlayerByUserId(userId)
-    if tostring(userId) == tostring(player.UserId) then
-      return player
-    end
-    return nil
+    return state.playersById[tostring(userId)]
   end
   local runService = {
     Heartbeat = ordered_signal(),
@@ -833,6 +1067,7 @@ local function make_m4_host_game(options)
     PostSimulation = ordered_signal(),
   }
   function runService:IsStudio() return state.isStudio end
+  state.runService = runService
   local replicatedStorage = {}
   function replicatedStorage:FindFirstChild(name)
     if name == constants.REMOTE_EVENT_NAME then
@@ -844,6 +1079,62 @@ local function make_m4_host_game(options)
     Wait = function(_, seconds) state.clock = state.clock + seconds end,
     Spawn = function(_, fn) fn() end,
   }
+  local dataStoreBuckets = {}
+  local dataStoreOpened = {}
+  local dataStoreService = {}
+  function dataStoreService:GetDataStore(name, scope)
+    local key = tostring(name) .. ":" .. tostring(scope)
+    dataStoreOpened[key] = (dataStoreOpened[key] or 0) + 1
+    local bucket = dataStoreBuckets[key] or {}
+    dataStoreBuckets[key] = bucket
+    return {
+      GetAsync = function(_, storageKey)
+        return deep_copy(bucket[storageKey])
+      end,
+      UpdateAsync = function(_, storageKey, transform)
+        local nextValue = transform(deep_copy(bucket[storageKey]), nil)
+        if nextValue ~= nil then
+          bucket[storageKey] = deep_copy(nextValue)
+        end
+        return deep_copy(nextValue)
+      end,
+    }
+  end
+  function dataStoreService:GetOrderedDataStore(name, scope)
+    local key = tostring(name) .. ":" .. tostring(scope)
+    dataStoreOpened[key] = (dataStoreOpened[key] or 0) + 1
+    local bucket = dataStoreBuckets[key] or {}
+    dataStoreBuckets[key] = bucket
+    return {
+      UpdateAsync = function(_, storageKey, transform)
+        local nextValue = transform(deep_copy(bucket[storageKey]), nil)
+        if nextValue ~= nil then
+          bucket[storageKey] = deep_copy(nextValue)
+        end
+        return deep_copy(nextValue)
+      end,
+      GetSortedAsync = function(_, ascending, pageSize)
+        local rows = {}
+        for storageKey, value in pairs(bucket) do
+          rows[#rows + 1] = { Key = storageKey, Value = value }
+        end
+        table.sort(rows, function(a, b)
+          if ascending then return a.Value < b.Value end
+          return a.Value > b.Value
+        end)
+        local page = {}
+        for index = 1, math.min(#rows, pageSize or #rows) do
+          page[index] = rows[index]
+        end
+        return {
+          GetCurrentPage = function() return page end,
+        }
+      end,
+    }
+  end
+  state.dataStoreBuckets = dataStoreBuckets
+  state.dataStoreOpened = dataStoreOpened
+  state.dataStoreService = dataStoreService
   local configService = make_fake_config_service(make_combat_config(), { isStudio = state.isStudio })
   local logService = make_fake_log_service()
   local analyticsService = make_fake_analytics()
@@ -872,6 +1163,7 @@ local function make_m4_host_game(options)
     RunService = runService,
     ReplicatedStorage = replicatedStorage,
     Task = taskService,
+    DataStoreService = dataStoreService,
     ConfigService = configService,
     LogService = logService,
     AnalyticsService = analyticsService,
@@ -897,6 +1189,30 @@ local function make_m4_host_game(options)
     end
   end
   return gameObject, state
+end
+
+local function add_m4_player(state, userId, name)
+  local player = {
+    UserId = tostring(userId),
+    CharacterAdded = ordered_signal(),
+    CharacterRemoving = ordered_signal(),
+    LoseClient = ordered_signal(),
+    OnRelay = ordered_signal(),
+  }
+  function player:GetName() return name or tostring(userId) end
+  state.players[#state.players + 1] = player
+  state.playersById[tostring(userId)] = player
+  return player
+end
+
+local function remove_m4_player(state, player)
+  state.playersById[tostring(player.UserId)] = nil
+  for index = #state.players, 1, -1 do
+    if state.players[index] == player then
+      table.remove(state.players, index)
+    end
+  end
+  state.playersService.PlayerRemoving:emit(player)
 end
 
 local function make_runtime_host_utils(gameState)
@@ -925,7 +1241,16 @@ local function make_runtime_host_utils(gameState)
       end
       return fallbackSeconds or 0
     end,
-    iter_players_sorted = function() return {} end,
+    iter_players_sorted = function()
+      local list = {}
+      for index = 1, #gameState.players do
+        list[index] = gameState.players[index]
+      end
+      table.sort(list, function(a, b)
+        return tostring(a.UserId) < tostring(b.UserId)
+      end)
+      return list
+    end,
     resolve_server_remote_event = function() return gameState.remote end,
     shallow_copy_hooks = function(hooks)
       local copy = {}
@@ -943,14 +1268,31 @@ local function load_server_runtime_module(gameObject, state)
   return load_host_module("server/host/runtime.lua", env), env
 end
 
-local function load_server_main(gameObject, state)
+local function load_server_main(gameObject, state, options)
+  local opts = options or {}
   local stubs = { ["server.host.host_utils"] = make_runtime_host_utils(state) }
   local env = make_host_env(gameObject, { __stubs = stubs })
-  stubs["server.host.runtime"] = load_host_module("server/host/runtime.lua", env)
-  stubs["server.host.bot_runner"] = load_host_module("server/host/bot_runner.lua", env)
-  stubs["server.host.config_bridge"] = load_host_module("server/host/config_bridge.lua", env)
-  stubs["server.host.telemetry_bridge"] = load_host_module("server/host/telemetry_bridge.lua", env)
-  stubs["server.host.shutdown_bridge"] = load_host_module("server/host/shutdown_bridge.lua", env)
+  local modulePaths = {
+    "server.host.runtime",
+    "server.host.boot_context",
+    "server.host.bot_runner",
+    "server.host.config_bridge",
+    "server.host.telemetry_bridge",
+    "server.host.shutdown_bridge",
+    "server.host.commodity_bridge",
+    "server.host.progression",
+    "server.host.revival_flow",
+    "server.host.history_rank_bridge",
+    "server.host.social_bridge",
+    "server.host.datastore_bridge",
+  }
+  for _, moduleName in ipairs(modulePaths) do
+    local relative = moduleName:gsub("%.", "/") .. ".lua"
+    stubs[moduleName] = load_host_module(relative, env)
+  end
+  if opts.testGateMode ~= nil then
+    stubs["server.host.runtime"].DEFAULT_TEST_GATE_MODE = opts.testGateMode
+  end
   stubs["server.host.ship_body"] = {
     create = function()
       return { hooks = {}, controller = {}, set_on_after_step = function() end }
@@ -968,52 +1310,6 @@ local function load_server_main(gameObject, state)
         handle_after_step = function() end,
       }
     end,
-  }
-  stubs["server.host.commodity_bridge"] = {
-    new = function()
-      return {
-        ledger = {},
-        diamondLedger = {},
-      }
-    end,
-    compose_runtime_hooks = function(_, hooks) return hooks or {} end,
-  }
-  stubs["server.host.progression"] = {
-    new = function() return { revival = nil } end,
-  }
-  stubs["server.host.history_rank_bridge"] = {
-    new = function() return {} end,
-  }
-  stubs["server.host.social_bridge"] = {
-    new = function()
-      return { listen = function() end, enter = function() end, leave = function() end, stop = function() end }
-    end,
-  }
-  stubs["server.host.datastore_bridge"] = {
-    new = function(config)
-      state.datastoreConfig = config
-      local bridge = { isolation = config or {}, store = {}, closeBound = false }
-      function bridge:bind_to_close(runtimeInstance)
-        if self.closeBound then
-          return
-        end
-        self.closeBound = true
-        self.boundRuntime = runtimeInstance
-        state.datastoreBindToCloseRegistrations = state.datastoreBindToCloseRegistrations + 1
-        gameObject:BindToClose(function()
-          if runtimeInstance and type(runtimeInstance.begin_shutdown) == "function" then
-            runtimeInstance:begin_shutdown()
-          end
-        end)
-        gameObject.ServerRestartScheduled:Connect(function()
-          if runtimeInstance and type(runtimeInstance.begin_shutdown) == "function" then
-            runtimeInstance:begin_shutdown()
-          end
-        end)
-      end
-      return bridge
-    end,
-    create_runtime_hooks = function(_, extraHooks) return extraHooks or {} end,
   }
   local main = load_host_module("server/main.lua", env)
   return main, env
@@ -1035,8 +1331,8 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.is_true(main.storageScope.production)
     assert.are.equal("production", main.storageScope.environment)
     assert.are.equal("production", main.storageScope.testScope)
-    assert.are.equal("production", state.datastoreConfig.environment)
-    assert.are.equal("production", state.datastoreConfig.testScope)
+    assert.is_true((state.dataStoreOpened["se_cannon100_m0_profiles:production"] or 0) >= 1)
+    assert.is_nil(state.dataStoreOpened["se_cannon100_m0_profiles:m0_test"])
 
     assert.are.equal("production", main.testGates.mode)
     assert.is_false(main.testGates.testEntriesEnabled)
@@ -1052,34 +1348,26 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.are.equal("not_studio", botResult.reason)
     assert.are.equal(nil, main.runtime.registry.sessionsByAccount["bot_probe"])
 
-    local faultResult = main.runtime:register_fault_injector("drop_save", function() end)
-    assert.is_false(faultResult.ok)
-    assert.is_false(faultResult.applied)
-    assert.are.equal("test_mode_disabled", faultResult.reason)
-    assert.are.equal(nil, next(main.runtime.faultInjectors))
-
-    local observeResult = main.runtime:set_observer_mode(true)
-    assert.is_false(observeResult.ok)
-    assert.is_false(observeResult.applied)
-    assert.is_false(observeResult.enabled)
-    assert.are.equal("test_mode_disabled", observeResult.reason)
-    assert.is_false(main.runtime.observerMode)
+    assert.is_nil(main.runtime.register_fault_injector)
+    assert.is_nil(main.runtime.set_observer_mode)
+    assert.is_nil(main.runtime.faultInjectors)
+    assert.is_nil(main.runtime.observerMode)
     assert.is_nil(main.runtime.observerOptions)
 
     assert.are.equal(state.configService, main.configBridge.configService)
     assert.is_true(main.configBridge.lastLoad.ok)
-    assert.are.equal(1.0, main.configBridge:get_value("bountyMultiplier"))
+    assert.are.equal(2.0, main.configBridge:get_value("syncRetryIntervalSeconds"))
     assert.are.equal(state.logService, main.telemetryBridge.logService)
     state.logService:Error("bridge smoke")
     assert.are.equal(1, main.telemetryBridge:get_log_stats().totalCaptured)
     assert.are.equal("delegated", main.shutdownBridge.mode)
     assert.are.equal("datastore_bridge", main.shutdownBridge.attachResult.bindToCloseOwner)
-    assert.are.equal(1, state.datastoreBindToCloseRegistrations)
     assert.are.equal(1, state.bindToCloseRegistrations)
 
     state.restartSignal:emit(500, "restart", { reason = "release" })
     assert.is_not_nil(main.shutdownBridge.lastReport)
     assert.is_true(main.shutdownBridge.restartScheduled)
+    assert.are.equal("restart", main.shutdownBridge.restartInfo.closeReason)
     assert.are.equal(1, #state.bindToCloseCallbacks)
   end)
 
@@ -1089,55 +1377,66 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.is_false(main.storageScope.production)
     assert.are.equal("studio_test", main.storageScope.environment)
     assert.are.equal("m0_test", main.storageScope.testScope)
-    assert.are.equal("studio_test", state.datastoreConfig.environment)
-    assert.are.equal("m0_test", state.datastoreConfig.testScope)
+    assert.is_true((state.dataStoreOpened["se_cannon100_m0_profiles:m0_test"] or 0) >= 1)
+    assert.is_nil(state.dataStoreOpened["se_cannon100_m0_profiles:production"])
     assert.are.equal("production", main.testGates.mode)
     assert.is_false(main.botRunner.enabled)
     assert.are.equal("test_disabled", main.botRunner.gateReason)
     assert.are.equal("test_mode_disabled", main.runtime:register_bot({ accountKey = "bot_studio" }).reason)
-    assert.is_false(main.runtime:register_fault_injector("fault", function() end).ok)
-    assert.is_false(main.runtime:set_observer_mode(true).ok)
+    assert.is_nil(main.runtime.register_fault_injector)
+    assert.is_nil(main.runtime.set_observer_mode)
   end)
 
   it("显式 test 模式且 Studio 隔离作用域下三类入口可达，正式作用域下即使 test 模式也拒绝", function()
     local gameObject, state = make_m4_host_game({ isStudio = true })
     local runtimeModule, env = load_server_runtime_module(gameObject, state)
+    local isolatedScope = {
+      production = false, environment = "studio_test", testScope = "m0_test",
+      dataStoreName = "se_cannon100_m0_profiles",
+    }
     local openGates = profile_schema.resolve_test_gates({
       mode = "test",
       isStudio = true,
-      environment = "studio_test",
-      testScope = "m0_test",
+      storageScope = isolatedScope,
     })
-    local instance = runtimeModule.start({ testGates = openGates })
+    local instance = runtimeModule.start({
+      testGates = openGates,
+      storageScope = isolatedScope,
+      requireReleaseHandshake = false,
+    })
     assert.is_true(instance.testGates.localBotEnabled)
-    assert.is_true(instance.testGates.faultInjectionEnabled)
-    assert.is_true(instance.testGates.observerModeEnabled)
-    local faultResult = instance:register_fault_injector("drop_save", function() end)
-    assert.is_true(faultResult.ok)
-    assert.is_true(faultResult.applied)
-    assert.are.equal("function", type(instance.faultInjectors.drop_save))
-    local observeResult = instance:set_observer_mode(true, { rate = 0.5 })
-    assert.is_true(observeResult.ok)
-    assert.is_true(instance.observerMode)
-    assert.are.equal(0.5, instance.observerOptions.rate)
+    assert.is_false(instance.testGates.faultInjectionEnabled)
+    assert.is_false(instance.testGates.observerModeEnabled)
+    assert.is_nil(instance.register_fault_injector)
+    assert.is_nil(instance.set_observer_mode)
     local botResult = instance:register_bot({
       accountKey = "bot_open", playerId = "bot_open", displayName = "probe_bot",
     })
-    assert.are_not.equal("test_mode_disabled", botResult.reason)
+    assert.are.equal("spawned", botResult.action)
+    assert.is_not_nil(botResult.session)
+    assert.are.equal("local_bot", botResult.session.actorKind)
+    assert.are.equal("bot_open", botResult.session.accountKey)
     assert.are.equal("function", type(env.require))
 
+    local productionScope = {
+      production = true, environment = "production", testScope = "production",
+      dataStoreName = "se_cannon100_m0_profiles",
+    }
     local productionGates = profile_schema.resolve_test_gates({
       mode = "test",
       isStudio = true,
-      environment = "studio_test",
-      testScope = "production",
+      storageScope = productionScope,
     })
     local secondGame, secondState = make_m4_host_game({ isStudio = true })
     local secondRuntime = load_server_runtime_module(secondGame, secondState)
-    local blocked = secondRuntime.start({ testGates = productionGates })
+    local blocked = secondRuntime.start({
+      testGates = productionGates,
+      storageScope = productionScope,
+      requireReleaseHandshake = false,
+    })
     assert.is_false(blocked.testGates.localBotEnabled)
-    assert.is_false(blocked:register_fault_injector("drop_save", function() end).ok)
-    assert.is_false(blocked:set_observer_mode(true).ok)
+    assert.is_nil(blocked.register_fault_injector)
+    assert.is_nil(blocked.set_observer_mode)
     assert.are.equal("production_scope", blocked:register_bot({ accountKey = "bot_blocked" }).reason)
   end)
 
@@ -1176,23 +1475,567 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     local validRequest = protocol.build_sync_request("req-good")
     validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
     state.remote.OnServerEvent:emit(state.player, validRequest)
-    assert.are.equal(3, #state.clientMessages)
-    local reply = state.clientMessages[3]
+    local reply = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT and message.requestId == "req-good" then
+        reply = message
+      end
+    end
+    assert.is_not_nil(reply)
     assert.are.equal(constants.MESSAGE_TYPES.SYNC_SNAPSHOT, reply.type)
     assert.are.equal("req-good", reply.requestId)
     assert.are.equal("server", reply.releaseHandshake.side)
-    assert.is_true(release_manifest.verify(main.releaseHandshake, reply.releaseHandshake).ok)
+    assert.is_true(release_manifest.verify(
+      release_manifest.build_handshake(constants.SIDES.CLIENT),
+      reply.releaseHandshake
+    ).ok)
     assert.is_true(main.releaseGate.ok)
     assert.is_true(main.releaseGate.verified)
     assert.is_not_nil(main.runtime.registry.sessionsByAccount["1001"])
   end)
+
+  it("严格握手：启动 GetPlayers 补齐先挂起，验版前业务消息不结算，合法清单后才入场并回快照", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+
+    assert.are.equal(0, #state.clientMessages)
+    assert.is_nil(main.runtime.registry.sessionsByAccount["1001"])
+    assert.is_nil(main.runtime.playersByAccount["1001"])
+    local pending = main.runtime.pendingConnections["1001"]
+    assert.is_not_nil(pending)
+    assert.are.equal(state.player, pending.player)
+    assert.is_false(pending.verified)
+    assert.are.equal(0, #state.analyticsService.custom)
+
+    state.remote.OnServerEvent:emit(state.player, {
+      type = constants.MESSAGE_TYPES.WEAPON_INTENT,
+      protocolVersion = constants.PROTOCOL_VERSION,
+      buildTag = constants.BUILD_TAG,
+    })
+    assert.are.equal(0, main.runtime.syncStats.weapons)
+    assert.are.equal(0, #state.clientMessages)
+    assert.is_nil(main.runtime.registry.sessionsByAccount["1001"])
+
+    local validRequest = protocol.build_sync_request("req-player-added")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local reply = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+        and message.requestId == "req-player-added" then
+        reply = message
+      end
+    end
+    assert.is_not_nil(reply)
+    assert.are.equal("server", reply.releaseHandshake.side)
+    assert.is_not_nil(main.runtime.registry.sessionsByAccount["1001"])
+    assert.are.equal(state.player, main.runtime.playersByAccount["1001"])
+    assert.is_true(pending.verified)
+    assert.are.equal("player_entry", state.analyticsService.custom[1].eventName)
+    assert.are.equal(state.player, state.analyticsService.custom[1].player)
+  end)
+
+  it("严格握手：PlayerAdded 先到先挂起，缺失清单不建会话，合法后建会话并触发真实入场观测", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+    add_m4_player(state, "2002", "bravo")
+    local player = state.playersById["2002"]
+    state.playersService.PlayerAdded:emit(player)
+
+    assert.is_nil(main.runtime.registry.sessionsByAccount["2002"])
+    assert.is_nil(main.runtime.playersByAccount["2002"])
+    assert.is_false(main.runtime.pendingConnections["2002"].verified)
+    assert.are.equal(0, #state.analyticsService.custom)
+
+    local missing = protocol.build_sync_request("req-bravo-missing")
+    state.remote.OnServerEvent:emit(player, missing)
+    assert.is_nil(main.runtime.registry.sessionsByAccount["2002"])
+    assert.is_false(main.runtime.pendingConnections["2002"].verified)
+    local rejected = state.clientMessages[#state.clientMessages]
+    assert.are.equal(constants.MESSAGE_TYPES.SYNC_REJECTED, rejected.type)
+    assert.are.equal("req-bravo-missing", rejected.requestId)
+    assert.are.equal("release_mismatch", rejected.reason)
+    assert.are.equal("missing_release_handshake", rejected.detail)
+
+    local valid = protocol.build_sync_request("req-bravo-good")
+    valid.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(player, valid)
+    assert.is_not_nil(main.runtime.registry.sessionsByAccount["2002"])
+    assert.are.equal(player, main.runtime.playersByAccount["2002"])
+    assert.is_true(main.runtime.pendingConnections["2002"].verified)
+    local entryEvent = nil
+    for _, event in ipairs(state.analyticsService.custom) do
+      if event.eventName == "player_entry" and event.player == player then
+        entryEvent = event
+      end
+    end
+    assert.is_not_nil(entryEvent)
+    assert.are.equal(player, entryEvent.player)
+  end)
+
+  it("严格握手：两玩家交错时一真一假互不影响，假玩家无会话无业务副作用", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+    local playerA = add_m4_player(state, "3003", "charlie")
+    local playerB = add_m4_player(state, "4004", "delta")
+    state.playersService.PlayerAdded:emit(playerA)
+    state.playersService.PlayerAdded:emit(playerB)
+
+    local validA = protocol.build_sync_request("req-a-good")
+    validA.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    local badB = protocol.build_sync_request("req-b-bad")
+    local tampered = release_manifest.get_versions()
+    tampered.design = tampered.design .. "-tampered"
+    badB.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT, tampered)
+    state.remote.OnServerEvent:emit(playerA, validA)
+    state.remote.OnServerEvent:emit(playerB, badB)
+
+    assert.is_not_nil(main.runtime.registry.sessionsByAccount["3003"])
+    assert.is_nil(main.runtime.registry.sessionsByAccount["4004"])
+    assert.is_true(main.runtime.pendingConnections["3003"].verified)
+    assert.is_false(main.runtime.pendingConnections["4004"].verified)
+    assert.are.equal(playerA, main.runtime.playersByAccount["3003"])
+    assert.is_nil(main.runtime.playersByAccount["4004"])
+    local rejectB = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_REJECTED and message.requestId == "req-b-bad" then
+        rejectB = message
+      end
+    end
+    assert.is_not_nil(rejectB)
+    assert.are.equal("release_mismatch", rejectB.reason)
+    local entryPlayers = {}
+    for _, event in ipairs(state.analyticsService.custom) do
+      if event.eventName == "player_entry" then
+        entryPlayers[event.player] = true
+      end
+    end
+    assert.is_true(entryPlayers[playerA] == true)
+    assert.is_nil(entryPlayers[playerB])
+  end)
+
+  it("严格握手：重连与 Relay 均清掉旧验版状态，必须重新提交合法清单才恢复业务入口", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+    local first = add_m4_player(state, "5005", "echo")
+    state.playersService.PlayerAdded:emit(first)
+    local validFirst = protocol.build_sync_request("req-echo-1")
+    validFirst.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(first, validFirst)
+    assert.is_not_nil(main.runtime.registry.sessionsByAccount["5005"])
+    assert.is_true(main.runtime.pendingConnections["5005"].verified)
+    local generationBefore = main.runtime.pendingConnections["5005"].generation
+
+    first.OnRelay:emit()
+    assert.is_false(main.runtime.pendingConnections["5005"].verified)
+    assert.is_true(main.runtime.pendingConnections["5005"].generation > generationBefore)
+    local businessAfterRelay = {
+      type = constants.MESSAGE_TYPES.WEAPON_INTENT,
+      protocolVersion = constants.PROTOCOL_VERSION,
+      buildTag = constants.BUILD_TAG,
+    }
+    local weaponsBefore = main.runtime.syncStats.weapons
+    state.remote.OnServerEvent:emit(first, businessAfterRelay)
+    assert.are.equal(weaponsBefore, main.runtime.syncStats.weapons)
+
+    local validRelay = protocol.build_sync_request("req-echo-relay")
+    validRelay.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(first, validRelay)
+    assert.is_true(main.runtime.pendingConnections["5005"].verified)
+
+    remove_m4_player(state, first)
+    local second = add_m4_player(state, "5005", "echo")
+    state.playersService.PlayerAdded:emit(second)
+    assert.is_false(main.runtime.pendingConnections["5005"].verified)
+    assert.are.equal(second, main.runtime.pendingConnections["5005"].player)
+    local businessAfterReconnect = {
+      type = constants.MESSAGE_TYPES.WEAPON_INTENT,
+      protocolVersion = constants.PROTOCOL_VERSION,
+      buildTag = constants.BUILD_TAG,
+    }
+    state.remote.OnServerEvent:emit(second, businessAfterReconnect)
+    assert.are.equal(weaponsBefore, main.runtime.syncStats.weapons)
+
+    local validReconnect = protocol.build_sync_request("req-echo-2")
+    validReconnect.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(second, validReconnect)
+    assert.is_true(main.runtime.pendingConnections["5005"].verified)
+    assert.are.equal(second, main.runtime.playersByAccount["5005"])
+  end)
+
+  it("正式服务器真实 DataStore 装配只读写 production 桶，不迁移旧 m0_test，并覆盖离场写回与历史榜", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local productionKey = "se_cannon100_m0_profiles:production"
+    local legacyTestKey = "se_cannon100_m0_profiles:m0_test"
+    state.dataStoreBuckets[productionKey] = {
+      [storageKey] = make_seed_profile_record("1001", 12, 777),
+    }
+    state.dataStoreBuckets[legacyTestKey] = {
+      [storageKey] = make_seed_profile_record("1001", 99, 111),
+    }
+    local main = load_server_main(gameObject, state)
+
+    assert.is_true(main.storageScope.production)
+    assert.are.equal("production", main.profileBridge.isolation.testScope)
+    assert.is_true((state.dataStoreOpened[productionKey] or 0) >= 1)
+    assert.is_nil(state.dataStoreOpened[legacyTestKey])
+    assert.is_true(main.runtime.requireReleaseHandshake)
+    assert.is_nil(main.runtime.legacyTestGatesOptIn)
+    assert.is_nil(main.runtime.register_fault_injector)
+    assert.is_nil(main.runtime.set_observer_mode)
+    assert.is_nil(main.runtime.faultInjectors)
+    assert.is_nil(main.runtime.observerMode)
+    assert.are.equal("place:place-m4-test", main.telemetryBridge:get_log_snapshot().scene)
+
+    local validRequest = protocol.build_sync_request("req-prod")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local session = main.runtime.registry.sessionsByAccount["1001"]
+    assert.is_not_nil(session)
+    local snapshot = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT and message.requestId == "req-prod" then
+        snapshot = message
+      end
+    end
+    assert.is_not_nil(snapshot)
+    assert.are.equal(12, snapshot.confirmedProgress)
+    assert.are.equal(777, snapshot.entitlements.diamondBalance)
+    local productionRecord = state.dataStoreBuckets[productionKey][storageKey]
+    assert.are.equal(12, productionRecord.testProgress)
+    assert.are.equal(777, productionRecord.wallet.diamondBalance)
+    local legacyRecord = state.dataStoreBuckets[legacyTestKey][storageKey]
+    assert.are.equal(99, legacyRecord.testProgress)
+    assert.are.equal(111, legacyRecord.wallet.diamondBalance)
+
+    local historyRequest = sea_protocol.build_stats_request(session, "hist-prod", "history", "max_bounty")
+    state.remote.OnServerEvent:emit(state.player, historyRequest)
+    assert.is_true(
+      (state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:production"] or 0) >= 1
+    )
+    assert.is_nil(state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:m0_test"])
+
+    remove_m4_player(state, state.player)
+    local productionAfterLeave = state.dataStoreBuckets[productionKey][storageKey]
+    assert.is_nil(productionAfterLeave.lease.ownerId)
+    assert.is_not_nil(productionAfterLeave.lease.releasedAtSeconds)
+    assert.are.equal(12, productionAfterLeave.testProgress)
+    local legacyAfterLeave = state.dataStoreBuckets[legacyTestKey][storageKey]
+    assert.are.equal(99, legacyAfterLeave.testProgress)
+    assert.are.equal(111, legacyAfterLeave.wallet.diamondBalance)
+    assert.is_nil(state.dataStoreOpened[legacyTestKey])
+  end)
+
+  it("Studio 隔离作用域只读写 m0_test 桶且不触达 production 桶", function()
+    local gameObject, state = make_m4_host_game({ isStudio = true })
+    state.players[#state.players + 1] = state.player
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local productionKey = "se_cannon100_m0_profiles:production"
+    local studioKey = "se_cannon100_m0_profiles:m0_test"
+    state.dataStoreBuckets[productionKey] = {
+      [storageKey] = make_seed_profile_record("1001", 77, 888),
+    }
+    state.dataStoreBuckets[studioKey] = {
+      [storageKey] = make_seed_profile_record("1001", 5, 222),
+    }
+    local main = load_server_main(gameObject, state)
+    assert.is_false(main.storageScope.production)
+    assert.are.equal("m0_test", main.profileBridge.isolation.testScope)
+    assert.is_true((state.dataStoreOpened[studioKey] or 0) >= 1)
+    assert.is_nil(state.dataStoreOpened[productionKey])
+
+    local validRequest = protocol.build_sync_request("req-studio")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local snapshot = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT and message.requestId == "req-studio" then
+        snapshot = message
+      end
+    end
+    assert.is_not_nil(snapshot)
+    assert.are.equal(5, snapshot.confirmedProgress)
+    assert.are.equal(222, snapshot.entitlements.diamondBalance)
+    assert.are.equal(77, state.dataStoreBuckets[productionKey][storageKey].testProgress)
+    assert.are.equal(888, state.dataStoreBuckets[productionKey][storageKey].wallet.diamondBalance)
+
+    remove_m4_player(state, state.player)
+    assert.is_nil(state.dataStoreBuckets[studioKey][storageKey].lease.ownerId)
+    assert.are.equal(5, state.dataStoreBuckets[studioKey][storageKey].testProgress)
+    assert.are.equal(77, state.dataStoreBuckets[productionKey][storageKey].testProgress)
+    assert.are.equal(888, state.dataStoreBuckets[productionKey][storageKey].wallet.diamondBalance)
+    assert.is_nil(state.dataStoreOpened[productionKey])
+  end)
+
+  it("显式 test 模式经同一 server/main 入口开放真实机器人入场、席位与配置覆盖写入", function()
+    local gameObject, state = make_m4_host_game({ isStudio = true })
+    local main = load_server_main(gameObject, state, { testGateMode = "test" })
+    assert.is_false(main.storageScope.production)
+    assert.are.equal("m0_test", main.storageScope.testScope)
+    assert.is_true(main.testGates.testEntriesEnabled)
+    assert.is_true(main.testGates.localBotEnabled)
+    assert.is_false(main.testGates.faultInjectionEnabled)
+    assert.is_false(main.testGates.observerModeEnabled)
+    assert.is_true(main.botRunner.enabled)
+    assert.is_nil(main.runtime.register_fault_injector)
+    assert.is_nil(main.runtime.set_observer_mode)
+    assert.is_nil(main.runtime.faultInjectors)
+    assert.is_nil(main.runtime.observerMode)
+
+    local botResult = main.runtime:register_bot({
+      accountKey = "bot_main", playerId = "bot_main", displayName = "probe_bot",
+    })
+    assert.are.equal("spawned", botResult.action)
+    assert.is_not_nil(botResult.session)
+    assert.are.equal("local_bot", botResult.session.actorKind)
+    assert.are.equal("bot_main", botResult.session.accountKey)
+    assert.is_not_nil(botResult.session.spawnPointId)
+    assert.are.equal(1, botResult.session.slotIndex)
+    assert.are.equal(botResult.session.entryId, main.runtime.registry.sessionsByAccount["bot_main"].entryId)
+    assert.are.equal(0, #state.analyticsService.custom)
+    assert.are.equal(0, #state.analyticsService.economy)
+
+    local applied = main.configBridge:set_testing_value("syncRetryIntervalSeconds", 3.2, 20)
+    assert.is_true(applied.ok)
+    assert.is_true(applied.applied)
+    assert.are.equal(1, state.configService._calls.setTesting)
+    assert.are.equal(3.2, main.runtime:sync_retry_interval())
+  end)
+
+  it("配置热更只影响后续读取：runtime 从 ConfigService 快照读取 syncRetryIntervalSeconds", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+    assert.are.equal(
+      constants.SYNC_RETRY_INTERVAL_SECONDS,
+      main.configBridge.schema.syncRetryIntervalSeconds.default
+    )
+    assert.are.equal(2.0, main.runtime:sync_retry_interval())
+    state.configService:publish_value("syncRetryIntervalSeconds", 3.5)
+    local refreshed = main.configBridge:refresh(state.clock)
+    assert.is_true(refreshed.ok)
+    assert.are.equal(3.5, main.runtime:sync_retry_interval())
+  end)
+
+  it("主入口观测接线：真实入场/首出船/首次交火/复活/确认经济使用真实 Player 与合法三扩展字段", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+    local validRequest = protocol.build_sync_request("req-observe")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local session = main.runtime.registry.sessionsByAccount["1001"]
+    assert.is_not_nil(session)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, session.recoveryStatus)
+
+    local function find_custom_event(name)
+      local found = {}
+      for _, event in ipairs(state.analyticsService.custom) do
+        if event.eventName == name then
+          found[#found + 1] = event
+        end
+      end
+      return found
+    end
+    local function assert_custom_fields(event)
+      assert.is_table(event.customData)
+      local count = 0
+      for key, value in pairs(event.customData) do
+        count = count + 1
+        assert.is_truthy(key:match("^CustomField0[1-3]$"), key)
+        assert.are.equal("string", type(value))
+      end
+      assert.are.equal(3, count)
+    end
+
+    local entries = find_custom_event("player_entry")
+    assert.are.equal(1, #entries)
+    assert.are.equal(state.player, entries[1].player)
+    assert_custom_fields(entries[1])
+    local spawns = find_custom_event("first_spawn")
+    assert.are.equal(1, #spawns)
+    assert.are.equal(state.player, spawns[1].player)
+    assert_custom_fields(spawns[1])
+
+    local choice = assert(combat_protocol.build_ship_action(
+      session.entryId,
+      session.voyageId,
+      "op-observe-choice",
+      { action = "choose_skill", choiceNumber = 1, skillId = 10 },
+      session.connectionEpoch
+    ))
+    state.remote.OnServerEvent:emit(state.player, choice)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+    assert.are.equal(0, #find_custom_event("first_combat"))
+
+    local intent = assert(combat_protocol.build_weapon_intent(
+      session.entryId,
+      session.voyageId,
+      "op-observe-combat",
+      { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 },
+      session.connectionEpoch
+    ))
+    main.runtime:update_ship_pose("1001", { x = 0, y = 0, z = 0 }, 0)
+    state.remote.OnServerEvent:emit(state.player, intent)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+    local combats = find_custom_event("first_combat")
+    assert.are.equal(1, #combats)
+    assert.are.equal(state.player, combats[1].player)
+    assert_custom_fields(combats[1])
+
+    main.runtime.hooks.onReviveConfirmed(main.runtime, state.player, session)
+    local revives = find_custom_event("player_revive")
+    assert.are.equal(1, #revives)
+    assert.are.equal(state.player, revives[1].player)
+    assert_custom_fields(revives[1])
+
+    main.runtime.hooks.onConfirmedEconomy(
+      main.runtime,
+      state.player,
+      session,
+      { action = "purchase_ammo", itemId = "ammo_2" },
+      { ok = true, opResult = { costBeri = 100 }, sessionProfileData = { wallet = { beriBalance = 50 } } }
+    )
+    assert.are.equal(1, #state.analyticsService.economy)
+    local economy = state.analyticsService.economy[1]
+    assert.are.equal(state.player, economy.player)
+    assert.are.equal("Sink", economy.flowType)
+    assert.are.equal("beri", economy.currencyType)
+    assert.are.equal(100, economy.amount)
+    assert.are.equal(50, economy.endingBalance)
+    assert.are.equal("AmmoPurchase", economy.transactionType)
+    assert.are.equal("ammo_2", economy.itemSku)
+    assert_custom_fields(economy)
+
+    main.runtime.hooks.onConfirmedEconomy(
+      main.runtime,
+      state.player,
+      session,
+      { action = "purchase_ammo", itemId = "ammo_2" },
+      { ok = false, opResult = { costBeri = 100 } }
+    )
+    assert.are.equal(1, #state.analyticsService.economy)
+  end)
+
+  it("Analytics 抛错时不阻断真实入场与武器受理结算", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    state.analyticsService.fail = true
+    local main = load_server_main(gameObject, state)
+    local validRequest = protocol.build_sync_request("req-analytics-fail")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local session = main.runtime.registry.sessionsByAccount["1001"]
+    assert.is_not_nil(session)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, session.recoveryStatus)
+    local snapshot = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT and message.requestId == "req-analytics-fail" then
+        snapshot = message
+      end
+    end
+    assert.is_not_nil(snapshot)
+    assert.are.equal(0, #state.analyticsService.custom)
+
+    local choice = assert(combat_protocol.build_ship_action(
+      session.entryId,
+      session.voyageId,
+      "op-analytics-choice",
+      { action = "choose_skill", choiceNumber = 1, skillId = 10 },
+      session.connectionEpoch
+    ))
+    state.remote.OnServerEvent:emit(state.player, choice)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+    local intent = assert(combat_protocol.build_weapon_intent(
+      session.entryId,
+      session.voyageId,
+      "op-analytics-fail",
+      { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = 1 }, rangeFraction = 1 },
+      session.connectionEpoch
+    ))
+    main.runtime:update_ship_pose("1001", { x = 0, y = 0, z = 0 }, 0)
+    state.remote.OnServerEvent:emit(state.player, intent)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+    local receipt = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.WEAPON_RECEIPT then
+        receipt = message
+      end
+    end
+    assert.is_not_nil(receipt)
+    assert.is_true(receipt.accepted)
+    assert.is_true(main.telemetryBridge:get_analytics_stats().sinkErrorCount >= 1)
+  end)
+
+  it("真实主档购买结算经 progression 写回触发已确认经济流水且三扩展字段合法", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local record = make_seed_profile_record("1001", 0, 0)
+    record.wallet.beriBalance = 100000
+    state.dataStoreBuckets["se_cannon100_m0_profiles:production"] = { [storageKey] = record }
+    local main = load_server_main(gameObject, state)
+    local validRequest = protocol.build_sync_request("req-economy")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    local session = main.runtime.registry.sessionsByAccount["1001"]
+    assert.is_not_nil(session)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, session.recoveryStatus)
+
+    local choice = assert(combat_protocol.build_ship_action(
+      session.entryId,
+      session.voyageId,
+      "op-economy-choice",
+      { action = "choose_skill", choiceNumber = 1, skillId = 10 },
+      session.connectionEpoch
+    ))
+    state.remote.OnServerEvent:emit(state.player, choice)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+    local purchase = assert(combat_protocol.build_ship_action(
+      session.entryId,
+      session.voyageId,
+      "op-economy-buy",
+      { action = "purchase_ammo", ammoId = 2 },
+      session.connectionEpoch
+    ))
+    state.remote.OnServerEvent:emit(state.player, purchase)
+    state.runService.PostSimulation:emit(0.1)
+    state.runService.Heartbeat:emit(0)
+
+    assert.are.equal(1, #state.analyticsService.economy)
+    local economy = state.analyticsService.economy[1]
+    assert.are.equal(state.player, economy.player)
+    assert.are.equal("Sink", economy.flowType)
+    assert.are.equal("beri", economy.currencyType)
+    assert.is_true(economy.amount > 0)
+    assert.is_true(economy.endingBalance < 100000)
+    assert.are.equal("AmmoPurchase", economy.transactionType)
+    assert.are.equal("2", economy.itemSku)
+    local keys = {}
+    for key, value in pairs(economy.customData) do
+      keys[#keys + 1] = key
+      assert.are.equal("string", type(value))
+    end
+    table.sort(keys)
+    assert.are.same({ "CustomField01", "CustomField02", "CustomField03" }, keys)
+  end)
 end)
 
 local function make_m4_client_game()
-  local state = { sent = {} }
+  local state = { sent = {}, bindings = {}, statusChanges = 0 }
   local remote = { OnClientEvent = ordered_signal() }
   function remote:FireServer(payload)
     state.sent[#state.sent + 1] = payload
+    if type(state.onFireServer) == "function" then
+      state.onFireServer(payload)
+    end
   end
   local localPlayer = {
     Character = nil,
@@ -1232,6 +2075,12 @@ local function load_m4_client_main(gameObject, state)
   local baseHooks = {
     onSnapshotApplied = function(_, snapshot)
       applied[#applied + 1] = snapshot
+    end,
+    onBindPresentation = function(_, info)
+      state.bindings[#state.bindings + 1] = info
+    end,
+    onSyncStatusChanged = function()
+      state.statusChanges = state.statusChanges + 1
     end,
   }
   local stubs = {
@@ -1280,6 +2129,7 @@ end
 
 describe("client/main (M4-B1 版本握手接入)", function()
   it("启动横幅与首个 sync_request 均携带发布清单，协议构造函数启动后还原且后续同步请求仍带清单", function()
+    local originalBuildSyncRequest = protocol.build_sync_request
     local gameObject, state = make_m4_client_game()
     local main = load_m4_client_main(gameObject, state)
 
@@ -1304,13 +2154,35 @@ describe("client/main (M4-B1 版本握手接入)", function()
     assert.are.equal(constants.MESSAGE_TYPES.SYNC_REQUEST, first.type)
     assert.is_table(first.releaseHandshake)
     assert.are.equal("client", first.releaseHandshake.side)
-    assert.is_true(release_manifest.verify(main.releaseHandshake, first.releaseHandshake).ok)
+    assert.is_true(release_manifest.verify(
+      release_manifest.build_handshake(constants.SIDES.SERVER),
+      first.releaseHandshake
+    ).ok)
 
     local plain = protocol.build_sync_request("req-after-boot")
+    assert.are.equal(originalBuildSyncRequest, protocol.build_sync_request)
     assert.is_nil(plain.releaseHandshake)
     main.runtime:send_message(plain)
     assert.are.equal(2, #state.sent)
     assert.are.equal(main.releaseHandshake, state.sent[2].releaseHandshake)
+  end)
+
+  it("同步回送首包在发送调用内先验版再应用快照，不依赖首包异步到达", function()
+    local gameObject, state = make_m4_client_game()
+    local serverHandshake = release_manifest.build_handshake(constants.SIDES.SERVER)
+    state.onFireServer = function(payload)
+      if payload.type == constants.MESSAGE_TYPES.SYNC_REQUEST then
+        state.remote.OnClientEvent:emit(build_m4_client_snapshot(payload.requestId, serverHandshake))
+      end
+    end
+    local main = load_m4_client_main(gameObject, state)
+
+    assert.are.equal(1, #state.sent)
+    assert.is_true(main.releaseGate.ok)
+    assert.is_true(main.releaseGate.verified)
+    assert.are.equal(1, #state.applied)
+    assert.is_nil(main.releaseGate.reason)
+    assert.is_falsy(main.runtime.stopped)
   end)
 
   it("服务端快照清单一致时握手通过并正常应用快照", function()
@@ -1348,6 +2220,12 @@ describe("client/main (M4-B1 版本握手接入)", function()
     assert.are.equal(constants.BUILD_TAG .. "-tampered", main.releaseGate.mismatches[1].peerValue)
     assert.is_true(main.runtime.stopped)
     assert.are.equal(0, #state.applied)
+    assert.are.equal(0, #state.bindings)
+    assert.are.equal(1, #state.sent)
+    assert.is_nil(main.runtime.syncState.currentSnapshot)
+    assert.is_false(main.runtime.syncState.hasAuthorizedShip)
+    assert.is_nil(main.runtime.syncState.activeEntryId)
+    assert.is_true(main.runtime.syncState.awaitingSnapshot)
   end)
 
   it("服务端快照缺失发布清单时拒绝并停止运行时且不应用快照", function()
@@ -1362,5 +2240,103 @@ describe("client/main (M4-B1 版本握手接入)", function()
     assert.are.equal("missing_release_handshake", main.releaseGate.reason)
     assert.is_true(main.runtime.stopped)
     assert.are.equal(0, #state.applied)
+    assert.are.equal(0, #state.bindings)
+    assert.are.equal(1, #state.sent)
+    assert.is_nil(main.runtime.syncState.currentSnapshot)
+    assert.is_false(main.runtime.syncState.hasAuthorizedShip)
+    assert.is_nil(main.runtime.syncState.activeEntryId)
+    assert.is_true(main.runtime.syncState.awaitingSnapshot)
+  end)
+
+  it("已验版后重试应答缺失清单仍重新校验并拒绝，保留旧快照且不额外发包或绑定表现", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+    local serverHandshake = release_manifest.build_handshake(constants.SIDES.SERVER)
+    local firstRequestId = state.sent[1].requestId
+    state.remote.OnClientEvent:emit(build_m4_client_snapshot(firstRequestId, serverHandshake))
+    assert.is_true(main.releaseGate.verified)
+    local appliedBefore = #state.applied
+    local snapshotBefore = main.runtime.syncState.currentSnapshot
+    local bindingsBefore = #state.bindings
+
+    local retry = main.runtime:retry_sync()
+    assert.are.equal("send_sync_request", retry.action)
+    local retryRequestId = retry.requestId
+    assert.are_not.equal(firstRequestId, retryRequestId)
+    local sentBeforeReject = #state.sent
+    state.remote.OnClientEvent:emit(build_m4_client_snapshot(retryRequestId, nil))
+
+    assert.is_false(main.releaseGate.ok)
+    assert.is_false(main.releaseGate.verified)
+    assert.are.equal("missing_release_handshake", main.releaseGate.reason)
+    assert.is_true(main.runtime.stopped)
+    assert.are.equal(appliedBefore, #state.applied)
+    assert.are.equal(bindingsBefore, #state.bindings)
+    assert.are.equal(sentBeforeReject, #state.sent)
+    assert.are.equal(snapshotBefore, main.runtime.syncState.currentSnapshot)
+    assert.are.equal(firstRequestId, main.runtime.syncState.currentSnapshot.requestId)
+    assert.is_true(main.runtime.syncState.awaitingSnapshot)
+  end)
+
+  it("真实协议头或构建版本不一致时拒绝并停止运行时且不写快照状态", function()
+    local cases = {
+      { field = "protocolVersion", value = constants.PROTOCOL_VERSION - 1, kind = "protocol" },
+      { field = "buildTag", value = constants.BUILD_TAG .. "-header-mismatch", kind = "build" },
+    }
+    for _, case in ipairs(cases) do
+      local gameObject, state = make_m4_client_game()
+      local main = load_m4_client_main(gameObject, state)
+      local requestId = state.sent[1].requestId
+      local snapshot = build_m4_client_snapshot(
+        requestId,
+        release_manifest.build_handshake(constants.SIDES.SERVER)
+      )
+      snapshot[case.field] = case.value
+      state.remote.OnClientEvent:emit(snapshot)
+
+      assert.is_false(main.releaseGate.ok, case.field)
+      assert.is_false(main.releaseGate.verified, case.field)
+      assert.are.equal("release_mismatch", main.releaseGate.reason, case.field)
+      assert.are.equal(case.kind, main.releaseGate.mismatches[1].kind, case.field)
+      assert.is_true(main.runtime.stopped, case.field)
+      assert.are.equal(0, #state.applied, case.field)
+      assert.are.equal(0, #state.bindings, case.field)
+      assert.are.equal(1, #state.sent, case.field)
+      assert.is_nil(main.runtime.syncState.currentSnapshot, case.field)
+      assert.is_true(main.runtime.syncState.awaitingSnapshot, case.field)
+    end
+  end)
+
+  it("SYNC_REJECTED 发布原因停止运行时并记录 releaseGate，普通拒绝只更新同步状态", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+    local requestId = state.sent[1].requestId
+    state.remote.OnClientEvent:emit(protocol.build_sync_rejected(
+      requestId,
+      "release_mismatch",
+      "missing_release_handshake"
+    ))
+
+    assert.is_false(main.releaseGate.ok)
+    assert.is_false(main.releaseGate.verified)
+    assert.are.equal("release_mismatch", main.releaseGate.reason)
+    assert.is_true(main.runtime.stopped)
+    assert.is_nil(main.runtime.syncState.currentSnapshot)
+    assert.are.equal(0, #state.applied)
+    assert.are.equal(0, #state.bindings)
+    assert.are.equal(1, #state.sent)
+
+    local secondGame, secondState = make_m4_client_game()
+    local secondMain = load_m4_client_main(secondGame, secondState)
+    local secondRequestId = secondState.sent[1].requestId
+    secondState.remote.OnClientEvent:emit(protocol.build_sync_rejected(
+      secondRequestId,
+      "invalid_payload"
+    ))
+    assert.is_falsy(secondMain.runtime.stopped)
+    assert.are.equal(constants.RECOVERY_STATUS.FAILED, secondMain.runtime.syncState.recoveryStatus)
+    assert.are.equal("invalid_payload", secondMain.runtime.syncState.lastRejectReason)
+    assert.is_true(secondState.statusChanges >= 1)
+    assert.is_nil(secondMain.runtime.syncState.currentSnapshot)
   end)
 end)
