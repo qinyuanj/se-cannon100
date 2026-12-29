@@ -629,6 +629,7 @@ function profile_store.compute_claim_transition(currentRecord, params)
       leaseTtlSeconds = leaseTtlSeconds,
     })
     settlement.begin_entry(created, params.entryId)
+    profile_schema.update_history(created)
     return created, {
       status = profile_schema.COMMIT_STATUS.COMMITTED,
       createdNew = true,
@@ -667,6 +668,7 @@ function profile_store.compute_claim_transition(currentRecord, params)
     lease.expiresAtSeconds = nowSeconds + leaseTtlSeconds
     lease.renewedAtSeconds = nowSeconds
     draft.revision = draft.revision + 1
+    profile_schema.update_history(draft, currentRecord)
     return draft, {
       status = profile_schema.COMMIT_STATUS.COMMITTED,
       createdNew = false,
@@ -698,6 +700,7 @@ function profile_store.compute_claim_transition(currentRecord, params)
   lease.releaseReceipt = nil
   draft.isolation = profile_schema.deep_copy(params.isolation)
   draft.revision = draft.revision + 1
+  profile_schema.update_history(draft, currentRecord)
 
   return draft, {
     status = profile_schema.COMMIT_STATUS.COMMITTED,
@@ -809,6 +812,7 @@ function profile_store.compute_mutation_transition(currentRecord, params)
     settlement.track_active_bounty(draft)
   end
   draft.revision = draft.revision + 1
+  profile_schema.update_history(draft, currentRecord)
   if not finalWrite and params.renewLease ~= false then
     local leaseTtlSeconds = params.leaseTtlSeconds or profile_schema.DEFAULT_LEASE_TTL_SECONDS
     draft.lease.expiresAtSeconds = params.nowSeconds + leaseTtlSeconds
@@ -903,6 +907,7 @@ function profile_store.compute_release_transition(currentRecord, params)
   end
 
   draft.revision = draft.revision + 1
+  profile_schema.update_history(draft, currentRecord)
   if is_non_empty_string(opId) and draft.processedOps[opId] == nil and type(params.finalMutator) == "function" then
     draft.processedOps[opId] = {
       opId = opId,
@@ -1403,6 +1408,15 @@ end
 function StoreMethods:allows_session_actions(accountKey, entryId, nowSeconds)
   local lease = self.activeLeases[accountKey]
   return lease ~= nil and lease.entryId == entryId and nowSeconds < lease.expiresAtSeconds
+end
+
+-- 错峰调度只读取已提交的战绩摘要，避免按秒深拷贝整份主档与回执。
+function StoreMethods:get_committed_history(accountKey, entryId, seenRevision)
+  local lease = self.activeLeases[accountKey]
+  if not self.persistent or not lease or lease.entryId ~= entryId then return nil end
+  local profile = lease.profile
+  if profile.historyRank.revision == seenRevision then return nil end
+  return profile_schema.history_stats(profile)
 end
 
 function StoreMethods:get_active_lease(accountKey)

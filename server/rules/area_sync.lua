@@ -28,12 +28,32 @@ local function same_position(first, second)
     and first.x == second.x and first.y == second.y and first.z == second.z
 end
 
+local function same_overhead(first, second)
+  if first == second then return true end
+  if not first or not second or first.playerId ~= second.playerId or first.displayName ~= second.displayName
+    or first.alive ~= second.alive or first.streak ~= second.streak or first.hasTerminator ~= second.hasTerminator
+    or #first.leaderBoards ~= #second.leaderBoards then return false end
+  for i, board in ipairs(first.leaderBoards) do
+    if board ~= second.leaderBoards[i] then return false end
+  end
+  return true
+end
+
+function area.update_overhead(field, voyageId, overhead)
+  local ship = field.objects[voyageId]
+  if not ship or same_overhead(ship.overhead, overhead) then return end
+  local updated = combat.copy(ship)
+  updated.overhead = overhead
+  area.publish(field, updated)
+end
+
 local function same_public_ship(previous, current)
   return previous ~= nil and previous.kind == "ship"
     and previous.hp == current.hp and previous.hullTier == current.hullTier
     and previous.skin == current.skin and previous.maxHp == current.maxHp
     and previous.tenKillScaled == current.tenKillScaled
     and previous.shieldUntil == current.shieldUntil
+    and same_overhead(previous.overhead, current.overhead)
 end
 
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
@@ -42,6 +62,7 @@ function area.publish_ship(field, voyageId, position, state)
     kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
     maxHp = state.maxHp, shieldUntil = state.shieldUntil,
     tenKillScaled = manifest.ten_kill_scaled(state.streak) or nil,
+    overhead = field.objects[voyageId] and field.objects[voyageId].overhead,
   }
   if same_public_ship(field.objects[voyageId], public) then
     area.move_ship(field, voyageId, position)
