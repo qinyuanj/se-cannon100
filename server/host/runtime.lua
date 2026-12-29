@@ -71,10 +71,12 @@ end
 function runtime.start(hooks, bootContextInput)
   local activeHooks = type(hooks) == "table" and hooks or {}
   local context = boot_context.resolve(bootContextInput or activeHooks.bootContext, activeHooks.game or game)
+  local trustedIdentity = boot_context.trusted_identity(context)
   local world = context.world
   local playersService = context:get_service("Players")
   local runService = context.runService
-  local isStudio = context.isStudio == true
+  local isStudio = trustedIdentity ~= nil and trustedIdentity.isStudio == true
+  local hostIdentity = trustedIdentity ~= nil and trustedIdentity.hostIdentity or "unknown"
 
   local jobId = context:job_id()
   local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or context:generate_guid()
@@ -92,8 +94,8 @@ function runtime.start(hooks, bootContextInput)
   if configuredGates ~= nil then
     local expectedGates = schema.resolve_test_gates({
       mode = configuredGates.mode,
-      isStudio = context.isStudio,
-      hostIdentity = context.hostIdentity,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
       storageScope = storageScope,
     })
     local gateFields = {
@@ -109,15 +111,15 @@ function runtime.start(hooks, bootContextInput)
   elseif storageScope ~= nil then
     testGates = schema.resolve_test_gates({
       mode = activeHooks.testGateMode,
-      isStudio = context.isStudio,
-      hostIdentity = context.hostIdentity,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
       storageScope = storageScope,
     })
   else
     testGates = schema.resolve_test_gates({
       mode = activeHooks.testGateMode,
-      isStudio = context.isStudio,
-      hostIdentity = context.hostIdentity,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
       storageScope = nil,
     })
   end
@@ -133,6 +135,29 @@ function runtime.start(hooks, bootContextInput)
   local revival = progression and progression.revival
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   local loot = progression and fighting and fighting.pickups and pickup_flow.new(progression)
+  local function pending_death_persisted(record, deathId)
+    local bridge = progression and progression.bridge
+    if bridge ~= nil and type(bridge.was_death_persisted) == "function"
+      and record.accountKey and bridge:was_death_persisted(record.accountKey, deathId) then
+      return true
+    end
+    local store = bridge and bridge.store
+    if store ~= nil and type(store.get_active_lease) == "function" and record.accountKey then
+      local lease = store:get_active_lease(record.accountKey)
+      local profile = lease and lease.profile
+      if type(profile) == "table" then
+        if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
+          return true
+        end
+        for _, death in ipairs(profile.deathHistory or {}) do
+          if type(death) == "table" and death.deathId == deathId then
+            return true
+          end
+        end
+      end
+    end
+    return false
+  end
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
       if intent.action then return battle.ship_action(session, intent, now) end
@@ -1328,26 +1353,7 @@ function runtime.start(hooks, bootContextInput)
     table.sort(deathIds)
     for _, deathId in ipairs(deathIds) do
       local record = pendingDeathTasks[deathId]
-      local persisted = false
-      local bridge = progression and progression.bridge
-      local store = bridge and bridge.store
-      if store ~= nil and type(store.get_active_lease) == "function" and record.accountKey then
-        local lease = store:get_active_lease(record.accountKey)
-        local profile = lease and lease.profile
-        if type(profile) == "table" then
-          if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
-            persisted = true
-          end
-          if not persisted then
-            for _, death in ipairs(profile.deathHistory or {}) do
-              if type(death) == "table" and death.deathId == deathId then
-                persisted = true
-                break
-              end
-            end
-          end
-        end
-      end
+      local persisted = pending_death_persisted(record, deathId)
       local task = {
         taskId = record.taskId,
         kind = "pending_death",
@@ -1386,22 +1392,27 @@ function runtime.start(hooks, bootContextInput)
     local now = type(nowSeconds) == "number" and nowSeconds or server_now()
     for _, task in ipairs(ledger.tasks) do
       if task.kind == "pending_death" and task.status == "in_flight" then
-        local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
-        local outcome = type(outcomes) == "table" and outcomes[key] or nil
-        local status = outcome and outcome.status or "timed_out"
-        local reason = outcome and outcome.reason or nil
-        if status == "succeeded" then
+        if pending_death_persisted(task, task.deathId) then
           task.status = "succeeded"
-          task.reason = reason or "persisted"
-        elseif status == "cancelled" then
-          task.status = "cancelled"
-          task.reason = reason or "shutdown_cancelled"
-        elseif status == "pending_review" or status == "pendingReview" then
-          task.status = "pending_review"
-          task.reason = reason or "pending_review"
+          task.reason = "persisted"
         else
-          task.status = "timed_out"
-          task.reason = reason or "shutdown_timeout"
+          local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
+          local outcome = type(outcomes) == "table" and outcomes[key] or nil
+          local status = outcome and outcome.status or "timed_out"
+          local reason = outcome and outcome.reason or nil
+          if status == "cancelled" then
+            task.status = "cancelled"
+            task.reason = reason or "shutdown_cancelled"
+          elseif status == "pending_review" or status == "pendingReview" then
+            task.status = "pending_review"
+            task.reason = reason or "pending_review"
+          elseif status == "timed_out" or status == "timedOut" then
+            task.status = "timed_out"
+            task.reason = reason or "shutdown_timeout"
+          else
+            task.status = "pending_review"
+            task.reason = "death_persistence_unconfirmed"
+          end
         end
         task.finishedAtSeconds = now
       end
@@ -1518,9 +1529,9 @@ function runtime.start(hooks, bootContextInput)
     if self.closing then return { action = "rejected", reason = "server_closing" } end
     if self.testGates.localBotEnabled ~= true then
       local reason = self.testGates.reason or "test_disabled"
-      if context.hostIdentity == "unknown" then
+      if hostIdentity == "unknown" then
         reason = "host_identity_unknown"
-      elseif context.hostIdentity ~= "studio" then
+      elseif hostIdentity ~= "studio" then
         reason = "not_studio"
       end
       return {

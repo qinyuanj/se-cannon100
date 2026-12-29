@@ -22,7 +22,8 @@ function shutdown_bridge.build_startup_health(attachResult)
     health.ok = false
     health.shutdownBound = false
     health.reasons[#health.reasons + 1] = "bind_to_close_unavailable"
-  elseif type(attachResult) == "table" and attachResult.restartBound == false then
+  end
+  if type(attachResult) == "table" and attachResult.restartBound == false then
     health.restartBound = false
     health.reasons[#health.reasons + 1] = "restart_signal_unavailable"
   end
@@ -372,8 +373,8 @@ function BridgeMethods:attach()
   self.startupHealth = copy_startup_health(self.health)
   if self.health.ok == false then
     print(string.format(
-      "[se-cannon100] shutdown_bridge attach failed reason=%s",
-      tostring(self.health.reasons[1])
+      "[se-cannon100] shutdown_bridge attach failed reasons=%s",
+      table.concat(self.health.reasons, ",")
     ))
   elseif self.health.restartBound == false then
     print("[se-cannon100] shutdown_bridge restart signal unavailable restartBound=false")

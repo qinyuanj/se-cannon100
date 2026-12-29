@@ -15,6 +15,7 @@ local commerce_bindings_rules = require("common.domain.commerce_bindings")
 local rewards_rules = require("common.domain.rewards")
 local ballistics_rules = require("common.domain.ballistics")
 local scene_config_rules = require("common.domain.scene_config")
+local sea_map_rules = require("common.domain.sea_map")
 local json = require("dkjson")
 local fs_fixture = require("tests.support.fs_fixture")
 
@@ -356,6 +357,132 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
       baseVersion,
       release_manifest.compute_design_version(
         release_manifest.collect_design_snapshot({ scene_config = changedScene })
+      )
+    )
+  end)
+
+  it("design 行为指纹覆盖 growth 跨级发放/非零补发与正式 sea_map 场景及航线，行为变异即变化", function()
+    local function copy_module(module)
+      local copy = {}
+      for key, value in pairs(module) do
+        copy[key] = value
+      end
+      return copy
+    end
+    local baseSnapshot = release_manifest.collect_design_snapshot()
+    local baseVersion = release_manifest.compute_design_version(baseSnapshot)
+    assert.are.equal(release_manifest.get_versions().design, baseVersion)
+    assert.are.same(sea_map_rules.get_scene(), baseSnapshot.sea_map.scene)
+    assert.are.same(
+      sea_map_rules.get_routes(baseSnapshot.sea_map.scene),
+      baseSnapshot.sea_map.routes
+    )
+
+    local sawMultiLevelGrant = false
+    local sawMultiLevelFraction = false
+    local sawNonZeroReplay = false
+    for _, probe in ipairs(baseSnapshot.growth_behavior) do
+      if probe.kind == "multiLevel" then
+        if probe.grantXp and probe.grantXp.ok
+          and probe.grantXp.growth.level >= probe.input.level + 2 then
+          sawMultiLevelGrant = true
+        end
+        if probe.grantXpFraction and probe.grantXpFraction.ok
+          and probe.grantXpFraction.growth.level >= probe.input.level + 2 then
+          sawMultiLevelFraction = true
+        end
+        if type(probe.replay) == "table" and type(probe.replay.delta) == "number"
+          and probe.replay.delta ~= 0 then
+          sawNonZeroReplay = true
+        end
+      end
+    end
+    assert.is_true(sawMultiLevelGrant)
+    assert.is_true(sawMultiLevelFraction)
+    assert.is_true(sawNonZeroReplay)
+
+    local function bump_crossed_level(result, value, maxLevel)
+      if type(result) == "table" and result.ok and type(result.growth) == "table"
+        and result.growth.level > value.level then
+        local changed = deep_copy(result)
+        local cap = maxLevel or growth_rules.MAX_LEVEL
+        changed.growth.level = math.min(cap, changed.growth.level + 1)
+        changed.levelsGained = (changed.levelsGained or 0) + 1
+        return changed
+      end
+      return result
+    end
+    local plusTwoGrowth = copy_module(growth_rules)
+    plusTwoGrowth.grant_xp = function(value, quarters, rng, maxLevel)
+      return bump_crossed_level(
+        growth_rules.grant_xp(value, quarters, rng, maxLevel),
+        value,
+        maxLevel
+      )
+    end
+    plusTwoGrowth.grant_xp_fraction = function(value, numerator, denominator, rng, maxLevel)
+      return bump_crossed_level(
+        growth_rules.grant_xp_fraction(value, numerator, denominator, rng, maxLevel),
+        value,
+        maxLevel
+      )
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ growth = plusTwoGrowth })
+      )
+    )
+
+    local nonZeroReplayGrowth = copy_module(growth_rules)
+    nonZeroReplayGrowth.replay_penalty_xp = function(before, quarters, maxLevel)
+      local state, delta = growth_rules.replay_penalty_xp(before, quarters, maxLevel)
+      if type(delta) == "number" and delta ~= 0 then
+        return state, delta + 1
+      end
+      return state, delta
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ growth = nonZeroReplayGrowth })
+      )
+    )
+
+    local movedSeaMap = copy_module(sea_map_rules)
+    local movedScene = deep_copy(sea_map_rules.get_scene())
+    local northHarbor = nil
+    for _, harbor in ipairs(movedScene.harbors or {}) do
+      if harbor.id == "harbor_north" or harbor.dir == "north" then
+        northHarbor = harbor
+        break
+      end
+    end
+    assert.is_table(northHarbor)
+    assert.are.equal(187.5, northHarbor.center.z)
+    northHarbor.center.z = 225
+    movedSeaMap.get_scene = function()
+      return deep_copy(movedScene)
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ sea_map = movedSeaMap })
+      )
+    )
+
+    local changedRoutesSeaMap = copy_module(sea_map_rules)
+    changedRoutesSeaMap.get_routes = function(scene, speed)
+      local routes = sea_map_rules.get_routes(scene, speed)
+      if type(routes) == "table" and type(routes[1]) == "table" then
+        routes[1].travelSeconds = (routes[1].travelSeconds or 0) + 1
+      end
+      return routes
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ sea_map = changedRoutesSeaMap })
       )
     )
   end)

@@ -1251,6 +1251,7 @@ local function make_m4_host_game(options)
     pendingTasks = {},
     dataStoreGetOptions = {},
     dataStoreSetOptions = {},
+    dataStoreUpdates = {},
     players = {},
     playersById = {},
   }
@@ -1309,7 +1310,12 @@ local function make_m4_host_game(options)
     return nil
   end
   local taskService = {
-    Wait = function(_, seconds) state.clock = state.clock + seconds end,
+    Wait = function(_, seconds)
+      state.clock = state.clock + seconds
+      if type(state.onWait) == "function" then
+        state.onWait(state, seconds)
+      end
+    end,
     Spawn = function(_, fn)
       if state.manualTasks then
         state.pendingTasks[#state.pendingTasks + 1] = fn
@@ -1330,6 +1336,7 @@ local function make_m4_host_game(options)
   end
   local dataStoreBuckets = {}
   local dataStoreOpened = {}
+  local dataStoreUpdates = {}
   local dataStoreService = {}
   function dataStoreService:GetDataStore(name, scope)
     local key = tostring(name) .. ":" .. tostring(scope)
@@ -1342,6 +1349,7 @@ local function make_m4_host_game(options)
         return deep_copy(bucket[storageKey])
       end,
       UpdateAsync = function(_, storageKey, transform)
+        dataStoreUpdates[storageKey] = (dataStoreUpdates[storageKey] or 0) + 1
         local nextValue, setOpts = transform(deep_copy(bucket[storageKey]), nil)
         state.dataStoreSetOptions[#state.dataStoreSetOptions + 1] = setOpts
         if nextValue ~= nil then
@@ -1385,6 +1393,7 @@ local function make_m4_host_game(options)
   end
   state.dataStoreBuckets = dataStoreBuckets
   state.dataStoreOpened = dataStoreOpened
+  state.dataStoreUpdates = dataStoreUpdates
   state.dataStoreService = dataStoreService
   local configService = make_fake_config_service(make_combat_config(), { isStudio = state.isStudio })
   local logService = make_fake_log_service()
@@ -1466,6 +1475,82 @@ local function remove_m4_player(state, player)
   state.playersService.PlayerRemoving:emit(player)
 end
 
+local function enter_ready_player(main, state, player, requestId, operationId)
+  local request = protocol.build_sync_request(requestId)
+  request.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+  state.remote.OnServerEvent:emit(player, request)
+  if state.manualTasks then
+    state:flush_tasks()
+  end
+  local session = main.runtime.registry.sessionsByAccount[tostring(player.UserId)]
+  assert.is_not_nil(session, requestId)
+  assert.are.equal(constants.RECOVERY_STATUS.READY, session.recoveryStatus, requestId)
+  local action = assert(combat_protocol.build_ship_action(
+    session.entryId,
+    session.voyageId,
+    operationId,
+    { action = "choose_skill", choiceNumber = 1, skillId = 10 },
+    session.connectionEpoch
+  ))
+  state.remote.OnServerEvent:emit(player, action)
+  state.runService.PostSimulation:emit(0)
+  if state.manualTasks then
+    state:flush_tasks()
+  end
+  state.runService.Heartbeat:emit(0)
+  return session
+end
+
+local function sink_m4_player(main, state, sessionVictim, sessionKiller, operationId)
+  main.runtime:update_ship_pose("1001", { x = 0, y = 0.5, z = 0 }, 0)
+  main.runtime:update_ship_pose("1002", { x = 0, y = 0.5, z = 25 }, 180)
+  main.runtime:update_combat_state(sessionVictim, { hp = 40, cooldowns = {} })
+  state.runService.PostSimulation:emit(0)
+  state.runService.Heartbeat:emit(0)
+  local intent = assert(combat_protocol.build_weapon_intent(
+    sessionKiller.entryId,
+    sessionKiller.voyageId,
+    operationId,
+    { weapon = "cannon", aimMode = "tap", direction = { x = 0, z = -1 }, rangeFraction = 1 },
+    sessionKiller.connectionEpoch
+  ))
+  local result = main.runtime:submit_weapon_intent(sessionKiller, intent)
+  assert.are.equal("receipt", result.action)
+  assert.is_true(result.message.accepted, tostring(result.message.reason))
+  state.clock = state.clock + 1.25
+  state.runService.PostSimulation:emit(1.25)
+  state.runService.Heartbeat:emit(0)
+  local death = sessionVictim.combat and sessionVictim.combat.death
+  assert.is_not_nil(death)
+  assert.is_not_nil(main.runtime.pendingDeathTasks[death.id])
+  return death.id
+end
+
+local function count_m4_salvos(main)
+  local count = 0
+  for _, object in pairs(main.runtime.areaState.objects) do
+    if type(object) == "table" and object.kind == "salvo" then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function profile_contains_death(profile, deathId)
+  if type(profile) ~= "table" then
+    return false
+  end
+  if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
+    return true
+  end
+  for _, death in ipairs(profile.deathHistory or {}) do
+    if type(death) == "table" and death.deathId == deathId then
+      return true
+    end
+  end
+  return false
+end
+
 local function make_runtime_host_utils(gameState)
   return {
     safe_call = function(fn, ...)
@@ -1532,8 +1617,8 @@ local function load_server_main(gameObject, state, options)
     DataStoreSetOptions = { New = function() return {} end },
   })
   local modulePaths = {
-    "server.host.runtime",
     "server.host.boot_context",
+    "server.host.runtime",
     "server.host.bot_runner",
     "server.host.config_bridge",
     "server.host.telemetry_bridge",
@@ -1747,6 +1832,138 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     end
   end)
 
+  it("boot_context 只登记真实探测结果，伪造/篡改上下文与缺失或空作用域都不能打开 production，确认 server 仍可开桶", function()
+    local studioGame, studioState = make_m4_host_game({ isStudio = true })
+    local env = make_host_env(studioGame, {
+      __stubs = {},
+      DataStoreGetOptions = { New = function() return {} end },
+      DataStoreSetOptions = { New = function() return {} end },
+    })
+    local boot_context = load_host_module("server/host/boot_context.lua", env)
+    env.__stubs["server.host.boot_context"] = boot_context
+    local datastore_bridge = load_host_module("server/host/datastore_bridge.lua", env)
+    local function opened_production(state)
+      return state.dataStoreOpened["se_cannon100_m0_profiles:production"] or 0
+    end
+    local function assert_denied(handle, err, label)
+      assert.is_nil(handle, label)
+      assert.matches("production datastore access denied", err, label)
+    end
+
+    local studioContext = boot_context.probe(studioGame)
+    local trustedStudio = assert(boot_context.trusted_identity(studioContext))
+    assert.are.equal("studio", trustedStudio.hostIdentity)
+    assert.is_true(trustedStudio.isStudio)
+
+    local selfReport = { hostIdentity = "server", isStudio = false }
+    assert.is_nil(boot_context.trusted_identity(selfReport))
+    local before = opened_production(studioState)
+    local handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "production", selfReport
+    )
+    assert_denied(handle, err, "普通表自报 server")
+    assert.are.equal(before, opened_production(studioState))
+    local spoofedBridge = datastore_bridge.new({
+      game = studioGame,
+      bootContext = selfReport,
+      storageScope = {
+        mode = "production",
+        production = true,
+        environment = "production",
+        testScope = "production",
+        dataStoreName = "se_cannon100_m0_profiles",
+      },
+    })
+    assert.is_false(spoofedBridge.storageScope.production)
+    assert.are.equal(before, opened_production(studioState))
+
+    studioContext.hostIdentity = "server"
+    studioContext.isStudio = false
+    local tamperedTrusted = assert(boot_context.trusted_identity(studioContext))
+    assert.are.equal("studio", tamperedTrusted.hostIdentity)
+    assert.is_true(tamperedTrusted.isStudio)
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "production", studioContext
+    )
+    assert_denied(handle, err, "篡改真实 studio 上下文")
+    assert.matches("hostIdentity=studio", err)
+    assert.are.equal(before, opened_production(studioState))
+    datastore_bridge.new({
+      game = studioGame,
+      bootContext = studioContext,
+      storageScope = {
+        mode = "production",
+        production = true,
+        environment = "production",
+        testScope = "production",
+        dataStoreName = "se_cannon100_m0_profiles",
+      },
+    })
+    assert.are.equal(before, opened_production(studioState))
+
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "production", nil
+    )
+    assert_denied(handle, err, "缺失上下文")
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", nil, studioContext
+    )
+    assert_denied(handle, err, "nil testScope")
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "", studioContext
+    )
+    assert_denied(handle, err, "空 testScope")
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", nil, nil
+    )
+    assert_denied(handle, err, "缺失上下文与 nil testScope")
+    assert.are.equal(before, opened_production(studioState))
+
+    local spoofBoot = {
+      _isBootContext = true,
+      hostIdentity = "server",
+      isStudio = false,
+    }
+    assert.is_nil(boot_context.trusted_identity(spoofBoot))
+    local resolvedUnknown = boot_context.resolve(spoofBoot)
+    assert.are_not.equal(spoofBoot, resolvedUnknown)
+    assert.are.equal("unknown", resolvedUnknown.hostIdentity)
+    assert.is_nil(resolvedUnknown.isStudio)
+    local resolvedStudio = boot_context.resolve(spoofBoot, studioGame)
+    assert.are_not.equal(spoofBoot, resolvedStudio)
+    assert.are.equal("studio", assert(boot_context.trusted_identity(resolvedStudio)).hostIdentity)
+    handle, err = datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "production", spoofBoot
+    )
+    assert_denied(handle, err, "伪造 _isBootContext")
+    assert.are.equal(before, opened_production(studioState))
+
+    local serverGame, serverState = make_m4_host_game({ isStudio = false })
+    local serverContext = boot_context.probe(serverGame)
+    local trustedServer = assert(boot_context.trusted_identity(serverContext))
+    assert.are.equal("server", trustedServer.hostIdentity)
+    assert.is_false(trustedServer.isStudio)
+    local serverBefore = opened_production(serverState)
+    local serverHandle = assert(datastore_bridge.open_se_datastore_handle(
+      "se_cannon100_m0_profiles", "production", serverContext
+    ))
+    assert.is_true(serverHandle.capabilities.persistent)
+    assert.are.equal(serverBefore + 1, opened_production(serverState))
+    local serverBridge = datastore_bridge.new({
+      game = serverGame,
+      bootContext = serverContext,
+      storageScope = {
+        mode = "production",
+        production = true,
+        environment = "production",
+        testScope = "production",
+        dataStoreName = "se_cannon100_m0_profiles",
+      },
+    })
+    assert.is_true(serverBridge.storageScope.production)
+    assert.are.equal(serverBefore + 2, opened_production(serverState))
+  end)
+
   it("三态负例经真实 server/main 组合入口：只探测一次宿主身份、不崩、不落正式档且机器人不可达", function()
     local probeCalls = 0
     local cases = {
@@ -1869,8 +2086,13 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
   end)
 
   it("低层开桶边界按宿主三态与最终作用域校验：Studio/unknown 即使直传 production 也绝不调用 GetDataStore", function()
-    local function load_direct(gameObject)
+    local function load_direct(gameObject, bootContextModule)
+      local stubs = {}
+      if bootContextModule ~= nil then
+        stubs["server.host.boot_context"] = bootContextModule
+      end
       local env = make_host_env(gameObject, {
+        __stubs = stubs,
         DataStoreGetOptions = { New = function() return {} end },
         DataStoreSetOptions = { New = function() return {} end },
       })
@@ -1881,12 +2103,15 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     end
 
     local studioGame, studioState = make_m4_host_game({ isStudio = true })
-    local studioMain = load_server_main(studioGame, studioState)
+    local studioMain, studioEnv = load_server_main(studioGame, studioState)
     local studioContext = studioMain.profileBridge.bootContext
     assert.are.equal("studio", studioContext.hostIdentity)
     assert.is_true(studioContext.isStudio)
     local studioCallsBefore = opened_production(studioState)
-    local studioHandle, studioErr = load_direct(studioGame).open_se_datastore_handle(
+    local studioHandle, studioErr = load_direct(
+      studioGame,
+      studioEnv.__stubs["server.host.boot_context"]
+    ).open_se_datastore_handle(
       "se_cannon100_m0_profiles",
       "production",
       studioContext
@@ -1897,12 +2122,15 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.are.equal(studioCallsBefore, opened_production(studioState))
 
     local unknownGame, unknownState = make_m4_host_game({ omitRunService = true })
-    local unknownMain = load_server_main(unknownGame, unknownState)
+    local unknownMain, unknownEnv = load_server_main(unknownGame, unknownState)
     local unknownContext = unknownMain.profileBridge.bootContext
     assert.are.equal("unknown", unknownContext.hostIdentity)
     assert.is_nil(unknownContext.isStudio)
     local unknownCallsBefore = opened_production(unknownState)
-    local unknownHandle, unknownErr = load_direct(unknownGame).open_se_datastore_handle(
+    local unknownHandle, unknownErr = load_direct(
+      unknownGame,
+      unknownEnv.__stubs["server.host.boot_context"]
+    ).open_se_datastore_handle(
       "se_cannon100_m0_profiles",
       "production",
       unknownContext
@@ -1913,12 +2141,15 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.are.equal(unknownCallsBefore, opened_production(unknownState))
 
     local serverGame, serverState = make_m4_host_game({ isStudio = false })
-    local serverMain = load_server_main(serverGame, serverState)
+    local serverMain, serverEnv = load_server_main(serverGame, serverState)
     local serverContext = serverMain.profileBridge.bootContext
     assert.are.equal("server", serverContext.hostIdentity)
     assert.is_false(serverContext.isStudio)
     local serverCallsBefore = opened_production(serverState)
-    local serverHandle = assert(load_direct(serverGame).open_se_datastore_handle(
+    local serverHandle = assert(load_direct(
+      serverGame,
+      serverEnv.__stubs["server.host.boot_context"]
+    ).open_se_datastore_handle(
       "se_cannon100_m0_profiles",
       "production",
       serverContext
@@ -1956,6 +2187,20 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.is_true(secondMain.startupHealth.shutdownBound)
     assert.is_false(secondMain.startupHealth.restartBound)
     assert.are.same({ "restart_signal_unavailable" }, secondMain.startupHealth.reasons)
+
+    local thirdGame, thirdState = make_m4_host_game({ isStudio = false })
+    thirdGame.BindToClose = nil
+    thirdGame.ServerRestartScheduled = nil
+    local thirdMain = load_server_main(thirdGame, thirdState)
+    assert.is_false(thirdMain.startupHealth.ok)
+    assert.is_false(thirdMain.startupHealth.shutdownBound)
+    assert.is_false(thirdMain.startupHealth.restartBound)
+    assert.are.same({
+      "bind_to_close_unavailable",
+      "restart_signal_unavailable",
+    }, thirdMain.startupHealth.reasons)
+    assert.is_false(thirdMain.shutdownAttach.ok)
+    assert.is_false(thirdMain.shutdownAttach.restartBound)
   end)
 
   it("L4 关服生命周期统一编排跨桥释放顺序且幂等，server/main 不再承载健康与释放策略", function()
@@ -3296,6 +3541,280 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     assert.are.equal(report, main.shutdownBridge.lastReport)
     assert.are.equal(4, main.shutdownBridge.lastReport.totalTasks)
     assert.is_nil(main.runtime.areaState.objects[salvoId])
+  end)
+
+  it("关服前已完成离场的未决阵亡按同一 deathId 回读证据成功收口且不重复写入", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+    local playerB = add_m4_player(state, "1002", "beta")
+    state.playersService.PlayerAdded:emit(playerB)
+    local sessionA = enter_ready_player(
+      main, state, state.player, "req-leave-before-a", "op-leave-before-choice-a"
+    )
+    local sessionB = enter_ready_player(
+      main, state, playerB, "req-leave-before-b", "op-leave-before-choice-b"
+    )
+    local deathId = sink_m4_player(
+      main, state, sessionA, sessionB, "op-leave-before-sink"
+    )
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local productionKey = "se_cannon100_m0_profiles:production"
+
+    remove_m4_player(state, state.player)
+    remove_m4_player(state, playerB)
+    assert.is_true(main.profileBridge:was_death_persisted("1001", deathId))
+    assert.is_true(main.profileBridge:has_persisted_death("1001", deathId))
+    local storedBeforeClose = assert(state.dataStoreBuckets[productionKey][storageKey])
+    assert.is_true(profile_contains_death(storedBeforeClose, deathId))
+
+    local salvoCount = count_m4_salvos(main)
+    local updatesBeforeClose = state.dataStoreUpdates[storageKey] or 0
+    local originalRun = main.profileBridge.store.run_leave_save_task
+    local runCalls = 0
+    main.profileBridge.store.run_leave_save_task = function(store, ...)
+      runCalls = runCalls + 1
+      return originalRun(store, ...)
+    end
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    local report = assert(main.shutdownBridge.lastReport)
+    local deathTask = nil
+    for _, task in ipairs(report.tasks) do
+      if task.taskId == "pending_death:" .. deathId then
+        deathTask = task
+      end
+    end
+    assert.is_not_nil(deathTask)
+    assert.are.equal("succeeded", deathTask.status)
+    assert.are.equal("persisted", deathTask.reason)
+    assert.are.equal(1 + salvoCount, report.totalTasks)
+    assert.are.equal(0, report.timedOut)
+    assert.are.equal(0, report.pendingReview)
+    assert.is_true(report.elapsedSeconds <= 30 + 1e-9)
+    assert.is_true(report.elapsedSeconds < 30)
+    assert.are.equal(0, runCalls)
+    assert.are.equal(updatesBeforeClose, state.dataStoreUpdates[storageKey] or 0)
+  end)
+
+  it("首轮 drain 才完成离场的未决阵亡按具体 deathId 持久化证据成功收口，已完成任务不重复派发", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false, manualTasks = true })
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+    local playerB = add_m4_player(state, "1002", "beta")
+    state.playersService.PlayerAdded:emit(playerB)
+    local sessionA = enter_ready_player(
+      main, state, state.player, "req-drain-a", "op-drain-choice-a"
+    )
+    local sessionB = enter_ready_player(
+      main, state, playerB, "req-drain-b", "op-drain-choice-b"
+    )
+    local deathId = sink_m4_player(main, state, sessionA, sessionB, "op-drain-sink")
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local productionKey = "se_cannon100_m0_profiles:production"
+
+    remove_m4_player(state, state.player)
+    remove_m4_player(state, playerB)
+    local salvoCount = count_m4_salvos(main)
+    local originalRun = main.profileBridge.store.run_leave_save_task
+    local runCalls = 0
+    main.profileBridge.store.run_leave_save_task = function(store, ...)
+      runCalls = runCalls + 1
+      return originalRun(store, ...)
+    end
+    local flushed = false
+    state.onWait = function(clockState)
+      if not flushed then
+        flushed = true
+        clockState:flush_tasks()
+      end
+    end
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    local report = assert(main.shutdownBridge.lastReport)
+    local deathTask = nil
+    local releaseCount = 0
+    for _, task in ipairs(report.tasks) do
+      if task.taskId == "pending_death:" .. deathId then
+        deathTask = task
+      elseif task.kind == "account_release" or task.kind == "account_save" then
+        releaseCount = releaseCount + 1
+        assert.are.equal("succeeded", task.status)
+      end
+    end
+    assert.is_not_nil(deathTask)
+    assert.are.equal("succeeded", deathTask.status)
+    assert.are.equal("persisted", deathTask.reason)
+    assert.are.equal(2, releaseCount)
+    assert.are.equal(3 + salvoCount, report.totalTasks)
+    assert.are.equal(0, report.timedOut)
+    assert.are.equal(0, report.pendingReview)
+    assert.is_true(report.elapsedSeconds <= 30 + 1e-9)
+    assert.is_true(report.elapsedSeconds < 30)
+    assert.are.equal(2, runCalls)
+    local stored = assert(state.dataStoreBuckets[productionKey][storageKey])
+    assert.is_true(profile_contains_death(stored, deathId))
+  end)
+
+  it("账号 release 成功但持久化 profile 缺少同一 deathId 时不得把 pending_death 冒充 succeeded", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false, manualTasks = true })
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+    local playerB = add_m4_player(state, "1002", "beta")
+    state.playersService.PlayerAdded:emit(playerB)
+    local sessionA = enter_ready_player(
+      main, state, state.player, "req-unconfirmed-a", "op-unconfirmed-choice-a"
+    )
+    local sessionB = enter_ready_player(
+      main, state, playerB, "req-unconfirmed-b", "op-unconfirmed-choice-b"
+    )
+    local deathId = sink_m4_player(
+      main, state, sessionA, sessionB, "op-unconfirmed-sink"
+    )
+    state:flush_tasks()
+    local storageKey = profile_schema.build_storage_key("1001", "player")
+    local productionKey = "se_cannon100_m0_profiles:production"
+    local function strip_death(profile)
+      if type(profile) ~= "table" then
+        return
+      end
+      if type(profile.pendingDeath) == "table"
+        and profile.pendingDeath.deathId == deathId then
+        profile.pendingDeath = nil
+      end
+      if type(profile.deathHistory) == "table" then
+        local filtered = {}
+        for _, death in ipairs(profile.deathHistory) do
+          if not (type(death) == "table" and death.deathId == deathId) then
+            filtered[#filtered + 1] = death
+          end
+        end
+        profile.deathHistory = filtered
+      end
+    end
+    local activeLease = main.profileBridge.store.activeLeases["1001"]
+    assert.is_not_nil(activeLease)
+    assert.is_true(profile_contains_death(activeLease.profile, deathId))
+    strip_death(activeLease.profile)
+    strip_death(state.dataStoreBuckets[productionKey][storageKey])
+    assert.is_false(profile_contains_death(activeLease.profile, deathId))
+
+    remove_m4_player(state, state.player)
+    remove_m4_player(state, playerB)
+    local salvoCount = count_m4_salvos(main)
+    local originalRun = main.profileBridge.store.run_leave_save_task
+    local runCalls = 0
+    main.profileBridge.store.run_leave_save_task = function(store, taskKey, ...)
+      runCalls = runCalls + 1
+      local result = originalRun(store, taskKey, ...)
+      local bucket = state.dataStoreBuckets[productionKey]
+      local storedProfile = bucket and bucket[storageKey]
+      if type(result) == "table" and type(taskKey) == "string"
+        and taskKey:sub(1, 5) == "1001:" then
+        local receiptProfile = deep_copy(storedProfile or {})
+        strip_death(receiptProfile)
+        if type(storedProfile) == "table" and type(storedProfile.lease) == "table" then
+          storedProfile.lease.ownerId = nil
+        end
+        return {
+          ok = true,
+          status = profile_schema.COMMIT_STATUS.COMMITTED,
+          released = true,
+          opId = result.opId,
+          opResult = deep_copy(result.opResult),
+          revision = result.revision or receiptProfile.revision or 1,
+          attempts = result.attempts,
+          recoveredFromUnknown = result.recoveredFromUnknown,
+          profile = receiptProfile,
+        }
+      end
+      return result
+    end
+    local flushed = false
+    state.onWait = function(clockState)
+      if not flushed then
+        flushed = true
+        clockState:flush_tasks()
+      end
+    end
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    local report = assert(main.shutdownBridge.lastReport)
+    local deathTask = nil
+    local accountReleaseA = nil
+    for _, task in ipairs(report.tasks) do
+      if task.taskId == "pending_death:" .. deathId then
+        deathTask = task
+      elseif task.kind == "account_release" and task.accountKey == "1001" then
+        accountReleaseA = task
+      end
+    end
+    assert.is_not_nil(deathTask)
+    assert.are_not.equal("succeeded", deathTask.status)
+    assert.are.equal("pending_review", deathTask.status)
+    assert.are.equal("death_persistence_unconfirmed", deathTask.reason)
+    assert.is_false(main.profileBridge:was_death_persisted("1001", deathId))
+    assert.is_not_nil(accountReleaseA)
+    assert.are.equal("succeeded", accountReleaseA.status)
+    local stored = assert(state.dataStoreBuckets[productionKey][storageKey])
+    assert.is_false(profile_contains_death(stored, deathId))
+    assert.is_nil(stored.lease.ownerId)
+    assert.are.equal(3 + salvoCount, report.totalTasks)
+    assert.are.equal(1, report.pendingReview)
+    assert.are.equal(0, report.timedOut)
+    assert.is_true(report.elapsedSeconds <= 30 + 1e-9)
+    assert.is_true(report.elapsedSeconds < 30)
+    assert.are.equal(2, runCalls)
+  end)
+
+  it("本地快照降级路径的离场释放回执同样登记具体持久化 deathId", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local originalGetService = gameObject.GetService
+    function gameObject:GetService(name)
+      if name == "DataStoreService" then
+        return nil
+      end
+      return originalGetService(self, name)
+    end
+    state.players[#state.players + 1] = state.player
+    local main = load_server_main(gameObject, state)
+    assert.is_false(main.profileStore.persistent)
+    local playerB = add_m4_player(state, "1002", "beta")
+    state.playersService.PlayerAdded:emit(playerB)
+    local sessionA = enter_ready_player(
+      main, state, state.player, "req-fallback-a", "op-fallback-choice-a"
+    )
+    local sessionB = enter_ready_player(
+      main, state, playerB, "req-fallback-b", "op-fallback-choice-b"
+    )
+    local deathId = sink_m4_player(
+      main, state, sessionA, sessionB, "op-fallback-sink"
+    )
+    remove_m4_player(state, state.player)
+    remove_m4_player(state, playerB)
+    assert.is_true(main.profileBridge:was_death_persisted("1001", deathId))
+    local receiptCarriesProfile = false
+    for _, receipt in pairs(main.profileBridge.leaveSaveReceipts) do
+      if type(receipt) == "table" and type(receipt.profile) == "table"
+        and profile_contains_death(receipt.profile, deathId) then
+        receiptCarriesProfile = true
+      end
+    end
+    assert.is_true(receiptCarriesProfile)
+    local salvoCount = count_m4_salvos(main)
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    local report = assert(main.shutdownBridge.lastReport)
+    local deathTask = nil
+    for _, task in ipairs(report.tasks) do
+      if task.taskId == "pending_death:" .. deathId then
+        deathTask = task
+      end
+    end
+    assert.is_not_nil(deathTask)
+    assert.are.equal("succeeded", deathTask.status)
+    assert.are.equal("persisted", deathTask.reason)
+    assert.are.equal(1 + salvoCount, report.totalTasks)
+    assert.are.equal(0, report.timedOut)
+    assert.are.equal(0, report.pendingReview)
+    assert.is_true(report.elapsedSeconds <= 30 + 1e-9)
+    assert.is_nil(state.dataStoreOpened["se_cannon100_m0_profiles:production"])
   end)
 
   it("主入口观测接线：真实入场/首出船/首次交火/复活/确认经济使用真实 Player 与合法三扩展字段", function()
