@@ -24,11 +24,12 @@ local function build_top(ui, root)
     local width, height = rect.width / ui.scale, rect.height / ui.scale
     local barHeight = layout.TOP5_COLLAPSED_HEIGHT
     local list = ui:list(top, "list_top5Rows", 0, barHeight, width, height - barHeight, false)
-    local title
-    local toggle = ui:button(top, "btn_toggleTop5", 0, 0, width, barHeight, "", function()
+    local title, toggle
+    toggle = ui:button(top, "btn_toggleTop5", 0, 0, width, barHeight, "", function()
         list.Visible = not list.Visible
         local h = list.Visible and rect.height or math.floor(barHeight * ui.scale + 0.5)
         top.Size = Vector2.New(rect.width, h)
+        toggle.Position = Vector2.New(toggle.Position.x, h - toggle.Size.y / 2)
         title.Text = list.Visible and "赏格前五    收起" or "赏格前五    展开"
     end)
     title = ui:label(toggle, "label_top5Title", 0, 0, width, barHeight, "赏格前五    收起", 22, ui.colors.ACCENT_GOLD)
@@ -198,9 +199,9 @@ local function next_request_id(hud, kind)
 end
 
 function Methods:request_activity(action)
-    if not self.ready or self.claiming then return end
+    if not self.ready or (self.claiming and action == "sign_in") then return end
     self.activityId = next_request_id(self.ui.hud, "activity")
-    self.claiming = action == "sign_in"
+    self.claiming = self.claiming or action == "sign_in"
     self.activity:render(self.activityModel, self.claiming)
     self.runtime:send_message(protocol.build_activity_request(self.snapshot, self.activityId, action))
 end

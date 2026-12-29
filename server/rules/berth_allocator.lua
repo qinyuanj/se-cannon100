@@ -3,7 +3,7 @@ local ship_stats = require("common.domain.ship_stats")
 local harbor_router = require("server.rules.harbor_router")
 local berth_allocator = {}
 
-function berth_allocator.choose_port(router, session, headingDeg, sessions)
+function berth_allocator.choose_port(router, session, voyageId, headingDeg, sessions)
   local ships = {}
   for _, other in pairs(sessions) do
     if other.voyageId and other.accountKey ~= session.accountKey and not other.combat.death then
@@ -12,7 +12,9 @@ function berth_allocator.choose_port(router, session, headingDeg, sessions)
     end
   end
   local hull = ship_stats.hull(session.combat and session.combat.hullTier)
-  return harbor_router.choose_berth(router, { hullSize = hull.size, headingDeg = headingDeg }, ships)
+  return harbor_router.take_berth(router, {
+    accountKey = session.accountKey, voyageId = voyageId, hullSize = hull.size, headingDeg = headingDeg,
+  }, ships)
 end
 
 local function overlap(a, b)

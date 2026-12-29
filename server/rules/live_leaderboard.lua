@@ -413,7 +413,8 @@ function Leaderboard:record_kill(event)
   local terminatorAwarded = false
   local terminatorAwardCount = 0
   local killerNewBounty = killer.liveBountyValue
-  if killer.alive then
+  local advancesStreak = killer.alive and event.sameVoyage ~= false
+  if advancesStreak then
     killer.streak = killer.streak + 1
     if killer.streak > killer.maxStreak then
       killer.maxStreak = killer.streak
@@ -455,7 +456,7 @@ function Leaderboard:record_kill(event)
       nowSeconds = now,
     })
   end
-  if killer.alive and killer.streak >= bounty_rules.RED_NAME_STREAK then
+  if advancesStreak and killer.streak >= bounty_rules.RED_NAME_STREAK then
     local presentation = bounty_rules.streak_presentation(killer.streak)
     push_broadcast(self, broadcasts, {
       type = bounty_rules.BROADCAST_TYPES.STREAK,

@@ -1,5 +1,5 @@
 -- 服务端唯一入场、出船、身份去重与泊位分配规则（纯 Lua，零引擎依赖）。
--- 同一 accountKey 始终最多拥有一个有效入场与一艘船。玩家席位由本图出生点配置决定。
+-- 同一 accountKey 始终最多拥有一个有效入场与一艘船。多港的玩法席位与海面泊位分别分配。
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
 local combat = require("common.protocol.combat_protocol")
@@ -11,6 +11,7 @@ local harbor_router = require("server.rules.harbor_router")
 local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
+local MULTI_PORT_CAPACITY = 100
 
 local function copy_position(pos)
   if type(pos) ~= "table" then
@@ -58,17 +59,16 @@ local function clone_session_view(session)
   }
 end
 
-local function allocate_berth(state, session)
+local function allocate_berth(state, session, voyageId)
   for _, spawn in ipairs(state.spawnPoints) do
     local extra = session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT and spawn.botSlots or 0
     for slotIndex = 1, spawn.capacity + extra do
       if not spawn.occupants[slotIndex] then
-        local position
         if state.router then
-          position = berth_allocator.choose_port(state.router, session, spawn.headingDeg, state.sessionsByAccount)
-        else
-          position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
+          return spawn, slotIndex, berth_allocator.choose_port(state.router, session, voyageId,
+            spawn.headingDeg, state.sessionsByAccount)
         end
+        local position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
         if position then return spawn, slotIndex, position end
         break
       end
@@ -191,10 +191,18 @@ function session_registry.update_kill_state(state, accountKey, entryId, fields, 
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
-  local spawn, slotIndex, position = allocate_berth(state, session)
+  if state.router then
+    voyageId = voyageId or session.waitingVoyageId or session_registry.next_voyage_id(state)
+  end
+  local spawn, slotIndex, position = allocate_berth(state, session, voyageId)
   if not spawn then
     return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
   end
+  if not position then
+    session.waitingVoyageId = voyageId
+    return false, "waiting_berth"
+  end
+  session.waitingVoyageId = nil
   spawn.occupants[slotIndex] = session.accountKey
   state.occupiedCapacity = state.occupiedCapacity + 1
 
@@ -251,10 +259,16 @@ function session_registry.new(config)
   assert(type(config) == "table", "config must be a table")
   assert(type(config.runId) == "string" and #config.runId > 0, "runId must be a non-empty string")
 
+  local router = config.scene and config.scene.harbors and #config.scene.harbors > 1
+    and harbor_router.new(config.scene) or nil
   local spawns = {}
   local totalCapacity = 0
   for index, item in ipairs(config.spawnPoints or {}) do
     local cap = math.max(0, math.floor(tonumber(item.capacity) or 0))
+    if router then
+      cap = MULTI_PORT_CAPACITY // #config.spawnPoints
+      if index <= MULTI_PORT_CAPACITY % #config.spawnPoints then cap = cap + 1 end
+    end
     local pos = item.position or { x = 0, y = 0, z = 0 }
     spawns[index] = {
       id = tostring(item.id or ("spawn_" .. tostring(index))),
@@ -273,8 +287,7 @@ function session_registry.new(config)
     occupiedCapacity = 0,
     harbor = config.harbor,
     scene = config.scene,
-    router = config.scene and config.scene.harbors and #config.scene.harbors > 1
-      and harbor_router.new(config.scene) or nil,
+    router = router,
     entrySeq = 0,
     voyageSeq = 0,
     sessionsByAccount = {},
@@ -285,8 +298,14 @@ end
 -- 仅给 Studio 机器人扩展逻辑席位，实际建船仍须在本图出生点周围找到空泊位。
 function session_registry.open_bot_slots(state, total)
   local spawn = state.spawnPoints[#state.spawnPoints]
-  if not spawn or spawn.botSlots or total < state.totalCapacity then return nil end
-  spawn.botSlots = total - state.totalCapacity
+  if not spawn or spawn.botSlots then return nil end
+  if state.router then
+    if total > state.totalCapacity then return nil end
+    spawn.botSlots = 0
+  else
+    if total < state.totalCapacity then return nil end
+    spawn.botSlots = total - state.totalCapacity
+  end
   return function() spawn.botSlots = nil end
 end
 
@@ -398,6 +417,7 @@ function session_registry.register_player(state, params, nowSeconds)
 
   local spawned, reason = spawn_ship_for_session(state, session, nowSeconds)
   if not spawned then
+    if session.waitingVoyageId then harbor_router.release(state.router, accountKey) end
     return {
       action = "capacity_full",
       reason = reason,
@@ -434,7 +454,9 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     end
   end
 
-  if not session.voyageId then session.combat = restore_combat(profileData or {}, nowSeconds) end
+  if not session.voyageId and not session.waitingVoyageId then
+    session.combat = restore_combat(profileData or {}, nowSeconds)
+  end
   if session.voyageId or session.combat.death then
     session.recoveryStatus = constants.RECOVERY_STATUS.READY
     session.state = constants.SESSION_STATE.ACTIVE
@@ -448,8 +470,9 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
   end
 
   local spawn = profileData and profileData.revivalSpawn
-  local restoredVoyage = session.combat.shieldUntil and not spawn.voyageEnded and spawn.voyageId or nil
+  local restoredVoyage = spawn and session.combat.shieldUntil and not spawn.voyageEnded and spawn.voyageId or nil
   local spawned, reason = spawn_ship_for_session(state, session, nowSeconds, restoredVoyage)
+  if reason == "waiting_berth" then return { action = reason } end
   if not spawned then
     session.recoveryStatus = constants.RECOVERY_STATUS.FAILED
     return { action = "capacity_full", reason = reason }
@@ -460,6 +483,12 @@ function session_registry.complete_recovery(state, accountKey, profileData, nowS
     session = clone_session_view(session),
     message = build_snapshot_message(session, session.lastRequestId),
   }
+end
+
+function session_registry.waiting_recovery(state)
+  local head = state.router and state.router.waitQueue[1]
+  local session = head and state.sessionsByAccount[head.accountKey]
+  if session and session.waitingVoyageId == head.voyageId then return head.accountKey end
 end
 
 function session_registry.fail_recovery(state, accountKey, nowSeconds)
@@ -604,6 +633,7 @@ function session_registry.mark_disconnected(state, accountKey, nowSeconds)
   if session.state == constants.SESSION_STATE.DISCONNECTED then
     return { action = "ignored", reason = constants.REJECT_REASON.SESSION_NOT_ACTIVE }
   end
+  if state.router then harbor_router.release(state.router, accountKey) end
   session.state = constants.SESSION_STATE.DISCONNECTED
   session.snapshotVersion = session.snapshotVersion + 1
   session.updatedAtSeconds = nowSeconds
@@ -629,6 +659,7 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
   local slotIndex = session.slotIndex
 
   release_berth(state, session)
+  if state.router then harbor_router.release(state.router, accountKey) end
   state.closedEntryIds[entryId] = true
   state.sessionsByAccount[accountKey] = nil
   session.state = constants.SESSION_STATE.LEFT
