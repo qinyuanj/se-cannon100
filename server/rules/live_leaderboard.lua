@@ -387,9 +387,11 @@ function Leaderboard:record_kill(event)
 
   killer.kills = killer.kills + 1
   killer.netKills = killer.kills - killer.deaths
-  killer.earnedBounty = killer.earnedBounty + frozenBounty
-  killer.lifetimeEarnedBounty = killer.lifetimeEarnedBounty + frozenBounty
-  killer.walletBeri = killer.walletBeri + frozenBounty
+  if not event.deferCredit then
+    killer.earnedBounty = killer.earnedBounty + frozenBounty
+    killer.lifetimeEarnedBounty = killer.lifetimeEarnedBounty + frozenBounty
+    killer.walletBeri = killer.walletBeri + frozenBounty
+  end
   update_achieved(killer, BOARDS.KILLS, oldKills, killer.kills, now)
   update_achieved(killer, BOARDS.NET_KILLS, oldNetKills, killer.netKills, now)
   update_achieved(killer, BOARDS.REWARD, oldEarned, killer.earnedBounty, now)
@@ -411,7 +413,8 @@ function Leaderboard:record_kill(event)
   local terminatorAwarded = false
   local terminatorAwardCount = 0
   local killerNewBounty = killer.liveBountyValue
-  if killer.alive then
+  local advancesStreak = killer.alive and event.sameVoyage ~= false
+  if advancesStreak then
     killer.streak = killer.streak + 1
     if killer.streak > killer.maxStreak then
       killer.maxStreak = killer.streak
@@ -442,16 +445,18 @@ function Leaderboard:record_kill(event)
       deathId = event.deathId,
       killerAccountKey = killer.accountKey,
       killerPlayerId = killer.playerId,
+      killerDisplayName = killer.displayName,
       killerColor = "green",
       victimAccountKey = victim.accountKey,
       victimPlayerId = victim.playerId,
+      victimDisplayName = victim.displayName,
       victimColor = "red",
       endedStreak = frozenStreak,
       frozenBounty = frozenBounty,
       nowSeconds = now,
     })
   end
-  if killer.alive and killer.streak >= bounty_rules.RED_NAME_STREAK then
+  if advancesStreak and killer.streak >= bounty_rules.RED_NAME_STREAK then
     local presentation = bounty_rules.streak_presentation(killer.streak)
     push_broadcast(self, broadcasts, {
       type = bounty_rules.BROADCAST_TYPES.STREAK,
@@ -461,6 +466,7 @@ function Leaderboard:record_kill(event)
       prompt = presentation.prompt,
       killerAccountKey = killer.accountKey,
       killerPlayerId = killer.playerId,
+      killerDisplayName = killer.displayName,
       streak = killer.streak,
       multiplier = presentation.multiplier,
       currentBounty = killerNewBounty,
@@ -677,6 +683,18 @@ function Leaderboard:set_player_level(accountKey, newLevel, nowSeconds)
   end
   invalidate(self)
   return { ok = true, changed = true, version = self._version }
+end
+
+-- 正式运行时以主档确认的本次入场到账总额为准，跨服补发只进历史统计。
+function Leaderboard:confirm_earned_bounty(accountKey, amount, nowSeconds)
+  local player = self._players[accountKey]
+  if not player or amount <= player.earnedBounty then return end
+  local delta = amount - player.earnedBounty
+  update_achieved(player, BOARDS.REWARD, player.earnedBounty, amount, nowSeconds)
+  player.earnedBounty = amount
+  player.lifetimeEarnedBounty = player.lifetimeEarnedBounty + delta
+  player.walletBeri = player.walletBeri + delta
+  invalidate(self)
 end
 
 function Leaderboard:apply_wallet_delta(accountKey, deltaBeri)

@@ -319,6 +319,7 @@ end)
 
 describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/粉丝团）", function()
   local activity_view = require("client.rules.activity_panel_view")
+  local images = require("common.assets.custom_image_manifest")
 
   it("七日签到、赞藏订与邀新五档奖励数值与策划真源完全一致", function()
     assert.are.same({ 100, 200, 300, 500, 700, 1000, 1500 }, activity_view.SIGN_IN_REWARDS)
@@ -355,7 +356,7 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
       },
     })
 
-    -- 七日签到：第 1-2 天已领，第 3 天今日可领，第 4-7 天锁定；图标带 gap fallback 标注
+    -- 七日签到：第 1-2 天已领，第 3 天今日可领，第 4-7 天锁定
     assert.are.equal(7, #view.signIn.days)
     assert.are.equal("claimed", view.signIn.days[1].status)
     assert.are.equal("claimed", view.signIn.days[2].status)
@@ -363,14 +364,16 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
     assert.are.equal(300, view.signIn.days[3].rewardDiamonds)
     assert.are.equal("locked", view.signIn.days[4].status)
     assert.is_true(view.signIn.canClaimToday)
-    assert.is_true(view.signIn.isFallbackIcon)
+    assert.is_false(view.signIn.isFallbackIcon)
+    assert.are.equal(images.icon_activity_sign_in_7d, view.signIn.iconUri)
 
     -- 永久任务：点赞/收藏已领，订阅保留待核实态
     assert.are.equal("claimed", view.permanentTasks[1].status)
     assert.are.equal("claimed", view.permanentTasks[2].status)
     assert.are.equal("pending_verification", view.permanentTasks[3].status)
     assert.are.equal("待核实", view.permanentTasks[3].statusLabel)
-    assert.is_true(view.permanentTasks[3].isFallbackIcon)
+    assert.is_false(view.permanentTasks[3].isFallbackIcon)
+    assert.are.equal(images.icon_activity_subscribe, view.permanentTasks[3].iconUri)
 
     -- 邀新未就绪时返回的 0 不得清空已保存的 1 人/3 人已领进度
     assert.is_false(view.invite.shareStatsReady)
@@ -451,6 +454,31 @@ end)
 
 describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", function()
   local broadcast_view = require("client.rules.broadcast_banner_view")
+
+  it("广播优先展示显式同名，保留两个稳定身份、终结先序与旧包名称回退", function()
+    local pair = {
+      {
+        seq = 8, type = "shutdown", killerPlayerId = "one", victimPlayerId = "two",
+        killerDisplayName = "海星", victimDisplayName = "海星", endedStreak = 5, frozenBounty = 12000,
+      },
+      { seq = 9, type = "streak", killerPlayerId = "one", killerDisplayName = "海星", streak = 10 },
+    }
+    local list = broadcast_view.project_server_broadcasts(pair)
+    assert.are.equal("shutdown", list[1].type)
+    assert.are.equal("streak", list[2].type)
+    assert.are.equal("海星", list[1].killerName)
+    assert.are.equal("海星", list[1].victimName)
+    assert.are.equal("海星", list[2].killerName)
+    assert.are.equal("one", pair[1].killerPlayerId)
+    assert.are.equal("two", pair[1].victimPlayerId)
+    local legacy = broadcast_view.project_server_broadcasts({
+      { type = "shutdown", killerAccountKey = "a", killerPlayerId = "p", victimPlayerId = "v" },
+      { type = "streak", killerAccountKey = "a", killerPlayerId = "p", killerDisplayName = "新名" },
+    }, { a = "旧名" })
+    assert.are.equal("旧名", legacy[1].killerName)
+    assert.are.equal("v", legacy[1].victimName)
+    assert.are.equal("新名", legacy[2].killerName)
+  end)
 
   it("船顶五榜称号按固定顺序排列后再排临时称号，且严格比名字大 3 字号、红字金边并显式区分体积与单轴缩放", function()
     local bounty_rules = require("common.domain.bounty_rules")

@@ -1,6 +1,6 @@
 -- 服务端简化船体引擎装配层：创建运动学权威船体、接入操控与碰撞规则并写入权威位姿。
 local constants = require("common.core.constants")
-local harbor_geometry = require("common.domain.harbor_geometry")
+local geometry = require("server.rules.combat_geometry")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local ship_stats = require("common.domain.ship_stats")
 local host_utils = require("server.host.host_utils")
@@ -214,8 +214,9 @@ function ship_body.create(options)
     end
     if x == start.x and z == start.z then return end
     local destination = resolve_world_shore(ship, start, { x = x, y = start.y, z = z })
-    local harbor = runtimeInstance and runtimeInstance.registry.harbor
-    if harbor and harbor_geometry.in_harbor(harbor, start) ~= harbor_geometry.in_harbor(harbor, destination) then
+    local registry = runtimeInstance and runtimeInstance.registry
+    local scene = registry and (registry.scene or registry.harbor)
+    if scene and geometry.in_harbor(scene, start) ~= geometry.in_harbor(scene, destination) then
       return
     end
     ship.position = destination

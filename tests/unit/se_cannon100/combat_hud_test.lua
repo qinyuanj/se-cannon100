@@ -5,179 +5,9 @@ local ballistics = require("common.domain.ballistics")
 local ship_stats = require("common.domain.ship_stats")
 
 local vec = ship_fixture.vector
-local clone_tree
-local screen_position
-
-screen_position = function(node)
-  if not node.Parent or not node.Parent.Kind or not node.Parent.Kind:match("^EUI") then
-    return node.Position
-  end
-  local parent = node.Parent
-  local parentPos = screen_position(parent)
-  local parentAnchor = parent.Anchor or vec(0, 0)
-  return vec(
-    parentPos.x - parent.Size.x * parentAnchor.x + node.Position.x,
-    parentPos.y - parent.Size.y * parentAnchor.y + node.Position.y
-  )
-end
-
-local function make_node(kind, props)
-  local node = {}
-  for key, value in pairs(props or {}) do
-    node[key] = value
-  end
-  node.Kind = kind
-  node._children = {}
-  node._destroyed = false
-  node.OnTouchBegan = signal()
-  node.OnTouchMoved = signal()
-  node.OnTouchEnded = signal()
-  node.OnClicked = signal()
-  node.AncestryChanged = signal()
-  node.Destroying = signal()
-  if kind:match("^EUI") and not node.Anchor then
-    node.Anchor = vec(0.5, 0.5)
-  end
-  node.Position = node.Position or (kind == "EUISceneNode" and vec(0, 0, 0) or vec(0, 0, 0))
-
-  local methods = {}
-  function methods.GetChildren(target)
-    local list = {}
-    for _, child in ipairs(target._children) do
-      if not child._destroyed then list[#list + 1] = child end
-    end
-    return list
-  end
-  function methods.GetDescendants(target)
-    local list = {}
-    local function visit(parent)
-      for _, child in ipairs(parent:GetChildren()) do
-        list[#list + 1] = child
-        visit(child)
-      end
-    end
-    visit(target)
-    return list
-  end
-  function methods.FindFirstChildWhichIsA(target, name)
-    for _, child in ipairs(target:GetChildren()) do
-      if child:IsA(name) then return child end
-    end
-  end
-  function methods.FindFirstChild(target, name, recursive)
-    for _, child in ipairs(target._children) do
-      if not child._destroyed and child.Name == name then return child end
-    end
-    if recursive then
-      for _, child in ipairs(target._children) do
-        if not child._destroyed then
-          local found = child:FindFirstChild(name, true)
-          if found then return found end
-        end
-      end
-    end
-    return nil
-  end
-  function methods.RemoveFromParent(target)
-    target.Parent = nil
-  end
-  function methods.HitTest(target, point)
-    if target._destroyed or target.Visible == false then return false end
-    local anchor = target.Anchor or vec(0.5, 0.5)
-    local pos = screen_position(target)
-    local left = pos.x - target.Size.x * anchor.x
-    local bottom = pos.y - target.Size.y * anchor.y
-    return point.x >= left and point.x <= left + target.Size.x
-      and point.y >= bottom and point.y <= bottom + target.Size.y
-  end
-  function methods.IsA(target, className)
-    if target.Kind == className or className == "Unit" then return true end
-    if className == "BasePart" and (target.Kind == "WorldUnit" or target.Kind == "RenderUnit") then
-      return true
-    end
-    return false
-  end
-  function methods.GetPivot(target)
-    if target._pivot then return target._pivot end
-    if target.WorldPivot then return target.WorldPivot end
-    local p = target.Position or vec(0, 0, 0)
-    return ship_fixture.cframe(p.x, p.y, p.z, math.rad(target.HeadingDeg or 0))
-  end
-  function methods.PivotTo(target, cf)
-    if target.Kind == "ModelUnit" then
-      local old = target:GetPivot()
-      for _, child in ipairs(target:GetChildren()) do
-        child:PivotTo(cf * old:ToObjectSpace(child:GetPivot()))
-      end
-    end
-    target._pivot = cf
-    target.Position = cf.Position
-  end
-  function methods.ScaleTo(target, factor)
-    target.ScaleFactor = (target.ScaleFactor or 1) * factor
-  end
-  function methods.Clone(target)
-    return clone_tree(target)
-  end
-  function methods.Restart(target)
-    assert(target.Kind == "EffectUnit" and not target._destroyed)
-    target.restarts = (target.restarts or 0) + 1
-  end
-  function methods.Destroy(target)
-    if target._destroyed then return end
-    target.Parent = nil
-    target.AncestryChanged:Fire(target, nil)
-    target.Destroying:Fire()
-    local children = target:GetChildren()
-    for _, child in ipairs(children) do child:Destroy() end
-    target.Visible = false
-    target._destroyed = true
-  end
-
-  setmetatable(node, {
-    __index = methods,
-    __newindex = function(target, key, value)
-      if target.Kind == "ModelUnit" and key == "ModelVisible" then error("容器没有 ModelVisible") end
-      if key == "Parent" then
-        local old = methods.Parent
-        if old and old._children then
-          for index, child in ipairs(old._children) do
-            if child == target then table.remove(old._children, index) break end
-          end
-        end
-        methods.Parent = value
-        if value and value._children then
-          value._children[#value._children + 1] = target
-        end
-      else
-        rawset(target, key, value)
-      end
-    end,
-  })
-  if props and props.Parent then
-    local parent = props.Parent
-    node.Parent = nil
-    node.Parent = parent
-  end
-  return node
-end
-
-clone_tree = function(template)
-  local props = {}
-  for key, value in pairs(template) do
-    if key ~= "Parent" and key ~= "_children" and key ~= "_parent" and type(value) ~= "function"
-      and not key:match("^On") and key ~= "Destroying" and key ~= "AncestryChanged" then
-      props[key] = value
-    end
-  end
-  local copy = make_node(template.Kind, props)
-  for _, child in ipairs(template._children) do
-    local childCopy = clone_tree(child)
-    childCopy.Parent = copy
-  end
-  return copy
-end
-
+local scene = require("tests.support.combat_scene")
+local make_node = scene.make_node
+local screen_position = scene.screen_position
 local function rects_overlap(a, b)
   local function bounds(node)
     local anchor = node.Anchor or vec(0.5, 0.5)
@@ -192,123 +22,9 @@ local function rects_overlap(a, b)
 end
 
 local function make_scene()
-  local state = {
-    serverNow = 100,
-    groundHeight = nil,
-    sceneNodes = {},
-    sounds = {},
-    loads = {},
-    shipActions = {},
-    shots = {},
-    controls = {},
-    coreEnabled = { true, true, true, true, true },
-  }
-  local world = make_node("World", { Name = "World" })
-  function world:GetServerTime() return state.serverNow end
-  function world:CreateUnit(kind, props)
-    local node = make_node(kind, props)
-    if node.Parent == nil and not kind:match("^EUI") then node.Parent = world end
-    return node
-  end
-  local worldRoot = world
-
-  local screen = make_node("EUILayout", { Name = "EuiRoot", Size = vec(1920, 1080), Anchor = vec(0, 0), Position = vec(0, 0), Visible = true })
-  local manager = {
-    GetRootNode = function() return screen end,
-    GetDeviceResolution = function() return vec(1920, 1080) end,
-  }
-  local sceneGui
-  sceneGui = {
-    EuiManager = {
-      CreateSceneNodeAtPosition = function(_, position, info)
-        return sceneGui:CreateSceneNodeAtPosition(position, info)
-      end,
-    },
-    CreateSceneNodeAtPosition = function(_, position, info)
-      local node = make_node("EUISceneNode", {
-        Name = (info and info.Name) or "SceneNode", Position = position, Size = vec(100, 30), Visible = true,
-      })
-      state.sceneNodes[#state.sceneNodes + 1] = node
-      return node
-    end,
-  }
-  local assetService = {
-    LoadUnitAssetByData = function(_, uri, overrides)
-      state.loads[#state.loads + 1] = uri
-      local root = make_node("ModelUnit", { Name = "prefab_root", Position = vec(0, 0, 0) })
-      local meshId = uri:find("668de777", 1, true) and "official://mesh/400799" or "official://mesh/90001"
-      local child = make_node("WorldUnit", {
-        Name = "弹体网格", Parent = root, Position = overrides.Position, RenderMeshId = meshId, ModelVisible = true,
-      })
-      return { root, child }
-    end,
-  }
-  local soundService = {
-    PlayLocalSound = function(_, uri, volume, rate)
-      state.sounds[#state.sounds + 1] = { uri = uri, volume = volume, rate = rate }
-    end,
-  }
-  local physics = {
-    Raycast = function(_, origin)
-      if not state.groundHeight then return nil end
-      return { Position = vec(origin.x, state.groundHeight, origin.z) }
-    end,
-  }
-  local input = {
-    stick = vec(0, 0), InputBegan = signal(), InputChanged = signal(), InputEnded = signal(),
-    JoystickStart = signal(), JoystickMove = signal(), JoystickEnd = signal(), WindowFocusReleased = signal(),
-    IsKeyDown = function() return false end,
-    IsMouseButtonPressed = function() return false end,
-    GetLastInputType = function() return nil end,
-    GetJoystickMoveVector = function(target) return target.stick end,
-    GetJoystickMoveLength = function(target) return target.stick.Magnitude end,
-    ConvertUIToScreenPosition = function(_, point) return vec(point.x / 2, (1080 - point.y) / 2) end,
-  }
-  local services = {
-    RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = signal() },
-    World = world, CameraService = { LiveCamera = { CFrame = ship_fixture.cframe(0, 20, 30, 0) } },
-    UserInputService = input, Players = { LocalPlayer = { PlayerGui = { EuiManager = manager } } },
-    SceneGui = sceneGui, AssetService = assetService, SoundService = soundService, PhysicsService = physics,
-    StarterGui = {
-      GetCoreGuiEnabled = function(_, kind) return state.coreEnabled[kind] ~= false end,
-      SetCoreGuiEnabled = function(_, kind, enabled) state.coreEnabled[kind] = enabled end,
-    },
-  }
-  local env
-  env = setmetatable({
-    game = { GetService = function(_, name) return services[name] end, CreateUnit = world.CreateUnit },
-    Vector2 = { New = vec }, Vector3 = { New = vec },
-    CFrame = {
-      New = ship_fixture.cframe,
-      FromEulerAnglesYXZ = function(_, yaw) return ship_fixture.cframe(0, 0, 0, yaw) end,
-      LookAlong = function(pos, dir) return ship_fixture.cframe(pos.x, pos.y, pos.z, math.atan(dir.x, dir.z)) end,
-    },
-    Quaternion = { FromEulerAngles = function(x, y, z) return { x = x, y = y, z = z } end },
-    RaycastParams = { New = function() return {} end },
-    Color = { New = function(...) return { ... } end },
-    Enums = {
-      CoreGuiType = { All = 0, Joystick = 1, JumpButton = 2, RollButton = 3, RushButton = 4, LiftButton = 5 },
-      EUITextHorizontalAlignment = { Left = 0, Center = 1 }, EUITextVerticalAlignment = { Center = 1 },
-      KeyCode = { Escape = 27, W = 87, A = 65, S = 83, D = 68 }, CameraMode = { FOLLOW = 1 },
-      UserInputState = { Cancel = 3 }, UserInputType = { None = 0, MouseButton1 = 1, Keyboard = 6, Touch = 7 },
-      RaycastFilterType = { Include = 1, Exclude = 2 }, EUIProgressDirection = { Normal = 0 },
-    },
-  }, { __index = _G })
-  env._G = env
-  env.require = function(name)
-    if name:match("^client%.host%.") then
-      return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
-    end
-    return require(name)
-  end
-
-  local hull = make_node("WorldUnit", {
-    Name = constants.SHIP_UNIT_NAME_PREFIX .. "v1", Position = vec(50, 0, 50), ModelVisible = true,
-  })
-  hull.Parent = worldRoot
-  local island = make_node("WorldUnit", { Name = "海岛2", Position = vec(150, 0, 150) })
-  island.Parent = worldRoot
-
+  local s = scene.create()
+  local env, world, worldRoot, screen, state = s.env, s.world, s.world, s.screen, s.state
+  local input, hull, island, sceneGui = s.input, s.hull, s.island, s.sceneGui
   local presentation = env.require("client.host.ship_presentation")
   local shipPresentation = presentation.create({ appearanceAdapter = presentation.create_simplified_hull_adapter() })
   local shop_panel = env.require("client.host.shop_panel")
@@ -409,44 +125,44 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_false(s.combatHud.combatState:now().inHarbor)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.nearbyHpBars)
     assert.are.same(berth, s.snapshot.shipPosition)
-    local scene = require("common.domain.scene_config").get_scene()
-    for _, gate in ipairs(scene.harbor.gates) do
+    local single = require("common.domain.scene_config").get_scene()
+    for _, gate in ipairs(single.harbor.gates) do
       s.hull:PivotTo(ship_fixture.cframe((gate.a.x + gate.b.x) / 2, 0, (gate.a.z + gate.b.z) / 2, 0))
       s.tick(0.05)
       assert.is_true(s.combatHud.combatState:now().inHarbor)
     end
   end)
 
-  it("保留武器按钮与商店坐标，五弹位顺序正确且所有交互区互不遮挡", function()
+  it("右下动作按主屏规格排布并保留取消热区，五弹位顺序正确且所有交互区互不遮挡", function()
     local s = make_scene()
     local buttons = s.shipPresentation.get_weapon_buttons()
     local cannon, torpedo, cancel = buttons.cannon, buttons.torpedo, buttons.cancel
-    assert.is_near(1653.24, cannon.Position.x, 0.01)
-    assert.is_near(259.74, cannon.Position.y, 0.01)
-    assert.is_near(1449.66, torpedo.Position.x, 0.01)
-    assert.is_near(224.64, torpedo.Position.y, 0.01)
-    assert.is_near(1554.96, cancel.Position.x, 0.01)
+    assert.is_near(1822, screen_position(cannon).x, 0.01)
+    assert.is_near(98, screen_position(cannon).y, 0.01)
+    assert.is_near(1686, screen_position(torpedo).x, 0.01)
+    assert.is_near(84, screen_position(torpedo).y, 0.01)
+    assert.is_near(1554.96, screen_position(cancel).x, 0.01)
     assert.is_near(245.7, cancel.Size.x, 0.01)
     assert.is_near(95.472, cancel.Size.y, 0.01)
 
-    local b2 = s.screen:FindFirstChild("btn_弹位_2", true)
-    local b1 = s.screen:FindFirstChild("btn_弹位_1", true)
-    local b3 = s.screen:FindFirstChild("btn_弹位_3", true)
-    local b4 = s.screen:FindFirstChild("btn_弹位_4", true)
-    local b5 = s.screen:FindFirstChild("btn_弹位_5", true)
+    local b2 = s.screen:FindFirstChild("btn_ammoSlot_1", true)
+    local b1 = s.screen:FindFirstChild("btn_ammoSlot_2", true)
+    local b3 = s.screen:FindFirstChild("btn_ammoSlot_3", true)
+    local b4 = s.screen:FindFirstChild("btn_ammoSlot_4", true)
+    local b5 = s.screen:FindFirstChild("btn_ammoSlot_5", true)
     assert.is_true(b2.Position.x < b1.Position.x and b1.Position.x < b3.Position.x)
     assert.is_true(b3.Position.x < b4.Position.x and b4.Position.x < b5.Position.x)
-    assert.is_true(b2:FindFirstChild("img_弹位锁").Visible)
-    assert.is_false(b1:FindFirstChild("img_弹位锁").Visible)
+    assert.is_true(b2:FindFirstChild("img_ammoLock_1").Visible)
+    assert.is_false(b1:FindFirstChild("img_ammoLock_2").Visible)
     for index, name in ipairs({ "实心弹", "霰弹", "链弹", "爆破弹", "燃烧弹" }) do
       local button = ({ b2, b1, b3, b4, b5 })[index]
-      local label = s.screen:FindFirstChild("label_弹种_" .. index, true)
+      local label = s.screen:FindFirstChild("label_ammoName_" .. index, true)
       assert.are.equal(name, label.Text)
-      assert.are.equal(button.Position.x, label.Position.x)
+      assert.is_near(screen_position(button).x, screen_position(label).x + label.Size.x / 2, 0.001)
       assert.is_false(label.TouchEnabled)
     end
 
-    local sprint = s.screen:FindFirstChild("btn_冲刺", true)
+    local sprint = s.screen:FindFirstChild("btn_sprint", true)
     local shopRect = s.shopPanel.rootNode
     local wasdRect = { Position = vec(170, 170), Size = vec(340, 340), Anchor = vec(0.5, 0.5) }
     local interactive = { sprint, b2, b1, b3, b4, b5 }
@@ -463,16 +179,17 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local overlay = s.screen:FindFirstChild("overlay_火炮冷却", true)
     assert.is_not_nil(overlay)
     assert.is_false(overlay.TouchEnabled)
-    assert.is_false(overlay:FindFirstChild("ring_装填遮罩").TouchEnabled)
+    assert.is_false(overlay:FindFirstChild("ring_cannonCD").TouchEnabled)
   end)
 
   it("战斗面板重建时回收武器按钮下的旧遮罩，每个按钮只留一个", function()
     local s = make_scene()
     local buttons = s.shipPresentation.get_weapon_buttons()
     local old = buttons.cannon:FindFirstChild("overlay_火炮冷却")
-    s.screen:FindFirstChild("panel_战斗HUD", true):Destroy()
+    s.screen:FindFirstChild("panel_m3HudRoot", true):Destroy()
     s.tick(0.1)
     assert.is_true(old._destroyed)
+    buttons = s.shipPresentation.get_weapon_buttons()
     for _, weapon in ipairs({ "cannon", "torpedo" }) do
       local count = 0
       for _, node in ipairs(buttons[weapon]:GetChildren()) do
@@ -493,13 +210,13 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_near(4, d.cannonCooldown, 1e-6)
     assert.is_true(d.sprintActive)
     assert.is_near(3, d.sprintRemaining, 1e-6)
-    local cdText = s.screen:FindFirstChild("overlay_火炮冷却", true):FindFirstChild("label_冷却秒数")
+    local cdText = s.screen:FindFirstChild("overlay_火炮冷却", true):FindFirstChild("label_冷却秒数_cannon")
     assert.is_true(cdText.Visible)
     assert.are.equal("4.0", cdText.Text)
 
     local cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = screen_position(cannon) })
     assert.are.equal(1, #s.state.shots)
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 105 })
     s.tick(0.7)
@@ -519,8 +236,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_true(s.combatHud.combatState:now().inHarbor)
     assert.is_truthy(s.screen:FindFirstChild("label_战斗状态", true).Text:find("港内", 1, true))
     cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 2, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 2, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 2, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 2, EndedPosition = screen_position(cannon) })
     assert.are.equal(2, #s.state.shots)
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "in_harbor" })
     assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("港内禁攻", 1, true))
@@ -562,11 +279,11 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
 
   it("锁定弹位拦截不发送，冲刺与已购切弹走 send_ship_action 且未回执不伪造状态", function()
     local s = make_scene()
-    s.screen:FindFirstChild("btn_弹位_2", true).OnClicked:Fire()
+    s.screen:FindFirstChild("btn_ammoSlot_1", true).OnClicked:Fire()
     assert.are.equal(0, #s.state.shipActions)
     assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
 
-    s.screen:FindFirstChild("btn_冲刺", true).OnClicked:Fire()
+    s.screen:FindFirstChild("btn_sprint", true).OnClicked:Fire()
     assert.are.same({ { action = "sprint" } }, s.state.shipActions)
     assert.is_false(s.combatHud:get_debug_snapshot().sprintActive)
     s.hooks.onWeaponReceipt(s.runtime, { action = "sprint", accepted = false, reason = "cooldown", cooldownUntil = 106 })
@@ -581,13 +298,13 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
 
     s.apply_combat({ ammoId = 4, ownedAmmo = { 1 } })
     local cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 5, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 5, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 5, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 5, EndedPosition = screen_position(cannon) })
     assert.are.equal(0, #s.state.shots)
     assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
 
     s.apply_combat({ ammoId = 1, ownedAmmo = { 1, 2 } })
-    s.screen:FindFirstChild("btn_弹位_2", true).OnClicked:Fire()
+    s.screen:FindFirstChild("btn_ammoSlot_1", true).OnClicked:Fire()
     assert.are.same({ action = "select_ammo", ammoId = 2 }, s.state.shipActions[#s.state.shipActions])
     assert.are.equal(1, s.combatHud:get_debug_snapshot().selectedAmmoId)
     s.apply_combat({ ammoId = 2 })
@@ -604,8 +321,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local cannon = buttons.cannon
     s.hull:PivotTo(ship_fixture.cframe(50, 0, 50, 0))
     s.tick(0.03)
-    cannon.OnTouchBegan:Fire({ TouchID = 9, BeganPosition = cannon.Position })
-    local dragPoint = vec(cannon.Position.x + 45, cannon.Position.y)
+    cannon.OnTouchBegan:Fire({ TouchID = 9, BeganPosition = screen_position(cannon) })
+    local dragPoint = vec(screen_position(cannon).x + 45, screen_position(cannon).y)
     cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = dragPoint })
     local aim = s.shipPresentation.weaponPreview:now()
     assert.is_not_nil(aim)
@@ -632,8 +349,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_near(1.2, s.combatHud:get_debug_snapshot().preview.target.y, 1e-6)
     s.state.groundHeight = nil
 
-    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = buttons.cancel.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 9, EndedPosition = buttons.cancel.Position })
+    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = screen_position(buttons.cancel) })
+    cannon.OnTouchEnded:Fire({ TouchID = 9, EndedPosition = screen_position(buttons.cancel) })
     assert.are.equal(0, #s.state.shots)
     assert.is_nil(s.combatHud:get_debug_snapshot().preview)
     assert.is_false(find_scene_node(s.state, "hud_落点准星").Visible)

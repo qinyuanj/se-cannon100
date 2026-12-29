@@ -246,7 +246,8 @@ function broadcast_banner_view.build_kill_broadcasts(event)
   return banners
 end
 
-local function resolve_display_name(nameMap, accountKey, fallbackPlayerId)
+local function resolve_display_name(displayName, nameMap, accountKey, fallbackPlayerId)
+  if type(displayName) == "string" and displayName ~= "" then return displayName end
   if type(nameMap) == "table" and accountKey ~= nil and nameMap[accountKey] ~= nil then
     return nameMap[accountKey]
   end
@@ -266,11 +267,11 @@ function broadcast_banner_view.project_server_broadcasts(serverBroadcasts, displ
     local payload = serverBroadcasts[index]
     if type(payload) == "table" then
       local killerName = resolve_display_name(
-        displayNamesByAccount, payload.killerAccountKey, payload.killerPlayerId
+        payload.killerDisplayName, displayNamesByAccount, payload.killerAccountKey, payload.killerPlayerId
       )
       if payload.type == bounty_rules.BROADCAST_TYPES.SHUTDOWN then
         local victimName = resolve_display_name(
-          displayNamesByAccount, payload.victimAccountKey, payload.victimPlayerId
+          payload.victimDisplayName, displayNamesByAccount, payload.victimAccountKey, payload.victimPlayerId
         )
         banners[#banners + 1] = build_shutdown_banner(
           killerName,

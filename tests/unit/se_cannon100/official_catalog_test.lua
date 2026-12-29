@@ -5,7 +5,7 @@ local ROOT = fs.repo_root()
 local CSV_INDEX_REL_PATH = "/tests/fixtures/se_cannon100/official_catalog_csv_index.csv"
 local CSV_SOURCE_REL_DIR = "/.teamai/docs/eggy-se/assets"
 
--- #53 正式图片上传回执（m2-53-publish/verified.json）。
+-- 独立对照 #53 的 30 份回执和 #74 两张活动图的发布回执。
 local VERIFIED_ICON_URIS = {
   icon_skill_28 = "custom://0h956LeFk6ujISitN",
   icon_skill_29 = "custom://0h956cPuNoLx0Bti2",
@@ -37,6 +37,8 @@ local VERIFIED_ICON_URIS = {
   icon_goods_skin_08 = "custom://0h956s5Ec4d47x192",
   icon_goods_skin_09 = "custom://0h956sNPkSAGwgDyK",
   icon_goods_skin_10 = "custom://0h956tCPko9vv4nr2",
+  icon_activity_sign_in_7d = "custom://0h9AalMwL2n83WTWP",
+  icon_activity_subscribe = "custom://0h9Aaq21hUdU0a8ti",
 }
 
 local function load_official_asset_index()
@@ -109,6 +111,11 @@ local function cross_check_local_source(csvIndex)
 end
 
 describe("common.assets.official_catalog", function()
+  it("自定义图片清单逐键匹配 32 份发布回执", function()
+    local images = require("common.assets.custom_image_manifest")
+    assert.are.same(VERIFIED_ICON_URIS, images)
+  end)
+
   it("自定义图片来源拒绝官方图、临时图、空标识、文件路径和未登记的图片别名", function()
     local icon = official_catalog.get_entry("icon_skill_27")
     icon.source = official_catalog.SOURCES.CUSTOM_IMAGE
@@ -134,24 +141,23 @@ describe("common.assets.official_catalog", function()
     for _, invalid in ipairs({ "custmp://example", "official://mesh/1", "custom://", "icons/28.png" }) do
       assert.are.equal(VERIFIED_ICON_URIS[key], official_catalog.icon_uri(key, { [key] = invalid }))
     end
-    assert.are.equal("official://image/31004", official_catalog.icon_uri("icon_activity_sign_in_7d"))
-    assert.are.equal("official://image/11041", official_catalog.icon_uri("icon_activity_subscribe"))
     assert.are.equal("official://image/14118", official_catalog.icon_uri("icon_skill_10"))
   end)
 
-  it("升阶技能、配件和皮肤的正式图片逐键匹配上传回执", function()
+  it("升阶技能、配件、皮肤和活动的正式图片逐键匹配上传回执", function()
     local keys = {}
     for key in pairs(VERIFIED_ICON_URIS) do
       keys[#keys + 1] = key
     end
     table.sort(keys)
-    assert.are.equal(30, #keys)
+    assert.are.equal(32, #keys)
 
     local seen = {}
     for _, key in ipairs(keys) do
       local entry = official_catalog.get_entry(key)
       assert.is_not_nil(entry, key)
       assert.are.equal(VERIFIED_ICON_URIS[key], entry.assetUri, key)
+      assert.are.equal(VERIFIED_ICON_URIS[key], official_catalog.icon_uri(key), key)
       assert.are.equal(official_catalog.STATUSES.SELECTED, entry.status)
       assert.are.equal(official_catalog.SOURCES.CUSTOM_IMAGE, entry.source)
       assert.are.equal(official_catalog.ASSET_TYPES.IMAGE, entry.assetType)
@@ -382,11 +388,10 @@ describe("common.assets.official_catalog", function()
     local m3Gaps = official_catalog.list_gaps("M3")
 
     assert.are.equal(114, summary.total)
-    assert.are.equal(112, summary.selected)
-    assert.are.equal(2, summary.gap)
-    assert.are.same({ M1 = 0, M2 = 0, M3 = 2 }, summary.gapsByMilestone)
-    assert.are.equal("icon_activity_sign_in_7d", allGaps[1].key)
-    assert.are.equal("icon_activity_subscribe", allGaps[2].key)
+    assert.are.equal(114, summary.selected)
+    assert.are.equal(0, summary.gap)
+    assert.are.same({ M1 = 0, M2 = 0, M3 = 0 }, summary.gapsByMilestone)
+    assert.are.same({ total = 7, selected = 7, gap = 0 }, summary.byCategory[c.UI_ICON_ACTIVITY])
     assert.are.equal(summary.gap, #allGaps)
     assert.are.equal(summary.gapsByMilestone.M1, #m1Gaps)
     assert.are.equal(summary.gapsByMilestone.M1 + summary.gapsByMilestone.M2, #m2Gaps)

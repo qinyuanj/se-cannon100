@@ -11,8 +11,11 @@ local TIME_EPSILON = 1e-9
 
 function projectile.valid_target(scene, point)
   if point.y == scene.sea.y then return true end
-  local chest = { position = scene.island.chest, headingDeg = 0 }
-  return geometry.hull_distance_squared(point, chest, CHEST_SIZE) == 0
+  for _, island in ipairs(scene.islands or { scene.island }) do
+    if island.chest and geometry.hull_distance_squared(point, { position = island.chest, headingDeg = 0 },
+      CHEST_SIZE) == 0 then return true end
+  end
+  return false
 end
 
 local function lerp(a, b, t)
@@ -56,7 +59,7 @@ local function ship_contact(ship, a, b, startRatio, endRatio)
 end
 
 local function first_contact(frame, path, a, b, startRatio, endRatio, startTime, endTime, ignoreChests)
-  local harbor = frame.scene.harbor
+  local harbor = frame.scene.gates and frame.scene or frame.scene.harbor
   local contactCeiling = path.contactCeiling
   if contactCeiling and a.y > contactCeiling and b.y > contactCeiling then
     -- 高于全部候选舰且没有边界、门线或宝箱时，只剩可能高出船顶的地形需要扫掠。
@@ -106,7 +109,7 @@ local function first_contact(frame, path, a, b, startRatio, endRatio, startTime,
       if contact then
         local contactRatio = startRatio + (endRatio - startRatio) * contact
         local center = afterDrift and ship.driftPose.position or original_pose(ship, contactRatio).position
-        if not geometry.in_harbor(harbor, center) then consider(contact, "ship", ship) end
+        if not geometry.in_harbor(frame.scene, center) then consider(contact, "ship", ship) end
       end
     end
   end
@@ -194,7 +197,7 @@ local function salvo_path(frame, shot)
       end
     end
   end
-  for _, gate in ipairs(frame.scene.harbor.gates) do
+  for _, gate in ipairs(frame.scene.gates or frame.scene.harbor.gates) do
     if minX <= math.max(gate.a.x, gate.b.x) and maxX >= math.min(gate.a.x, gate.b.x)
       and minZ <= math.max(gate.a.z, gate.b.z) and maxZ >= math.min(gate.a.z, gate.b.z) then
       path.nearGate = true
