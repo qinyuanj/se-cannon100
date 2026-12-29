@@ -530,10 +530,12 @@ function Invoke-M3Group {
   $clientProbeLoaded = $false
   $helmStarted = $false
   $startedPlay = $false
+  $stageDeployAttempted = $false
   $stNow = $null
   try {
     Write-Host "[M3] 部署 $ScenarioName $SizeValue scope=$Scope"
     Set-M1Stage $script:stage $Scope $false -FullTier:(-not $Initial) -Persistent:$Persistent
+    $stageDeployAttempted = $true
     Install-M1Build $script:stage | Out-Null
     if ((Get-EditorStatus).editor_state -ne "idle") { throw "部署后编辑器不是空闲编辑态" }
 
@@ -709,20 +711,22 @@ function Invoke-M3Group {
         Write-Warning "[M3] 退出或日志核对失败 $_"
       }
     }
-    try {
-      $restoredBuild = $false
-      for ($restoreTry = 0; $restoreTry -lt 3 -and -not $restoredBuild; $restoreTry++) {
-        try {
-          Install-M1Build $repo -Restore | Out-Null
-          $restoredBuild = $true
-        } catch {
-          if ($restoreTry -ge 2) { throw }
-          Start-Sleep -Seconds 2
+    if ($stageDeployAttempted) {
+      try {
+        $restoredBuild = $false
+        for ($restoreTry = 0; $restoreTry -lt 3 -and -not $restoredBuild; $restoreTry++) {
+          try {
+            Install-M1Build $repo -Restore | Out-Null
+            $restoredBuild = $true
+          } catch {
+            if ($restoreTry -ge 2) { throw }
+            Start-Sleep -Seconds 2
+          }
         }
+      } catch {
+        $script:report.restore_error = [string]$_
+        Write-Warning "[M3] 恢复仓库版本失败 $_"
       }
-    } catch {
-      $script:report.restore_error = [string]$_
-      Write-Warning "[M3] 恢复仓库版本失败 $_"
     }
   }
   $exitOk = $script:report.exitCheck -and $script:report.exitCheck.trace -eq "FRESH_COMPLETE" -and
