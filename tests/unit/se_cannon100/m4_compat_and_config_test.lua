@@ -1,5 +1,6 @@
 local profile_schema = require("server.rules.profile_schema")
 local schema_compat = require("common.domain.schema_compat")
+local config_snapshot_guard = require("server.rules.config_snapshot_guard")
 
 local function make_valid_v2_profile()
   return {
@@ -605,5 +606,724 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_true(migratedV1.ok)
     local validV1, errV1 = profile_schema.validate_profile(migratedV1.profile)
     assert.is_true(validV1, tostring(errV1))
+  end)
+end)
+
+local function make_signal()
+  local listeners = {}
+  local nextId = 0
+  return {
+    Connect = function(_self, fn)
+      nextId = nextId + 1
+      local id = nextId
+      listeners[id] = fn
+      return {
+        connected = true,
+        Disconnect = function(conn)
+          conn.connected = false
+          listeners[id] = nil
+        end,
+      }
+    end,
+    Fire = function(_self, ...)
+      local ids = {}
+      for id in pairs(listeners) do
+        ids[#ids + 1] = id
+      end
+      table.sort(ids)
+      for _, id in ipairs(ids) do
+        local fn = listeners[id]
+        if fn then
+          fn(...)
+        end
+      end
+    end,
+    listener_count = function(_self)
+      local n = 0
+      for _ in pairs(listeners) do
+        n = n + 1
+      end
+      return n
+    end,
+  }
+end
+
+local function make_fake_config_service(initialPublished, options)
+  local opts = options or {}
+  local isStudio = opts.isStudio == true
+  local published = schema_compat.deep_copy(initialPublished or {}, false)
+  local playerBuckets = schema_compat.deep_copy(opts.playerBuckets or {}, false)
+  local testingOverrides = {}
+  local snapshots = {}
+  local calls = {
+    getConfig = 0,
+    getConfigForPlayer = 0,
+    refresh = 0,
+    setTesting = 0,
+    clearTesting = 0,
+  }
+  local faults = {
+    failNextGetConfig = nil,
+    failNextRefresh = nil,
+    silentFailNextRefresh = false,
+    failGetValueKey = nil,
+  }
+
+  local function materialize_for(playerKey)
+    local merged = schema_compat.deep_copy(published, false)
+    if playerKey and playerBuckets[playerKey] then
+      for k, v in pairs(playerBuckets[playerKey]) do
+        merged[k] = schema_compat.deep_copy(v, false)
+      end
+    end
+    return merged
+  end
+
+  local function create_snapshot(playerKey)
+    local data = materialize_for(playerKey)
+    local valueSignals = {}
+    local updateSignal = make_signal()
+    local snap = {
+      Outdated = false,
+      UpdateAvailable = updateSignal,
+      _playerKey = playerKey,
+      _data = data,
+      _valueSignals = valueSignals,
+    }
+    function snap:GetValue(key)
+      if faults.failGetValueKey == key then
+        error("simulated GetValue error for " .. tostring(key))
+      end
+      if isStudio and testingOverrides[key] ~= nil then
+        return schema_compat.deep_copy(testingOverrides[key], false)
+      end
+      return schema_compat.deep_copy(self._data[key], false)
+    end
+    function snap:GetValueChangedSignal(key)
+      if not self._valueSignals[key] then
+        self._valueSignals[key] = make_signal()
+      end
+      return self._valueSignals[key]
+    end
+    function snap:Refresh()
+      calls.refresh = calls.refresh + 1
+      if faults.failNextRefresh then
+        local msg = faults.failNextRefresh
+        faults.failNextRefresh = nil
+        error(msg)
+      end
+      if faults.silentFailNextRefresh then
+        faults.silentFailNextRefresh = false
+        -- 模拟静默未刷新成功：Outdated 保持 true
+        return
+      end
+      local oldData = self._data
+      local fresh = materialize_for(self._playerKey)
+      -- 严格模拟 SE 原地刷新且无返回值
+      for k in pairs(oldData) do
+        oldData[k] = nil
+      end
+      for k, v in pairs(fresh) do
+        oldData[k] = v
+      end
+      self.Outdated = false
+    end
+    snapshots[#snapshots + 1] = snap
+    return snap
+  end
+
+  local service = {
+    _calls = calls,
+    _faults = faults,
+    _snapshots = snapshots,
+    _testingOverrides = testingOverrides,
+  }
+
+  function service:GetConfigAsync()
+    calls.getConfig = calls.getConfig + 1
+    if faults.failNextGetConfig then
+      local msg = faults.failNextGetConfig
+      faults.failNextGetConfig = nil
+      error(msg)
+    end
+    return create_snapshot(nil)
+  end
+
+  function service:GetConfigForPlayerAsync(player)
+    calls.getConfigForPlayer = calls.getConfigForPlayer + 1
+    if faults.failNextGetConfig then
+      local msg = faults.failNextGetConfig
+      faults.failNextGetConfig = nil
+      error(msg)
+    end
+    local key = type(player) == "table" and (player.UserId or player.accountKey) or tostring(player)
+    return create_snapshot(key)
+  end
+
+  function service:SetTestingValue(key, value)
+    calls.setTesting = calls.setTesting + 1
+    if not isStudio then
+      return
+    end
+    local oldValue = testingOverrides[key]
+    testingOverrides[key] = schema_compat.deep_copy(value, false)
+    for _, snap in ipairs(snapshots) do
+      local sig = snap._valueSignals[key]
+      if sig then
+        sig:Fire(value, oldValue ~= nil and oldValue or snap._data[key])
+      end
+    end
+  end
+
+  function service:ClearTestingValue(key)
+    calls.clearTesting = calls.clearTesting + 1
+    if not isStudio then
+      return
+    end
+    local oldValue = testingOverrides[key]
+    testingOverrides[key] = nil
+    for _, snap in ipairs(snapshots) do
+      local sig = snap._valueSignals[key]
+      if sig then
+        sig:Fire(snap._data[key], oldValue)
+      end
+    end
+  end
+
+  function service:publish_backend_update(newPublished)
+    published = schema_compat.deep_copy(newPublished, false)
+    for _, snap in ipairs(snapshots) do
+      snap.Outdated = true
+      snap.UpdateAvailable:Fire()
+    end
+  end
+
+  return service
+end
+
+local function make_combat_config_schema()
+  return {
+    configVersion = { type = "integer", required = true, min = 1, default = 1 },
+    cannonReloadSeconds = { type = "number", required = true, min = 0.5, max = 10.0, default = 2.0 },
+    bountyMultiplier = { type = "number", required = true, min = 0.5, max = 5.0, default = 1.0 },
+    reviveBaseSeconds = { type = "integer", required = true, min = 5, max = 60, default = 10 },
+    enableNewHarborBanner = { type = "boolean", required = false, default = false },
+  }
+end
+
+describe("server.rules.config_snapshot_guard (ConfigService 快照热更新守卫)", function()
+  it("初始加载物化不可变冻结快照，支持按玩家分桶与 UpdateAvailable 后 Refresh 原地刷新隔离", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+      enableNewHarborBanner = false,
+    }, {
+      playerBuckets = {
+        p_vip = { bountyMultiplier = 1.5 },
+      },
+    })
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+    })
+
+    local loaded = guard:load(100)
+    assert.is_true(loaded.ok)
+    assert.is_false(loaded.usedDefaultsFallback)
+    assert.are.equal(1, loaded.snapshot.version)
+    assert.are.equal(1, loaded.snapshot.configVersion)
+    assert.are.equal(2.0, loaded.snapshot.values.cannonReloadSeconds)
+    assert.are.equal(1.0, guard:get_value("bountyMultiplier"))
+    assert.is_false(guard:has_update_available())
+
+    -- 冻结快照防外部篡改
+    local snapV1 = guard:get_active_snapshot()
+    local mutateOk = pcall(function()
+      snapV1.values.cannonReloadSeconds = 999
+    end)
+    assert.is_false(mutateOk)
+    assert.are.equal(2.0, snapV1.values.cannonReloadSeconds)
+
+    -- 后台发布新配置：触发 UpdateAvailable，刷新前活动快照仍为 V1
+    service:publish_backend_update({
+      configVersion = 2,
+      cannonReloadSeconds = 1.5,
+      bountyMultiplier = 2.0,
+      reviveBaseSeconds = 12,
+      enableNewHarborBanner = true,
+    })
+    assert.is_true(guard:has_update_available())
+    assert.are.equal(1, guard:get_active_snapshot().version)
+    assert.are.equal(2.0, guard:get_value("cannonReloadSeconds"))
+
+    -- 显式 Refresh：底层原地刷新不会污染先前物化的 snapV1
+    local refreshed = guard:refresh(120)
+    assert.is_true(refreshed.ok)
+    assert.is_true(refreshed.changed)
+    assert.is_false(refreshed.retainedLastKnownGood)
+    assert.are.equal(2, refreshed.snapshot.version)
+    assert.are.equal(2, refreshed.snapshot.configVersion)
+    assert.are.equal(1.5, guard:get_value("cannonReloadSeconds"))
+    assert.are.equal(2.0, guard:get_value("bountyMultiplier"))
+    assert.is_false(guard:has_update_available())
+
+    -- 原 snapV1 保持不可变，未被底层原地 Refresh 污染
+    assert.are.equal(1, snapV1.version)
+    assert.are.equal(2.0, snapV1.values.cannonReloadSeconds)
+    assert.are.equal(1.0, snapV1.values.bountyMultiplier)
+
+    -- 按玩家分桶加载
+    local playerGuard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+    })
+    local playerLoaded = playerGuard:load_for_player({ UserId = "p_vip" }, 125)
+    assert.is_true(playerLoaded.ok)
+    assert.are.equal(1.5, playerGuard:get_value("bountyMultiplier"))
+
+    -- 销毁释放信号监听
+    guard:dispose()
+    playerGuard:dispose()
+    assert.are.equal(0, service._snapshots[1].UpdateAvailable:listener_count())
+  end)
+
+  it("Refresh 抛错、静默保持 Outdated、GetValue 异常或新值不合规时完整保留上次可用快照", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    })
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+    })
+    assert.is_true(guard:load(10).ok)
+    local lastGood = guard:get_active_snapshot()
+
+    -- 失败 1：Refresh 抛错
+    service:publish_backend_update({
+      configVersion = 2,
+      cannonReloadSeconds = 1.8,
+      bountyMultiplier = 1.2,
+      reviveBaseSeconds = 12,
+    })
+    service._faults.failNextRefresh = "datastore_timeout"
+    local r1 = guard:refresh(20)
+    assert.is_false(r1.ok)
+    assert.is_true(r1.retainedLastKnownGood)
+    assert.are.equal(config_snapshot_guard.REASONS.REFRESH_ERROR, r1.reason)
+    assert.are.equal(lastGood, guard:get_active_snapshot())
+    assert.are.equal(1, guard:get_active_snapshot().version)
+    assert.are.equal(2.0, guard:get_value("cannonReloadSeconds"))
+
+    -- 失败 2：Refresh 未抛错但 Outdated 仍为 true（静默失败）
+    service._faults.silentFailNextRefresh = true
+    local r2 = guard:refresh(25)
+    assert.is_false(r2.ok)
+    assert.is_true(r2.retainedLastKnownGood)
+    assert.are.equal(config_snapshot_guard.REASONS.SNAPSHOT_STILL_OUTDATED, r2.reason)
+    assert.are.equal(lastGood, guard:get_active_snapshot())
+
+    -- 失败 3：GetValue 抛错
+    service._faults.failGetValueKey = "bountyMultiplier"
+    local r3 = guard:refresh(30)
+    assert.is_false(r3.ok)
+    assert.is_true(r3.retainedLastKnownGood)
+    assert.are.equal(config_snapshot_guard.REASONS.GET_VALUE_ERROR, r3.reason)
+    assert.are.equal(lastGood, guard:get_active_snapshot())
+    service._faults.failGetValueKey = nil
+
+    -- 失败 4：后台发布了越界/缺失必填键的配置，拒绝切换并保留 V1
+    service:publish_backend_update({
+      configVersion = 3,
+      cannonReloadSeconds = 0.01, -- 低于 min=0.5
+      bountyMultiplier = 1.5,
+      reviveBaseSeconds = 10,
+    })
+    local r4 = guard:refresh(35)
+    assert.is_false(r4.ok)
+    assert.is_true(r4.retainedLastKnownGood)
+    assert.are.equal(config_snapshot_guard.REASONS.VALIDATION_FAILED, r4.reason)
+    assert.are.equal(1, guard:get_active_snapshot().version)
+    assert.are.equal(2.0, guard:get_value("cannonReloadSeconds"))
+
+    local stats = guard:get_stats()
+    assert.are.equal(4, stats.refreshFailureCount)
+    assert.are.equal(4, stats.consecutiveFailures)
+    assert.is_true(stats.usingLastKnownGood)
+
+    -- 随后发布合法配置并刷新成功，失败计数清零
+    service:publish_backend_update({
+      configVersion = 4,
+      cannonReloadSeconds = 1.6,
+      bountyMultiplier = 1.25,
+      reviveBaseSeconds = 11,
+    })
+    local r5 = guard:refresh(40)
+    assert.is_true(r5.ok)
+    assert.are.equal(2, guard:get_active_snapshot().version)
+    assert.are.equal(1.6, guard:get_value("cannonReloadSeconds"))
+    assert.are.equal(0, guard:get_stats().consecutiveFailures)
+    assert.is_false(guard:get_stats().usingLastKnownGood)
+  end)
+
+  it("初始加载失败时按 defaults 安全兜底，服务恢复后平滑切至正式快照", function()
+    local service = make_fake_config_service({
+      configVersion = 5,
+      cannonReloadSeconds = 1.75,
+      bountyMultiplier = 1.3,
+      reviveBaseSeconds = 12,
+    })
+    service._faults.failNextGetConfig = "service_booting"
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+    })
+
+    local failedLoad = guard:load(1)
+    assert.is_false(failedLoad.ok)
+    assert.is_true(failedLoad.usedDefaultsFallback)
+    assert.are.equal(0, guard:get_active_snapshot().version)
+    assert.are.equal(config_snapshot_guard.SNAPSHOT_SOURCE.DEFAULTS_FALLBACK, guard:get_active_snapshot().source)
+    assert.are.equal(2.0, guard:get_value("cannonReloadSeconds"))
+    assert.is_true(guard:get_stats().usingDefaultsFallback)
+
+    -- 服务恢复后重新 load 或 refresh 切换到正式版本 1
+    local recovered = guard:load(10)
+    assert.is_true(recovered.ok)
+    assert.is_false(recovered.usedDefaultsFallback)
+    assert.are.equal(1, guard:get_active_snapshot().version)
+    assert.are.equal(5, guard:get_active_snapshot().configVersion)
+    assert.are.equal(1.75, guard:get_value("cannonReloadSeconds"))
+    assert.is_false(guard:get_stats().usingDefaultsFallback)
+  end)
+
+  it("SetTestingValue/ClearTestingValue 在生产模式为严格 noop，在试玩模式可控覆盖且清除后恢复最新已发布值", function()
+    local prodService = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    }, { isStudio = false })
+
+    local prodGuard = config_snapshot_guard.new({
+      configService = prodService,
+      schema = make_combat_config_schema(),
+      -- 默认 isStudio = false
+    })
+    assert.is_true(prodGuard:load(10).ok)
+
+    local prodSet = prodGuard:set_testing_value("cannonReloadSeconds", 0.6, 11)
+    assert.is_false(prodSet.ok)
+    assert.is_false(prodSet.applied)
+    assert.are.equal(config_snapshot_guard.REASONS.NOT_IN_STUDIO, prodSet.reason)
+    assert.are.equal(0, prodService._calls.setTesting)
+    assert.are.equal(2.0, prodGuard:get_value("cannonReloadSeconds"))
+    assert.are.equal(1, prodGuard:get_active_snapshot().version)
+
+    local prodClear = prodGuard:clear_testing_value("cannonReloadSeconds", 12)
+    assert.is_false(prodClear.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.NOT_IN_STUDIO, prodClear.reason)
+    assert.are.equal(0, prodService._calls.clearTesting)
+
+    -- 试玩模式：覆盖、校验越界拦截、覆盖期后台热更其他键、清除后恢复最新已发布值
+    local studioService = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    }, { isStudio = true })
+    local studioGuard = config_snapshot_guard.new({
+      configService = studioService,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+    })
+    assert.is_true(studioGuard:load(20).ok)
+
+    local changedEvents = {}
+    studioService._snapshots[1]:GetValueChangedSignal("cannonReloadSeconds"):Connect(function(newVal, oldVal)
+      changedEvents[#changedEvents + 1] = { newVal = newVal, oldVal = oldVal }
+    end)
+
+    -- 非法越界测试值必须被拒，防止试玩打爆数值不变式
+    local badOverride = studioGuard:set_testing_value("cannonReloadSeconds", 0.01, 21)
+    assert.is_false(badOverride.ok)
+    assert.is_false(badOverride.applied)
+    assert.are.equal(config_snapshot_guard.REASONS.VALIDATION_FAILED, badOverride.reason)
+    assert.are.equal(2.0, studioGuard:get_value("cannonReloadSeconds"))
+
+    local badKey = studioGuard:set_testing_value("unknownKey", 123, 21)
+    assert.is_false(badKey.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.INVALID_KEY, badKey.reason)
+
+    -- 合法覆盖生效
+    local okSet = studioGuard:set_testing_value("cannonReloadSeconds", 0.75, 22)
+    assert.is_true(okSet.ok)
+    assert.is_true(okSet.applied)
+    assert.are.equal(2, okSet.snapshot.version)
+    assert.are.equal(0.75, studioGuard:get_value("cannonReloadSeconds"))
+    assert.are.same({ "cannonReloadSeconds" }, studioGuard:get_stats().testingOverrideKeys)
+    assert.are.equal(1, #changedEvents)
+    assert.are.equal(0.75, changedEvents[1].newVal)
+
+    -- 覆盖期间后台发布了新配置：bountyMultiplier -> 2.2，cannonReloadSeconds -> 1.6
+    studioService:publish_backend_update({
+      configVersion = 2,
+      cannonReloadSeconds = 1.6,
+      bountyMultiplier = 2.2,
+      reviveBaseSeconds = 12,
+    })
+    local refreshed = studioGuard:refresh(25)
+    assert.is_true(refreshed.ok)
+    -- 未被覆盖的键拿到最新已发布值，被试玩覆盖的键继续保持测试值 0.75
+    assert.are.equal(2.2, studioGuard:get_value("bountyMultiplier"))
+    assert.are.equal(0.75, studioGuard:get_value("cannonReloadSeconds"))
+
+    -- 清除测试覆盖后，立刻恢复为后台最新已发布值 1.6（而非旧值 2.0）
+    local cleared = studioGuard:clear_testing_value("cannonReloadSeconds", 30)
+    assert.is_true(cleared.ok)
+    assert.is_true(cleared.applied)
+    assert.are.equal(1.6, studioGuard:get_value("cannonReloadSeconds"))
+    assert.are.equal(2.2, studioGuard:get_value("bountyMultiplier"))
+    assert.are.same({}, studioGuard:get_stats().testingOverrideKeys)
+    assert.are.equal(2, #changedEvents)
+    assert.are.equal(1.6, changedEvents[2].newVal)
+
+    -- 批量清除多个试玩覆盖
+    assert.is_true(studioGuard:set_testing_value("bountyMultiplier", 3.5, 31).ok)
+    assert.is_true(studioGuard:set_testing_value("reviveBaseSeconds", 20, 32).ok)
+    local clearedAll = studioGuard:clear_all_testing_values(33)
+    assert.is_true(clearedAll.ok)
+    assert.are.same({ "bountyMultiplier", "reviveBaseSeconds" }, clearedAll.clearedKeys)
+    assert.are.equal(2.2, studioGuard:get_value("bountyMultiplier"))
+    assert.are.equal(12, studioGuard:get_value("reviveBaseSeconds"))
+  end)
+
+  it("在途齐射与已发生阵亡锁定原快照版本，不受后续热更、试玩覆盖、失败或配置回退影响", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    }, { isStudio = true })
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+    })
+    assert.is_true(guard:load(100).ok)
+
+    -- V1 时刻：发射在途齐射 salvo_alpha，并冻结阵亡 death_beta
+    local salvoA = guard:lock_salvo("salvo_alpha", { attackerId = "p1", hullTier = 4 }, 101)
+    assert.is_true(salvoA.ok)
+    assert.are.equal(1, salvoA.handle.lockedAtVersion)
+    assert.are.equal(1, salvoA.handle.configVersion)
+
+    local deathB = guard:lock_death("death_beta", { victimId = "p2", hitOrder = 7 }, 102)
+    assert.is_true(deathB.ok)
+    assert.are.equal(1, deathB.handle.lockedAtVersion)
+    assert.are.equal(1, deathB.handle.configVersion)
+
+    -- 重复锁定同一编号拒绝覆写
+    local dupSalvo = guard:lock_salvo("salvo_alpha", { attackerId = "p1_new" }, 103)
+    assert.is_false(dupSalvo.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.SALVO_ALREADY_LOCKED, dupSalvo.reason)
+    assert.are.equal(salvoA.handle, dupSalvo.handle)
+
+    local dupDeath = guard:lock_death("death_beta", { victimId = "p2_new" }, 103)
+    assert.is_false(dupDeath.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.DEATH_ALREADY_LOCKED, dupDeath.reason)
+    assert.are.equal(deathB.handle, dupDeath.handle)
+
+    -- 热更至 V2 并发射新齐射 salvo_gamma
+    service:publish_backend_update({
+      configVersion = 2,
+      cannonReloadSeconds = 1.4,
+      bountyMultiplier = 2.5,
+      reviveBaseSeconds = 15,
+    })
+    assert.is_true(guard:refresh(110).ok)
+    local salvoG = guard:lock_salvo("salvo_gamma", { attackerId = "p3" }, 111)
+    assert.is_true(salvoG.ok)
+    assert.are.equal(2, salvoG.handle.lockedAtVersion)
+
+    -- 依次经历试玩覆盖、清除、刷新失败与后台回退配置
+    assert.is_true(guard:set_testing_value("bountyMultiplier", 4.5, 112).ok)
+    assert.is_true(guard:clear_testing_value("bountyMultiplier", 113).ok)
+    service._faults.failNextRefresh = "transient_network_drop"
+    assert.is_false(guard:refresh(114).ok)
+    service:publish_backend_update({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    })
+    assert.is_true(guard:refresh(115).ok)
+
+    -- 全部已锁定在途齐射与未决阵亡严格保持原冻结快照值与版本号
+    assert.are.equal(1, guard:get_salvo_snapshot("salvo_alpha").lockedAtVersion)
+    assert.are.equal(2.0, guard:get_salvo_value("salvo_alpha", "cannonReloadSeconds"))
+    assert.are.equal(1.0, guard:get_salvo_value("salvo_alpha", "bountyMultiplier"))
+
+    assert.are.equal(1, guard:get_death_snapshot("death_beta").lockedAtVersion)
+    assert.are.equal(10, guard:get_death_value("death_beta", "reviveBaseSeconds"))
+    assert.are.equal(1.0, guard:get_death_value("death_beta", "bountyMultiplier"))
+
+    assert.are.equal(2, guard:get_salvo_snapshot("salvo_gamma").lockedAtVersion)
+    assert.are.equal(1.4, guard:get_salvo_value("salvo_gamma", "cannonReloadSeconds"))
+    assert.are.equal(2.5, guard:get_salvo_value("salvo_gamma", "bountyMultiplier"))
+
+    -- 释放句柄计数归零
+    assert.are.equal(2, guard:get_stats().activeSalvoLockCount)
+    assert.are.equal(1, guard:get_stats().activeDeathLockCount)
+    assert.is_true(guard:release_salvo("salvo_alpha"))
+    assert.is_false(guard:release_salvo("salvo_alpha"))
+    assert.is_nil(guard:get_salvo_snapshot("salvo_alpha"))
+    assert.is_true(guard:release_salvo("salvo_gamma"))
+    assert.is_true(guard:release_death("death_beta"))
+    assert.are.equal(0, guard:get_stats().activeSalvoLockCount)
+    assert.are.equal(0, guard:get_stats().activeDeathLockCount)
+  end)
+
+  it("配置回退兼容校验与跨字段不变式守卫拦截不兼容切换，并保护在途锁定句柄与支持自动刷新", function()
+    local service = make_fake_config_service({
+      configVersion = 2,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 2.0,
+      reviveBaseSeconds = 12,
+    })
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+      autoRefreshOnUpdate = true,
+      compatibilityValidator = function(candidate, _previous)
+        if candidate.cannonReloadSeconds * candidate.bountyMultiplier > 6.0 then
+          return false, "bounty_dps_budget_exceeded"
+        end
+        return true
+      end,
+    })
+    assert.is_true(guard:load(200).ok)
+    assert.is_true(guard:lock_salvo("salvo_v2", { attackerId = "p9" }, 201).ok)
+    assert.is_true(guard:lock_death("death_v2", { victimId = "p8" }, 202).ok)
+
+    -- 回退至兼容的 V1 候选配置：通过并报告仍在途的锁定版本
+    local okRollback = guard:check_rollback_compatibility({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    })
+    assert.is_true(okRollback.ok)
+    assert.is_true(okRollback.locksPreserved)
+    assert.are.equal(1, okRollback.activeSalvoLockCount)
+    assert.are.equal(1, okRollback.activeDeathLockCount)
+    assert.are.same({ 1 }, okRollback.inFlightVersions)
+    assert.are.equal(1, okRollback.validatedValues.configVersion)
+
+    -- 回退至违反跨字段不变式的配置：被明确拒绝
+    local badCompat = guard:check_rollback_compatibility({
+      configVersion = 1,
+      cannonReloadSeconds = 3.0,
+      bountyMultiplier = 3.0, -- 3.0 * 3.0 = 9.0 > 6.0
+      reviveBaseSeconds = 10,
+    })
+    assert.is_false(badCompat.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.COMPATIBILITY_FAILED, badCompat.reason)
+    assert.are.equal("bounty_dps_budget_exceeded", badCompat.error)
+
+    -- 后台推送违反跨字段不变式的更新：autoRefreshOnUpdate 自动触发刷新但被拒，仍保留 V2
+    service:publish_backend_update({
+      configVersion = 3,
+      cannonReloadSeconds = 4.0,
+      bountyMultiplier = 2.0,
+      reviveBaseSeconds = 12,
+    })
+    assert.are.equal(1, guard:get_active_snapshot().version)
+    assert.are.equal(2, guard:get_value("configVersion"))
+    assert.is_true(guard:get_stats().usingLastKnownGood)
+
+    -- 后台推送合规回退配置 V1：autoRefreshOnUpdate 自动完成切换，而在途锁仍维持 V2
+    service:publish_backend_update({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    })
+    assert.are.equal(2, guard:get_active_snapshot().version)
+    assert.are.equal(1, guard:get_value("configVersion"))
+    assert.are.equal(2.0, guard:get_salvo_value("salvo_v2", "bountyMultiplier"))
+    assert.are.equal(12, guard:get_death_value("death_v2", "reviveBaseSeconds"))
+  end)
+
+  it("重入刷新阻断、嵌套表值递归冻结与刷新失败不污染已发布基线", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+      tierWeights = { low = 1, high = 3 },
+    }, { isStudio = true })
+
+    local schema = make_combat_config_schema()
+    schema.tierWeights = { type = "table", required = true, default = { low = 1, high = 2 } }
+
+    local reentrantResult = nil
+    local guard
+    guard = config_snapshot_guard.new({
+      configService = service,
+      schema = schema,
+      isStudio = function()
+        return true
+      end,
+      onSnapshotChanged = function(newSnap, oldSnap)
+        if oldSnap ~= nil and newSnap.version == 2 then
+          reentrantResult = guard:refresh(305)
+        end
+      end,
+    })
+
+    assert.is_true(guard:load(300).ok)
+    local snapV1 = guard:get_active_snapshot()
+    local lock = guard:lock_salvo("salvo_nested", { nested = { tag = "v1" } }, 301)
+    assert.is_true(lock.ok)
+    -- 锁定句柄直接共享原不可变快照引用且深层字段不可篡改
+    assert.are.equal(snapV1, lock.handle.snapshot)
+    local nestedMutateOk = pcall(function()
+      lock.handle.snapshot.values.tierWeights.high = 999
+    end)
+    assert.is_false(nestedMutateOk)
+    assert.are.equal(3, guard:get_salvo_value("salvo_nested", "tierWeights").high)
+
+    -- 刷新回调内尝试重入 refresh 必须被阻断且不死锁
+    service:publish_backend_update({
+      configVersion = 2,
+      cannonReloadSeconds = 1.8,
+      bountyMultiplier = 1.5,
+      reviveBaseSeconds = 11,
+      tierWeights = { low = 2, high = 4 },
+    })
+    assert.is_true(guard:refresh(304).ok)
+    assert.is_not_nil(reentrantResult)
+    assert.is_false(reentrantResult.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.REFRESH_IN_PROGRESS, reentrantResult.reason)
+    -- 锁复位后下一次正常刷新可继续工作
+    service:publish_backend_update({
+      configVersion = 3,
+      cannonReloadSeconds = 1.5,
+      bountyMultiplier = 1.5,
+      reviveBaseSeconds = 11,
+      tierWeights = { low = 2, high = 5 },
+    })
+    assert.is_true(guard:refresh(310).ok)
+    assert.are.equal(5, guard:get_value("tierWeights").high)
+    assert.are.equal(3, guard:get_salvo_value("salvo_nested", "tierWeights").high)
   end)
 end)
