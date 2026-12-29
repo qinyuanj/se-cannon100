@@ -316,14 +316,6 @@ function profile_schema.format_isolation_metadata(meta)
   )
 end
 
-local PRODUCTION_SCOPE_TOKENS = {
-  production = true,
-  prod = true,
-  formal = true,
-  release = true,
-  global = true,
-}
-
 local UNKNOWN_TEST_GATE_MODE = "unknown"
 
 local function normalize_test_gate_mode(mode)
@@ -358,21 +350,15 @@ local function resolve_host_identity(cfg)
   return "unknown", nil
 end
 
-local function is_production_scope_token(value)
-  if type(value) ~= "string" then
-    return false
-  end
-  return PRODUCTION_SCOPE_TOKENS[value:lower()] == true
-end
-
 function profile_schema.is_production_scope(params)
   if type(params) ~= "table" then
     return false
   end
-  if params.productionScope == true then
+  if params.production == true or params.productionScope == true then
     return true
   end
-  return is_production_scope_token(params.environment) or is_production_scope_token(params.testScope)
+  return params.environment == profile_schema.PRODUCTION_ENVIRONMENT
+    or params.testScope == profile_schema.PRODUCTION_DATASTORE_SCOPE
 end
 
 -- 单一关测开关：仅显式 test 模式、Studio 运行且非正式存档作用域时，机器人与测试入口才可达。
@@ -384,14 +370,16 @@ function profile_schema.resolve_test_gates(params)
     and type(scope.production) == "boolean"
     and is_non_empty_string(scope.environment)
     and is_non_empty_string(scope.testScope)
+  -- 单一 storageScope 结果才可作为关测依据；production 标记与正式域字符串任一命中即按正式作用域处理。
   local productionScope = scopeValid and profile_schema.is_production_scope(scope) or false
+  local isolatedScope = scopeValid
+    and scope.testScope ~= "global"
+    and scope.environment ~= "global"
   local result = {
     mode = mode,
     productionScope = productionScope,
     testEntriesEnabled = false,
     localBotEnabled = false,
-    faultInjectionEnabled = false,
-    observerModeEnabled = false,
     reason = nil,
   }
   if mode == UNKNOWN_TEST_GATE_MODE then
@@ -420,6 +408,10 @@ function profile_schema.resolve_test_gates(params)
     return result
   end
   if productionScope then
+    result.reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE
+    return result
+  end
+  if not isolatedScope then
     result.reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE
     return result
   end

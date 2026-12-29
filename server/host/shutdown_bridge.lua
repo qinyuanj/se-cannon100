@@ -63,12 +63,24 @@ function shutdown_bridge.new(config)
     and cfg.stepIntervalSeconds
     or shutdown_orchestrator.DEFAULT_CLOSE_STEP_SECONDS
 
+  local profileBridge = cfg.profileBridge or cfg.datastoreBridge
+  local context = cfg.bootContext or (profileBridge and profileBridge.bootContext) or nil
+  local world = cfg.world
+  local taskService = cfg.taskService
+  if context ~= nil then
+    world = world or context.world
+    taskService = taskService or (type(context.get_service) == "function"
+      and context:get_service("Task") or nil)
+  else
+    world = world or resolve_service(gameObject, "World")
+    taskService = taskService or resolve_service(gameObject, "Task")
+  end
   local state = {
     game = gameObject,
-    world = resolve_service(gameObject, "World"),
-    taskService = cfg.taskService or resolve_service(gameObject, "Task"),
+    world = world,
+    taskService = taskService,
     runtime = cfg.runtime,
-    profileBridge = cfg.profileBridge or cfg.datastoreBridge,
+    profileBridge = profileBridge,
     now = cfg.now,
     executor = cfg.executor,
     onTick = cfg.onTick,
@@ -85,15 +97,18 @@ function shutdown_bridge.new(config)
     closeDeadline = nil,
     finalizing = false,
     lastReport = nil,
+    closeGeneration = 0,
+    releasePending = false,
     listenersInstalled = false,
     previousCloseReportListener = nil,
     previousCloseRestartListener = nil,
+    orchestratorConfig = {
+      maxCloseWaitSeconds = maxCloseWaitSeconds,
+      staggerBatchSize = cfg.staggerBatchSize,
+      staggerIntervalSeconds = cfg.staggerIntervalSeconds,
+    },
   }
-  state.orchestrator = shutdown_orchestrator.new({
-    maxCloseWaitSeconds = maxCloseWaitSeconds,
-    staggerBatchSize = cfg.staggerBatchSize,
-    staggerIntervalSeconds = cfg.staggerIntervalSeconds,
-  })
+  state.orchestrator = shutdown_orchestrator.new(state.orchestratorConfig)
   return setmetatable(state, BridgeMethods)
 end
 
@@ -148,18 +163,39 @@ function BridgeMethods:accepting_new_operations()
 end
 
 function BridgeMethods:register_inflight_settlement(params)
+  if self.mode == shutdown_bridge.MODES.DELEGATED then
+    return { ok = false, reason = "delegated_to_datastore_bridge" }
+  end
+  if self.orchestrator == nil then
+    return { ok = false, reason = "not_attached" }
+  end
   return self.orchestrator:register_inflight_settlement(params)
 end
 
 function BridgeMethods:register_account_release(params)
+  if self.mode == shutdown_bridge.MODES.DELEGATED then
+    return { ok = false, reason = "delegated_to_datastore_bridge" }
+  end
+  if self.orchestrator == nil then
+    return { ok = false, reason = "not_attached" }
+  end
   return self.orchestrator:register_account_release(params)
 end
 
 function BridgeMethods:complete_task(taskId, outcome, nowSeconds)
+  if self.mode == shutdown_bridge.MODES.DELEGATED or self.orchestrator == nil then
+    return { ok = false, reason = "delegated_to_datastore_bridge" }
+  end
   return self.orchestrator:complete_task(taskId, outcome, nowSeconds or self:_now())
 end
 
 function BridgeMethods:on_server_restart_scheduled(restartTime, closeReason, attributes, nowSeconds)
+  if self.mode == shutdown_bridge.MODES.DELEGATED then
+    return { ok = false, reason = "delegated_to_datastore_bridge" }
+  end
+  if self.orchestrator == nil then
+    return { ok = false, reason = "not_attached" }
+  end
   local now = is_finite_number(nowSeconds) and nowSeconds or self:_now()
   local result = self.orchestrator:on_server_restart_scheduled(restartTime, closeReason, attributes, now)
   self.restartScheduled = true
@@ -172,7 +208,7 @@ function BridgeMethods:on_server_restart_scheduled(restartTime, closeReason, att
   return result
 end
 
-function BridgeMethods:_connect_restart_signal()
+function BridgeMethods:_connect_restart_signal(generation)
   local gameObject = self.game
   local signal = gameObject ~= nil and gameObject.ServerRestartScheduled or nil
   if signal == nil or type(signal.Connect) ~= "function" then
@@ -180,6 +216,9 @@ function BridgeMethods:_connect_restart_signal()
   end
   local ok, connection = pcall(function()
     return signal:Connect(function(restartTime, closeReason, attributes)
+      if self.closeGeneration ~= generation then
+        return nil
+      end
       self:on_server_restart_scheduled(restartTime, closeReason, attributes)
     end)
   end)
@@ -190,13 +229,16 @@ function BridgeMethods:_connect_restart_signal()
   return true
 end
 
-function BridgeMethods:_bind_engine_close()
+function BridgeMethods:_bind_engine_close(generation)
   local gameObject = self.game
   if gameObject == nil or type(gameObject.BindToClose) ~= "function" then
     return false
   end
   local ok = pcall(function()
     gameObject:BindToClose(function(closeReason)
+      if self.closeGeneration ~= generation then
+        return nil
+      end
       self:bind_to_close(closeReason)
     end)
   end)
@@ -217,6 +259,9 @@ function BridgeMethods:attach()
     self.listenersInstalled = true
     profileBridge.closeReportListener = function(report)
       self.lastReport = report
+      if self.releasePending then
+        self:_release_delegated_listeners()
+      end
     end
     profileBridge.closeRestartListener = function(restartTime, closeReason, attributes)
       self.restartScheduled = true
@@ -236,15 +281,20 @@ function BridgeMethods:attach()
       mode = self.mode,
       bindToCloseOwner = "datastore_bridge",
       alreadyBound = type(bindResult) == "table" and bindResult.alreadyBound == true,
+      restartBound = type(bindResult) == "table" and bindResult.restartBound == true,
     }
   else
     self.mode = shutdown_bridge.MODES.STANDALONE
-    self:_connect_restart_signal()
-    local bound = self:_bind_engine_close()
+    self.orchestrator = shutdown_orchestrator.new(self.orchestratorConfig)
+    self.closeGeneration = self.closeGeneration + 1
+    local generation = self.closeGeneration
+    local restartBound = self:_connect_restart_signal(generation)
+    local bound = self:_bind_engine_close(generation)
     self.attachResult = {
       ok = bound,
       mode = self.mode,
       bindToCloseOwner = "shutdown_bridge",
+      restartBound = restartBound,
     }
   end
   return self.attachResult
@@ -310,6 +360,7 @@ function BridgeMethods:bind_to_close(closeReason)
 end
 
 function BridgeMethods:dispose()
+  self.closeGeneration = self.closeGeneration + 1
   for index = #self.connections, 1, -1 do
     disconnect_connection(self.connections[index])
     self.connections[index] = nil
@@ -334,6 +385,37 @@ function BridgeMethods:dispose()
   self.closeStartedAt = nil
   self.closeDeadline = nil
   self.finalizing = false
+  self.orchestrator = shutdown_orchestrator.new(self.orchestratorConfig)
+  self.releasePending = false
+end
+
+function BridgeMethods:_release_delegated_listeners()
+  local profileBridge = self.profileBridge
+  if not self.listenersInstalled or profileBridge == nil then
+    return
+  end
+  profileBridge.closeReportListener = self.previousCloseReportListener
+  profileBridge.closeRestartListener = self.previousCloseRestartListener
+  self.listenersInstalled = false
+  self.previousCloseReportListener = nil
+  self.previousCloseRestartListener = nil
+  self.releasePending = false
+end
+
+function BridgeMethods:release()
+  self.closeGeneration = self.closeGeneration + 1
+  for index = #self.connections, 1, -1 do
+    disconnect_connection(self.connections[index])
+    self.connections[index] = nil
+  end
+  local profileBridge = self.profileBridge
+  if self.mode == shutdown_bridge.MODES.DELEGATED and profileBridge ~= nil then
+    if profileBridge.closing == true and profileBridge.lastCloseReport == nil then
+      self.releasePending = true
+    else
+      self:_release_delegated_listeners()
+    end
+  end
 end
 
 return shutdown_bridge

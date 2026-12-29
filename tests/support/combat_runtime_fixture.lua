@@ -101,7 +101,13 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
     effectiveServerHooks[key] = value
   end
   if effectiveServerHooks.testGates == nil and effectiveServerHooks.storageScope == nil then
-    effectiveServerHooks.legacyTestGatesOptIn = true
+    effectiveServerHooks.testGateMode = effectiveServerHooks.testGateMode or "test"
+    effectiveServerHooks.storageScope = {
+      mode = "test",
+      production = false,
+      environment = "studio_test",
+      testScope = "m0_test",
+    }
   end
   bus.server = load_map("server/host/runtime.lua").start(effectiveServerHooks)
   bus.client = load_map("client/host/runtime.lua").start(clientHooks)

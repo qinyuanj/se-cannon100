@@ -15,9 +15,6 @@ local config_bridge = require("server.host.config_bridge")
 local telemetry_bridge = require("server.host.telemetry_bridge")
 local shutdown_bridge = require("server.host.shutdown_bridge")
 
-local telemetryBridgeRef = nil
-local pendingTelemetry = {}
-
 local CONFIG_SCHEMA = {
   syncRetryIntervalSeconds = {
     type = "number",
@@ -54,7 +51,7 @@ local profileBridge = datastore_bridge.new({
 local routeTracker = route_tracker.new({
   profileBridge = profileBridge,
 })
-local commodityBridge = commodity_bridge.new(profileBridge)
+local commodityBridge = commodity_bridge.new(profileBridge, { bootContext = bootContext })
 local baseHooks = datastore_bridge.create_runtime_hooks(
   profileBridge,
   routeTracker:compose_hooks(shipBody.hooks)
@@ -84,116 +81,34 @@ composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
   end
 end
 
-local function emit_telemetry(methodName, ...)
-  local bridge = telemetryBridgeRef
-  if bridge == nil then
-    pendingTelemetry[#pendingTelemetry + 1] = { methodName = methodName, args = { ... } }
-    return nil
-  end
-  if type(bridge[methodName]) ~= "function" then
-    return nil
-  end
-  local ok, result = pcall(bridge[methodName], bridge, ...)
-  if not ok then
-    return nil
-  end
-  return result
-end
-
-local function emit_confirmed_economy(player, session, params, result)
-  if type(result) ~= "table" or result.ok ~= true then
-    return
-  end
-  local op = type(result.opResult) == "table" and result.opResult or {}
-  local wallet = type(result.sessionProfileData) == "table"
-    and type(result.sessionProfileData.wallet) == "table"
-    and result.sessionProfileData.wallet or {}
-  local businessId = type(params) == "table" and (params.itemId or params.businessId) or nil
-  local itemSku = businessId ~= nil and tostring(businessId) or "unknown"
-  if type(op.costBeri) == "number" and op.costBeri > 0 then
-    local transactionType = "EquipmentPurchase"
-    if params.action == "purchase_ammo"
-      or (type(op.eventType) == "string" and op.eventType:lower():find("ammo", 1, true) ~= nil) then
-      transactionType = "AmmoPurchase"
-    end
-    emit_telemetry("record_confirmed_economy", player, {
-      session = session,
-      confirmed = true,
-      flowType = "Sink",
-      currencyType = "beri",
-      amount = op.costBeri,
-      endingBalance = wallet.beriBalance or 0,
-      transactionType = transactionType,
-      itemSku = itemSku,
-    })
-  elseif type(op.paid) == "number" and op.paid > 0 then
-    emit_telemetry("record_confirmed_economy", player, {
-      session = session,
-      confirmed = true,
-      flowType = "Sink",
-      currencyType = "diamond",
-      amount = op.paid,
-      endingBalance = wallet.diamondBalance or 0,
-      transactionType = "ShopPurchase",
-      itemSku = itemSku,
-    })
-  end
-end
-
-local baseOnPlayerJoined = composedHooks.onPlayerJoined
-composedHooks.onPlayerJoined = function(runtimeInstance, player, session)
-  emit_telemetry("record_player_event", telemetry_bridge.EVENTS.ENTRY, player, session)
-  local result = nil
-  if type(baseOnPlayerJoined) == "function" then
-    result = baseOnPlayerJoined(runtimeInstance, player, session)
-  end
-  return result
-end
-local baseOnSessionSpawned = composedHooks.onSessionSpawned
-composedHooks.onSessionSpawned = function(runtimeInstance, session, player)
-  local result = nil
-  if type(baseOnSessionSpawned) == "function" then
-    result = baseOnSessionSpawned(runtimeInstance, session, player)
-  end
-  if result ~= false then
-    emit_telemetry("record_first_spawn", player, session)
-  end
-  return result
-end
-composedHooks.onWeaponAccepted = function(runtimeInstance, session, _sender, _message, _now)
-  local player = runtimeInstance.playersByAccount and runtimeInstance.playersByAccount[session.accountKey] or nil
-  emit_telemetry("record_first_combat", player, session)
-end
-composedHooks.onReviveConfirmed = function(_runtimeInstance, player, session)
-  emit_telemetry("record_revive", player, session)
-end
-composedHooks.onConfirmedEconomy = function(_runtimeInstance, player, session, params, result)
-  emit_confirmed_economy(player, session, params, result)
-end
-local originalProgressionWrite = progressionService.write
-function progressionService:write(runtimeInstance, session, method, params, callback)
-  return originalProgressionWrite(self, runtimeInstance, session, method, params, function(result)
-    if result and result.ok then
-      local player = runtimeInstance.playersByAccount and runtimeInstance.playersByAccount[session.accountKey] or nil
-      emit_confirmed_economy(player, session, params, result)
-    end
-    if callback then
-      callback(result)
-    end
-  end)
-end
-
 local instance = runtime.start(composedHooks, bootContext)
 shipBody:set_on_after_step(function(stepResult, runtimeInstance)
   routeTracker:handle_after_step(stepResult, runtimeInstance)
 end)
 local shutdownBridge = shutdown_bridge.new({
   game = bootContext.gameObject,
+  bootContext = bootContext,
   runtime = instance,
   profileBridge = profileBridge,
   runId = instance.banner.runId,
 })
 local shutdownAttach = shutdownBridge:attach()
+local startupHealth = {
+  ok = true,
+  shutdownBound = true,
+  restartBound = true,
+  reasons = {},
+}
+if type(shutdownAttach) == "table" and shutdownAttach.ok == false then
+  startupHealth.ok = false
+  startupHealth.shutdownBound = false
+  startupHealth.reasons[#startupHealth.reasons + 1] = "bind_to_close_unavailable"
+  print("[se-cannon100] shutdown_bridge attach failed reason=bind_to_close_unavailable")
+elseif type(shutdownAttach) == "table" and shutdownAttach.restartBound == false then
+  startupHealth.restartBound = false
+  startupHealth.reasons[#startupHealth.reasons + 1] = "restart_signal_unavailable"
+  print("[se-cannon100] shutdown_bridge restart signal unavailable restartBound=false")
+end
 local configBridgeRef = nil
 composedHooks.getConfigValue = function(key, fallback)
   if configBridgeRef ~= nil then
@@ -208,6 +123,7 @@ local configBridge = config_bridge.new({
   isStudio = bootContext.isStudio,
 })
 configBridgeRef = configBridge
+composedHooks.configGuard = configBridge
 configBridge:load(bootContext:now_seconds())
 local telemetryBridge = telemetry_bridge.new({
   game = bootContext.gameObject,
@@ -215,19 +131,29 @@ local telemetryBridge = telemetry_bridge.new({
   runId = instance.banner.runId,
   scene = "place:" .. tostring(bootContext:place_id() or "m0_map"),
 })
-telemetryBridgeRef = telemetryBridge
-for index = 1, #pendingTelemetry do
-  local item = pendingTelemetry[index]
-  emit_telemetry(item.methodName, table.unpack(item.args))
+telemetry_bridge.install_runtime_hooks(telemetryBridge, composedHooks)
+local runtimeReleased = false
+local baseOnStop = composedHooks.onStop
+composedHooks.onStop = function(runtimeInstance)
+  if runtimeReleased then return end
+  runtimeReleased = true
+  telemetryBridge:flush_pending()
+  telemetryBridge:dispose()
+  configBridge:dispose()
+  shutdownBridge:release()
+  if type(baseOnStop) == "function" then
+    baseOnStop(runtimeInstance)
+  end
 end
-pendingTelemetry = {}
 botRunner = bot_runner.new({
   runtime = instance,
   shipBody = shipBody,
   profileBridge = profileBridge,
   routeTracker = routeTracker,
   commodityBridge = commodityBridge,
+  bootContext = bootContext,
 }, {
+  isStudio = bootContext.isStudio == true,
   testEnabled = testGates.localBotEnabled,
   autoDrill = testGates.localBotEnabled and LOCAL_BOT_AUTO_MODE == "drill",
   autoAutonomous = testGates.localBotEnabled and LOCAL_BOT_AUTO_MODE == "autonomous",
@@ -245,6 +171,7 @@ return {
   telemetryBridge = telemetryBridge,
   shutdownBridge = shutdownBridge,
   shutdownAttach = shutdownAttach,
+  startupHealth = startupHealth,
   shipBody = shipBody,
   profileBridge = profileBridge,
   profileStore = profileBridge.store,
