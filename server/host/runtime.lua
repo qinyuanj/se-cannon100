@@ -90,6 +90,7 @@ function runtime.start(hooks)
     runId = runId,
     spawnPoints = spawnPoints,
     harbor = fighting and fighting.scene.harbor,
+    scene = fighting and fighting.scene,
   })
   print(string.format(
     "[%s] server spawn_points=%d total_capacity=%d",

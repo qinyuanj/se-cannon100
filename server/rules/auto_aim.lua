@@ -74,7 +74,7 @@ local function is_ship_damageable_target(state, candidate, now)
     and candidate.state ~= constants.SESSION_STATE.DISCONNECTED then
     return false
   end
-  if combat_protocol.is_sunk(candidate.combat) or geometry.in_harbor(state.scene.harbor, candidate.shipPosition)
+  if combat_protocol.is_sunk(candidate.combat) or geometry.in_harbor(state.scene, candidate.shipPosition)
     or continuous_effects.is_shielded(candidate.combat, now) then
     return false
   end
@@ -101,7 +101,7 @@ function auto_aim.select_target(state, session, weapon, now, candidatesOrIndex, 
   if combat_protocol.is_sunk(session.combat) or combat_protocol.needs_first_choice(session.combat) then
     return nil, "not_damageable"
   end
-  if geometry.in_harbor(state.scene.harbor, session.shipPosition) then
+  if geometry.in_harbor(state.scene, session.shipPosition) then
     return nil, "in_harbor"
   end
   if session.combat.sealedUntil and now < session.combat.sealedUntil then
