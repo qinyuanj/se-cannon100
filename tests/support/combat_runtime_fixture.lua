@@ -66,8 +66,10 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
     return assert(loadfile(path, "t", env))()
   end
   local utils = load_map("server/host/host_utils.lua")
+  local boot_context = load_map("server/host/boot_context.lua")
   env.require = function(name)
     if name == "server.host.host_utils" then return utils end
+    if name == "server.host.boot_context" then return boot_context end
     return require(name)
   end
   function remote:FireServer(payload)

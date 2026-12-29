@@ -80,11 +80,14 @@ function boot_context.probe(gameObject)
     jobId = jobId,
     services = {},
   }
-  trustedIdentities[context] = {
-    isStudio = isStudio,
-    hostIdentity = hostIdentity,
-    hostReason = hostReason,
-  }
+  local boundHost = game
+  if target ~= nil and boundHost ~= nil and target == boundHost then
+    trustedIdentities[context] = {
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
+      hostReason = hostReason,
+    }
+  end
   return setmetatable(context, BootContextMethods)
 end
 
@@ -103,15 +106,45 @@ function boot_context.trusted_identity(context)
   }
 end
 
+local function untrusted_context_copy(source)
+  local copy = {
+    _isBootContext = true,
+    gameObject = source.gameObject,
+    runService = source.runService,
+    world = source.world,
+    isStudio = nil,
+    hostIdentity = "unknown",
+    hostReason = "host_identity_untrusted",
+    initialServerTime = source.initialServerTime or 0,
+    placeId = source.placeId,
+    jobId = source.jobId,
+    services = {},
+  }
+  if type(source.services) == "table" then
+    for key, value in pairs(source.services) do
+      copy.services[key] = value
+    end
+  end
+  return setmetatable(copy, BootContextMethods)
+end
+
 function boot_context.resolve(context, gameObject)
   if type(context) == "table" and trustedIdentities[context] ~= nil then
     return context
   end
-  if gameObject ~= nil then
-    return boot_context.probe(gameObject)
-  end
   if type(context) == "table" then
-    return boot_context.probe(context)
+    local boundHost = game
+    if gameObject ~= nil and boundHost ~= nil and gameObject == boundHost then
+      return boot_context.probe(gameObject)
+    end
+    return untrusted_context_copy(context)
+  end
+  if gameObject ~= nil then
+    local probed = boot_context.probe(gameObject)
+    if trustedIdentities[probed] ~= nil then
+      return probed
+    end
+    return untrusted_context_copy(probed)
   end
   return boot_context.probe(nil)
 end
