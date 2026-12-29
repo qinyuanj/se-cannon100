@@ -1056,6 +1056,25 @@ it("M3 七次跨日重进只领七轮活动，按首次人数从三人补至五�
   assert.are.equal(7790, activity_request(bus, "five", "refresh").state.wallet.diamonds)
 end)
 
+it("M3 邀新三人档回读只剩一人标记，升到五人只补五人档", function()
+  local state = social_engine()
+  local bus = start_two(nil, nil, nil, state.options)
+  state.ready, state.count = true, 3
+  assert.are.equal(1060, activity_request(bus, "three", "refresh").state.wallet.diamonds)
+
+  local env = bus.bridge.isolation
+  local key = schema.build_storage_key("alpha")
+  local profile = bus.backendFixture:peek_raw(env.dataStoreName, env.testScope, key)
+  profile.activity.invite.claimedThresholds = { [1] = true }
+  bus.backendFixture:seed_raw(env.dataStoreName, env.testScope, key, profile)
+
+  state.count = 5
+  local updated = activity_request(bus, "five", "refresh").state
+  assert.are.equal(2340, updated.wallet.diamonds)
+  assert.is_true(updated.invite.claimedThresholds[3])
+  assert.are.equal(2340, bus:profile().activity.invite.totalGrantedDiamonds)
+end)
+
 it("M3 存档回读浮点整数和字符串档位后，签到与分享连续、邀新与粉丝团不重复入账", function()
   local state = social_engine()
   state.ready = true

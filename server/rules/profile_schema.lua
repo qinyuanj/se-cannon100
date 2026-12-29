@@ -798,9 +798,12 @@ local function normalize_activity(state)
   fan.claimedHighestLevel = math.floor(fan.claimedHighestLevel)
   fan.highestObservedLevel = math.floor(fan.highestObservedLevel)
   local claimed = invite.claimedThresholds
+  -- SE 回读会丢失稀疏数字键。最高邀新人数与已达各档奖励在同一次主档变换中提交。
   for _, tier in ipairs(activity_catalog.list_invite_tiers()) do
     local key = tostring(tier.threshold)
-    if claimed[key] == true then claimed[tier.threshold], claimed[key] = true, nil end
+    if tier.threshold <= invite.highestObservedCount or claimed[key] == true then
+      claimed[tier.threshold], claimed[key] = true, nil
+    end
   end
 end
 
