@@ -157,4 +157,4 @@ lua tools/cli.lua worktree-init
 - `tools/arch_policy/`：可执行架构契约单一真源（`levels.edn` 与 `policy.json`），驱动仓库根 `policy.edn` 投影校验、单向依赖、显式禁向与全父视图投影环守卫（决策见 `docs/adr/0008-clean-architecture-layering.md`）。
 - `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
 - `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。
-- 评审规约见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。
+- 编码与审查标准见 `CODING_STANDARD.md`；agent 专用指引在 `docs/agents/`。

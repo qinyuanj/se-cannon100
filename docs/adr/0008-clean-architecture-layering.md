@@ -17,7 +17,7 @@
 
 - **保留里程碑目录，仅在 `policy.edn` 单文件点名排层**：零文件搬迁，但无法消除 `parent:common` 中的 `{m0, m1, m2}` 投影环，且历史提交持续向时间轴目录增量写入，配置维护债随新文件线性增长。
 - **按端错开子层秩（`server` 与 `client` 分占不同 rank）**：一维整数偏序在数学上无法双向拦截无上下游关系的跨端互引，且 `uml-viewer scene` 会将一端压在另一端上方制造虚假上下游视觉关系，画布高度与边交叉显著恶化。
-- **按业务域拆分 `server/rules/` 子目录或引入六边形 `ports` 层**：实测按业务域拆 `server/rules/` 会在 `session_registry` 与 `island_route`/`berth_allocator` 之间自造 `{account, sea}` 投影环；端内再拆 `domain`/`usecases` 与单实现 `ports` 目录会引爆双端环并违背 `CODING_STANDARD.md` `JUD-8`。
+- **按业务域拆分 `server/rules/` 子目录或引入六边形 `ports` 层**：实测按业务域拆 `server/rules/` 会在 `session_registry` 与 `island_route`/`berth_allocator` 之间自造 `{account, sea}` 投影环；端内再拆 `domain`/`usecases` 与单实现 `ports` 目录会引爆双端环并违背 `CODING_STANDARD.md`「按需建模与零死状态」。
 
 ## Consequences
 

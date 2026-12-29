@@ -1,4 +1,4 @@
--- policy.edn 投影与防漂移守卫，兼提供通用纯 Lua EDN 解析器（供 arch_parity 复用，JUD-1）。
+-- policy.edn 投影与防漂移守卫，兼提供通用纯 Lua EDN 解析器（供 arch_parity 复用，单一真源）。
 local levels = require("tools.arch_policy.levels")
 
 local M = {}
