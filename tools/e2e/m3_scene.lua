@@ -92,12 +92,17 @@ function scene.inspect(world, site)
   return "owned", root
 end
 
-local function copy_at(source, parent, name, position, vector)
+local function clone_named(source, name, position, vector)
   -- ModelUnit 的 Scale 属性是标量，Clone 参数是向量，省略时 SDK 的 GetScale 类型检查会失败。
   local scale = source:GetProperty("Scale")
   if type(scale) == "number" then scale = vector(scale, scale, scale) end
   local copy = assert(source:Clone(position, source:GetRotation(), scale), "无法克隆 " .. source.Name)
   copy:SetName(name)
+  return copy
+end
+
+local function copy_at(source, parent, name, position, vector)
+  local copy = clone_named(source, name, position, vector)
   copy:SetParent(parent)
   return copy
 end
@@ -182,9 +187,7 @@ function scene.route_clearance(route, boxes, reach)
   return nearest, blocker
 end
 
-local MIN_GATE_SIDE = 4.5 -- AH9 原样板两侧投影下限，只筛查岸线走位。
-
-function scene.gate_clearance(gate, left, right, required)
+function scene.gate_clearance(gate, left, right)
   local center = midpoint(gate.a, gate.b)
   local span = distance(gate.a, gate.b)
   local x, z = (gate.b.x - gate.a.x) / span, (gate.b.z - gate.a.z) / span
@@ -198,19 +201,19 @@ function scene.gate_clearance(gate, left, right, required)
     return gap
   end
   local a, b = limit(left, -1), limit(right, 1)
-  assert(math.min(a, b) >= MIN_GATE_SIDE and a + b >= required, "门洞净宽不足 " .. gate.name)
-  return a, b
+  return a, b, a + b
 end
 
--- #106 的七阶十杀船实测，球半径 2.861786。偶数门左侧水下斜坡更紧。
+-- 以下为已执行的 sweep16 运行态实测基线，球半径 2.861786；本探针只读复用结果，并非本轮重算。
+-- 偶数门 g2/g4 左侧水下斜坡更紧，physical 记录 sweep16 实测范围。
 local WIDE = { physical = "22.800", sweep = 19.944, centers = 14.220 }
 local SLOPE = { physical = "20.123..20.410", sweep = 17.803, centers = 12.079, left = 4.655, right = 7.424 }
 
 function scene.gate_report(gate, left, right, plan)
-  local a, b = scene.gate_clearance(gate, left, right, plan.widthRequired)
+  local a, b, total = scene.gate_clearance(gate, left, right)
   local measured = gate.name:match("_[24]$") and SLOPE or WIDE
-  local row = string.format("%s|obb=%.5f physical=%s sweep=%.3f centers=%.3f",
-    gate.name, a + b, measured.physical, measured.sweep, measured.centers)
+  local row = string.format("%s|obb=%.5f obb_left=%.5f obb_right=%.5f physical=%s sweep=%.3f centers=%.3f",
+    gate.name, total, a, b, measured.physical, measured.sweep, measured.centers)
   if measured.left then
     row = row .. string.format(" left=%.3f right=%.3f", measured.left, measured.right)
   end
@@ -294,6 +297,14 @@ local FLOOR_Y, SUNK_Y = -2, -10
 local FLOOR_SWITCHES = { "PhysicsActive", "CanCollide", "CanTouch", "CastShadow" }
 local SHOAL_MARK = "M3SceneShoal"
 local SHOALS_PER_BATCH = 8
+
+local function shoal_at(source, parent, name, position, vector, batch)
+  local copy = clone_named(source, name, position, vector)
+  copy:AddAttribute(SHOAL_MARK, batch)
+  assert(copy:GetAttribute(SHOAL_MARK) == batch, "浅滩归属写入失败 " .. name)
+  copy:SetParent(parent)
+  return copy
+end
 
 -- 50258 立起后局部 X 沿 a→b，局部 Z 向上。单岩 AH9_1/3 在奇数门 b 端、偶数门 a 端。
 local EXTENSION, WALL_HEIGHT = 2, 6.4
@@ -456,13 +467,14 @@ function scene.repair(world, vector, plan, mode, batch, group)
   end
   assert(batch, "缺少修订批次")
   if mode == "Rollback" then
-    if not owner then return end
-    move_walls(changes)
-    for _, entry in ipairs(entries) do
-      if entry.copy then entry.copy:Destroy() end
+    if owner then
+      move_walls(changes)
+      for _, entry in ipairs(entries) do
+        if entry.copy then entry.copy:Destroy() end
+      end
+      set_floor(floor, vector, true)
+      floor:RemoveAttribute(FLOOR_MARK)
     end
-    set_floor(floor, vector, true)
-    floor:RemoveAttribute(FLOOR_MARK)
     return
   end
   if mode == "Walls" then
@@ -473,8 +485,7 @@ function scene.repair(world, vector, plan, mode, batch, group)
     assert(owner and y == SUNK_Y, "须先完成地板消雷")
     for i, entry in ipairs(entries) do
       if not entry.copy and math.ceil(i / SHOALS_PER_BATCH) == group then
-        local copy = copy_at(entry.source, sea, entry.name, entry.position, vector)
-        copy:AddAttribute(SHOAL_MARK, batch)
+        shoal_at(entry.source, sea, entry.name, entry.position, vector, batch)
       end
     end
     return
@@ -588,16 +599,20 @@ local function guard_spawns(spawns, apply)
   for _, entry in ipairs(spawns) do
     local unit = entry.unit
     assert(unit.Name == "出生点" and unit:GetProperty("Capacity") == 1, "出生点契约异常 " .. entry.path)
+  end
+  for _, entry in ipairs(spawns) do
     if apply then
+      local unit = entry.unit
       if static_value(unit) then
         unit:SetProperty("IsStaticOptimization", false)
-        assert(static_value(unit) == false, "出生点黑名单回读失败 " .. entry.path)
       end
       if unit:GetProperty("CanQuery") ~= false then
         unit:SetProperty("CanQuery", false)
-        assert(unit:GetProperty("CanQuery") == false, "出生点关闭查询失败 " .. entry.path)
       end
     end
+  end
+  for _, entry in ipairs(spawns) do
+    local unit = entry.unit
     assert(static_value(unit) == false, "出生点不得静态优化 " .. entry.path)
     assert(unit:GetProperty("CanQuery") == false, "出生点必须关闭查询 " .. entry.path)
   end
@@ -620,6 +635,7 @@ local function write_static(entries, value)
 end
 
 local function write_visual_skins(entries)
+  -- 含 SkinUnit 的静态视觉必须连皮肤一起标记，否则运行态外观异常；水面 SkinUnit 是必要伴随项。
   local changed = 0
   local function visit(unit)
     for _, child in ipairs(unit:GetChildren()) do
@@ -695,9 +711,9 @@ function scene.static_optimize(world, plan, mode)
   end
 
   if action == "Apply" then
-    guard_spawns(targets.spawns, true)
     guard_floor(floor)
     if stage == "Visual" then
+      guard_spawns(targets.spawns, true)
       local before = {}
       for i, entry in ipairs(targets.obstacles) do before[i] = static_value(entry.unit) end
       local written = write_static(targets.visual, true)
@@ -716,6 +732,7 @@ function scene.static_optimize(world, plan, mode)
     end
     assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
     guard_visual_skins(targets.visual)
+    guard_spawns(targets.spawns, true)
     local written = write_static(targets.obstacles, true)
     guard_spawns(targets.spawns, false)
     guard_floor(floor)

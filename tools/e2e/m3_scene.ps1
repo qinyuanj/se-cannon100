@@ -56,7 +56,7 @@ function Invoke-Scene([string]$Mode, [string]$Batch, [int]$Group) {
   Assert-Target
   $revision = if ($Batch) { '"{0:N}"' -f [guid]$Batch } else { 'nil' }
   $static = $Mode -in "PlanVisual","ApplyVisual","CheckVisual","RollbackVisual",
-    "PlanObstacles","ApplyObstacles","CheckObstacles","RollbackObstacles"
+    "PlanObstacles","ApplyObstacles","CheckObstacles","RollbackObstacles","CheckAll"
   $staticFlag = if ($static) { "true" } else { "false" }
   $lua = @"
 local scene = (function()
@@ -133,6 +133,28 @@ function Assert-Same($Old, $New, $Keys) {
   }
 }
 
+# 只在与修订前比对时略去 Check 已逐项核验的字段。快照与重开始终逐行全量比对。
+function Get-BaselineObjects($Rows) {
+  :objects foreach ($row in $Rows) {
+    $fields = $row.Split('|')
+    switch -Regex -CaseSensitive ($row) {
+      '^sea_environment/RenderUnit\|shoal_(island_(center|northwest|southwest|southeast)|harbor_(north|south|west)_[1-4])\|' { continue objects }
+      '^WorldUnit\|大地板\|' {
+        $fields[2] = $fields[2] -replace ',[^,]+,',',Y,'
+        $fields[6] = $fields[7] = ''
+      }
+      '^harbor_(\w+)/RenderUnit\|harbor_\1_gate_[1-4]\|' { $fields[2] = $fields[4] = '' }
+      # #110 在几何修订之后关闭双出生点查询。
+      '^SpawnLocationUnit\|出生点\|' { $fields[9] = '' }
+      # #110 两阶段静态优化是预期变化，快照与重开仍按真实值逐行比对。
+      '(?:^|/)WorldUnit\|' { $fields[12] = '' }
+      '(?:^|/)RenderUnit\|' { $fields[8] = '' }
+      '^绕岛试航水面/SkinUnit\|' { $fields[3] = '' }
+    }
+    $fields -join '|'
+  }
+}
+
 Assert-Target
 $dirty = (Read-Editor @("map","dirty")).dirty
 if ($null -eq $dirty) { throw "未取得地图保存状态" }
@@ -158,7 +180,10 @@ if ($Action -in "Repair","Rollback") {
     if (!$AllowDelete) { throw "回退删除本批浅滩须同时传 -Apply -AllowDelete" }
     Invoke-Scene "Rollback" $before.revision
     Invoke-Scene "GeometryCheck"
-    Assert-Same $before (Read-Inventory) @("objects","prefabs","roots","poses","checks")
+    $now = Read-Inventory
+    Assert-Same $before $now @("prefabs","roots","poses","checks")
+    Assert-Same @{ objects = @(Get-BaselineObjects $before.objects) } `
+      @{ objects = @(Get-BaselineObjects $now.objects) } @("objects")
     return
   }
   Invoke-Scene "Floor" $before.revision
@@ -178,6 +203,7 @@ if ($Action -in "StaticVisual","StaticObstacles") {
     return
   }
   $before = Read-Before
+  Invoke-Scene "GeometryCheck" $before.revision
   Invoke-Scene "Apply$stage"
   Invoke-Scene "Check$stage"
   Invoke-Scene "GeometryCheck" $before.revision
@@ -234,27 +260,6 @@ $now = Read-Inventory
 $now | Add-Member geometry $checks
 $now | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/current.json"
 if ($before.revision) {
-  # 只在与修订前比对时略去 Check 已逐项核验的字段。快照与重开始终逐行全量比对。
-  function Get-BaselineObjects($Rows) {
-    :objects foreach ($row in $Rows) {
-      $fields = $row.Split('|')
-      switch -Regex -CaseSensitive ($row) {
-        '^sea_environment/RenderUnit\|shoal_(island_(center|northwest|southwest|southeast)|harbor_(north|south|west)_[1-4])\|' { continue objects }
-        '^WorldUnit\|大地板\|' {
-          $fields[2] = $fields[2] -replace ',[^,]+,',',Y,'
-          $fields[6] = $fields[7] = ''
-        }
-        '^harbor_(\w+)/RenderUnit\|harbor_\1_gate_[1-4]\|' { $fields[2] = $fields[4] = '' }
-        # #110 在几何修订之后关闭双出生点查询。
-        '^SpawnLocationUnit\|出生点\|' { $fields[9] = '' }
-        # #110 两阶段静态优化是预期变化，快照与重开仍按真实值逐行比对。
-        '(?:^|/)WorldUnit\|' { $fields[12] = '' }
-        '(?:^|/)RenderUnit\|' { $fields[8] = '' }
-        '^绕岛试航水面/SkinUnit\|' { $fields[3] = '' }
-      }
-      $fields -join '|'
-    }
-  }
   Assert-Same $before $now @("prefabs","poses","roots")
   $expectedChecks = $before.checks -creplace '^sea_env\|seabed=1 shoals=5$', 'sea_env|seabed=1 shoals=21'
   Assert-Same @{ checks = $expectedChecks } $now @("checks")

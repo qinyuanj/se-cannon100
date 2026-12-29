@@ -24,7 +24,6 @@ local IMAGE_CD_RING = "official://image/30013"
 local IMAGE_LOCK = "official://image/30031"
 local IMAGE_SPRINT = "official://image/14050"
 local MAX_FEEDBACK_LOG = 30
-local AIM_RAY_HEIGHT_METERS = 30
 local AIM_RAY_DEPTH_METERS = 2
 local AIM_WATER_TOLERANCE_METERS = 0.1
 local AIM_MAX_HEIGHT_METERS = 6
@@ -817,22 +816,40 @@ local function aim_params(world)
         end
     end
     -- EggyAPI 同时声明了玩家表和按 UserId 枚举的迭代器。
-    local iter, state, key = game:GetService("Players"):GetPlayers()
+    local players = safe_call(function()
+        return game:GetService("Players")
+    end)
+    if not players then return nil end
+    local ok, iter, state, key = pcall(players.GetPlayers, players)
+    if not ok then iter, state, key = nil, nil, nil end
     if type(iter) == "table" then iter, state, key = pairs(iter) end
-    for _, player in iter, state, key do
-        excluded[#excluded + 1] = player.Character
+    if type(iter) == "function" then
+        for _, player in iter, state, key do
+            local character = type(player) == "table" and player.Character or nil
+            if character then
+                excluded[#excluded + 1] = character
+            end
+        end
     end
-    local params = RaycastParams.New()
+    local ctor = RaycastParams
+    if not ctor then return nil end
+    local params = safe_call(ctor.New, ctor)
+    if not params then return nil end
     params.FilterType = Enums.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = excluded
     return params
 end
 
 local function aim_surface(world, target, seaY)
-    local physics = game:GetService("PhysicsService")
-    local origin = Vector3.New(target.x, seaY + AIM_RAY_HEIGHT_METERS, target.z)
-    local delta = Vector3.New(0, -AIM_RAY_HEIGHT_METERS - AIM_RAY_DEPTH_METERS, 0)
-    local hit = safe_call(physics.Raycast, physics, origin, delta, aim_params(world))
+    local physics = safe_call(function()
+        return game:GetService("PhysicsService")
+    end)
+    if not physics then return nil end
+    local params = aim_params(world)
+    if not params then return nil end
+    local origin = Vector3.New(target.x, seaY + AIM_MAX_HEIGHT_METERS, target.z)
+    local delta = Vector3.New(0, -AIM_MAX_HEIGHT_METERS - AIM_RAY_DEPTH_METERS, 0)
+    local hit = safe_call(physics.Raycast, physics, origin, delta, params)
     if not hit then return nil end
     local point = hit.Position
     if point.y >= seaY - AIM_WATER_TOLERANCE_METERS and point.y <= seaY + AIM_MAX_HEIGHT_METERS then

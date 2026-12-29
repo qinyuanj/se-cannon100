@@ -167,17 +167,27 @@ describe("M3 客户端表现", function()
       return { player, other }
     end
     local hull = s.world:CreateUnit("WorldUnit", { Name = constants.SHIP_UNIT_NAME_PREFIX .. "other" })
-    local height, readInstance = 1.2, false
+    local heights, readInstance = { 7, 1.2 }, false
     function s.services.PhysicsService:Raycast(origin, delta, params)
       if params.FilterType ~= s.env.Enums.RaycastFilterType.Exclude then return nil end
       local ignored = {}
       for _, unit in ipairs(params.FilterDescendantsInstances) do ignored[unit] = true end
-      for _, unit in ipairs({ s.hull, hull, player.Character, other.Character }) do
+      for _, unit in ipairs({ s.hull, hull, player.Character }) do
         if not ignored[unit] then
           return { Instance = unit, Position = s.env.Vector3.New(origin.x, 4, origin.z) }
         end
       end
-      if not height or origin.y < height or origin.y + delta.y > height then return nil end
+      if other.Character and not ignored[other.Character] then
+        return { Instance = other.Character, Position = s.env.Vector3.New(origin.x, 4, origin.z) }
+      end
+      local height
+      for _, candidate in ipairs(heights or {}) do
+        if origin.y >= candidate and origin.y + delta.y <= candidate
+          and (not height or candidate > height) then
+          height = candidate
+        end
+      end
+      if not height then return nil end
       return setmetatable({ Position = s.env.Vector3.New(origin.x, height, origin.z) }, {
         __index = function(_, key)
           if key == "Instance" then
@@ -213,11 +223,71 @@ describe("M3 客户端表现", function()
     drag(2)
     assert.are.equal(1.2, target_y())
     for _, sample in ipairs({ { 6, 6 }, { 6.1, 0 }, { -0.2, 0 }, { false, 0 } }) do
-      height = sample[1]
+      heights = sample[1] and { sample[1] } or nil
       s:tick(0.03)
       assert.are.equal(sample[2], target_y())
     end
+    heights = { 2.4 }
+    s.services.Players.GetPlayers = function()
+      local list = { player, other }
+      return function(state, key)
+        local index = key == "start" and 1 or key + 1
+        local value = state[index]
+        if not value then return nil end
+        return index, value
+      end, list, "start"
+    end
+    drag(3)
+    s:tick(0.03)
+    assert.are.equal(2.4, target_y(), "非空迭代器 state/key")
+    player.Character = nil
+    other.Character = nil
+    heights = { 1.2 }
+    for index, get_players in ipairs({
+      function() return nil end,
+      function() return {} end,
+      function() return { player, other } end,
+      function() return ipairs({ player, other }) end,
+    }) do
+      s.services.Players.GetPlayers = get_players
+      drag(10 + index)
+      s:tick(0.03)
+      assert.are.equal(1.2, target_y(), "GetPlayers 变体 " .. index)
+    end
     assert.is_false(readInstance)
+    s.runtime:stop()
+  end)
+
+  it("拖瞄缺服务、RaycastParams 或 Raycast 时回落原海面落点且不抛错", function()
+    local s = scene.start()
+    local buttons = s.main.shipPresentation.get_weapon_buttons()
+    local cannon = buttons.cannon
+    local start = scene.screen_position(cannon)
+    local function drag(id)
+      cannon.OnTouchBegan:Fire({ TouchID = id, BeganPosition = start })
+      cannon.OnTouchMoved:Fire({ TouchID = id, MovedPosition = s.env.Vector2.New(start.x + 50, start.y) })
+      s:tick(0.03)
+      return s.main.combatHud:get_debug_snapshot().preview.target.y
+    end
+    local players = s.services.Players
+    local physics = s.services.PhysicsService
+    s.state.groundHeight = 1.2
+    for index, mutate in ipairs({
+      function() s.services.Players = nil end,
+      function() s.services.PhysicsService = nil end,
+      function() s.env.RaycastParams = nil end,
+      function() physics.Raycast = nil end,
+    }) do
+      s.services.Players = players
+      s.services.PhysicsService = physics
+      s.services.Players.GetPlayers = function() return ipairs({ players.LocalPlayer }) end
+      s.env.RaycastParams = { New = function() return {} end }
+      physics.Raycast = function(_, origin)
+        return { Position = s.env.Vector3.New(origin.x, s.state.groundHeight, origin.z) }
+      end
+      mutate()
+      assert.are.equal(0, drag(20 + index), "拖瞄降级 " .. index)
+    end
     s.runtime:stop()
   end)
 

@@ -1,4 +1,6 @@
 local scene = require("tools.e2e.m3_scene")
+local fs = require("tests.support.fs_fixture")
+local seam = require("tools.seam")
 
 local function install_attributes(unit)
   function unit:AddAttribute(key, value) self.props[key] = value end
@@ -395,6 +397,41 @@ describe("五岛四港现图修订", function()
     end
   end)
 
+  it("浅滩归属写入失败时不会挂入无主正式件，重跑仍可补齐全部浅滩", function()
+    local world, _, sea = current_world()
+    local plan = scene.plan()
+    scene.repair(world, vector3, plan, "Floor", "本批")
+    local injected = true
+    for _, source in ipairs(sea:GetChildren()) do
+      if source.Name:match("^shoal_") then
+        local clone = source.Clone
+        function source:Clone(...)
+          local copy = clone(self, ...)
+          local add = copy.AddAttribute
+          function copy.AddAttribute(unit, key, value)
+            if injected and key == "M3SceneShoal" then
+              injected = false
+              error("模拟浅滩归属写入失败")
+            end
+            return add(unit, key, value)
+          end
+          return copy
+        end
+      end
+    end
+    assert.has_error(function() scene.repair(world, vector3, plan, "Shoals", "本批", 1) end,
+      "模拟浅滩归属写入失败")
+    assert.are.equal(6, #sea:GetChildren())
+    scene.repair(world, vector3, plan, "Shoals", "本批", 1)
+    scene.repair(world, vector3, plan, "Shoals", "本批", 2)
+    assert.are.equal(22, #sea:GetChildren())
+    for _, child in ipairs(sea:GetChildren()) do
+      if child.Name:match("^shoal_(island_(center|northwest|southwest|southeast)|harbor_(north|south|west)_[1-4])$") then
+        assert.are.equal("本批", child:GetAttribute("M3SceneShoal"), child.Name)
+      end
+    end
+  end)
+
   it("预演保留原图，消雷仅下沉原地板并关闭阻挡、触碰和投影，重跑零漂移", function()
     local world, floor = current_world()
     local plan = scene.plan()
@@ -518,7 +555,7 @@ describe("M3 编辑态布景", function()
     assert.is_true(scene.route_clearance(route, { box }, 2) < 0)
   end)
 
-  it("16 门以实测扫球边界判断双船，另列 OBB 粗估和 g2/g4 偏移上限", function()
+  it("16 门以 sweep16 运行态实测基线判断双船，并从当前碰撞盒输出 OBB 诊断", function()
     local plan = scene.plan()
     local count = 0
     for _, site in ipairs(plan.sites) do
@@ -527,6 +564,12 @@ describe("M3 编辑态布景", function()
         local right = { { x = gate.b.x, z = gate.b.z, halfX = 5.443, halfZ = 5.443 } }
         local row = scene.gate_report(gate, left, right, plan)
         assert.matches("obb=10.06", row, 1, true)
+        local obbLeft, obbRight = row:match("obb_left=([%-%d%.]+) obb_right=([%-%d%.]+)")
+        local obb = row:match("obb=([%-%d%.]+)")
+        assert.is_not_nil(obbLeft, row)
+        assert.is_not_nil(obbRight, row)
+        assert.is_near(tonumber(obbLeft) + tonumber(obbRight), tonumber(obb), 1e-5)
+        assert.is_near(tonumber(obb), 10.06072, 1e-5)
         assert.matches("required=12.647", row, 1, true)
         if i == 2 or i == 4 then
           assert.matches("physical=20.123..20.410 sweep=17.803 centers=12.079 left=4.655 right=7.424", row, 1, true)
@@ -541,14 +584,24 @@ describe("M3 编辑态布景", function()
     assert.are.equal(16, count)
   end)
 
-  it("门洞分别核对左右岩岸和双船余量，偏向一侧的窄门不能由另一侧宽度补偿", function()
-    local gate = { name = "试验门", a = { x = -12, z = 0 }, b = { x = 12, z = 0 } }
+  it("窄 OBB 只输出左右和总宽诊断，双船通行只拒绝高于运行态实测 sweep 的要求", function()
+    local gate = { name = "试验门_2", a = { x = -12, z = 0 }, b = { x = 12, z = 0 } }
     local left = { { x = -8, z = 0, halfX = 3, halfZ = 1 } }
     local right = { { x = 8, z = 0, halfX = 2, halfZ = 1 } }
-    assert.are.same({ 5, 6 }, { scene.gate_clearance(gate, left, right, 11) })
-    assert.has_error(function() scene.gate_clearance(gate, left, right, 11.01) end, "门洞净宽不足 试验门")
+    local a, b, total = scene.gate_clearance(gate, left, right)
+    assert.are.same({ 5, 6, 11 }, { a, b, total })
     left[1].halfX = 4
-    assert.has_error(function() scene.gate_clearance(gate, left, right, 9) end, "门洞净宽不足 试验门")
+    a, b, total = scene.gate_clearance(gate, left, right)
+    assert.are.same({ 4, 6, 10 }, { a, b, total })
+    local plan = { widthRequired = 99, sweepWidth = 17.803 }
+    local row = scene.gate_report(gate, left, right, plan)
+    assert.matches("^试验门_2|obb=10%.00000 obb_left=4%.00000 obb_right=6%.00000", row)
+    assert.matches("sweep=17.803 centers=12.079 left=4.655 right=7.424", row, 1, true)
+    plan.sweepWidth = 17.804
+    local ok, err = pcall(scene.gate_report, gate, left, right, plan)
+    assert.is_false(ok)
+    assert.matches("双船扫球净宽不足 试验门_2|", err, 1, true)
+    assert.matches("required=17.804", err, 1, true)
   end)
 
   it("拒绝无效碰撞体、关闭查询的岩石及误挡的花草，保留五段树干的独立读数", function()
@@ -714,6 +767,31 @@ describe("M3 两阶段静态优化", function()
     )
   end)
 
+  it("第二阶段前置条件失败时先拒绝，出生点查询与 649 个障碍保持原值", function()
+    local function assert_untouched(world, meta, plan, mode, message)
+      assert.has_error(function() static_row(world, plan, mode) end, message)
+      for _, spawn in ipairs(meta.spawns) do
+        assert.is_true(spawn:GetProperty("CanQuery"))
+      end
+      all_static(meta.obstacles, false)
+    end
+
+    local world, meta, plan = static_world()
+    assert_untouched(world, meta, plan, "ApplyObstacles", "须先完成第一阶段 0/394")
+
+    world, meta, plan = static_world()
+    static_row(world, plan, "ApplyVisual")
+    meta.skin.props.IsStaticOptimization = false
+    for _, spawn in ipairs(meta.spawns) do spawn:SetProperty("CanQuery", true) end
+    assert_untouched(world, meta, plan, "ApplyObstacles", "水体材质 皮肤未随视觉件静态优化")
+
+    world, meta, plan = static_world()
+    static_row(world, plan, "ApplyVisual")
+    meta.floor:SetProperty("IsStaticOptimization", true)
+    for _, spawn in ipairs(meta.spawns) do spawn:SetProperty("CanQuery", true) end
+    assert_untouched(world, meta, plan, "ApplyObstacles", "大地板不在静态优化白名单")
+  end)
+
   it("跨阶段父子关系在写入前拒绝，出生点黑名单在任意阶段重跑后修复并保持", function()
     local world, meta, plan = static_world()
     meta.obstacles[1]:SetParent(meta.visual[1])
@@ -785,5 +863,208 @@ describe("M3 两阶段静态优化", function()
     static_row(world, plan, "ApplyObstacles")
     meta.floor.props.IsStaticOptimization = true
     assert.has_error(function() static_row(world, plan, "CheckAll") end)
+  end)
+end)
+
+describe("M3 场景脚本离线编排", function()
+  local function fake_cli_source()
+    return [=[
+local args = { ... }
+local logPath, statePath, badPose = os.getenv("M3_FAKE_LOG"), os.getenv("M3_FAKE_STATE"), os.getenv("M3_FAKE_BAD_POSE")
+local file, command
+for i = 1, #args do
+  if args[i] == "--file" then file = args[i + 1] end
+  if args[i] == "status" or args[i] == "map" or args[i] == "exec" then command = args[i] end
+end
+
+local function escape(value)
+  return (tostring(value):gsub("\\", "\\\\"):gsub('"', '\\"'))
+end
+
+local function ok(result)
+  print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"' .. escape(result) .. '"}')
+end
+
+local function ok_raw(result_json)
+  print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"' .. result_json .. '"}')
+end
+
+local function fail(message)
+  print('{"success":false,"error":{"message":"' .. escape(message) .. '"}}')
+end
+
+local function record(mode)
+  if not logPath then return end
+  local log = assert(io.open(logPath, "a"))
+  log:write(mode, "\n")
+  log:close()
+end
+
+if command == "status" then
+  print('{"success":true,"map_id":"test-map","map_name":"\\u767e\\u4eba\\u6d77\\u6218\\u5927\\u4e71\\u6597","is_se_mode":true,"edit_mode":true,"in_game_runtime":false,"editor_state":"idle"}')
+  os.exit(0)
+elseif command == "map" then
+  print('{"success":true,"dirty":false}')
+  os.exit(0)
+end
+
+local handle = assert(io.open(file, "rb"))
+local body = handle:read("*a")
+handle:close()
+
+local function m1_objects()
+  local spilled = statePath and io.open(statePath, "rb") ~= nil
+  local query = spilled and "false" or "true"
+  local position = badPose == "1" and "0.100,0.000,0.000" or "0.000,0.000,0.000"
+  return '1~SpawnLocationUnit|\\u51fa\\u751f\\u70b9|' .. position
+    .. '|0.00000,0.00000,0.00000,1.00000|1.00000,1.00000,1.00000|1|nil|nil|nil|'
+    .. query .. '|nil|nil|nil|false'
+end
+
+if body:find("local run = (function()", 1, true) then
+  local mode = body:match('return run%(editor,.-, "([^"]+)", %[%[')
+  record("M1:" .. tostring(mode))
+  if mode == "roots" then
+    ok("root1")
+  elseif mode == "prefabs" then
+    local values = {}
+    for i = 1, 92 do values[i] = "prefab_" .. i end
+    ok(table.concat(values, "~"))
+  elseif mode == "poses" then
+    ok("pose")
+  elseif mode and mode:match("^objects%d+$") then
+    ok_raw(m1_objects())
+  elseif mode == "check" then
+    ok("check_ok")
+  else
+    fail("未知 M1 场景操作 " .. tostring(mode))
+  end
+  os.exit(0)
+end
+
+local rows = assert(body:find("local rows = {}", 1, true))
+local runtime = body:sub(rows)
+local mode = runtime:match('local requireStatic = "([^"]+)"')
+local staticEnabled = runtime:match('if (true) then%s+return table%.concat%(scene%.static_optimize') ~= nil
+if staticEnabled then
+  local staticMode = runtime:match('scene%.static_optimize%(world, plan, "([^"]+)"%)')
+  record(staticMode)
+  ok("static")
+elseif mode == "Check" or mode == "GeometryCheck" then
+  record(mode)
+  ok("revision=test")
+elseif mode == "UndoPlan" or mode == "Rollback" then
+  record(mode)
+  if mode == "Rollback" and statePath then
+      local state = assert(io.open(statePath, "wb"))
+      state:write("rolled")
+      state:close()
+  end
+  ok("shoals=+0 walls=0")
+elseif mode == "Sites" then
+  record("Sites")
+  local values = {}
+  for i = 1, 7 do values[i] = "owned_" .. i .. "|owned" end
+  ok(table.concat(values, "~"))
+else
+  record(tostring(mode))
+  fail("未知修订操作 " .. tostring(mode))
+end
+]=]
+  end
+
+  local function harness()
+    local dir = fs.temp_dir()
+    local workspace = dir .. "/workspace"
+    fs.mkdirp(workspace)
+    fs.write_file(workspace .. "/eggy.json", '{"projectID":"test-map"}')
+    local fake = dir .. "/fake_cli.lua"
+    fs.write_file(fake, fake_cli_source())
+    local cli = dir .. "/editor.cmd"
+    fs.write_file(cli, '@echo off\r\nlua "' .. fake .. '" %*\r\n')
+    local out = dir .. "/out"
+    fs.mkdirp(out)
+    local log = dir .. "/calls.log"
+    local state = dir .. "/rolled.txt"
+    return { dir = dir, workspace = workspace, cli = cli, out = out, log = log, state = state }
+  end
+
+  local function prefab_json()
+    local values = {}
+    for i = 1, 92 do values[i] = '"prefab_' .. i .. '"' end
+    return table.concat(values, ",")
+  end
+
+  local function spawn_row(query, position)
+    return 'SpawnLocationUnit|\\u51fa\\u751f\\u70b9|' .. position
+      .. '|0.00000,0.00000,0.00000,1.00000|1.00000,1.00000,1.00000|1|nil|nil|nil|'
+      .. query .. '|nil|nil|nil|false'
+  end
+
+  local function before_json(objects)
+    local values = {}
+    for i, row in ipairs(objects) do values[i] = '"' .. row .. '"' end
+    return '{"projectID":"test-map","dirty":false,"revision":"0123456789abcdef0123456789abcdef"'
+      .. ',"roots":["root1"],"poses":["pose"],"checks":["check_ok"],"prefabs":[' .. prefab_json()
+      .. '],"objects":[' .. table.concat(values, ",") .. ']}'
+  end
+
+  local function run_script(test, action, objects, extra, env)
+    fs.write_file(test.out .. "/Before.json", before_json(objects))
+    os.remove(test.log)
+    os.remove(test.state)
+    local values = {
+      EGGY_WORKSPACE = test.workspace, M3_FAKE_LOG = test.log, M3_FAKE_STATE = test.state,
+    }
+    for key, value in pairs(env or {}) do values[key] = value end
+    local argv = {
+      "pwsh", "-NoProfile", "-File", "tools/e2e/m3_scene.ps1",
+      "-Action", action, "-OutDir", test.out, "-CliPath", test.cli,
+    }
+    for _, value in ipairs(extra or {}) do argv[#argv + 1] = value end
+    return seam.capture({ argv = argv, cwd = fs.repo_root(), env = values })
+  end
+
+  local function calls(test)
+    local body = fs.slurp(test.log) or ""
+    local values = {}
+    for line in body:gmatch("[^\r\n]+") do values[#values + 1] = line end
+    return values
+  end
+
+  it("静态写入先执行 GeometryCheck，回退预演真正走只读 CheckAll", function()
+    local test = harness()
+    local ok, err = pcall(function()
+      for _, item in ipairs({ { "StaticVisual", "Visual" }, { "StaticObstacles", "Obstacles" } }) do
+        local code, output = run_script(test, item[1], { "placeholder" }, { "-Apply" })
+        assert.are.equal(0, code, output)
+        assert.are.same({ "Sites", "GeometryCheck", "Apply" .. item[2], "Check" .. item[2], "GeometryCheck" },
+          calls(test))
+      end
+      for _, item in ipairs({ { "RollbackStaticVisual", "Visual" }, { "RollbackStaticObstacles", "Obstacles" } }) do
+        local code, output = run_script(test, item[1], { "placeholder" })
+        assert.are.equal(0, code, output)
+        assert.are.same({ "Sites", "CheckAll" }, calls(test))
+        assert.matches("回退预演 " .. item[2] .. "：显式传 %-Apply 执行", output)
+      end
+    end)
+    fs.rmrf(test.dir)
+    assert.is_true(ok, tostring(err))
+  end)
+
+  it("几何回退盘点忽略出生点 CanQuery 但继续拒绝真实位姿差异", function()
+    local test = harness()
+    local ok, err = pcall(function()
+      local code, output = run_script(test, "Rollback", { spawn_row("true", "0.000,0.000,0.000") },
+        { "-Apply", "-AllowDelete" })
+      assert.are.equal(0, code, output)
+
+      code, output = run_script(test, "Rollback", { spawn_row("true", "0.000,0.000,0.000") },
+        { "-Apply", "-AllowDelete" }, { M3_FAKE_BAD_POSE = "1" })
+      assert.not_equal(0, code, output)
+      assert.matches("objects 存在 2 条差异", output, 1, true)
+    end)
+    fs.rmrf(test.dir)
+    assert.is_true(ok, tostring(err))
   end)
 end)
