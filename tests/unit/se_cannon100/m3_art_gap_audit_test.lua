@@ -164,19 +164,28 @@ describe("M3 美术缺口校验工具 (tools/art_gap_audit)", function()
       tempRoot = nil
     end)
 
-    it("CLI 默认只盘点当前 M3 的七日签到和订阅图标", function()
-      local png = build_png_bytes(512, 512)
-      fs.write_file(tempRoot .. "/icons_2d/icon_activity_sign_in_7d_512x512.png", png)
-      fs.write_file(tempRoot .. "/icons_2d/icon_activity_subscribe_512x512.png", png)
+    it("CLI 默认盘点零缺口，已发布的两张活动图再交付时报告多余文件", function()
       local path = tempRoot .. "/receipt.json"
-      assert.are.equal(0, audit_mod.main({ "--preview-dir", tempRoot, "--receipt", path, "--quiet" }))
+      local args = { "--preview-dir", tempRoot, "--receipt", path, "--quiet" }
+      assert.are.equal(0, audit_mod.main(args))
       local receipt = assert(json.decode(assert(fs.slurp(path))))
       assert.are.equal(official_catalog.CATALOG_VERSION, receipt.catalogVersion)
-      assert.are.equal(2, receipt.summary.expectedTotal)
-      assert.are.equal(2, receipt.summary.passedCustom2d)
+      assert.is_true(receipt.ok)
+      assert.are.equal(0, receipt.summary.expectedTotal)
+      assert.are.equal(0, receipt.summary.passedCustom2d)
       assert.are.equal(0, receipt.summary.expectedSkinPreview)
-      assert.are.equal("icon_activity_sign_in_7d", receipt.items[1].key)
-      assert.are.equal("icon_activity_subscribe", receipt.items[2].key)
+      assert.are.same({}, receipt.items)
+
+      local files = {
+        "icons_2d/icon_activity_sign_in_7d_512x512.png",
+        "icons_2d/icon_activity_subscribe_512x512.png",
+      }
+      for _, file in ipairs(files) do
+        fs.write_file(tempRoot .. "/" .. file, build_png_bytes(512, 512))
+      end
+      assert.are.equal(1, audit_mod.main(args))
+      local extra = assert(json.decode(assert(fs.slurp(path))))
+      assert.are.same(files, extra.unexpectedFiles)
     end)
 
     it("32/32 合法夹具全部通过并输出严格一一对应的无本机路径回执", function()
