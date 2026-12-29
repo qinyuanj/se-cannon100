@@ -279,9 +279,13 @@ function sea.build_kill_broadcast(session, events)
   return msg
 end
 
-local killerColumns = { seq = positive, killerPlayerId = identifier, killerDisplayName = identifier }
+local function optional_display_name(value)
+  return value == nil or identifier(value)
+end
+
+local killerColumns = { seq = positive, killerPlayerId = identifier, killerDisplayName = optional_display_name }
 local shutdownColumns = {
-  victimPlayerId = identifier, victimDisplayName = identifier, endedStreak = count, frozenBounty = count,
+  victimPlayerId = identifier, victimDisplayName = optional_display_name, endedStreak = count, frozenBounty = count,
 }
 
 local function valid_event(event)
@@ -293,7 +297,11 @@ local function valid_event(event)
     and event.streak >= bounty.RED_NAME_STREAK and event.multiplier == bounty.bounty_multiplier(event.streak)
 end
 
-local function valid_broadcast(events)
+local function valid_broadcast(msg)
+  local allowed = header(types.KILL_BROADCAST, msg)
+  allowed.events = true
+  if not matches_fields(msg, allowed) then return false end
+  local events = msg.events
   return valid_list(events, function(event, index)
     if not valid_event(event) then return false end
     if index == 1 then return true end
@@ -305,7 +313,7 @@ end
 function sea.valid_message(msg, snapshot)
   if not current(msg, snapshot) then return false end
   if msg.type == types.ACTIVITY_SYNC then return valid_activity(msg) end
-  if msg.type == types.KILL_BROADCAST then return valid_broadcast(msg.events) end
+  if msg.type == types.KILL_BROADCAST then return valid_broadcast(msg) end
   if msg.type ~= types.STATS_SYNC or not identifier(msg.selfPlayerId) or not identifier(msg.requestId) then
     return false
   end

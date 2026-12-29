@@ -303,6 +303,32 @@ it("M3 甲乙同名的 32 级终结按稳定玩家 ID 依次播报 11 杀和 5 �
   assert.are.equal(3300, sent[a.accountKey].rows[1].currentBounty)
 end)
 
+it("M3 旧双广播只凭稳定玩家 ID 通过，拒绝空展示名、缺失 ID 与私有账户键", function()
+  local session = { entryId = "entry", connectionEpoch = 1 }
+  local msg = sea.build_kill_broadcast(session, {
+    { seq = 7, type = "shutdown", killerPlayerId = "A", victimPlayerId = "B", endedStreak = 11, frozenBounty = 12100 },
+    { seq = 8, type = "streak", killerPlayerId = "A", streak = 5, multiplier = 3 },
+  })
+  assert.is_true(sea.valid_message(msg, session))
+  local function reject(row, field, value)
+    local previous = row[field]
+    row[field] = value
+    assert.is_false(sea.valid_message(msg, session), field)
+    row[field] = previous
+  end
+  for _, event in ipairs(msg.events) do
+    reject(event, "killerDisplayName", "")
+    reject(event, "killerPlayerId", nil)
+    reject(event, "killerAccountKey", "private")
+  end
+  local shutdown = msg.events[1]
+  reject(shutdown, "victimDisplayName", "")
+  reject(shutdown, "victimDisplayName", false)
+  reject(shutdown, "victimPlayerId", nil)
+  reject(shutdown, "victimAccountKey", "private")
+  reject(msg, "accountKey", "private")
+end)
+
 it("M3 区域船对象随夺榜与沉船更新称号，拒绝夹带账户字段，旧船兼容", function()
   local bus = start_two()
   local function ship(key)
