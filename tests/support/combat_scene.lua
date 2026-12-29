@@ -251,7 +251,10 @@ local function create(width, height)
   local services = {
     RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = signal() },
     World = world, CameraService = { LiveCamera = { CFrame = ship_fixture.cframe(0, 20, 30, 0) } },
-    UserInputService = input, Players = { LocalPlayer = { PlayerGui = { EuiManager = manager } } },
+    UserInputService = input, Players = {
+      LocalPlayer = { PlayerGui = { EuiManager = manager } },
+      GetPlayers = function(self) return ipairs({ self.LocalPlayer }) end,
+    },
     SceneGui = sceneGui, AssetService = assetService, SoundService = soundService, PhysicsService = physics,
     StarterGui = {
       GetCoreGuiEnabled = function(_, kind) return state.coreEnabled[kind] ~= false end,
