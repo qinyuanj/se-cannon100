@@ -1316,6 +1316,116 @@ local function load_server_main(gameObject, state, options)
 end
 
 describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手接线)", function()
+  it("启动上下文一次探测 RunService 三态与 World 时间，未知宿主绝不落正式作用域", function()
+    local calls = { runService = 0, world = 0, time = 0 }
+    local function make_boot_game(runService)
+      local world = {
+        GetServerTime = function()
+          calls.time = calls.time + 1
+          return 42
+        end,
+      }
+      return {
+        PlaceId = "place-boot",
+        JobId = "job-boot",
+        GetService = function(_, name)
+          if name == "RunService" then
+            calls.runService = calls.runService + 1
+            return runService
+          end
+          if name == "World" then
+            calls.world = calls.world + 1
+            return world
+          end
+          return nil
+        end,
+        GenerateGUID = function() return "guid-boot" end,
+      }
+    end
+    local boot_context = load_host_module(
+      "server/host/boot_context.lua",
+      make_host_env(make_boot_game(nil))
+    )
+
+    local unknownCases = {
+      { label = "缺失 RunService", runService = nil },
+      {
+        label = "IsStudio 抛错",
+        runService = {
+          IsStudio = function() error("studio_probe_failed") end,
+        },
+      },
+      {
+        label = "IsStudio 非布尔",
+        runService = {
+          IsStudio = function() return "studio" end,
+        },
+      },
+    }
+    assert.are.equal(3, #unknownCases)
+    for _, case in ipairs(unknownCases) do
+      calls.runService, calls.world, calls.time = 0, 0, 0
+      local context = boot_context.probe(make_boot_game(case.runService))
+      assert.is_nil(context.isStudio, case.label)
+      assert.are.equal("unknown", context.hostIdentity, case.label)
+      assert.are.equal(42, context.initialServerTime, case.label)
+      assert.are.equal(1, calls.runService, case.label)
+      assert.are.equal(1, calls.world, case.label)
+      assert.are.equal(1, calls.time, case.label)
+      local scope = profile_schema.resolve_storage_scope({
+        mode = "production",
+        isStudio = context.isStudio,
+        hostIdentity = context.hostIdentity,
+      })
+      assert.is_false(scope.production, case.label)
+      assert.are.equal("server_test", scope.environment, case.label)
+      assert.are.equal("m0_test", scope.testScope, case.label)
+      assert.are.equal("host_identity_unknown", scope.reason, case.label)
+      local gates = profile_schema.resolve_test_gates({
+        mode = "test",
+        isStudio = context.isStudio,
+        hostIdentity = context.hostIdentity,
+        storageScope = scope,
+      })
+      assert.is_false(gates.testEntriesEnabled, case.label)
+      assert.is_false(gates.localBotEnabled, case.label)
+      assert.are.equal("host_identity_unknown", gates.reason, case.label)
+    end
+
+    calls.runService, calls.world, calls.time = 0, 0, 0
+    local serverContext = boot_context.probe(make_boot_game({
+      IsStudio = function() return false end,
+    }))
+    assert.is_false(serverContext.isStudio)
+    assert.are.equal("server", serverContext.hostIdentity)
+    assert.are.equal(1, calls.runService)
+    assert.are.equal(1, calls.world)
+    assert.are.equal(1, calls.time)
+    local productionScope = profile_schema.resolve_storage_scope({
+      mode = "production",
+      isStudio = serverContext.isStudio,
+      hostIdentity = serverContext.hostIdentity,
+    })
+    assert.is_true(productionScope.production)
+    assert.are.equal("production", productionScope.environment)
+    assert.are.equal("production", productionScope.testScope)
+    assert.are.equal("se_cannon100_m0_profiles", productionScope.dataStoreName)
+
+    local studioContext = boot_context.probe(make_boot_game({
+      IsStudio = function() return true end,
+    }))
+    assert.is_true(studioContext.isStudio)
+    assert.are.equal("studio", studioContext.hostIdentity)
+    local studioScope = profile_schema.resolve_storage_scope({
+      mode = "production",
+      isStudio = studioContext.isStudio,
+      hostIdentity = studioContext.hostIdentity,
+    })
+    assert.is_false(studioScope.production)
+    assert.are.equal("studio_test", studioScope.environment)
+    assert.are.equal("m0_test", studioScope.testScope)
+  end)
+
   it("正式服务器默认发布模式：正式存档作用域生效、机器人/故障注入/观察模式全部不可达", function()
     local gameObject, state = make_m4_host_game({ isStudio = false })
     local main = load_server_main(gameObject, state)
