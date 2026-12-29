@@ -5,11 +5,14 @@ local growth_rules = require("common.domain.growth")
 local equipment_rules = require("common.domain.equipment")
 local ship_stats = require("common.domain.ship_stats")
 
+local activity_ledger = require("server.rules.activity_ledger")
+local activity_catalog = require("common.domain.activity_catalog")
+local history = require("common.domain.history_rank_schema")
 local settlement = require("server.rules.kill_settlement")
 
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
-  SCHEMA_VERSION = 2,
+  SCHEMA_VERSION = 3,
 
   -- SE DataStore 集合名与作用域长度与字符约束（见 EggyAPI Enums.DataStoreErrorCode）。
   MAX_DATASTORE_IDENTIFIER_LENGTH = 50,
@@ -304,6 +307,44 @@ function profile_schema.build_storage_key(accountKey, actorKind)
   return encode_storage_key(storageKey)
 end
 
+local function new_activity()
+  local activity = activity_ledger.new_state()
+  activity.wallet = nil
+  return activity
+end
+
+local function new_rank()
+  local stats = history.new_history_stats()
+  return {
+    revision = 0, dirtyBoards = {}, boardRevisions = stats.boardRevisions, syncedRevisions = stats.syncedRevisions,
+  }
+end
+
+-- 统计原值仍由击沉账本维护。榜单只另外保存待写标记和每榜修订，避免并行累加两份收益。
+function profile_schema.history_stats(profile)
+  local counts = profile.statistics and profile.statistics.history or {}
+  local rank = profile.historyRank
+  return history.new_history_stats({
+    totalKills = counts.kills, totalDeaths = counts.deaths,
+    maxBounty = counts.maxBounty, totalBounty = counts.bountyEarned,
+    revision = rank.revision, dirtyBoards = rank.dirtyBoards,
+    boardRevisions = rank.boardRevisions, syncedRevisions = rank.syncedRevisions,
+  })
+end
+
+function profile_schema.update_history(profile, previous)
+  local current = history.extract_board_values(profile_schema.history_stats(profile))
+  local before = previous and previous.historyRank and history.extract_board_values(profile_schema.history_stats(previous))
+  local rank = profile.historyRank
+  for _, id in ipairs(history.BOARD_ORDER) do
+    if current[id] ~= (before and before[id] or 0) then
+      rank.revision = profile.revision
+      rank.boardRevisions[id] = profile.revision
+      rank.dirtyBoards[id] = true
+    end
+  end
+end
+
 function profile_schema.create_new_profile(params)
   assert(type(params) == "table", "params must be a table")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -318,6 +359,8 @@ function profile_schema.create_new_profile(params)
 
   return {
     schemaVersion = profile_schema.SCHEMA_VERSION,
+    activity = new_activity(),
+    historyRank = new_rank(),
     revision = 1,
     accountKey = params.accountKey,
     actorKind = actorKind,
@@ -397,8 +440,8 @@ local function validate_pending_death(pending)
     and (pending.pauseReasons == nil or is_valid_pause_reasons(pending.pauseReasons))
 end
 
-local function validate_death_history(history)
-  return is_dense_sequence(history, function(entry)
+local function validate_death_history(records)
+  return is_dense_sequence(records, function(entry)
     return type(entry) == "table"
       and is_non_empty_string(entry.deathId)
       and (entry.settlementMode == nil or is_non_empty_string(entry.settlementMode))
@@ -533,6 +576,36 @@ local function valid_stats(stats)
     and is_non_negative_integer(stats.maxBounty) and is_non_negative_integer(stats.bountyEarned)
 end
 
+local function valid_rank(rank)
+  if type(rank) ~= "table" or not is_non_negative_integer(rank.revision)
+    or type(rank.boardRevisions) ~= "table" or type(rank.syncedRevisions) ~= "table"
+    or type(rank.dirtyBoards) ~= "table" then return false end
+  for _, id in ipairs(history.BOARD_ORDER) do
+    local revision, synced = rank.boardRevisions[id], rank.syncedRevisions[id]
+    if not is_non_negative_integer(revision) or not is_non_negative_integer(synced)
+      or revision > rank.revision or synced > revision
+      or (rank.dirtyBoards[id] == true) ~= (revision > synced) then return false end
+  end
+  return true
+end
+
+local function valid_activity(state)
+  if type(state) ~= "table" or state.schemaVersion ~= 1 then return false end
+  local sign, share, tasks = state.signIn, state.dailyShare, state.permanentTasks
+  local invite, fan = state.invite, state.fanClub
+  return type(sign) == "table" and is_non_negative_integer(sign.claimedDays)
+    and sign.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS and type(sign.claimedByDayKey) == "table"
+    and type(sign.claimedHistory) == "table" and #sign.claimedHistory == sign.claimedDays
+    and type(share) == "table" and is_non_negative_integer(share.claimedCount)
+    and type(share.claimedByDayKey) == "table" and type(tasks) == "table"
+    and type(tasks.claimed) == "table" and type(tasks.claimed.like) == "boolean"
+    and type(tasks.claimed.favorite) == "boolean" and type(tasks.claimed.subscribe) == "boolean"
+    and type(tasks.pendingVerification) == "table"
+    and type(invite) == "table" and is_non_negative_integer(invite.highestObservedCount)
+    and type(invite.claimedThresholds) == "table" and type(fan) == "table"
+    and is_non_negative_integer(fan.claimedHighestLevel) and is_non_negative_integer(fan.highestObservedLevel)
+end
+
 function profile_schema.validate_profile(record)
   if type(record) ~= "table" then
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
@@ -565,6 +638,11 @@ function profile_schema.validate_profile(record)
     return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
   end
 
+  if record.schemaVersion == profile_schema.SCHEMA_VERSION
+    and (not valid_rank(record.historyRank) or record.historyRank.revision > record.revision
+      or not valid_activity(record.activity)) then
+    return false, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
   local stats = record.statistics
   if stats ~= nil and (type(stats) ~= "table" or not valid_stats(stats.entry) or not valid_stats(stats.history)
     or (record.lease.entryId ~= nil and not is_non_empty_string(record.lease.entryId))) then
@@ -703,7 +781,7 @@ function profile_schema.upgrade_profile(record)
     if draft.pendingDeath and draft.pendingDeath.status == nil then
       draft.pendingDeath.status = "pending"
     end
-    draft.schemaVersion = profile_schema.SCHEMA_VERSION
+    draft.schemaVersion = 2
     local upgraded, invalidReason = profile_schema.validate_profile(draft)
     if not upgraded then return nil, invalidReason end
   end
@@ -756,6 +834,12 @@ function profile_schema.upgrade_profile(record)
     end
   end
   if not draft.statistics then settlement.restore_statistics(draft, profile_schema.make_event_op_id) end
+  if draft.schemaVersion == 2 then
+    draft.schemaVersion = profile_schema.SCHEMA_VERSION
+    draft.activity = new_activity()
+    draft.historyRank = new_rank()
+    profile_schema.update_history(draft)
+  end
   local finalValid, finalReason = profile_schema.validate_profile(draft)
   if not finalValid then return nil, finalReason end
   return draft, nil

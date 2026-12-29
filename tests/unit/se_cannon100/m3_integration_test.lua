@@ -386,3 +386,57 @@ it("M3 压测船队按实际出生港选门，港内玩家不能提前启动", f
     assert.is_true(reached, key)
   end
 end)
+
+local schema = require("server.rules.profile_schema")
+
+it("M3 二版主档保留原统计和余额，仅把历史三榜标为待补，领取记录重读幂等且拒绝未来版本", function()
+  local old = start_two():profile()
+  old.schemaVersion, old.activity, old.historyRank = 2, nil, nil
+  old.statistics.history = { kills = 3, deaths = 7, maxBounty = 12100, bountyEarned = 12340, bestStreak = 11 }
+  local upgraded = assert(schema.upgrade_profile(old))
+  assert.are.equal(3, upgraded.schemaVersion)
+  assert.are.equal(2, old.schemaVersion)
+  assert.are.equal(200, upgraded.wallet.beriBalance)
+  local stats = schema.history_stats(upgraded)
+  assert.are.same({ max_bounty = true, net_kills = true, total_bounty = true }, stats.dirtyBoards)
+  assert.are.equal(-4, stats.netKills)
+  assert.are.equal(12100, stats.maxBounty)
+  assert.are.equal(12340, stats.totalBounty)
+  assert.are.equal(upgraded.revision, stats.boardRevisions.net_kills)
+  assert.are.equal(0, upgraded.activity.signIn.claimedDays)
+  upgraded.activity.permanentTasks.claimed.like = true
+  assert.are.same(upgraded, schema.upgrade_profile(upgraded))
+  upgraded.schemaVersion = 4
+  local rejected, reason = schema.upgrade_profile(upgraded)
+  assert.is_nil(rejected)
+  assert.are.equal("unsupported_schema_version", reason)
+  upgraded.schemaVersion = 3
+  upgraded.activity.signIn.claimedDays = -1
+  assert.is_nil(schema.upgrade_profile(upgraded))
+end)
+
+it("M3 正式击沉只推进有变动的战绩修订，重读保留待补标记，钱包消费不增赏金", function()
+  local bus = start_two()
+  local before = schema.history_stats(bus:profile())
+  assert.are.equal(60, before.maxBounty)
+  assert.is_true(before.dirtyBoards.max_bounty)
+  sink(bus, "alpha", "bravo")
+  bus:drain()
+  local profile = assert(schema.upgrade_profile(bus:profile()))
+  local stats = schema.history_stats(profile)
+  assert.are.equal(1, stats.netKills)
+  assert.are.equal(-1, schema.history_stats(bus:profile("bravo")).netKills)
+  assert.are.equal(60, stats.totalBounty)
+  assert.is_true(stats.revision > before.revision)
+  assert.is_true(stats.dirtyBoards.net_kills and stats.dirtyBoards.total_bounty)
+  assert.are.equal(before.boardRevisions.max_bounty, stats.boardRevisions.max_bounty)
+  local written = bus.bridge.store:apply_account_mutation({
+    accountKey = "alpha", entryId = bus:session().entryId,
+    mutator = function(draft)
+      draft.wallet.beriBalance = draft.wallet.beriBalance - 100
+      return true
+    end,
+  }, bus.now)
+  assert.is_true(written.ok)
+  assert.are.same(stats, schema.history_stats(bus:profile()))
+end)
