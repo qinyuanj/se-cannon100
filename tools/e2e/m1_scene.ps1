@@ -49,6 +49,9 @@ if ($LASTEXITCODE -ne 0) { throw "读取场景资源清单失败" }
 function Invoke-Scene([string]$Mode, [string]$Restore = "", [string]$Owned = "") {
   if ($Restore.Contains("]]") -or $Owned.Contains("]]")) { throw "非法回执" }
   Assert-Target
+  $layout = if ($Mode -eq "check") {
+    Get-Content -Raw -LiteralPath "$PSScriptRoot/m3_scene.lua"
+  }
   $lua = @"
 local scene = (function()
 $scene
@@ -56,7 +59,10 @@ end)().get_scene()
 local run = (function()
 $script
 end)()
-return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]], [[$Owned]], Color3.FromRGB, MaterialParam.New)
+local m3 = (function()
+$layout
+end)()
+return run(editor, Vector3.New, Quaternion.New, scene, $assets, "$Mode", [[$Restore]], [[$Owned]], Color3.FromRGB, MaterialParam.New, m3)
 "@
   $file = Join-Path $dir "scene-run.lua"
   Set-Content -LiteralPath $file -Value $lua -Encoding utf8NoBOM

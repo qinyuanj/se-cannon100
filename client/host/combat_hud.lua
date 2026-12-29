@@ -1,4 +1,5 @@
 local official_catalog = require("common.assets.official_catalog")
+local constants = require("common.core.constants")
 ---@diagnostic disable-next-line: unresolved-require
 local spoke = require("common.packages.spoke.api")
 local ballistics = require("common.domain.ballistics")
@@ -23,6 +24,9 @@ local IMAGE_CD_RING = "official://image/30013"
 local IMAGE_LOCK = "official://image/30031"
 local IMAGE_SPRINT = "official://image/14050"
 local MAX_FEEDBACK_LOG = 30
+local AIM_RAY_DEPTH_METERS = 2
+local AIM_WATER_TOLERANCE_METERS = 0.1
+local AIM_MAX_HEIGHT_METERS = 6
 
 local function safe_call(fn, ...)
     if type(fn) ~= "function" then
@@ -359,6 +363,11 @@ function Methods:_ensure_ui()
     self.uiBuilt = true
     self:render(self.runtimeInstance and self:_current_snapshot(self.runtimeInstance) or self.lastSnapshot)
     return true
+end
+
+local function is_ship_hull(unit)
+    local prefix = constants.SHIP_UNIT_NAME_PREFIX
+    return unit.Name:sub(1, #prefix) == prefix
 end
 
 function Methods:_create_preview_nodes()
@@ -799,6 +808,55 @@ function Methods:_ship_pose(snapshot)
     return nil
 end
 
+local function aim_params(world)
+    local excluded = {}
+    for _, unit in ipairs(world:GetChildren()) do
+        if is_ship_hull(unit) then
+            excluded[#excluded + 1] = unit
+        end
+    end
+    -- EggyAPI 同时声明了玩家表和按 UserId 枚举的迭代器。
+    local players = safe_call(function()
+        return game:GetService("Players")
+    end)
+    if not players then return nil end
+    local ok, iter, state, key = pcall(players.GetPlayers, players)
+    if not ok then iter, state, key = nil, nil, nil end
+    if type(iter) == "table" then iter, state, key = pairs(iter) end
+    if type(iter) == "function" then
+        for _, player in iter, state, key do
+            local character = type(player) == "table" and player.Character or nil
+            if character then
+                excluded[#excluded + 1] = character
+            end
+        end
+    end
+    local ctor = RaycastParams
+    if not ctor then return nil end
+    local params = safe_call(ctor.New, ctor)
+    if not params then return nil end
+    params.FilterType = Enums.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = excluded
+    return params
+end
+
+local function aim_surface(world, target, seaY)
+    local physics = safe_call(function()
+        return game:GetService("PhysicsService")
+    end)
+    if not physics then return nil end
+    local params = aim_params(world)
+    if not params then return nil end
+    local origin = Vector3.New(target.x, seaY + AIM_MAX_HEIGHT_METERS, target.z)
+    local delta = Vector3.New(0, -AIM_MAX_HEIGHT_METERS - AIM_RAY_DEPTH_METERS, 0)
+    local hit = safe_call(physics.Raycast, physics, origin, delta, params)
+    if not hit then return nil end
+    local point = hit.Position
+    if point.y >= seaY - AIM_WATER_TOLERANCE_METERS and point.y <= seaY + AIM_MAX_HEIGHT_METERS then
+        return { x = point.x, y = point.y, z = point.z }
+    end
+end
+
 function Methods:_render_preview(runtimeInstance)
     local preview = self.reticleNode
     local dots = self.previewDots or {}
@@ -833,37 +891,8 @@ function Methods:_render_preview(runtimeInstance)
         return
     end
     if type(aim.target) ~= "table" then
-        local physics = safe_call(function()
-            return game:GetService("PhysicsService")
-        end)
-
-        local canRaycast = physics and physics.Raycast and rawget(_G, "RaycastParams")
-            and Enums and Enums.RaycastFilterType
-        if canRaycast then
-            local params = safe_call(function()
-                local p = RaycastParams.New()
-                local roots = {}
-                local function include(name)
-                    local root = name and self.world:FindFirstChild(name)
-                    if root then roots[#roots + 1] = root end
-                end
-                for _, island in ipairs(self.scene.islands or { self.scene.island }) do include(island.name) end
-                for _, harbor in ipairs(self.scene.harbors or { self.scene.harbor }) do include(harbor.id) end
-                p.FilterType = Enums.RaycastFilterType.Include
-                p.FilterDescendantsInstances = roots
-                return p
-            end)
-            local tx, tz = projected.surfaceTarget.x, projected.surfaceTarget.z
-            local topY = math.max(self.scene.sea.y, pose.position.y) + 30
-            local hit = params and safe_call(function()
-                return physics:Raycast(Vector3.New(tx, topY, tz),
-                    Vector3.New(0, self.scene.sea.y - 2 - topY, 0), params)
-            end)
-            if hit and hit.Position and hit.Position.y >= self.scene.sea.y - 0.1
-                and hit.Position.y <= self.scene.sea.y + 6 then
-                projected.surfaceTarget = { x = hit.Position.x, y = hit.Position.y, z = hit.Position.z }
-            end
-        end
+        projected.surfaceTarget = aim_surface(self.world, projected.surfaceTarget, self.scene.sea.y)
+            or projected.surfaceTarget
     end
     self.currentPreview = projected
     local target = projected.surfaceTarget

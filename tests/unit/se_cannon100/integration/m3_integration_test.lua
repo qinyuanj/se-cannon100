@@ -194,25 +194,109 @@ it("M3 漂流瓶与迷航落点均避开所有岛港以及靠近大船的位置"
   assert.is_false(sea.valid_drift_position(obstacles, { x = 80, z = 0 }, { { x = 88, z = 0, reach = 5 } }, 4))
 end)
 
-it("M3 岛港子树统一纳入扫球过滤并兼容单岛旧名", function()
-  local roots, overlap
-  local world = { FindFirstChild = function(_, name) return { Name = name } end }
+local parts = require("tests.support.ship_probe_fixture")
+
+local function terrain_cast(scene, physics, world)
+  local services = { World = world, PhysicsService = physics }
   local env = setmetatable({
-    game = { GetService = function(_, name) if name == "World" then return world end end },
-    RaycastParams = { New = function() roots = {} return roots end },
-    OverlapParams = { New = function() overlap = {} return overlap end },
-    Enums = { RaycastFilterType = { Include = "include" } },
+    game = { GetService = function(_, name) return services[name] end },
+    RaycastParams = { New = function() return {} end },
+    OverlapParams = { New = function() return {} end },
+    Enums = { RaycastFilterType = { Include = "include", Exclude = "exclude" } },
+    Vector3 = { New = parts.vector }, CFrame = { New = parts.cframe },
   }, { __index = _G })
-  local cast = assert(loadfile("server/host/projectile_cast.lua", "t", env))()
-  cast.new(seaMap.get_scene())
+  return assert(loadfile("server/host/projectile_cast.lua", "t", env))().new(scene)
+end
+
+it("静态树干无实例时按球心行程返回命中进度，起点重叠也标记静态地形", function()
+  local world = { FindFirstChild = function() return nil end }
+  local normal = parts.vector(0, 0, 1)
+  local physics = {
+    Spherecast = function() return { Position = parts.vector(-3, 1, 6.1), Normal = normal } end,
+  }
+  local sweep, nearTerrain = terrain_cast(seaMap.get_scene(), physics, world)
+  assert.is_true(nearTerrain(-3.1, -2.9, 4.9, 9.1, 0.9, 1.1))
+  local contact = parts.vector(-3, 1, 6)
+  local progress, obstacle = sweep(parts.vector(-3, 1, 5), parts.vector(-3, 1, 9), 0.1)
+  assert.is_near(0.25, progress, 1e-6)
+  assert.are.equal("static_terrain", obstacle)
+  assert.are.same({ 0, "static_terrain" }, { sweep(contact, contact, 0.1) })
+end)
+
+it("盒筛为空时炮弹和鱼雷仍在门线前撞上静态岩岸，穿过无碰撞装饰时由门线拦截", function()
+  local scene = seaMap.get_scene()
+  local world = { FindFirstChild = function(_, name) return { Name = name } end }
+  local physics = { GetPartBoundsInBox = function() return {} end }
+  local ship = sailing_ship(start_sea())
+  ship.shipPosition = { x = 169.5, y = 0, z = 38 }
+  ship.shipHeadingDeg = 180
+  local target = { x = 169.5, y = 0, z = 14 }
+  for _, surface in ipairs({ "rock", "foliage" }) do
+    function physics:Spherecast(origin, radius, delta)
+      if surface == "rock" and origin.z >= 20 and origin.z + delta.z <= 20 then
+        local center = origin + delta * ((20 - origin.z) / delta.z)
+        local normal = parts.vector(0, 0, -1)
+        return { Normal = normal, Position = center + normal * radius }
+      end
+    end
+    local sweep, nearTerrain = terrain_cast(scene, physics, world)
+    local field = area.new(100)
+    local state = battle.new({ scene = scene, sweep = sweep, nearTerrain = nearTerrain })
+    battle.advance(state, { ship }, field, 0)
+    fire_at(state, field, ship, "cannon", target, 0)
+    fire_at(state, field, ship, "torpedo", target, 0)
+    local frame = battle.advance(state, { ship }, field, 2)
+    assert.are.equal(4, #frame.impacts)
+    for _, hit in ipairs(frame.impacts) do
+      if surface == "rock" then
+        assert.are.equal("terrain", hit.kind)
+        assert.are.equal("static_terrain", hit.obstacle)
+        assert.is_near(20, hit.position.z, 1e-5)
+      else
+        assert.are.equal("gate", hit.kind)
+        assert.is_near(151.5, hit.position.x - hit.position.z, 1e-5)
+      end
+    end
+  end
+end)
+
+it("齐射粗筛跳过开阔海面，保留穿岛和擦过四港外礁的扫球", function()
+  local world = { FindFirstChild = function(_, name) return { Name = name } end }
+  local _, nearTerrain = terrain_cast(seaMap.get_scene(), {}, world)
+  assert.is_false(nearTerrain(55, 80, 70, 75, -1, 5))
+  for _, center in ipairs({ { 0, 0 }, { -150, 150 }, { 150, 150 }, { -150, -150 }, { 150, -150 } }) do
+    local x, z = center[1], center[2]
+    assert.is_true(nearTerrain(x - 30, x + 30, z + 5, z + 6, 1, 4))
+  end
+  for _, center in ipairs({ { 0, 187.5 }, { 0, -187.5 }, { -187.5, 0 }, { 187.5, 0 } }) do
+    local x, z = center[1], center[2]
+    assert.is_true(nearTerrain(x + 30, x + 31, z - 1, z + 1, -0.6, -0.4))
+  end
+end)
+
+it("M3 岛港子树统一纳入扫球过滤并兼容单岛旧名", function()
+  local world = { FindFirstChild = function(_, name) return { Name = name } end }
+  local function roots(scene)
+    local filter
+    local physics = {}
+    function physics:Spherecast(origin, radius, _, params)
+      filter = params
+      local normal = parts.vector(0, 0, 1)
+      return { Instance = { Name = "reef" }, Normal = normal, Position = origin + normal * radius }
+    end
+    local sweep = terrain_cast(scene, physics, world)
+    local _, obstacle = sweep(parts.vector(187.5, 0, 27), parts.vector(187.5, 0, 28), 0.1)
+    assert.are.equal("reef", obstacle)
+    assert.are.equal("include", filter.FilterType)
+    return filter.FilterDescendantsInstances
+  end
   assert.are.same({
     { Name = "中央宝箱岛" }, { Name = "左上宝箱岛" }, { Name = "海岛2" },
     { Name = "左下宝箱岛" }, { Name = "右下宝箱岛" }, { Name = "harbor_north" },
     { Name = "harbor_south" }, { Name = "harbor_west" }, { Name = "harbor_east" },
-  }, roots.FilterDescendantsInstances)
-  assert.are.equal(roots.FilterDescendantsInstances, overlap.FilterDescendantsInstances)
-  cast.new(require("common.domain.scene_config").get_scene())
-  assert.are.same({ { Name = "海岛2" }, { Name = "harbor_east" } }, roots.FilterDescendantsInstances)
+  }, roots(seaMap.get_scene()))
+  assert.are.same({ { Name = "海岛2" }, { Name = "harbor_east" } },
+    roots(require("common.domain.scene_config").get_scene()))
 end)
 
 local sea = require("common.protocol.sea_protocol")
