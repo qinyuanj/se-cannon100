@@ -58,15 +58,16 @@ local function start_two(seedProfile, previous, now, options)
   hooks.onControlInput = opts.onControlInput
   if opts.configureHooks then opts.configureHooks(bridge, hooks) end
   if previous then hooks = datastore_bridge.create_runtime_hooks(bridge, hooks) end
-  bus = fixture.start(hooks, {}, nil, run)
+  local playerId = opts.playerId or "alpha"
+  bus = fixture.start(hooks, {}, nil, run, playerId)
   bus.now = now or bus.now
 
   function bus:session(accountKey)
-    return registry.get_session(self.server.registry, accountKey or "alpha")
+    return registry.get_session(self.server.registry, accountKey or playerId)
   end
 
   function bus:profile(accountKey)
-    local lease = bridge.store:get_active_lease(accountKey or "alpha")
+    local lease = bridge.store:get_active_lease(accountKey or playerId)
     return lease and lease.profile or nil
   end
 
@@ -126,7 +127,7 @@ local function start_two(seedProfile, previous, now, options)
       accountKey = accountKey, entryId = entryId,
       mutator = function(draft)
         draft.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
-        draft.wallet.beriBalance = accountKey == "alpha" and 200 or 0
+        draft.wallet.beriBalance = accountKey == playerId and 200 or 0
         if seedProfile then seedProfile(draft) end
         return true
       end,
@@ -136,7 +137,7 @@ local function start_two(seedProfile, previous, now, options)
     assert(recovered)
   end
 
-  recover("alpha", bus:session("alpha").entryId, constants.ACTOR_KINDS.PLAYER)
+  recover(playerId, bus:session().entryId, constants.ACTOR_KINDS.PLAYER)
   bus.server:register_bot({ accountKey = "bravo", requiresRecovery = true })
   recover("bravo", bus:session("bravo").entryId, constants.ACTOR_KINDS.LOCAL_BOT)
   bus:drain()

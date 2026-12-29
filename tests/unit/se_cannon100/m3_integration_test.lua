@@ -41,6 +41,51 @@ local function count_harbors(runtime)
   return totals
 end
 
+local function port_registry(scene)
+  return registry.new({
+    runId = "ports", scene = scene, spawnPoints = { { capacity = 1 }, { capacity = 1 } },
+  })
+end
+
+local function recover_player(reg, id)
+  registry.register_player(reg, { accountKey = id, playerId = id, requiresRecovery = true }, 0)
+  return registry.complete_recovery(reg, id, {}, 1)
+end
+
+it("M3 两个容量各一的出生点允许百名普通玩家恢复并均分四港", function()
+  local reg = port_registry(seaMap.get_scene())
+  for i = 1, 100 do
+    assert.are.equal("spawned", recover_player(reg, "player" .. i).action, "第" .. i .. "人")
+  end
+  assert.are.same({ 25, 25, 25, 25 }, count_harbors({ registry = reg }))
+  assert.are.equal("capacity_full", recover_player(reg, "overflow").action)
+end)
+
+it("M3 七阶舰占满四港，后到玩家先重试也须等队首出船", function()
+  local bus = transport.start({
+    requiresRecovery = function() return true end,
+    combat = { scene = seaMap.get_scene(), sweep = function() end },
+  })
+  local data = { growth = { level = 32, xpQuarters = 0, skills = { 27, 28, 29, 30, 31, 32 } } }
+  local function join(id)
+    bus.players.PlayerAdded:emit(transport.player(id))
+    return bus.server:complete_recovery(id, data).action
+  end
+  assert.are.equal("spawned", bus.server:complete_recovery("alpha", data).action)
+  for i = 2, 84 do assert.are.equal("spawned", join("ship" .. i)) end
+  assert.are.equal("waiting_berth", join("first"))
+  assert.are.equal("waiting_berth", join("second"))
+  bus.server:update_ship_pose("alpha", { x = 60, y = 0, z = 0 }, 0)
+  assert.are.equal("waiting_berth", bus.server:complete_recovery("second", data).action)
+  bus:step(1)
+  local reg = bus.server.registry
+  assert.is_string(registry.get_session(reg, "first").voyageId)
+  assert.is_nil(registry.get_session(reg, "second").voyageId)
+  bus.players.PlayerRemoving:emit(bus.server.playersByAccount.first)
+  bus:step(1)
+  assert.is_string(registry.get_session(reg, "second").voyageId)
+end)
+
 it("M3 正式入场与测试席位共用四港分流，百艘各占二十五个泊位", function()
   local bus = start_sea()
   local close = registry.open_bot_slots(bus.server.registry, 100)
@@ -261,6 +306,35 @@ it("M3 两船房间阵亡者保留待复活行，到账后更新九列，复活�
     alive = true, currentBounty = 60 } }, alive.rows)
 end)
 
+it("M3 立即复活后旧船点燃击沉对手，保留击杀和赏金，新船连杀为零", function()
+  local bus = start_two(function(profile) profile.reviveCounts.revive_now = 1 end)
+  local old = bus:session()
+  local target = bus:session("bravo")
+  bus.server:update_ship_pose("bravo", { x = 60, y = 0, z = 25 }, 180)
+  bus.server:update_combat_state(target, { hp = 15, cooldowns = {} })
+  bus:step(0)
+  require("server.rules.continuous_effects").add_ignite(bus.server.effectsByAccount.bravo, {
+    accountKey = old.accountKey, entryId = old.entryId, voyageId = old.voyageId, salvoId = "fire", shotIndex = 1,
+  }, bus.now, 5)
+  sink(bus, "bravo", "alpha")
+  bus:drain()
+  assert(bus.client:send_ship_action({ action = "revive", route = "revive_now" }))
+  bus:drain()
+  local ship = bus:session()
+  assert.are_not.equal(old.voyageId, ship.voyageId)
+  bus:step(2)
+  bus:drain()
+  assert.is_table(bus:session("bravo").combat.death)
+  assert.are.equal(0, bus:session().combat.streak)
+  bus.client:send_message(sea.build_stats_request(ship, "after", "realtime", "reward"))
+  local rows = last_message(bus, "stats_sync", "realtime").rows
+  local row = rows[1].playerId == "alpha" and rows[1] or rows[2]
+  assert.are.same({ 1, 0, 60, 0 }, { row.kills, row.netKills, row.earnedBounty, row.maxStreak })
+  local overhead = bus.server.areaState.objects[ship.voyageId].overhead
+  assert.are.equal(0, overhead.streak)
+  assert.is_false(overhead.hasTerminator)
+end)
+
 it("M3 甲乙同名的 32 级终结按稳定玩家 ID 依次播报 11 杀和 5 杀，重放不补播", function()
   local rankings = require("server.host.sea_rankings").new()
   local sent, players = {}, {}
@@ -479,7 +553,10 @@ local function ordered_engine()
     for id, store in pairs(stores) do
       if name == history.BOARD_SPECS[id].storeName then
         return {
-          UpdateAsync = function(_, key, transform) return store.update(key, transform) end,
+          UpdateAsync = function(_, key, transform)
+            assert(#key <= 50 and key:match("^[%w_]+$"), "无效有序库键")
+            return store.update(key, transform)
+          end,
           GetSortedAsync = function(_, ascending, pageSize)
             assert.is_false(ascending)
             assert.is_true(pageSize > 0)
@@ -508,6 +585,28 @@ local function ordered_engine()
   local bridge = assert(loadfile("server/host/history_rank_bridge.lua", "t", env))()
   return stores, function(profiles, hooks) hooks.history = bridge.new(profiles) end
 end
+
+it("M3 含特殊字符的玩家击沉后重进，三张历史榜均能认出本人", function()
+  local id = "a+b/c"
+  local _, configure = ordered_engine()
+  local opts = { configureHooks = configure, playerId = id }
+  local bus = start_two(nil, nil, nil, opts)
+  sink(bus, id, "bravo")
+  bus:drain()
+  bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
+  bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  local nextBus = start_two(nil, bus, bus.now + 1, opts)
+  local snapshot = nextBus.client.syncState.currentSnapshot
+  for _, tab in ipairs(history.BOARD_ORDER) do
+    nextBus.client:send_message(sea.build_stats_request(snapshot, tab, "history", tab))
+    nextBus:drain()
+    local msg = last_message(nextBus, "stats_sync", "history")
+    assert.are.equal(id, msg.selfPlayerId)
+    local model = require("client.rules.stats_panel_view").build_history(msg)
+    assert.are.equal(id, assert(model.pinnedSelfRow, tab).playerId)
+  end
+end)
 
 it("M3 只向有序库投递玩家已落盘的变化项，同键合并且远端高修订拒绝净击杀旧写", function()
   local stores, configure = ordered_engine()
@@ -815,6 +914,45 @@ it("M3 换连接后同步已提交活动、丢弃旧请求回包，继续签到�
   assert.are.equal(1160, later.state.wallet.diamonds)
 end)
 
+it("M3 玩家加入后读档期间的分享、订阅按发生日期入账", function()
+  local state = social_engine()
+  local bus = start_two(nil, nil, 16 * 3600 - 1, state.options)
+  local player = transport.player("guest")
+  bus.players.PlayerAdded:emit(player)
+  bus.bridge:start_recovery(bus.server, player, bus:session("guest"))
+  state.social.ShareMap:emit(player, "map", 1)
+  player.AuthorSubscribeChanged:emit(0, 1)
+  bus.now = bus.now + 2
+  bus:drain()
+  local profile = bus:profile("guest")
+  assert.are.equal(300, profile.wallet.diamondBalance)
+  assert.is_true(profile.activity.permanentTasks.claimed.subscribe)
+  state.social.ShareMap:emit(player, "map", 2)
+  bus:drain()
+  assert.are.equal(400, bus:profile("guest").wallet.diamondBalance)
+end)
+
+it("M3 续租退避时分享和订阅在跨日续租成功后按原日期到账", function()
+  local state = social_engine()
+  local bus = start_two(nil, nil, 16 * 3600 - 1, state.options)
+  local store, entry = bus.bridge.store, bus:session().entryId
+  bus.backendFixture:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+  bus.backendFixture:queue_get_fault("alpha", { message = "311" })
+  assert.is_false(store:renew_lease("alpha", entry, bus.now).ok)
+  state.social.ShareMap:emit(bus.player, "map", 1)
+  bus.player.AuthorSubscribeChanged:emit(0, 1)
+  bus:drain()
+  assert.are.equal(0, bus:profile().wallet.diamondBalance)
+  bus.now = bus.now + 5
+  assert.is_true(store:renew_lease("alpha", entry, bus.now).ok)
+  bus:step(1)
+  bus:drain()
+  local msg = activity_request(bus, "after", "refresh")
+  assert.are.equal(300, msg.state.wallet.diamonds)
+  assert.is_false(msg.state.dailyShare.claimedToday)
+  assert.is_true(msg.state.permanentTasks.claimed.subscribe)
+end)
+
 it("M3 分享写失败按原日期补发，签到丢失写回执回读一次，重复请求只回当前进度", function()
   local state = social_engine()
   local bus = start_two(nil, nil, 16 * 3600 - 1, state.options)
@@ -932,6 +1070,11 @@ it("M3 存档回读浮点整数和字符串档位后，签到与分享连续、�
   local profile = bus.backendFixture:peek_raw(env.dataStoreName, env.testScope, key)
   local data = profile.activity
   data.signIn.claimedDays, data.dailyShare.claimedCount = 1.0, 1.0
+  data.signIn.lastClaimDayIndex = data.signIn.lastClaimDayIndex + 0.0
+  data.grantedTotals.diamonds = data.grantedTotals.diamonds + 0.0
+  data.grantedTotals.beri = data.grantedTotals.beri + 0.0
+  data.invite.totalGrantedDiamonds = data.invite.totalGrantedDiamonds + 0.0
+  data.fanClub.totalGrantedBeri = data.fanClub.totalGrantedBeri + 0.0
   data.signIn.claimedHistory.__count = 1
   data.invite.highestObservedCount = 5.0
   data.invite.claimedThresholds = { ["1"] = true, ["3"] = true, ["5"] = true }
@@ -940,9 +1083,14 @@ it("M3 存档回读浮点整数和字符串档位后，签到与分享连续、�
   local again = social_engine()
   again.ready = true
   local nextBus = start_two(nil, bus, bus.now + 86400, again.options)
+  assert.are.equal(0, nextBus:profile().activity.signIn.lastClaimDayIndex)
   local msg = activity_request(nextBus, "second", "sign_in")
   assert.are.equal(2, msg.state.signIn.claimedDays)
   assert.are.equal(1, msg.state.dailyShare.claimedCount)
   assert.is_true(msg.state.invite.claimedThresholds[5])
   assert.are.same({ diamonds = 2740, beri = 500 }, msg.state.wallet)
+  local saved = nextBus:profile().activity
+  assert.are.same({ diamonds = 2740, beri = 300 }, saved.grantedTotals)
+  assert.are.equal(2340, saved.invite.totalGrantedDiamonds)
+  assert.are.equal(300, saved.fanClub.totalGrantedBeri)
 end)

@@ -68,6 +68,21 @@ flowchart TD
 
 航行界面、购物车、三处商店和复活界面共用同一目录，服务端校验 `Price`、上架时间、可见性、道具内容与限购后，按 `RawId` 调用 `ShowGoodsPurchasePanel`。发布前修正缺项和冲突并保留历史绑定供已付交易补发，调整奖励内容时更换道具或维护发放版本。官方记录了默认商城入口图标无法隐藏的问题，须按玩家实测 `SetGoodsVisible` 在系统商城、自定义商城和直接开窗中的效果，重点核查钻石已购皮肤、复活项和达限购上限的商品。参见[商品结构](../EggyAPI.lua#L1118)、[道具结构](../EggyAPI.lua#L438)、[货币枚举](../EggyAPI.lua#L3119)、[商品状态](../EggyAPI.lua#L3513)、[运行时目录](../EggyAPI.lua#L4631)、[显隐接口](../EggyAPI.lua#L4684)、[购买窗口](../EggyAPI.lua#L4703)、[上架与调试](https://ugc.163.com/manual/se/sefaq/commodity_publish.html)和[默认商城已知问题](https://ugc.163.com/manual/se/sefaq/custom_shop.html#目前已知bug)。
 
+### 编辑态只读对账（#76）
+
+持有宿主锁时，先核对工程绑定、目标草稿与空闲编辑态。用 `editor-cli --editor-instance <目标实例> --json exec --platform editor --expect-edit-mode --file tools/e2e/m3_commodity_audit.lua` 采集两份列表，保留完整同步回执为 `reply.json`。列表可能排除已下架项。空表、接口异常、异步或截断回执都无法确认绑定。
+
+离线登记凭据 `proof.json` 取自逐项配置记录，与原始回执一同保存在私有证据目录。
+
+- `bindings` 按[业务编号](../common/domain/commerce_catalog.lua)登记创建时的商品 `rawId` 和独立道具 `commodityId`。分别以 `GoodsInfo.RawId` 和 `Commodity.Eid` 回查，核对 `CommodityInfos` 中唯一的道具编号和每份 1 个。禁止按名称、售价或列表顺序补配。
+- `commodityCurrencies` 按 `GOLD`、`GALLERY` 登记编辑态道具 `CurrencyType` 的实测货币 ID。首件在地图商城切换两种币种后按同一 Eid 复读。游戏态价格表另用 `Enums.CurrencyType` 作键。
+- 本图草稿选择 `priceSource = "commodity"`，省略 `coinIds`。24 项均须为货币购买，`BuyCoinId` 与 `BuyCoinNum` 同时为 0，`Discount=1`，再按唯一关联道具逐项核对币种与 `Price`。首件商品卡片显示 5 金豆，与道具实付价相符。3,000 钻石的道具实付价为 88 金豆。使用商品独立定价的凭据须另核 `coinIds` 和 `BuyCoinNum`。
+- `permanentLimitType` 由首件在「更多 → 商店管理」选择「永久」后按原 RawId 复读，单局为 1，永久为 0。两种复活总限购为 0。所有条目单次限购 1，道具关闭主动使用。皮肤商品 `Icon` 逐键核对[图片清单](../common/assets/custom_image_manifest.lua)中的十张商店预览图。
+
+在仓库根运行 `lua tools/e2e/m3_commodity_audit.lua <reply.json> <proof.json>`。仅全量匹配才输出 `bindings` 候选表，`visibility` 另记 `Visible`、`ShowInMall` 和 `Status`。商品桥优先取显式传入的 `cfg.catalogBindings`，否则取[同环境登记表](../common/domain/commerce_bindings.lua)。本次只登记 `studio_test`，正式 `ProductId` 待分配，`server_test` 与 `production` 分别留空。
+
+本图草稿保存后，24 条商品、24 件独立道具及默认分类的 24 条 `ShopItem` 引用一一对应。以 `CommodityKey` 核对 RawId，并复查每个商品的 `TabId`。本次保存后列表与单项均为 0。24 项 `Visible` 和 `ShowInMall` 均为真，编辑态 `Status=1`，面板显示待发布。运行时折后 `GoodsInfo.Price`、可售状态、默认商城显隐和平台交付仍待实测。
+
 ## 永久权益、双渠道竞态与礼包弹窗
 
 10 款金豆皮肤、自瞄和 2 个礼包共 13 项永久道具，各配独立永久道具并设置平台永久限购 1、单次限购 1。服务端用 `HasCommodity` 核对持有状态，钻石购肤记录、当前装配、余额、自瞄开关偏好和礼包领取标记保存在主档中。入场核对完成前界面显示 **核对中**，查询异常时保留已有记录并暂停复购。由于道具消耗方式联动限购，发布前须回读 `PurchaseLimitType`、`PurchaseLimit` 和 `BatchLimit`，参见[消耗方式](../EggyAPI.lua#L3050)、[持有查询](../EggyAPI.lua#L4639)和[编辑时设置](https://ugc.163.com/manual/se/editor_api/service/CommodityService.html#setcommodityconsumptionmode)。

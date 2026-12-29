@@ -147,6 +147,14 @@ local function encode_storage_key(value)
   return encoded
 end
 
+function profile_schema.decode_storage_key(key)
+  local hex = key:match("^" .. STORAGE_KEY_ENCODED_PREFIX .. "(%x+)$")
+  if not hex or #hex % 2 ~= 0 then return key end
+  local raw = hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
+  if encode_storage_key(raw) == key then return raw end
+  return key
+end
+
 function profile_schema.deep_copy(value, fromStorage)
   if type(value) ~= "table" then
     return value
@@ -777,6 +785,14 @@ end
 local function normalize_activity(state)
   local sign, share, invite, fan = state.signIn, state.dailyShare, state.invite, state.fanClub
   sign.claimedDays = math.floor(sign.claimedDays)
+  sign.lastClaimDayIndex = math.tointeger(sign.lastClaimDayIndex)
+  local totals = state.grantedTotals
+  if type(totals) == "table" then
+    totals.diamonds = math.tointeger(totals.diamonds)
+    totals.beri = math.tointeger(totals.beri)
+  end
+  invite.totalGrantedDiamonds = math.tointeger(invite.totalGrantedDiamonds)
+  fan.totalGrantedBeri = math.tointeger(fan.totalGrantedBeri)
   share.claimedCount = math.floor(share.claimedCount)
   invite.highestObservedCount = math.floor(invite.highestObservedCount)
   fan.claimedHighestLevel = math.floor(fan.claimedHighestLevel)

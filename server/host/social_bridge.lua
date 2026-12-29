@@ -2,6 +2,7 @@ local constants = require("common.core.constants")
 local catalog = require("common.domain.activity_catalog")
 local sea = require("common.protocol.sea_protocol")
 local settlement = require("server.rules.activity_settlement")
+local cancel = require("server.rules.profile_schema").CANCEL_REASON
 local disconnect = require("server.host.host_utils").disconnect_list
 
 local bridge = {}
@@ -59,12 +60,14 @@ local function publish(self, runtime, session, state, requestId, result)
 end
 
 local function track_retry(self, state, params, result)
-  if result.ok or not result.retryable or (params.requestId and not result.readbackRequired) then
+  local renewing = result.notDispatched and result.reason == cancel.LEASE_RENEW_FAILED
+  if result.ok or not (result.retryable or renewing) or (params.requestId and not result.readbackRequired) then
     state.pending[params.opId] = nil
     return
   end
   params.attempt = (params.attempt or 0) + 1
-  params.retryAt = self.profiles:_settlement_retry_at(params.opId, params.attempt, result.sharedRetryAfterSeconds)
+  local delay = renewing and result.retryAfterSeconds or result.sharedRetryAfterSeconds
+  params.retryAt = self.profiles:_settlement_retry_at(params.opId, params.attempt, delay)
   state.pending[params.opId] = params
 end
 
@@ -92,6 +95,7 @@ function bridge:request(runtime, session, request, event)
   if not state then return end
   local input = observe(self, state.player)
   if event then
+    input.serverTimeSeconds = event.serverTimeSeconds or input.serverTimeSeconds
     input.task, input.mapId, input.sessionId = event.task, event.mapId, event.sessionId
     if event.level then input.fanClubLevel, input.isInFanClub = event.level, event.level > 0 end
   end
@@ -114,8 +118,12 @@ local function notify(self, runtime, player, event)
   local key = tostring(player.UserId)
   local session = runtime.registry.sessionsByAccount[key]
   local state = self.players[key]
-  if state and state.player == player and session and session.state == constants.SESSION_STATE.ACTIVE then
+  if not state or state.player ~= player or not session or session.entryId ~= state.entryId then return end
+  if session.state == constants.SESSION_STATE.ACTIVE then
     self:request(runtime, session, nil, event)
+  elseif session.state == constants.SESSION_STATE.RECOVERING and event and (event.mapId or event.task == "subscribe") then
+    event.serverTimeSeconds = self.profiles:_now()
+    state.early[#state.early + 1] = event
   end
 end
 
@@ -175,18 +183,7 @@ function bridge:step(runtime, now)
   end
 end
 
-function bridge:enter(runtime, player, session)
-  if not player or session.state ~= constants.SESSION_STATE.ACTIVE then return end
-  local key = session.accountKey
-  local prior = self.players[key]
-  if prior and prior.epoch == session.connectionEpoch and prior.player == player then return end
-  self:leave(key)
-  local connections = {}
-  self.players[key] = {
-    player = player, epoch = session.connectionEpoch, connections = connections,
-    version = 0, serial = prior and prior.serial or 0, pending = prior and prior.pending or {},
-    nextPoll = self.profiles:_now() + POLL_SECONDS,
-  }
+local function listen_player(self, runtime, player, connections)
   local function permanent(signal, id)
     connect(connections, signal, function(_, value)
       if value == 1 then notify(self, runtime, player, { task = id }) end
@@ -196,6 +193,26 @@ function bridge:enter(runtime, player, session)
   permanent(player.MapFavoriteChanged, "favorite")
   permanent(player.AuthorSubscribeChanged, "subscribe")
   connect(connections, player.InFanClubChanged, function() notify(self, runtime, player) end)
+end
+
+function bridge:enter(runtime, player, session)
+  if not player then return end
+  local key = session.accountKey
+  local state = self.players[key]
+  if not state or state.epoch ~= session.connectionEpoch or state.player ~= player then
+    self:leave(key)
+    state = {
+      player = player, entryId = session.entryId, epoch = session.connectionEpoch, connections = {},
+      version = 0, serial = state and state.serial or 0, pending = state and state.pending or {},
+      early = state and state.early or {},
+    }
+    self.players[key] = state
+    listen_player(self, runtime, player, state.connections)
+  end
+  if session.state ~= constants.SESSION_STATE.ACTIVE or state.nextPoll then return end
+  state.nextPoll = self.profiles:_now() + POLL_SECONDS
+  for _, event in ipairs(state.early) do self:request(runtime, session, nil, event) end
+  state.early = {}
   self:request(runtime, session)
 end
 
