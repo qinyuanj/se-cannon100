@@ -1,4 +1,23 @@
+local constants = require("common.core.constants")
 local transport = require("tests.support.combat_runtime_fixture")
+
+it("M3 统计请求仅接受当前入场、代次与对应类别的页签", function()
+  local sea = require("common.protocol.sea_protocol")
+  local snapshot = { entryId = "entry", connectionEpoch = 2 }
+  local request = sea.build_stats_request(snapshot, "request", "realtime", "reward")
+  assert.are.same({
+    type = "stats_request", protocolVersion = constants.PROTOCOL_VERSION, buildTag = constants.BUILD_TAG,
+    entryId = "entry", connectionEpoch = 2, requestId = "request", mode = "realtime", tabId = "reward",
+  }, request)
+  assert.is_true(sea.valid_request(request, snapshot))
+  assert.is_false(sea.valid_request(request, { entryId = "entry", connectionEpoch = 3 }))
+  request.tabId = "total_bounty"
+  assert.is_false(sea.valid_request(request, snapshot))
+  request.mode = "history"
+  assert.is_true(sea.valid_request(request, snapshot))
+  request.playerId = "spoof"
+  assert.is_false(sea.valid_request(request, snapshot))
+end)
 
 local seaMap = require("common.domain.sea_map")
 local geometry = require("common.domain.harbor_geometry")
@@ -147,6 +166,160 @@ it("M3 岛港子树统一纳入扫球过滤并兼容单岛旧名", function()
   assert.are.equal(roots.FilterDescendantsInstances, overlap.FilterDescendantsInstances)
   cast.new(require("common.domain.scene_config").get_scene())
   assert.are.same({ { Name = "海岛2" }, { Name = "harbor_east" } }, roots.FilterDescendantsInstances)
+end)
+
+local sea = require("common.protocol.sea_protocol")
+local function last_message(bus, kind, mode)
+  for i = #bus.received, 1, -1 do
+    local msg = bus.received[i]
+    if msg.type == kind and (not mode or msg.mode == mode) then return msg end
+  end
+end
+
+it("M3 主屏与九列页独立订阅，入退只发变更名次，关闭与旧代次停推", function()
+  local bus = start_sea()
+  local snapshot = bus.client.syncState.currentSnapshot
+  local hud = sea.build_stats_request(snapshot, "top", "hud")
+  bus.client:send_message(hud)
+  local initial = assert(last_message(bus, "stats_sync", "hud"))
+  assert.is_true(sea.valid_message(initial, snapshot))
+  assert.are.same({ { rank = 1, playerId = "alpha", displayName = "alpha",
+    currentBounty = 60, alive = true } }, initial.rows)
+  assert.is_nil(last_message(bus, "stats_sync", "realtime"))
+  local open = sea.build_stats_request(snapshot, "panel", "realtime", "net_kills")
+  bus.client:send_message(open)
+  local panel = assert(last_message(bus, "stats_sync", "realtime"))
+  assert.are.same({ rank = 1, playerId = "alpha", displayName = "alpha", alive = true,
+    level = 1, kills = 0, netKills = 0, deaths = 0, earnedBounty = 0, currentBounty = 60, maxStreak = 0 },
+    panel.rows[1])
+  assert.are.equal("alpha", panel.selfPlayerId)
+  local second = transport.player("beta")
+  bus.players.PlayerAdded:emit(second)
+  bus:step(0)
+  local update = last_message(bus, "stats_sync", "hud")
+  assert.are.equal(initial.version, update.baseVersion)
+  assert.are.equal(2, update.totalCount)
+  assert.are.equal(1, #update.rows)
+  assert.are.equal(2, update.rows[1].rank)
+  local rows = last_message(bus, "stats_sync", "realtime")
+  assert.are.equal(panel.version, rows.baseVersion)
+  assert.is_true(sea.valid_message(rows, snapshot))
+  bus.client:send_message(sea.build_stats_request(snapshot, "done", "close"))
+  bus.players.PlayerRemoving:emit(second)
+  bus:step(0)
+  assert.are.equal(1, last_message(bus, "stats_sync", "hud").totalCount)
+  assert.are.equal(rows, last_message(bus, "stats_sync", "realtime"))
+  bus.server:relay_client(bus.player)
+  bus.client:send_message(open)
+  assert.are.equal(rows, last_message(bus, "stats_sync", "realtime"))
+  assert.is_false(sea.valid_message(rows, bus.client.syncState.currentSnapshot))
+end)
+
+local start_two = require("tests.support.kill_runtime_fixture")
+local combat = require("common.protocol.combat_protocol")
+
+local function sink(bus, attacker, victim)
+  local shooter = bus:session(attacker)
+  local target = bus:session(victim)
+  bus.server:update_ship_pose(attacker, { x = 60, y = 0, z = 25 }, 180)
+  bus.server:update_ship_pose(victim, { x = 60, y = 0, z = 0 }, 0)
+  bus.server:update_combat_state(target, { hp = 1, cooldowns = {} })
+  bus:step(0)
+  local intent = combat.build_weapon_intent(shooter.entryId, shooter.voyageId, target.voyageId, {
+    weapon = "cannon", aimMode = "tap", direction = { x = 0, z = -1 }, rangeFraction = 1,
+  })
+  assert.is_true(bus.server:submit_weapon_intent(shooter, intent).message.accepted)
+  bus:step(1.25)
+  assert.is_table(bus:session(victim).combat.death)
+end
+
+it("M3 两船房间阵亡者保留待复活行，到账后更新九列，复活增量恢复赏格", function()
+  local bus = start_two()
+  local snapshot = bus.client.syncState.currentSnapshot
+  bus.client:send_message(sea.build_stats_request(snapshot, "top", "hud"))
+  bus.client:send_message(sea.build_stats_request(snapshot, "pay", "realtime", "reward"))
+  local initial = last_message(bus, "stats_sync", "hud")
+  sink(bus, "alpha", "bravo")
+  local dead = last_message(bus, "stats_sync", "hud")
+  assert.are.equal(initial.version, dead.baseVersion)
+  assert.are.equal(2, dead.totalCount)
+  assert.are.same({ { rank = 2, playerId = "bravo", displayName = "bravo", alive = false } }, dead.rows)
+  assert.is_true(sea.valid_message(dead, snapshot))
+  bus:drain()
+  local rows = last_message(bus, "stats_sync", "realtime")
+  assert.are.equal(60, rows.rows[1].earnedBounty)
+  for _ = 1, 20 do
+    bus:step(1)
+    bus:drain()
+    if not bus:session("bravo").combat.death then break end
+  end
+  local alive = last_message(bus, "stats_sync", "hud")
+  assert.are.equal(dead.version, alive.baseVersion)
+  assert.are.same({ { rank = 2, playerId = "bravo", displayName = "bravo",
+    alive = true, currentBounty = 60 } }, alive.rows)
+end)
+
+it("M3 甲乙同名的 32 级终结按稳定玩家 ID 依次播报 11 杀和 5 杀，重放不补播", function()
+  local rankings = require("server.host.sea_rankings").new()
+  local sent, players = {}, {}
+  local function join(key, id, streak)
+    local session = {
+      accountKey = key, playerId = id, displayName = "同名", state = constants.SESSION_STATE.ACTIVE,
+      entryId = "entry" .. id, connectionEpoch = 1, voyageId = id, lastRequestId = "ready",
+      combat = { streak = streak, growth = { level = 32 }, bountyEarned = streak * 60 },
+    }
+    players[key] = session
+    rankings:enter(session, 0)
+    return session
+  end
+  local a, b = join("private-a", "A", 4), join("private-b", "B", 11)
+  local runtime = {
+    registry = { sessionsByAccount = players }, playersByAccount = players, areaState = area.new(100),
+    send_message = function(_, key, msg) sent[key] = msg end,
+  }
+  b.combat.death = { id = "defeat" }
+  local event = { victim = b, attacker = a.accountKey, attackerEntryId = a.entryId, time = 1 }
+  rankings:sunk(runtime, event)
+  rankings:flush(runtime)
+  local msg = assert(sent[a.accountKey])
+  assert.are.equal("kill_broadcast", msg.type)
+  assert.is_true(sea.valid_message(msg, a))
+  assert.is_true(sea.valid_message(sent[b.accountKey], b))
+  assert.are.same({
+    { seq = 1, type = "shutdown", killerPlayerId = "A", killerDisplayName = "同名",
+      victimPlayerId = "B", victimDisplayName = "同名", endedStreak = 11, frozenBounty = 12100 },
+    { seq = 2, type = "streak", killerPlayerId = "A", killerDisplayName = "同名", streak = 5, multiplier = 3 },
+  }, msg.events)
+  msg.events[1].killerAccountKey = "private-a"
+  assert.is_false(sea.valid_message(msg, a))
+  sent = {}
+  rankings:sunk(runtime, event)
+  rankings:flush(runtime)
+  assert.are.same({}, sent)
+  rankings:request(runtime, a, sea.build_stats_request(a, "top", "hud"))
+  assert.are.equal("A", sent[a.accountKey].selfPlayerId)
+  assert.are.equal(3300, sent[a.accountKey].rows[1].currentBounty)
+end)
+
+it("M3 区域船对象随夺榜与沉船更新称号，拒绝夹带账户字段，旧船兼容", function()
+  local bus = start_two()
+  local function ship(key)
+    return bus.server.areaState.objects[bus:session(key).voyageId]
+  end
+  local before = combat.copy(ship("alpha"))
+  assert.is_true(combat.valid_object(before))
+  assert.are.same({ playerId = "alpha", displayName = "alpha", streak = 0, alive = true,
+    leaderBoards = { "bounty" }, hasTerminator = false }, before.overhead)
+  before.overhead.accountKey = "private"
+  assert.is_false(combat.valid_object(before))
+  before.overhead = nil
+  assert.is_true(combat.valid_object(before))
+  sink(bus, "bravo", "alpha")
+  bus:drain()
+  assert.is_false(ship("alpha").overhead.alive)
+  assert.are.same({ playerId = "bravo", displayName = "bravo", streak = 1, alive = true,
+    leaderBoards = { "bounty", "reward", "kills", "net_kills", "max_streak" }, hasTerminator = true },
+    ship("bravo").overhead)
 end)
 
 it("M3 自主航行每次复活重选出生港门心，避障覆盖九根并选本岛射位", function()

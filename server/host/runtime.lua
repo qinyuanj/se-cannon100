@@ -9,6 +9,8 @@ local battle = require("server.rules.battle")
 local auto_aim_rule = require("server.rules.auto_aim")
 local pickup_flow = require("server.host.pickup_flow")
 local schema = require("server.rules.profile_schema")
+local sea = require("common.protocol.sea_protocol")
+local sea_rankings = require("server.host.sea_rankings")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -73,6 +75,7 @@ function runtime.start(hooks)
 
   local spawnPoints = read_spawn_points(world)
   local field = area.new(activeHooks.viewDistance or constants.AREA_VIEW_DISTANCE)
+  local rankings = sea_rankings.new()
   local budgets = {}
   local retiredPlayers = setmetatable({}, { __mode = "k" })
   local weaponQueue, personalMessages = {}, {}
@@ -179,6 +182,7 @@ function runtime.start(hooks)
     if safe_call(instance.hooks.onSessionSpawned, instance, session, player) == false then
       return session_registry.fail_spawn(registry, session.accountKey, session.voyageId, server_now())
     end
+    rankings:enter(session, server_now())
     area.publish_ship(field, session.voyageId, session.shipPosition, session.combat)
     return result
   end
@@ -229,6 +233,7 @@ function runtime.start(hooks)
     if result.action == "spawned" then
       if result.previousVoyageId then area.remove(field, result.previousVoyageId) end
       local ship = result.session
+      rankings:revive(ship, now)
       area.publish_ship(field, ship.voyageId, ship.shipPosition, ship.combat)
       queue_personal(ship.accountKey, result.message)
     end
@@ -251,6 +256,7 @@ function runtime.start(hooks)
   function instance:update_kill_state(accountKey, entryId, fields)
     local message = session_registry.update_kill_state(self.registry, accountKey, entryId, fields)
     if not message then return end
+    if fields.bountyEarned then rankings.board:confirm_earned_bounty(accountKey, fields.bountyEarned, server_now()) end
     if fields.streak and not combat.is_sunk(message.combat) then
       publish_ship_update(accountKey, message)
     end
@@ -262,6 +268,7 @@ function runtime.start(hooks)
       self.registry, session.accountKey, session.entryId, profile
     )
     if not message then return end
+    if profile.growth then rankings.board:set_player_level(session.accountKey, profile.growth.level, server_now()) end
     if newSpeed then safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed) end
     publish_ship_update(session.accountKey, message)
     queue_personal(session.accountKey, message)
@@ -346,6 +353,7 @@ function runtime.start(hooks)
         claim_pickup(claims[index])
         index = index + 1
       end
+      rankings:sunk(instance, death)
       safe_call(activeHooks.onShipSunk, instance, death)
       if revival then revival:sunk(instance, death) end
     end
@@ -556,6 +564,7 @@ function runtime.start(hooks)
 
     local result = session_registry.register_player(registry, {
       accountKey = accountKey,
+      playerId = tostring(player.UserId),
       displayName = player:GetName(),
       actorKind = constants.ACTOR_KINDS.PLAYER,
       connectionId = connectionId,
@@ -608,6 +617,7 @@ function runtime.start(hooks)
     if session then beforeRelease, prerequisite = instance:prepare_leave(session) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
+      rankings:leave(accountKey)
       area.leave(field, cleanup.entryId, cleanup.voyageId)
       cleanup.beforeRelease, cleanup.prerequisite = beforeRelease, prerequisite
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
@@ -666,6 +676,7 @@ function runtime.start(hooks)
         payload = protocol.normalize_request(payload)
         local sender = {
           accountKey = accountKey,
+          playerId = tostring(player.UserId),
           displayName = player:GetName(),
           actorKind = constants.ACTOR_KINDS.PLAYER,
           connectionId = "remote:" .. accountKey,
@@ -678,6 +689,7 @@ function runtime.start(hooks)
             and session.entryId == payload.entryId and session.voyageId == payload.voyageId
             and session.connectionEpoch == payload.connectionEpoch and admit_request(accountKey, payload) then
             stats.requestId = payload.requestId
+            rankings:refresh_overheads(instance)
             fire_to_account(accountKey, area.refresh(field, session, server_now(), payload))
           end
           return
@@ -711,6 +723,15 @@ function runtime.start(hooks)
           if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat)
             and instance:allows_session_actions(accountKey, session.entryId, server_now()) then
             safe_call(instance.hooks.onControlInput, instance, sender, payload, session)
+          end
+          return
+        end
+
+        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.STATS_REQUEST then
+          local session = registry.sessionsByAccount[accountKey]
+          if sea.valid_request(payload, session) and session.state == constants.SESSION_STATE.ACTIVE
+            and admit_request(accountKey, payload) then
+            rankings:request(instance, session, payload)
           end
           return
         end
@@ -825,6 +846,7 @@ function runtime.start(hooks)
       local due = now >= nextCheck
       if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
       flush_personal()
+      rankings:flush(instance)
       flush_area(now, due)
     end)
   end
@@ -840,6 +862,7 @@ function runtime.start(hooks)
   function instance:complete_recovery(accountKey, profileData)
     local result = session_registry.complete_recovery(self.registry, accountKey, profileData, server_now())
     local player = self.playersByAccount[accountKey]
+    if result.action == "pending_death" then rankings:enter(result.session, server_now()) end
     if revival and result.action == "pending_death" then
       revival:recover(self, result.session, profileData)
     end
@@ -899,7 +922,8 @@ function runtime.start(hooks)
     end
     local result = session_registry.register_player(self.registry, {
       accountKey = botParams.accountKey,
-      displayName = botParams.displayName or botParams.accountKey,
+      playerId = botParams.playerId or botParams.accountKey,
+      displayName = botParams.displayName or botParams.playerId or botParams.accountKey,
       actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
       connectionId = botParams.connectionId or ("bot:" .. tostring(botParams.accountKey)),
       requiresRecovery = botParams.requiresRecovery == true,
