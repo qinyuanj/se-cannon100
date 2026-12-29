@@ -4,6 +4,7 @@ local combat_protocol = require("common.protocol.combat_protocol")
 local growth_rules = require("common.domain.growth")
 local equipment_rules = require("common.domain.equipment")
 local ship_stats = require("common.domain.ship_stats")
+local release_manifest = require("common.domain.release_manifest")
 
 local activity_ledger = require("server.rules.activity_ledger")
 local activity_catalog = require("common.domain.activity_catalog")
@@ -12,7 +13,7 @@ local settlement = require("server.rules.kill_settlement")
 
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
-  SCHEMA_VERSION = 3,
+  SCHEMA_VERSION = release_manifest.get_versions().profileSchema,
 
   -- SE DataStore 集合名与作用域长度与字符约束（见 EggyAPI Enums.DataStoreErrorCode）。
   MAX_DATASTORE_IDENTIFIER_LENGTH = 50,
@@ -20,8 +21,23 @@ local profile_schema = {
   DEFAULT_DATASTORE_NAME = "se_cannon100_m0_profiles",
   DEFAULT_TEST_SCOPE = "m0_test",
   DEFAULT_ENVIRONMENT = "studio_test",
+  SERVER_TEST_ENVIRONMENT = "server_test",
+  PRODUCTION_ENVIRONMENT = "production",
+  PRODUCTION_DATASTORE_SCOPE = "production",
   DEFAULT_MAP_ID = "m0_map",
   DEFAULT_TEST_ACCOUNT_ALIAS = "test_default",
+
+  DEFAULT_TEST_GATE_MODE = "production",
+  TEST_GATE_MODES = {
+    PRODUCTION = "production",
+    RELEASE = "release",
+    TEST = "test",
+  },
+  TEST_GATE_REASONS = {
+    TEST_MODE_DISABLED = "test_mode_disabled",
+    NOT_STUDIO = "not_studio",
+    PRODUCTION_SCOPE = "production_scope",
+  },
 
   DEFAULT_LEASE_TTL_SECONDS = 45,
   DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 32,
@@ -294,6 +310,95 @@ function profile_schema.format_isolation_metadata(meta)
     tostring(meta.testScope),
     tostring(meta.testAccountAlias)
   )
+end
+
+local PRODUCTION_SCOPE_TOKENS = {
+  production = true,
+  prod = true,
+  formal = true,
+  release = true,
+  global = true,
+}
+
+local function normalize_test_gate_mode(mode)
+  if mode == profile_schema.TEST_GATE_MODES.TEST then
+    return profile_schema.TEST_GATE_MODES.TEST
+  end
+  if mode == profile_schema.TEST_GATE_MODES.RELEASE then
+    return profile_schema.TEST_GATE_MODES.RELEASE
+  end
+  return profile_schema.TEST_GATE_MODES.PRODUCTION
+end
+
+local function is_production_scope_token(value)
+  if type(value) ~= "string" then
+    return false
+  end
+  return PRODUCTION_SCOPE_TOKENS[value:lower()] == true
+end
+
+function profile_schema.is_production_scope(params)
+  if type(params) ~= "table" then
+    return false
+  end
+  if params.productionScope == true then
+    return true
+  end
+  return is_production_scope_token(params.environment) or is_production_scope_token(params.testScope)
+end
+
+-- 单一关测开关：仅显式 test 模式、Studio 运行且非正式存档作用域时，机器人与测试入口才可达。
+function profile_schema.resolve_test_gates(params)
+  local cfg = type(params) == "table" and params or {}
+  local mode = normalize_test_gate_mode(cfg.mode)
+  local productionScope = profile_schema.is_production_scope(cfg)
+  local result = {
+    mode = mode,
+    productionScope = productionScope,
+    testEntriesEnabled = false,
+    localBotEnabled = false,
+    faultInjectionEnabled = false,
+    observerModeEnabled = false,
+    reason = nil,
+  }
+  if mode ~= profile_schema.TEST_GATE_MODES.TEST then
+    result.reason = profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED
+    return result
+  end
+  if productionScope then
+    result.reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE
+    return result
+  end
+  if cfg.isStudio ~= true then
+    result.reason = profile_schema.TEST_GATE_REASONS.NOT_STUDIO
+    return result
+  end
+  result.testEntriesEnabled = true
+  result.localBotEnabled = true
+  result.faultInjectionEnabled = true
+  result.observerModeEnabled = true
+  return result
+end
+
+-- 正式服务器写入 production 正式作用域；Studio 试玩永不复用正式档，始终隔离在测试作用域。
+function profile_schema.resolve_storage_scope(params)
+  local cfg = type(params) == "table" and params or {}
+  local mode = normalize_test_gate_mode(cfg.mode)
+  local isStudio = cfg.isStudio == true
+  if mode ~= profile_schema.TEST_GATE_MODES.TEST and not isStudio then
+    return {
+      mode = mode,
+      production = true,
+      environment = profile_schema.PRODUCTION_ENVIRONMENT,
+      testScope = profile_schema.PRODUCTION_DATASTORE_SCOPE,
+    }
+  end
+  return {
+    mode = mode,
+    production = false,
+    environment = isStudio and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT,
+    testScope = profile_schema.DEFAULT_TEST_SCOPE,
+  }
 end
 
 function profile_schema.build_storage_key(accountKey, actorKind)
