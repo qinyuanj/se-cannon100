@@ -724,7 +724,7 @@ function LedgerMethods:reconcile_on_entry(params)
   local allOk = true
   local latestSessionProfileData = nil
 
-  for _, businessId in ipairs(catalog.ORDERED_BUSINESS_IDS) do
+  for _, businessId in ipairs(self.envCatalog.orderedIds) do
     local query = queryMap[businessId]
     if query ~= nil then
       local res = self:reconcile_business_item({
