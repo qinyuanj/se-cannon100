@@ -96,7 +96,14 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
   end
   bus.run = services.RunService
   bus.remote, bus.players = remote, players
-  bus.server = load_map("server/host/runtime.lua").start(serverHooks)
+  local effectiveServerHooks = {}
+  for key, value in pairs(serverHooks or {}) do
+    effectiveServerHooks[key] = value
+  end
+  if effectiveServerHooks.testGates == nil and effectiveServerHooks.storageScope == nil then
+    effectiveServerHooks.legacyTestGatesOptIn = true
+  end
+  bus.server = load_map("server/host/runtime.lua").start(effectiveServerHooks)
   bus.client = load_map("client/host/runtime.lua").start(clientHooks)
   return bus
 end

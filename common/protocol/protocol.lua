@@ -83,7 +83,8 @@ function protocol.build_runtime_banner(params)
 end
 
 function protocol.format_runtime_banner(banner)
-  return string.format(
+  local parts = {
+    string.format(
     "[%s] build=%s proto=%d side=%s session=%s run=%s",
     tostring(banner.repository),
     tostring(banner.buildTag),
@@ -91,7 +92,18 @@ function protocol.format_runtime_banner(banner)
     tostring(banner.side),
     tostring(banner.playSessionId),
     tostring(banner.runId)
-  )
+    ),
+  }
+  if type(banner.releaseFingerprint) == "string" and #banner.releaseFingerprint > 0 then
+    parts[#parts + 1] = "release=" .. banner.releaseFingerprint
+  end
+  local versions = type(banner.releaseHandshake) == "table" and banner.releaseHandshake.versions or nil
+  if type(versions) == "table" then
+    parts[#parts + 1] = "preset=" .. tostring(versions.preset)
+    parts[#parts + 1] = "design=" .. tostring(versions.design)
+    parts[#parts + 1] = "catalog=" .. tostring(versions.catalog)
+  end
+  return table.concat(parts, " ")
 end
 
 function protocol.build_sync_request(requestId)

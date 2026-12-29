@@ -439,9 +439,15 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Duel -Grow
 在 `server/main.lua` 临时设置独立的测试域。把 `sample01` 换成本轮的字母数字编号，重进沿用同一编号。先检查部署计划，应用后确认在线代码三类差异为 0。
 
 ```lua
-local profileBridge = datastore_bridge.new({
-  testScope = game:GetService("RunService"):IsStudio() and "m1_progress_sample01" or nil,
-})
+local TEST_GATE_MODE = "test"
+local storageScope = {
+  mode = TEST_GATE_MODE,
+  production = false,
+  environment = "studio_test",
+  testScope = "m1_progress_sample01",
+  dataStoreName = "se_cannon100_m0_profiles",
+  reason = "manual_isolated_scope",
+}
 ```
 
 ```powershell
@@ -456,7 +462,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill
 2. 服务端执行 `return require("server.main").progressProbe.reward("low")` 入账 99 万贝里。点购买后核对拒绝，再将参数改为 `"full"`，追加 201。等余额达到 300 再买实心弹，核对持有状态后手动切弹并关店。
 3. 按[双船实弹复跑](#双船实弹复跑)的航线驶到试射点，注入双端交火探针。开店后用服务端的同一 `progressProbe` 调用 `counter(1, false)` 让靶船开火。关店后用 `reward("level")` 发 100 经验。收起选卡，操船开火，再展开选 19。
 4. 每条复活路线从试射点开始。用 `prepare(8)` 准备隔离档，等 `write=confirmed`。用 `counter(1, true)` 触发阵亡，在等待期买弹。调用 `reward("inflight")` 模拟阵亡后的在途收益。关店后等倒计时结束或点一次主动复活，核对 `route`、`history`、`nowLeft`、`safeLeft`、`shieldDuration`、`entry` 和 `voyage`。
-5. 每局结束前依次调用两端的 `combatProbe.stop()`、客户端的 `shopProbe.stop()` 和服务端的 `progressProbe.stop()`。执行 `play stop --wait-idle`，检查完整日志与地图状态。最后把构造恢复成 `datastore_bridge.new()` 并重新部署。
+5. 每局结束前依次调用两端的 `combatProbe.stop()`、客户端的 `shopProbe.stop()` 和服务端的 `progressProbe.stop()`。执行 `play stop --wait-idle`，检查完整日志与地图状态。最后恢复默认入口（`TEST_GATE_MODE = runtime.DEFAULT_TEST_GATE_MODE` 与默认作用域解析）并重新部署。
 
 协议 5。以下隔离档 PC 记录来自 `m1-b2-b4-m2-r2` 至 `r6`。本机回执根目录为 `tmp/swarm-b2-8145288/`。每局的 `steps.jsonl` 记录输入、回执和采样时间，`summary.json` 记录会话与退出检查。各局退出时均为 `FRESH_COMPLETE`，错误和警告均为 0，地图 `dirty=false`，三类代码差异均为 0。
 
@@ -473,7 +479,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill
 
 #### 默认主档回归
 
-恢复 `datastore_bridge.new()` 后，r6 会话 `025ba96` 的霰弹命中回执为 `460.0` 和 `420.0`。原脚本按整数字符串匹配，误报了伤害或冷却异常。[双船检查](../tools/e2e/m1_duel.ps1)现按整行舰船记录和逐发目标匹配生命值，兼容小数部分为零的写法。错目标、错序号、`420.1` 和 `4200` 的反例均被拒绝。
+恢复默认入口后，r6 会话 `025ba96` 的霰弹命中回执为 `460.0` 和 `420.0`。原脚本按整数字符串匹配，误报了伤害或冷却异常。[双船检查](../tools/e2e/m1_duel.ps1)现按整行舰船记录和逐发目标匹配生命值，兼容小数部分为零的写法。错目标、错序号、`420.1` 和 `4200` 的反例均被拒绝。
 
 会话 `f4b7ef7` 用 `-Duel -Growth -Hulls` 复跑，命中飘字 5 次，弹体生成和移除各 13 发。舰体验收到第 31 项时脚本中断。在同一会话核对原回执后续跑余下 25 项。56 个状态的编号各异，临时对象残留均为 0。三个开关全部通过，退出记录为 `FRESH_COMPLETE`，错误、警告、代码差异均为 0，`dirty=false`。见本机 `r6-combined/summary.json`。
 
@@ -514,7 +520,7 @@ assert(result.total == 720 and result.failed == 0)
 
 本节保留 B 阶段的调试步骤和历史回执。当前争宝、购物、击沉和奖励复跑以[统一验收](#m1-统一验收)为准。
 
-单人 PC 走正常入口。甲是本地玩家，乙由[争夺探针](../tools/e2e/m1_contest_probe.lua)通过 `bot_runner` 入场。用独立的 Studio 测试域，在 `server/main.lua` 临时设置 `local profileBridge = datastore_bridge.new({ testScope = game:GetService("RunService"):IsStudio() and "m1_contest_sample01" or nil })`。新场景换一个字母数字后缀，重进沿用原后缀。检查部署计划，应用后核对 `editor_verified=true`、地图和代码差异。
+单人 PC 走正常入口。甲是本地玩家，乙由[争夺探针](../tools/e2e/m1_contest_probe.lua)通过 `bot_runner` 入场。用独立的 Studio 测试域，在 `server/main.lua` 临时设置 `TEST_GATE_MODE = "test"` 与隔离 `storageScope`（`environment = "studio_test"`、`testScope = "m1_contest_sample01"`、`production = false`）。新场景换一个字母数字后缀，重进沿用原后缀。检查部署计划，应用后核对 `editor_verified=true`、地图和代码差异。
 
 ```powershell
 $target = "百人海战大乱斗"
@@ -531,7 +537,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill
 2. **击沉与断点**　在 `duel()` 射位用 `hp("B", 40)` 准备残血。先 `interrupt("kill_death_confirm")` 再点甲的炮，随后依次改拦 `kill_credit`、`kill_receipt`，每步回读两档，最后 `interrupt()` 放行。第二次出船等乙护盾结束再试 `interrupt("kill_credit", true)`，模拟写后丢回包。重放原请求，核对同一次阵亡与一次收益。客户端用 `remember()` 保存旧船输入，复活后 `replay_control()` 验证旧输入失效。
 3. **购物与泊位**　独立新档先 `fund_shop()` 给甲 150 万贝里，`duel()`、`hp("A", 40)`、`fire()`、`replay()`。从阵亡面板开店，等剩余 1 秒买实心弹，客户端 `replay_purchase()`，关店并重进复核。另一次阵亡时先 `hold_berths()`，等惩罚已结算、`hull=false` 后 `release_berths(true)`。核对 `failedSpawn`、`spawned`、`shieldDuration` 和可操控船数。
 4. **效果与经验**　`bottle("A", n)` 的第二个参数是 1～100 的抽数。用 41、51、61、91 依次验证复活盾重叠、冲刺加速、治疗和封印。两船在港外相距 30.65 米时用 `bottle("B", 71)`，再 `place("A", 181.5, 0, 270)` 测甲入港。调用 `duel()` 回到港外，再用 `drift(true)` 限定无解候选，`drift(false)` 加入合法落点。另以 2 级甲 `roll("chest", 91)` 连开两批，核对每次 150 个四分之一经验单位。
-5. **退出**　依次调用客户端与服务端 `contestProbe.stop()`，等乙清理完成。停掉客户端 `shopProbe`、`weaponProbe`，执行 `play stop --wait-idle` 并核对日志、地图与代码。最后恢复 `datastore_bridge.new()` 并重新部署。
+5. **退出**　依次调用客户端与服务端 `contestProbe.stop()`，等乙清理完成。停掉客户端 `shopProbe`、`weaponProbe`，执行 `play stop --wait-idle` 并核对日志、地图与代码。最后恢复默认入口并重新部署。
 
 ### 双档和画面回执
 
@@ -576,11 +582,11 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance "百人海战大乱
 
 ### 自主模式
 
-在全新隔离域将 `server/main.lua` 中的 `LOCAL_BOT_TEST_ENABLED` 设为 `true`，保持 `LOCAL_BOT_AUTO_MODE = "autonomous"`。按隔离双档流程部署，用 `-FirstSkill 10 -KeepPlaying` 启动。在服务端加载 [自主探针](../tools/e2e/m1_autonomous_probe.lua)，它会接管主入口已创建的 `auto_1`。用 `return require("server.main").autonomousProbe.read()` 查看射位、目标、开火、受击与复活计数。
+在全新隔离域将 `server/main.lua` 中的 `TEST_GATE_MODE` 设为 `"test"`（Studio 隔离作用域才会开放测试入口），保持 `LOCAL_BOT_AUTO_MODE = "autonomous"`。按隔离双档流程部署，用 `-FirstSkill 10 -KeepPlaying` 启动。在服务端加载 [自主探针](../tools/e2e/m1_autonomous_probe.lua)，它会接管主入口已创建的 `auto_1`。用 `return require("server.main").autonomousProbe.read()` 查看射位、目标、开火、受击与复活计数。
 
 1. 调用 `passive()`，让玩家留在港内。查看机器人自动选 10、出港、开箱和拾瓶。可用 `require("server.rules.pickups").set_roll(require("server.main").runtime.pickups, "bottle", 1)` 固定下一次拾瓶奖励。核对 `sessionsByAccount.bot_auto_1.combat.pickup` 与 `growth.balance`。
 2. 将玩家船驶到机器人 70 米内的开阔水域，调用 `engage(88)`。追击到 16 米内时，让玩家用火炮与鱼雷反击。实测把玩家船摆在机器人侧方约 38 米处，客户端按复制到的船体中心提交拖瞄请求，机器人自主寻路、瞄准、开火。
-3. 核对 `sinks`、`respawns` 和新航次，调用 `stop()` 后轮询 `read()` 至 `residualClean=true`。退出试玩，恢复默认主档和 `LOCAL_BOT_TEST_ENABLED = false` 并重新部署。
+3. 核对 `sinks`、`respawns` 和新航次，调用 `stop()` 后轮询 `read()` 至 `residualClean=true`。退出试玩，恢复默认主档和 `TEST_GATE_MODE = runtime.DEFAULT_TEST_GATE_MODE` 并重新部署。
 
 `tmp/swarm-b7-c2-40766e3/b7-auto-main/`（`ed80ef1`）与 `b7-auto-final/`（`016d612`）均完成出港、寻宝、拾瓶、追击和复活，退出 `FRESH_COMPLETE`，零错误、零警告，地图干净，三类代码差异为零。后者构建 `m1-b7-c1-r5`，第 2 行宝箱后余额 300，第 11 行漂流瓶后 350。交火中机器人生命 500 → 280 → 160 → 0，普通复活后 `voyage:3` 满血出港。航行中停用自主模式，`isMoving` 当场由真变假。清理后只剩 PC 的一船、一泊位、一份监听。见 `steps.jsonl`、`chase.png`、`wounded.png`、`sunk.png`。
 

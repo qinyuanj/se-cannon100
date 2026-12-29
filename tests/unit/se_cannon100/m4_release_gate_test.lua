@@ -15,6 +15,17 @@ local function kinds_of(versions)
   return kinds
 end
 
+local function deep_copy(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local copy = {}
+  for key, item in pairs(value) do
+    copy[deep_copy(key)] = deep_copy(item)
+  end
+  return copy
+end
+
 describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", function()
   it("七类版本号完整登记并与既有单一真源一致，返回值是独立拷贝", function()
     assert.are.same({
@@ -30,15 +41,60 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal(constants.PROTOCOL_VERSION, versions.protocol)
     assert.are.equal(official_catalog.CATALOG_VERSION, versions.catalog)
     assert.are.equal(schema_compat.CURRENT_SCHEMA_VERSION, versions.profileSchema)
-    assert.are.equal("m3-design-baseline-v1", versions.design)
+    assert.are.equal("content:" .. versions.design:match("^content:(%x%x%x%x%x%x%x%x)$"), versions.design)
+    assert.are_not.equal("m3-design-baseline-v1", versions.design)
     assert.are.equal("string", type(versions.preset))
-    assert.are.equal(tostring(migrated_manifest.SCHEMA_VERSION) .. ":", versions.preset:sub(1, 2))
+    assert.are.equal(
+      tostring(migrated_manifest.SCHEMA_VERSION) .. ":",
+      versions.preset:sub(1, #tostring(migrated_manifest.SCHEMA_VERSION) + 1)
+    )
 
     versions.build = "tampered"
     versions.map = "tampered"
     local fresh = release_manifest.get_versions()
     assert.are.equal(constants.BUILD_TAG, fresh.build)
     assert.are.equal("6b2a3110ee61587710523611", fresh.map)
+  end)
+
+  it("preset 版本覆盖完整迁移条目内容，同键改 URI 或标定即变化", function()
+    local original = migrated_manifest.get_manifest()
+    local originalVersion = release_manifest.compute_preset_version(original)
+    assert.are.equal(release_manifest.get_versions().preset, originalVersion)
+
+    local changedUri = deep_copy(original)
+    local target = changedUri.entries[1]
+    assert(type(target) == "table", "迁移清单至少包含一个条目")
+    target.prefabUri = tostring(target.prefabUri or target.prefabId or target.key) .. "-changed"
+    local changedVersion = release_manifest.compute_preset_version(changedUri)
+    assert.are_not.equal(originalVersion, changedVersion)
+
+    local changedCalibration = deep_copy(original)
+    local calibrated = nil
+    for _, entry in ipairs(changedCalibration.entries) do
+      if type(entry.calibration) == "table" then
+        calibrated = entry
+        break
+      end
+    end
+    assert(type(calibrated) == "table", "迁移清单至少包含一个带标定的条目")
+    calibrated.calibration.forwardYawDeg = (tonumber(calibrated.calibration.forwardYawDeg) or 0) + 7
+    assert.are_not.equal(originalVersion, release_manifest.compute_preset_version(changedCalibration))
+  end)
+
+  it("design 版本由真实规则与 24 项商品目录内容指纹计算，内容变化即变化", function()
+    local snapshot = release_manifest.collect_design_snapshot()
+    assert.are.equal(24, #snapshot.commerce_catalog.items)
+    local baseVersion = release_manifest.compute_design_version(snapshot)
+    assert.are.equal(release_manifest.get_versions().design, baseVersion)
+    assert.are.equal(baseVersion, release_manifest.compute_design_version(release_manifest.collect_design_snapshot()))
+
+    local changedCatalog = deep_copy(snapshot)
+    changedCatalog.commerce_catalog.items[1].item.price = changedCatalog.commerce_catalog.items[1].item.price + 1
+    assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedCatalog))
+
+    local changedRules = deep_copy(snapshot)
+    changedRules.growth[1].info.baseBounty = changedRules.growth[1].info.baseBounty + 1
+    assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedRules))
   end)
 
   it("清单指纹确定可复现，任一版本类变化都会改变指纹", function()
@@ -118,6 +174,64 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal("fingerprint", fingerprintVerdict.mismatches[1].kind)
   end)
 
+  it("握手严格拒绝未知 schemaVersion、同端、非法方向、缺字段与类型错误", function()
+    local serverHandshake = release_manifest.build_handshake(constants.SIDES.SERVER)
+    local clientHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+
+    local wrongSchema = deep_copy(clientHandshake)
+    wrongSchema.schemaVersion = 999
+    local wrongSchemaVerdict = release_manifest.verify(serverHandshake, wrongSchema)
+    assert.is_false(wrongSchemaVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, wrongSchemaVerdict.reason)
+    assert.are.equal("schemaVersion", wrongSchemaVerdict.mismatches[1].kind)
+
+    local sameSide = release_manifest.build_handshake(constants.SIDES.SERVER)
+    local sameSideVerdict = release_manifest.verify(serverHandshake, sameSide)
+    assert.is_false(sameSideVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, sameSideVerdict.reason)
+    assert.are.equal("side", sameSideVerdict.mismatches[1].kind)
+
+    local badSide = deep_copy(clientHandshake)
+    badSide.side = "observer"
+    local badSideVerdict = release_manifest.verify(serverHandshake, badSide)
+    assert.is_false(badSideVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, badSideVerdict.reason)
+    assert.are.equal("side", badSideVerdict.mismatches[1].kind)
+
+    local badType = deep_copy(clientHandshake)
+    badType.versions.catalog = 123
+    local badTypeVerdict = release_manifest.verify(serverHandshake, badType)
+    assert.is_false(badTypeVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, badTypeVerdict.reason)
+    assert.are.equal("catalog", badTypeVerdict.mismatches[1].kind)
+
+    local badProtocolType = deep_copy(clientHandshake)
+    badProtocolType.versions.protocol = "6"
+    local badProtocolVerdict = release_manifest.verify(serverHandshake, badProtocolType)
+    assert.is_false(badProtocolVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, badProtocolVerdict.reason)
+    assert.are.equal("protocol", badProtocolVerdict.mismatches[1].kind)
+
+    local missingVersions = deep_copy(clientHandshake)
+    missingVersions.versions = nil
+    local missingVersionsVerdict = release_manifest.verify(serverHandshake, missingVersions)
+    assert.is_false(missingVersionsVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, missingVersionsVerdict.reason)
+    assert.are.equal("versions", missingVersionsVerdict.mismatches[1].kind)
+
+    local badLocal = deep_copy(serverHandshake)
+    badLocal.fingerprint = "00000000"
+    local badLocalVerdict = release_manifest.verify(badLocal, clientHandshake)
+    assert.is_false(badLocalVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, badLocalVerdict.reason)
+    assert.are.equal("fingerprint", badLocalVerdict.mismatches[1].kind)
+
+    local badWrapper = { releaseHandshake = { schemaVersion = 1, side = "client", versions = {} } }
+    local badWrapperVerdict = release_manifest.verify(serverHandshake, badWrapper)
+    assert.is_false(badWrapperVerdict.ok)
+    assert.are.equal(release_manifest.REASONS.INVALID_HANDSHAKE, badWrapperVerdict.reason)
+  end)
+
   it("启动横幅携带七类清单与指纹且不覆盖既有字段，双端横幅字段与清单一致性可独立校验", function()
     local serverBanner = protocol.build_runtime_banner({
       side = constants.SIDES.SERVER,
@@ -130,7 +244,10 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal(constants.BUILD_TAG, serverBanner.buildTag)
     assert.are.equal(constants.PROTOCOL_VERSION, serverBanner.protocolVersion)
     assert.are.equal("srv-run-1", serverBanner.runId)
-    assert.are.equal(originalFormat, protocol.format_runtime_banner(serverBanner))
+    assert.is_truthy(originalFormat:find("build=" .. constants.BUILD_TAG, 1, true))
+    local attachedFormat = protocol.format_runtime_banner(serverBanner)
+    assert.is_truthy(attachedFormat:find("release=" .. serverBanner.releaseFingerprint, 1, true))
+    assert.is_truthy(attachedFormat:find("design=" .. release_manifest.get_versions().design, 1, true))
     assert.are.equal(serverHandshake, serverBanner.releaseHandshake)
     assert.are.equal(release_manifest.fingerprint(), serverBanner.releaseFingerprint)
     assert.are.same(release_manifest.get_versions(), serverBanner.releaseManifest)
@@ -161,87 +278,156 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal("build", tamperedCheck.mismatches[1].kind)
     local verdict = release_manifest.verify(serverBanner, tamperedBanner)
     assert.is_true(verdict.ok)
+
+    local badManifest = deep_copy(serverBanner)
+    badManifest.releaseManifest.catalog = "tampered-catalog"
+    local badManifestCheck = release_manifest.verify_banner_fields(badManifest)
+    assert.is_false(badManifestCheck.ok)
+    local sawManifest = false
+    for _, mismatch in ipairs(badManifestCheck.mismatches) do
+      if mismatch.kind == "releaseManifest" then sawManifest = true end
+    end
+    assert.is_true(sawManifest)
+
+    local badHandshake = deep_copy(serverBanner)
+    badHandshake.releaseHandshake.versions.build = "tampered-build"
+    local badHandshakeCheck = release_manifest.verify_banner_fields(badHandshake)
+    assert.is_false(badHandshakeCheck.ok)
+
+    local badFingerprint = deep_copy(serverBanner)
+    badFingerprint.releaseFingerprint = "00000000"
+    local badFingerprintCheck = release_manifest.verify_banner_fields(badFingerprint)
+    assert.is_false(badFingerprintCheck.ok)
+    local sawFingerprint = false
+    for _, mismatch in ipairs(badFingerprintCheck.mismatches) do
+      if mismatch.kind == "releaseFingerprint" then sawFingerprint = true end
+    end
+    assert.is_true(sawFingerprint)
+
+    local missingHandshake = deep_copy(serverBanner)
+    missingHandshake.releaseHandshake = nil
+    local missingCheck = release_manifest.verify_banner_fields(missingHandshake)
+    assert.is_false(missingCheck.ok)
+
+    local unknownFormat = deep_copy(serverBanner)
+    unknownFormat.releaseHandshake.schemaVersion = 999
+    local unknownCheck = release_manifest.verify_banner_fields(unknownFormat)
+    assert.is_false(unknownCheck.ok)
   end)
 end)
 
 describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用域)", function()
-  it("主档格式版本直接引用发布清单，不再维护第二份数值", function()
-    assert.are.equal(release_manifest.get_versions().profileSchema, profile_schema.SCHEMA_VERSION)
+  it("主档格式版本直接引用 schema_compat 单一真源，不再绕发布清单或维护第二份数值", function()
+    assert.are.equal(schema_compat.CURRENT_SCHEMA_VERSION, profile_schema.SCHEMA_VERSION)
     assert.are.equal(3, profile_schema.SCHEMA_VERSION)
     assert.are.equal("production", profile_schema.DEFAULT_TEST_GATE_MODE)
   end)
 
-  it("默认、正式发布与未知模式下三类测试入口全部强制关闭", function()
-    for _, mode in ipairs({ nil, "production", "release", "unknown_mode" }) do
+  it("默认、正式发布与未知模式下测试入口全部强制关闭且无空循环矩阵", function()
+    local studioScope = profile_schema.resolve_storage_scope({ mode = "test", isStudio = true })
+    local cases = {
+      { label = "缺省", mode = nil, reason = profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED },
+      { label = "production", mode = "production", reason = profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED },
+      { label = "release", mode = "release", reason = profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED },
+      { label = "未知模式", mode = "whatever", reason = profile_schema.TEST_GATE_REASONS.UNKNOWN_MODE },
+    }
+    assert.are.equal(4, #cases)
+    for _, case in ipairs(cases) do
       for _, isStudio in ipairs({ false, true }) do
         local gates = profile_schema.resolve_test_gates({
-          mode = mode,
+          mode = case.mode,
           isStudio = isStudio,
-          environment = "studio_test",
-          testScope = "m0_test",
+          storageScope = studioScope,
         })
-        assert.is_false(gates.testEntriesEnabled, tostring(mode))
-        assert.is_false(gates.localBotEnabled, tostring(mode))
-        assert.is_false(gates.faultInjectionEnabled, tostring(mode))
-        assert.is_false(gates.observerModeEnabled, tostring(mode))
-        assert.are.equal(profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED, gates.reason)
+        assert.is_false(gates.testEntriesEnabled, case.label)
+        assert.is_false(gates.localBotEnabled, case.label)
+        assert.is_false(gates.faultInjectionEnabled, case.label)
+        assert.is_false(gates.observerModeEnabled, case.label)
+        assert.are.equal(case.reason, gates.reason, case.label)
       end
     end
-    local productionMode = profile_schema.resolve_test_gates({ mode = "release", isStudio = true })
-    assert.are.equal(profile_schema.TEST_GATE_MODES.RELEASE, productionMode.mode)
-    local unknownMode = profile_schema.resolve_test_gates({ mode = "whatever", isStudio = true })
-    assert.are.equal(profile_schema.TEST_GATE_MODES.PRODUCTION, unknownMode.mode)
   end)
 
-  it("测试模式仅在 Studio 且非正式存档作用域下开放全部入口", function()
+  it("测试门控只由显式 test、确认 Studio 与实际隔离作用域派生", function()
+    local studioScope = profile_schema.resolve_storage_scope({ mode = "test", isStudio = true })
     local open = profile_schema.resolve_test_gates({
       mode = "test",
       isStudio = true,
-      environment = "studio_test",
-      testScope = "m0_test",
+      storageScope = studioScope,
     })
     assert.is_true(open.testEntriesEnabled)
     assert.is_true(open.localBotEnabled)
-    assert.is_true(open.faultInjectionEnabled)
-    assert.is_true(open.observerModeEnabled)
+    assert.is_false(open.faultInjectionEnabled)
+    assert.is_false(open.observerModeEnabled)
     assert.is_false(open.productionScope)
     assert.is_nil(open.reason)
 
-    local notStudio = profile_schema.resolve_test_gates({
-      mode = "test",
-      isStudio = false,
-      environment = "server_test",
-      testScope = "m0_test",
-    })
-    assert.is_false(notStudio.testEntriesEnabled)
-    assert.are.equal(profile_schema.TEST_GATE_REASONS.NOT_STUDIO, notStudio.reason)
-
-    for _, scope in ipairs({
-      { environment = "production", testScope = "m0_test" },
-      { environment = "release", testScope = "m0_test" },
-      { environment = "studio_test", testScope = "production" },
-      { environment = "studio_test", testScope = "global" },
-    }) do
+    local blockedCases = {
+      {
+        label = "确认非 Studio",
+        isStudio = false,
+        storageScope = studioScope,
+        reason = profile_schema.TEST_GATE_REASONS.NOT_STUDIO,
+      },
+      {
+        label = "宿主身份未知",
+        isStudio = nil,
+        storageScope = profile_schema.resolve_storage_scope({ mode = "test", isStudio = nil }),
+        reason = profile_schema.TEST_GATE_REASONS.HOST_IDENTITY_UNKNOWN,
+      },
+      {
+        label = "缺失作用域",
+        isStudio = true,
+        storageScope = nil,
+        reason = profile_schema.TEST_GATE_REASONS.SCOPE_MISSING,
+      },
+      {
+        label = "非法作用域",
+        isStudio = true,
+        storageScope = { production = false, environment = "studio_test", testScope = "" },
+        reason = profile_schema.TEST_GATE_REASONS.SCOPE_INVALID,
+      },
+      {
+        label = "正式作用域",
+        isStudio = true,
+        storageScope = { production = true, environment = "production", testScope = "production" },
+        reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
+      },
+      {
+        label = "正式 token 作用域",
+        isStudio = true,
+        storageScope = { production = false, environment = "production", testScope = "m0_test" },
+        reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
+      },
+      {
+        label = "全局 token 作用域",
+        isStudio = true,
+        storageScope = { production = false, environment = "studio_test", testScope = "global" },
+        reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
+      },
+    }
+    assert.are.equal(7, #blockedCases)
+    for _, case in ipairs(blockedCases) do
       local blocked = profile_schema.resolve_test_gates({
         mode = "test",
-        isStudio = true,
-        environment = scope.environment,
-        testScope = scope.testScope,
+        isStudio = case.isStudio,
+        storageScope = case.storageScope,
       })
-      assert.is_false(blocked.testEntriesEnabled, scope.environment .. "/" .. scope.testScope)
-      assert.is_false(blocked.localBotEnabled)
-      assert.is_false(blocked.faultInjectionEnabled)
-      assert.is_false(blocked.observerModeEnabled)
-      assert.is_true(blocked.productionScope)
-      assert.are.equal(profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE, blocked.reason)
+      assert.is_false(blocked.testEntriesEnabled, case.label)
+      assert.is_false(blocked.localBotEnabled, case.label)
+      assert.is_false(blocked.faultInjectionEnabled, case.label)
+      assert.is_false(blocked.observerModeEnabled, case.label)
+      assert.are.equal(case.reason, blocked.reason, case.label)
     end
   end)
 
-  it("正式服务器使用 production 存档作用域，Studio 试玩始终保持隔离测试作用域", function()
+  it("仅确认非 Studio 的正式/发布模式使用 production 作用域，未知宿主绝不回退正式档", function()
     local formal = profile_schema.resolve_storage_scope({ mode = "production", isStudio = false })
     assert.is_true(formal.production)
     assert.are.equal("production", formal.environment)
     assert.are.equal("production", formal.testScope)
+    assert.are.equal("se_cannon100_m0_profiles", profile_schema.DEFAULT_DATASTORE_NAME)
+    assert.is_nil(formal.reason)
     local defaultScope = profile_schema.resolve_storage_scope({ isStudio = false })
     assert.is_true(defaultScope.production)
     assert.are.equal("production", defaultScope.environment)
@@ -265,5 +451,22 @@ describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用�
     assert.is_false(studioTest.production)
     assert.are.equal(profile_schema.DEFAULT_ENVIRONMENT, studioTest.environment)
     assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, studioTest.testScope)
+
+    local unknown = profile_schema.resolve_storage_scope({ mode = "production", isStudio = nil })
+    assert.is_false(unknown.production)
+    assert.are.equal(profile_schema.TEST_GATE_REASONS.HOST_IDENTITY_UNKNOWN, unknown.reason)
+    assert.are.equal(profile_schema.SERVER_TEST_ENVIRONMENT, unknown.environment)
+    assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, unknown.testScope)
+
+    local unknownHostIdentity = profile_schema.resolve_storage_scope({
+      mode = "release",
+      hostIdentity = "unknown",
+    })
+    assert.is_false(unknownHostIdentity.production)
+    assert.are.equal(profile_schema.TEST_GATE_REASONS.HOST_IDENTITY_UNKNOWN, unknownHostIdentity.reason)
+
+    local unknownMode = profile_schema.resolve_storage_scope({ mode = "mystery", isStudio = false })
+    assert.is_false(unknownMode.production)
+    assert.are.equal(profile_schema.TEST_GATE_REASONS.UNKNOWN_MODE, unknownMode.reason)
   end)
 end)

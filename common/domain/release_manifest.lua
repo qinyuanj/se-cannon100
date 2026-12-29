@@ -1,9 +1,17 @@
 -- M4-B1 发布版本清单唯一真源（L1 共享领域层，纯 Lua，零引擎依赖）。
--- 不变式：七类版本号只在此登记或从既有单一真源读取；双端启动横幅与握手共用同一清单和指纹。
+-- 不变式：七类版本号只在此登记或从既有单一真源/真实内容指纹计算；双端启动横幅与握手共用同一清单和指纹。
 local constants = require("common.core.constants")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local official_catalog = require("common.assets.official_catalog")
 local schema_compat = require("common.domain.schema_compat")
+local growth_rules = require("common.domain.growth")
+local equipment_rules = require("common.domain.equipment")
+local ship_stats = require("common.domain.ship_stats")
+local weapons = require("common.domain.weapons")
+local bounty_rules = require("common.domain.bounty_rules")
+local commerce_catalog = require("common.domain.commerce_catalog")
+local rewards = require("common.domain.rewards")
+local activity_catalog = require("common.domain.activity_catalog")
 
 local release_manifest = {}
 
@@ -29,14 +37,28 @@ release_manifest.ORDERED_KINDS = {
   release_manifest.VERSION_KINDS.CATALOG,
 }
 
--- M3 五岛四港实测固定地图标识与策划表文档基线；策划表变更时递增 design 基线标识。
+-- M3 五岛四港实测固定地图标识；其余版本类由真实内容或单一真源计算，不维护第二份臆造标签。
 release_manifest.MAP_ID = "6b2a3110ee61587710523611"
-release_manifest.DESIGN_TABLE_VERSION = "m3-design-baseline-v1"
 
 release_manifest.REASONS = {
   INVALID_HANDSHAKE = "invalid_handshake",
   MISSING_RELEASE_HANDSHAKE = "missing_release_handshake",
   RELEASE_MISMATCH = "release_mismatch",
+}
+
+local VALID_SIDES = {
+  [constants.SIDES.CLIENT] = true,
+  [constants.SIDES.SERVER] = true,
+}
+
+local VERSION_KIND_TYPES = {
+  map = "string",
+  preset = "string",
+  build = "string",
+  protocol = "integer",
+  design = "string",
+  profileSchema = "integer",
+  catalog = "string",
 }
 
 local FNV_OFFSET_BASIS = 2166136261
@@ -71,34 +93,345 @@ local function canonical_value(value)
       keys[#keys + 1] = key
     end
     table.sort(keys, function(a, b)
+      local typeA, typeB = type(a), type(b)
+      if typeA ~= typeB then
+        return typeA < typeB
+      end
+      if typeA == "number" or typeA == "string" then
+        return a < b
+      end
       return tostring(a) < tostring(b)
     end)
     local parts = {}
     for index = 1, #keys do
       local key = keys[index]
-      parts[#parts + 1] = tostring(key) .. ":" .. canonical_value(value[key])
+      parts[#parts + 1] = type(key) .. ":" .. tostring(key) .. "=" .. canonical_value(value[key])
     end
-    return "{" .. table.concat(parts, ",") .. "}"
+    return "{" .. table.concat(parts, ";") .. "}"
   end
   if valueType == "string" then
     return string.format("%q", value)
   end
-  return tostring(value)
-end
-
-local function compute_preset_version()
-  local manifest = migrated_manifest.get_manifest()
-  local entries = manifest.entries or {}
-  local keys = {}
-  for index = 1, #entries do
-    keys[index] = tostring(entries[index].key or "")
+  if valueType == "number" then
+    if value ~= value then
+      return "nan"
+    end
+    if value == math.huge then
+      return "inf"
+    end
+    if value == -math.huge then
+      return "-inf"
+    end
+    if math.type(value) == "integer" then
+      return string.format("%d", value)
+    end
+    return string.format("%.17g", value)
   end
-  table.sort(keys)
-  local canonical = tostring(manifest.schemaVersion) .. "|" .. tostring(#keys) .. "|" .. table.concat(keys, ",")
-  return tostring(manifest.schemaVersion) .. ":" .. string.format("%08x", fnv1a(canonical))
+  if valueType == "boolean" or valueType == "nil" then
+    return tostring(value)
+  end
+  return "<" .. valueType .. ">"
 end
 
-local PRESET_VERSION = compute_preset_version()
+-- 七类版本号只接受固定标量，不递归比较任意表结构。
+local function scalar_text(value)
+  local valueType = type(value)
+  if valueType == "string" then
+    return "s:" .. string.format("%q", value)
+  end
+  if valueType == "number" then
+    if math.type(value) == "integer" then
+      return "n:" .. string.format("%d", value)
+    end
+    return "n:" .. string.format("%.17g", value)
+  end
+  if valueType == "boolean" then
+    return "b:" .. tostring(value)
+  end
+  if value == nil then
+    return "nil"
+  end
+  return valueType .. ":" .. tostring(value)
+end
+
+local function is_valid_version_value(kind, value)
+  local expected = VERSION_KIND_TYPES[kind]
+  if expected == "string" then
+    return type(value) == "string" and #value > 0
+  end
+  if expected == "integer" then
+    return type(value) == "number" and math.type(value) == "integer" and value >= 1
+  end
+  return false
+end
+
+-- 运行时迁移清单条目（common/assets/migrated_manifest.lua）与 docs/m3-handoff.md 的编辑器场景预设口径
+-- （92 预设/16 根/2126 对象）不同；本指纹只覆盖运行时实际使用的迁移条目完整内容，不冒称覆盖编辑器场景。
+function release_manifest.compute_preset_version(manifest)
+  local source = type(manifest) == "table" and manifest or migrated_manifest.get_manifest()
+  local entries = type(source.entries) == "table" and source.entries or {}
+  local ordered = {}
+  for index = 1, #entries do
+    ordered[index] = entries[index]
+  end
+  table.sort(ordered, function(a, b)
+    local keyA = type(a) == "table" and tostring(a.key or "") or ""
+    local keyB = type(b) == "table" and tostring(b.key or "") or ""
+    if keyA ~= keyB then
+      return keyA < keyB
+    end
+    return canonical_value(a) < canonical_value(b)
+  end)
+  local schemaVersion = source.schemaVersion or migrated_manifest.SCHEMA_VERSION
+  local canonical = tostring(schemaVersion) .. "|" .. tostring(#ordered) .. "|" .. canonical_value(ordered)
+  return tostring(schemaVersion) .. ":" .. string.format("%08x", fnv1a(canonical))
+end
+
+local function snapshot_activity_catalog()
+  local snapshot = {}
+  for key, value in pairs(activity_catalog) do
+    if type(value) ~= "function" then
+      snapshot[key] = copy_value(value)
+    end
+  end
+  return snapshot
+end
+
+function release_manifest.collect_design_snapshot()
+  local snapshot = {
+    growth = {},
+    equipment = {},
+    ship_stats = {},
+    weapons = {},
+    bounty_rules = { public = {}, streaks = {} },
+    commerce_catalog = { items = {} },
+    rewards = {},
+    activity_catalog = snapshot_activity_catalog(),
+  }
+
+  for level = 1, growth_rules.MAX_LEVEL do
+    snapshot.growth[#snapshot.growth + 1] = {
+      kind = "level",
+      level = level,
+      info = growth_rules.level_info(level),
+      reviveDelaySeconds = growth_rules.revive_delay_seconds(level),
+    }
+  end
+  for id = 1, growth_rules.SKILL_COUNT do
+    snapshot.growth[#snapshot.growth + 1] = {
+      kind = "skill",
+      id = id,
+      info = growth_rules.skill_info(id),
+    }
+  end
+  for tier = 1, 7 do
+    local hullSkills = {}
+    for index = 1, tier - 1 do
+      hullSkills[#hullSkills + 1] = 26 + index
+    end
+    for level = 1, growth_rules.MAX_LEVEL do
+      snapshot.growth[#snapshot.growth + 1] = {
+        kind = "hullTier",
+        tier = tier,
+        level = level,
+        value = growth_rules.hull_tier(hullSkills, level),
+      }
+    end
+  end
+
+  for id = 1, 28 do
+    snapshot.equipment[#snapshot.equipment + 1] = {
+      id = id,
+      info = equipment_rules.item_info(id),
+      isGear = equipment_rules.is_gear(id),
+    }
+  end
+
+  for tier = 1, 7 do
+    for _, streak in ipairs({ 0, 10 }) do
+      snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+        kind = "hull",
+        tier = tier,
+        streak = streak,
+        value = ship_stats.hull(tier, streak),
+      }
+    end
+    snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+      kind = "counts",
+      tier = tier,
+      columns = ship_stats.gun_columns(tier),
+      cannonCount = ship_stats.cannon_count(tier),
+      torpedoCount = ship_stats.torpedo_count(tier),
+    }
+  end
+  for skin = 1, 10 do
+    snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+      kind = "skin",
+      skin = skin,
+      value = ship_stats.skin_modifiers(skin),
+    }
+  end
+  local allSkills = {}
+  for id = 1, growth_rules.SKILL_COUNT do
+    allSkills[#allSkills + 1] = id
+  end
+  local allOwned = {}
+  for id = 1, 24 do
+    allOwned[#allOwned + 1] = id
+  end
+  for level = 1, growth_rules.MAX_LEVEL do
+    snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+      kind = "resolveBare",
+      level = level,
+      value = ship_stats.resolve({ level = level, skinKey = 1 }),
+    }
+    snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+      kind = "resolveFull",
+      level = level,
+      value = ship_stats.resolve({
+        level = level,
+        skills = allSkills,
+        equipment = { owned = allOwned, ammoId = 1 },
+        skinKey = 10,
+        streak = 10,
+      }),
+    }
+  end
+
+  for ammoId = 1, 5 do
+    snapshot.weapons[#snapshot.weapons + 1] = {
+      kind = "ammo",
+      ammoId = ammoId,
+      known = weapons.is_cannon_ammo(ammoId),
+    }
+  end
+  for _, weapon in ipairs({ "cannon", "torpedo" }) do
+    for tier = 1, 7 do
+      for skin = 1, 10 do
+        for _, level in ipairs({ 1, 10, 32 }) do
+          local shot = weapons.snapshot({
+            cannonId = 19,
+            ammoId = 5,
+            torpedoId = 24,
+            cannonCount = ship_stats.cannon_count(tier),
+            torpedoCount = ship_stats.torpedo_count(tier),
+            level = level,
+            learned = allSkills,
+            hullTier = tier,
+            skinKey = skin,
+          }, weapon, 0)
+          snapshot.weapons[#snapshot.weapons + 1] = {
+            kind = "snapshot",
+            weapon = weapon,
+            tier = tier,
+            skin = skin,
+            level = level,
+            value = shot,
+          }
+        end
+      end
+    end
+    local reloadSkills = weapon == "cannon" and { 19, 20, 21, 22 } or { 6, 7, 8, 9 }
+    for rank = 0, 4 do
+      local learned = {}
+      for index = 1, rank do
+        learned[#learned + 1] = reloadSkills[index]
+      end
+      for level = 1, growth_rules.MAX_LEVEL do
+        snapshot.weapons[#snapshot.weapons + 1] = {
+          kind = "cooldown",
+          weapon = weapon,
+          rank = rank,
+          level = level,
+          value = weapons.cooldown(weapon, level, learned),
+        }
+      end
+    end
+  end
+  for rank = 0, 4 do
+    local learned = {}
+    for index = 1, rank do
+      learned[#learned + 1] = ({ 2, 3, 4, 5 })[index]
+    end
+    snapshot.weapons[#snapshot.weapons + 1] = {
+      kind = "torpedoSpeedRank",
+      rank = rank,
+      value = weapons.snapshot({
+        torpedoId = 24,
+        torpedoCount = 1,
+        level = 32,
+        learned = learned,
+        hullTier = 5,
+        skinKey = 1,
+      }, "torpedo", 0),
+    }
+  end
+  for skin = 1, 10 do
+    snapshot.weapons[#snapshot.weapons + 1] = {
+      kind = "ignite",
+      skin = skin,
+      value = weapons.ignite_tick_damage(skin),
+    }
+  end
+
+  for key, value in pairs(bounty_rules) do
+    if type(value) ~= "function" then
+      snapshot.bounty_rules.public[key] = copy_value(value)
+    end
+  end
+  for streak = 0, 12 do
+    snapshot.bounty_rules.streaks[#snapshot.bounty_rules.streaks + 1] = {
+      kind = "streak",
+      streak = streak,
+      multiplier = bounty_rules.bounty_multiplier(streak),
+      presentation = bounty_rules.streak_presentation(streak),
+    }
+  end
+  for level = 1, growth_rules.MAX_LEVEL do
+    for streak = 0, 12 do
+      snapshot.bounty_rules.streaks[#snapshot.bounty_rules.streaks + 1] = {
+        kind = "currentBounty",
+        level = level,
+        streak = streak,
+        value = bounty_rules.current_bounty(level, streak),
+      }
+    end
+  end
+
+  snapshot.commerce_catalog.orderedBusinessIds = copy_value(commerce_catalog.ORDERED_BUSINESS_IDS)
+  snapshot.commerce_catalog.environmentBindings = copy_value(commerce_catalog.ENVIRONMENT_BINDINGS)
+  for _, businessId in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
+    snapshot.commerce_catalog.items[#snapshot.commerce_catalog.items + 1] = {
+      businessId = businessId,
+      item = commerce_catalog.get_default_item(businessId),
+    }
+  end
+  snapshot.commerce_catalog.studioCatalog = commerce_catalog.build_environment_catalog("studio_test")
+  snapshot.commerce_catalog.productionCatalog = commerce_catalog.build_environment_catalog("production")
+
+  for _, pool in ipairs({ "chest", "bottle" }) do
+    for _, level in ipairs({ 1, growth_rules.MAX_LEVEL }) do
+      for roll = 1, 100 do
+        snapshot.rewards[#snapshot.rewards + 1] = {
+          pool = pool,
+          level = level,
+          roll = roll,
+          value = rewards.resolve(pool, roll, level),
+        }
+      end
+    end
+  end
+
+  return snapshot
+end
+
+function release_manifest.compute_design_version(snapshot)
+  local data = snapshot ~= nil and snapshot or release_manifest.collect_design_snapshot()
+  return "content:" .. string.format("%08x", fnv1a(canonical_value(data)))
+end
+
+local PRESET_VERSION = release_manifest.compute_preset_version()
+local DESIGN_VERSION = release_manifest.compute_design_version()
 
 function release_manifest.get_versions()
   return {
@@ -106,7 +439,7 @@ function release_manifest.get_versions()
     preset = PRESET_VERSION,
     build = constants.BUILD_TAG,
     protocol = constants.PROTOCOL_VERSION,
-    design = release_manifest.DESIGN_TABLE_VERSION,
+    design = DESIGN_VERSION,
     profileSchema = schema_compat.CURRENT_SCHEMA_VERSION,
     catalog = official_catalog.CATALOG_VERSION,
   }
@@ -117,13 +450,13 @@ function release_manifest.fingerprint(versions)
   assert(type(values) == "table", "versions must be a table")
   local parts = { "schema=" .. tostring(release_manifest.SCHEMA_VERSION) }
   for _, kind in ipairs(release_manifest.ORDERED_KINDS) do
-    parts[#parts + 1] = kind .. "=" .. canonical_value(values[kind])
+    parts[#parts + 1] = kind .. "=" .. scalar_text(values[kind])
   end
   return string.format("%08x", fnv1a(table.concat(parts, ";")))
 end
 
 function release_manifest.build_handshake(side, versions)
-  assert(type(side) == "string" and #side > 0, "side must be a non-empty string")
+  assert(type(side) == "string" and VALID_SIDES[side] == true, "side must be client or server")
   local values = versions ~= nil and copy_value(versions) or release_manifest.get_versions()
   return {
     schemaVersion = release_manifest.SCHEMA_VERSION,
@@ -133,83 +466,184 @@ function release_manifest.build_handshake(side, versions)
   }
 end
 
-local function normalize_handshake(source)
+local function extract_handshake(source, missingReason)
   if type(source) ~= "table" then
-    return nil, release_manifest.REASONS.MISSING_RELEASE_HANDSHAKE
+    return nil, missingReason, {
+      { kind = "releaseHandshake", localValue = "handshake", peerValue = source },
+    }
   end
   local handshake = source
   if source.releaseHandshake ~= nil then
     if type(source.releaseHandshake) ~= "table" then
-      return nil, release_manifest.REASONS.INVALID_HANDSHAKE
+      return nil, release_manifest.REASONS.INVALID_HANDSHAKE, {
+        { kind = "releaseHandshake", localValue = "table", peerValue = type(source.releaseHandshake) },
+      }
     end
     handshake = source.releaseHandshake
-  elseif source.versions == nil then
-    return nil, release_manifest.REASONS.MISSING_RELEASE_HANDSHAKE
+  elseif source.versions == nil and source.schemaVersion == nil and source.fingerprint == nil then
+    return nil, missingReason, {
+      { kind = "releaseHandshake", localValue = "handshake", peerValue = nil },
+    }
+  end
+  return handshake, nil, nil
+end
+
+local function validate_handshake_shape(handshake, localSide, requireComplete)
+  local mismatches = {}
+  if handshake.schemaVersion ~= release_manifest.SCHEMA_VERSION then
+    mismatches[#mismatches + 1] = {
+      kind = "schemaVersion",
+      localValue = release_manifest.SCHEMA_VERSION,
+      peerValue = handshake.schemaVersion,
+    }
+  end
+  if type(handshake.side) ~= "string" or VALID_SIDES[handshake.side] ~= true then
+    mismatches[#mismatches + 1] = {
+      kind = "side",
+      localValue = localSide or "client|server",
+      peerValue = handshake.side,
+    }
+  elseif localSide ~= nil and handshake.side == localSide then
+    mismatches[#mismatches + 1] = {
+      kind = "side",
+      localValue = localSide,
+      peerValue = handshake.side,
+      detail = "same_side",
+    }
   end
   if type(handshake.versions) ~= "table" then
-    return nil, release_manifest.REASONS.INVALID_HANDSHAKE
+    mismatches[#mismatches + 1] = {
+      kind = "versions",
+      localValue = "table",
+      peerValue = type(handshake.versions),
+    }
+    return mismatches, false
   end
-  return {
-    schemaVersion = handshake.schemaVersion,
-    side = handshake.side,
-    versions = handshake.versions,
-    fingerprint = handshake.fingerprint,
-  }, nil
+  for _, kind in ipairs(release_manifest.ORDERED_KINDS) do
+    local value = handshake.versions[kind]
+    if value == nil then
+      mismatches[#mismatches + 1] = {
+        kind = kind,
+        localValue = requireComplete and VERSION_KIND_TYPES[kind] or nil,
+        peerValue = nil,
+        detail = "missing",
+      }
+    elseif not is_valid_version_value(kind, value) then
+      mismatches[#mismatches + 1] = {
+        kind = kind,
+        localValue = VERSION_KIND_TYPES[kind],
+        peerValue = type(value),
+        detail = "invalid_type",
+      }
+    end
+  end
+  if type(handshake.fingerprint) ~= "string" or #handshake.fingerprint == 0 then
+    mismatches[#mismatches + 1] = {
+      kind = "fingerprint",
+      localValue = "non-empty string",
+      peerValue = handshake.fingerprint,
+    }
+  end
+  return mismatches, true
 end
 
 function release_manifest.verify(localHandshake, peer)
-  local localNormalized, localReason = normalize_handshake(localHandshake)
-  if not localNormalized then
+  local localRaw, localMissingReason, localMissingMismatches = extract_handshake(
+    localHandshake, release_manifest.REASONS.INVALID_HANDSHAKE
+  )
+  if not localRaw then
     return {
       ok = false,
       reason = release_manifest.REASONS.INVALID_HANDSHAKE,
-      mismatches = {},
-      detail = localReason,
+      mismatches = localMissingMismatches or {},
+      detail = localMissingReason,
+    }
+  end
+  local localShapeMismatches, localHasVersions = validate_handshake_shape(localRaw, nil, true)
+  if localHasVersions then
+    local expectedLocalFingerprint = release_manifest.fingerprint(localRaw.versions)
+    if type(localRaw.fingerprint) == "string" and #localRaw.fingerprint > 0
+      and localRaw.fingerprint ~= expectedLocalFingerprint then
+      localShapeMismatches[#localShapeMismatches + 1] = {
+        kind = "fingerprint",
+        localValue = expectedLocalFingerprint,
+        peerValue = localRaw.fingerprint,
+      }
+    end
+  end
+  if #localShapeMismatches > 0 then
+    return {
+      ok = false,
+      reason = release_manifest.REASONS.INVALID_HANDSHAKE,
+      mismatches = localShapeMismatches,
     }
   end
 
-  local peerNormalized, peerReason = normalize_handshake(peer)
-  if not peerNormalized then
+  local peerRaw, peerReason, peerMissingMismatches = extract_handshake(
+    peer, release_manifest.REASONS.MISSING_RELEASE_HANDSHAKE
+  )
+  if not peerRaw then
     return {
       ok = false,
       reason = peerReason,
-      fingerprint = localNormalized.fingerprint,
+      fingerprint = localRaw.fingerprint,
       peerFingerprint = nil,
-      mismatches = {},
+      mismatches = peerMissingMismatches or {},
+    }
+  end
+
+  local shapeMismatches, peerHasVersions = validate_handshake_shape(peerRaw, localRaw.side, false)
+  local formatInvalid = false
+  for _, mismatch in ipairs(shapeMismatches) do
+    if mismatch.detail ~= "missing" then
+      formatInvalid = true
+      break
+    end
+  end
+  if formatInvalid then
+    return {
+      ok = false,
+      reason = release_manifest.REASONS.INVALID_HANDSHAKE,
+      fingerprint = localRaw.fingerprint,
+      peerFingerprint = peerRaw.fingerprint,
+      mismatches = shapeMismatches,
     }
   end
 
   local mismatches = {}
+  for _, mismatch in ipairs(shapeMismatches) do
+    mismatches[#mismatches + 1] = mismatch
+  end
   for _, kind in ipairs(release_manifest.ORDERED_KINDS) do
-    local localValue = localNormalized.versions[kind]
-    local peerValue = peerNormalized.versions[kind]
-    if peerValue == nil then
-      mismatches[#mismatches + 1] = { kind = kind, localValue = localValue, peerValue = nil }
-    elseif canonical_value(localValue) ~= canonical_value(peerValue) then
-      mismatches[#mismatches + 1] = { kind = kind, localValue = localValue, peerValue = peerValue }
+    local localValue = localRaw.versions[kind]
+    local peerValue = peerRaw.versions[kind]
+    if peerValue ~= nil and is_valid_version_value(kind, peerValue)
+      and (type(localValue) ~= type(peerValue) or localValue ~= peerValue) then
+      mismatches[#mismatches + 1] = {
+        kind = kind,
+        localValue = localValue,
+        peerValue = peerValue,
+      }
     end
   end
 
-  local expectedPeerFingerprint = release_manifest.fingerprint(peerNormalized.versions)
-  -- 版本类已逐项不一致时由具体类目定位；仅在类目全一致时单独核对指纹自洽性。
-  if #mismatches == 0 and peerNormalized.fingerprint ~= expectedPeerFingerprint then
-    mismatches[#mismatches + 1] = {
-      kind = "fingerprint",
-      localValue = localNormalized.fingerprint,
-      peerValue = peerNormalized.fingerprint,
-    }
+  if peerHasVersions and #mismatches == 0 then
+    local expectedPeerFingerprint = release_manifest.fingerprint(peerRaw.versions)
+    if peerRaw.fingerprint ~= expectedPeerFingerprint then
+      mismatches[#mismatches + 1] = {
+        kind = "fingerprint",
+        localValue = expectedPeerFingerprint,
+        peerValue = peerRaw.fingerprint,
+      }
+    end
   end
 
   local ok = #mismatches == 0
-  local reason = nil
-  if not ok then
-    reason = release_manifest.REASONS.RELEASE_MISMATCH
-  end
   return {
     ok = ok,
-    reason = reason,
-    fingerprint = localNormalized.fingerprint,
-    peerFingerprint = peerNormalized.fingerprint,
+    reason = (not ok) and release_manifest.REASONS.RELEASE_MISMATCH or nil,
+    fingerprint = localRaw.fingerprint,
+    peerFingerprint = peerRaw.fingerprint,
     mismatches = mismatches,
   }
 end
@@ -223,9 +657,23 @@ function release_manifest.attach_to_banner(banner, side)
   return handshake
 end
 
+local function opposite_side(side)
+  if side == constants.SIDES.CLIENT then
+    return constants.SIDES.SERVER
+  end
+  if side == constants.SIDES.SERVER then
+    return constants.SIDES.CLIENT
+  end
+  return nil
+end
+
 function release_manifest.verify_banner_fields(banner)
   if type(banner) ~= "table" then
-    return { ok = false, mismatches = { { kind = "banner", localValue = nil, peerValue = nil } } }
+    return {
+      ok = false,
+      reason = release_manifest.REASONS.INVALID_HANDSHAKE,
+      mismatches = { { kind = "banner", localValue = "table", peerValue = type(banner) } },
+    }
   end
   local mismatches = {}
   local versions = release_manifest.get_versions()
@@ -237,15 +685,89 @@ function release_manifest.verify_banner_fields(banner)
       kind = "protocol", localValue = versions.protocol, peerValue = banner.protocolVersion,
     }
   end
-  if type(banner.releaseHandshake) ~= "table" then
-    mismatches[#mismatches + 1] = { kind = "releaseHandshake", localValue = "handshake", peerValue = nil }
+  if type(banner.side) ~= "string" or VALID_SIDES[banner.side] ~= true then
+    mismatches[#mismatches + 1] = {
+      kind = "side", localValue = "client|server", peerValue = banner.side,
+    }
+  end
+  if type(banner.releaseManifest) ~= "table" then
+    mismatches[#mismatches + 1] = {
+      kind = "releaseManifest", localValue = "table", peerValue = type(banner.releaseManifest),
+    }
   else
-    local verdict = release_manifest.verify(versions, banner.releaseHandshake)
-    for _, mismatch in ipairs(verdict.mismatches) do
-      mismatches[#mismatches + 1] = mismatch
+    for _, kind in ipairs(release_manifest.ORDERED_KINDS) do
+      local actual = banner.releaseManifest[kind]
+      local expected = versions[kind]
+      if type(actual) ~= type(expected) or actual ~= expected then
+        mismatches[#mismatches + 1] = {
+          kind = "releaseManifest",
+          field = kind,
+          localValue = expected,
+          peerValue = actual,
+        }
+      end
     end
   end
-  return { ok = #mismatches == 0, mismatches = mismatches }
+
+  local verdictOk = false
+  if type(banner.releaseHandshake) ~= "table" then
+    mismatches[#mismatches + 1] = {
+      kind = "releaseHandshake", localValue = "table", peerValue = type(banner.releaseHandshake),
+    }
+  else
+    local localSide = opposite_side(banner.side)
+    if localSide == nil then
+      mismatches[#mismatches + 1] = {
+        kind = "releaseHandshake", localValue = "valid banner side", peerValue = banner.side,
+      }
+    else
+      local localHandshake = release_manifest.build_handshake(localSide)
+      local verdict = release_manifest.verify(localHandshake, banner.releaseHandshake)
+      verdictOk = verdict.ok == true
+      for _, mismatch in ipairs(verdict.mismatches or {}) do
+        mismatches[#mismatches + 1] = mismatch
+      end
+      if not verdictOk and #(verdict.mismatches or {}) == 0 then
+        mismatches[#mismatches + 1] = {
+          kind = "releaseHandshake",
+          localValue = "ok",
+          peerValue = verdict.reason,
+        }
+      end
+    end
+  end
+
+  local expectedFingerprint = release_manifest.fingerprint(versions)
+  if banner.releaseFingerprint ~= expectedFingerprint then
+    mismatches[#mismatches + 1] = {
+      kind = "releaseFingerprint",
+      localValue = expectedFingerprint,
+      peerValue = banner.releaseFingerprint,
+    }
+  end
+  if type(banner.releaseHandshake) == "table" and banner.releaseHandshake.fingerprint ~= expectedFingerprint then
+    local alreadyRecorded = false
+    for _, mismatch in ipairs(mismatches) do
+      if mismatch.kind == "fingerprint" or mismatch.kind == "releaseFingerprint" then
+        alreadyRecorded = true
+        break
+      end
+    end
+    if not alreadyRecorded then
+      mismatches[#mismatches + 1] = {
+        kind = "releaseFingerprint",
+        localValue = expectedFingerprint,
+        peerValue = banner.releaseHandshake.fingerprint,
+      }
+    end
+  end
+
+  local ok = #mismatches == 0 and verdictOk
+  return {
+    ok = ok,
+    reason = (not ok) and release_manifest.REASONS.INVALID_HANDSHAKE or nil,
+    mismatches = mismatches,
+  }
 end
 
 return release_manifest

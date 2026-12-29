@@ -174,6 +174,7 @@ local function start_bus(options)
     end,
   }
   local composed = modules.datastore_bridge.create_runtime_hooks(profileBridge, baseHooks)
+  composed.legacyTestGatesOptIn = true
   local runtime = modules.runtime.start(composed)
   bus.runtime = runtime
 

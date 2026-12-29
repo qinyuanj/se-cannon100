@@ -477,6 +477,16 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
       if res.ok and res.sessionProfileData then
         publish_profile(runtimeInstance, current, profile_schema.to_session_profile_data(lease.profile))
       end
+      if res.ok then
+        safe_call(
+          runtimeInstance.hooks and runtimeInstance.hooks.onConfirmedEconomy,
+          runtimeInstance,
+          player,
+          current,
+          params,
+          res
+        )
+      end
       self:push_shop_state(runtimeInstance, accountKey, entryId, current.recoveryStatus, false)
     end)
     self.profileBridge:_pump_account_queue(accountKey)

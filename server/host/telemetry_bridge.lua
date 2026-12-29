@@ -9,9 +9,12 @@ telemetry_bridge.EVENTS = telemetry_guard.EVENTS
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
-local function resolve_service(name)
+local function resolve_service(gameObject, name)
+  if gameObject == nil then
+    return nil
+  end
   local ok, service = pcall(function()
-    return game:GetService(name)
+    return gameObject:GetService(name)
   end)
   if ok then
     return service
@@ -29,23 +32,30 @@ end
 
 function telemetry_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
+  local gameObject = cfg.game
+  if gameObject == nil then
+    gameObject = game
+  end
   local logService = cfg.logService
   if logService == nil then
-    logService = resolve_service("LogService")
+    logService = resolve_service(gameObject, "LogService")
   end
   local analyticsService = cfg.analyticsService
   if analyticsService == nil then
-    analyticsService = resolve_service("AnalyticsService")
+    analyticsService = resolve_service(gameObject, "AnalyticsService")
   end
 
   local state = {
     logService = logService,
     analyticsService = analyticsService,
+    EVENTS = telemetry_guard.EVENTS,
     disposed = false,
     connection = nil,
     connectionErrorCount = 0,
     lastConnectionError = nil,
     now = cfg.now,
+    firstSpawnByEntry = {},
+    firstCombatByEntry = {},
   }
   state.aggregator = telemetry_guard.new_log_aggregator({
     capturedTypes = cfg.capturedTypes,
@@ -81,10 +91,14 @@ function BridgeMethods:_connect_log_service()
   end
   local logService = self.logService
   if logService == nil then
+    self.connectionErrorCount = self.connectionErrorCount + 1
+    self.lastConnectionError = "log_service_unavailable"
     return false
   end
   local messageOut = logService.MessageOut
   if messageOut == nil or type(messageOut.Connect) ~= "function" then
+    self.connectionErrorCount = self.connectionErrorCount + 1
+    self.lastConnectionError = "message_out_unavailable"
     return false
   end
   local okConnect, connection = pcall(function()
@@ -102,6 +116,8 @@ function BridgeMethods:_connect_log_service()
     end)
   end)
   if not okConnect or connection == nil then
+    self.connectionErrorCount = self.connectionErrorCount + 1
+    self.lastConnectionError = okConnect and "connect_returned_nil" or tostring(connection)
     return false
   end
   self.connection = connection
@@ -129,6 +145,99 @@ end
 
 function BridgeMethods:log_economy_event(params)
   return self.analyticsGuard:log_economy_event(params)
+end
+
+function BridgeMethods:_safe_custom_event(params)
+  local ok, result = pcall(function()
+    return self.analyticsGuard:log_custom_event(params)
+  end)
+  if not ok then
+    return { ok = false, sent = false, blocked = false, reason = "guard_error", error = tostring(result) }
+  end
+  return result
+end
+
+function BridgeMethods:_safe_economy_event(params)
+  local ok, result = pcall(function()
+    return self.analyticsGuard:log_economy_event(params)
+  end)
+  if not ok then
+    return { ok = false, sent = false, blocked = false, reason = "guard_error", error = tostring(result) }
+  end
+  return result
+end
+
+local function event_fields(session)
+  local info = type(session) == "table" and session or {}
+  return {
+    CustomField01 = tostring(info.entryId or "unknown"),
+    CustomField02 = tostring(info.actorKind or "player"),
+    CustomField03 = tostring(info.recoveryStatus or "unknown"),
+  }
+end
+
+function BridgeMethods:record_player_event(eventName, player, session)
+  local info = type(session) == "table" and session or {}
+  local actorKind = info.actorKind or "player"
+  return self:_safe_custom_event({
+    player = player,
+    eventName = eventName,
+    value = 1,
+    actorKind = actorKind,
+    accountKey = info.accountKey,
+    isLocalBot = actorKind ~= "player" or nil,
+    customData = event_fields(info),
+  })
+end
+
+function BridgeMethods:record_first_spawn(player, session)
+  local info = type(session) == "table" and session or {}
+  local key = tostring(info.accountKey or "") .. ":" .. tostring(info.entryId or "")
+  if self.firstSpawnByEntry[key] then
+    return { ok = true, skipped = true, reason = "duplicate" }
+  end
+  self.firstSpawnByEntry[key] = true
+  return self:record_player_event(self.EVENTS.FIRST_SPAWN, player, session)
+end
+
+function BridgeMethods:record_first_combat(player, session)
+  local info = type(session) == "table" and session or {}
+  local key = tostring(info.accountKey or "") .. ":" .. tostring(info.entryId or "")
+  if self.firstCombatByEntry[key] then
+    return { ok = true, skipped = true, reason = "duplicate" }
+  end
+  self.firstCombatByEntry[key] = true
+  return self:record_player_event(self.EVENTS.FIRST_COMBAT, player, session)
+end
+
+function BridgeMethods:record_revive(player, session)
+  return self:record_player_event(self.EVENTS.REVIVE, player, session)
+end
+
+function BridgeMethods:record_confirmed_economy(player, params)
+  local input = type(params) == "table" and params or {}
+  local session = input.session
+  local actorKind = (session and session.actorKind) or input.actorKind or "player"
+  return self:_safe_economy_event({
+    player = player,
+    confirmed = input.confirmed == true,
+    flowType = input.flowType,
+    currencyType = input.currencyType,
+    amount = input.amount,
+    endingBalance = input.endingBalance,
+    transactionType = input.transactionType,
+    itemSku = input.itemSku,
+    actorKind = actorKind,
+    accountKey = (session and session.accountKey) or input.accountKey,
+    isLocalBot = actorKind ~= "player" or input.isLocalBot == true or nil,
+    isSimulated = input.isSimulated == true or nil,
+    providerKind = input.providerKind,
+    customData = {
+      CustomField01 = tostring((session and session.entryId) or input.entryId or "unknown"),
+      CustomField02 = tostring(input.currencyType or "unknown"),
+      CustomField03 = tostring(input.transactionType or "unknown"),
+    },
+  })
 end
 
 function BridgeMethods:get_analytics_stats()

@@ -328,6 +328,7 @@ local function start(width, height)
     releaseHandshake = release_manifest.build_handshake(constants.SIDES.SERVER),
   }
   function scene:apply()
+    runtime:verify_peer_release(self.snapshot.releaseHandshake)
     runtime.syncState.currentSnapshot = self.snapshot
     runtime.syncState.hasAuthorizedShip = self.snapshot.recoveryStatus == constants.RECOVERY_STATUS.READY
     runtime.hooks.onSnapshotApplied(runtime, self.snapshot)
