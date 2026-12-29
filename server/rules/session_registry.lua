@@ -12,6 +12,8 @@ local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
 local MULTI_PORT_CAPACITY = 100
+-- 四港的 1 号门均在西北，选泊位和建船使用同一航向。
+local MULTI_PORT_HEADING_DEG = 315
 
 local function copy_position(pos)
   if type(pos) ~= "table" then
@@ -273,7 +275,7 @@ function session_registry.new(config)
     spawns[index] = {
       id = tostring(item.id or ("spawn_" .. tostring(index))),
       position = { x = pos.x or 0, y = pos.y or 0, z = pos.z or 0 },
-      headingDeg = tonumber(item.headingDeg) or 0,
+      headingDeg = router and MULTI_PORT_HEADING_DEG or tonumber(item.headingDeg) or 0,
       capacity = cap,
       occupants = {},
     }

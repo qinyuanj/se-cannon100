@@ -89,8 +89,8 @@ return function()
     PrefabService = { GetPrefabValue = function(_, key) return key end } }
   local editor = { GetService = function(_, name) return services[name] end }
   local assets = { island = "海岛2", reef = "组件组460", rock = "组件组431" }
-  local function invoke(mode, restore, owned)
-    return run(editor, vector, quaternion, scene, assets, mode, restore or "", owned)
+  local function invoke(mode, restore, owned, m3)
+    return run(editor, vector, quaternion, scene, assets, mode, restore or "", owned, nil, nil, m3)
   end
   return invoke, base, stems, extra, { world = world, water = water, lighting = lighting, root = root }
 end

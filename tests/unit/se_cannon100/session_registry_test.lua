@@ -10,6 +10,44 @@ local function sample_spawns()
 end
 
 describe("server.rules.session_registry 唯一入场、出船与泊位规则", function()
+  it("四港从两个旧出生点出船和复活都朝西北门，单港沿用原摆角", function()
+    local scene = require("common.domain.sea_map").get_scene()
+    local geometry = require("common.domain.harbor_geometry")
+    local spawns = {
+      { id = "a", position = scene.harbor.berths[1], headingDeg = -90, capacity = 1 },
+      { id = "b", position = scene.harbor.berths[2], headingDeg = 0, capacity = 1 },
+    }
+    local reg = session_registry.new({ runId = "ports", spawnPoints = spawns, scene = scene })
+    local seen = { a = {}, b = {} }
+    for i = 1, 54 do
+      local result = session_registry.register_player(reg, { accountKey = "u" .. i }, 0)
+      local ship = result.session
+      assert.are.equal(315, ship.shipHeadingDeg)
+      for _, port in ipairs(scene.harbors) do
+        if geometry.in_harbor(port, ship.shipPosition) then
+          seen[ship.spawnPointId][port.dir] = true
+        end
+      end
+    end
+    local ports = { north = true, south = true, west = true, east = true }
+    assert.are.same({ a = ports, b = ports }, seen)
+
+    local player = session_registry.register_player(reg, { accountKey = "returning", requiresRecovery = true }, 1)
+    session_registry.complete_recovery(reg, "returning", { pendingDeath = { deathId = "d" } }, 2)
+    local revived = session_registry.respawn(reg, "returning", player.session.entryId, {
+      deathId = "d", voyageId = "next", shieldDurationSeconds = 3,
+      profile = { statistics = { entry = { bountyEarned = 0 } } },
+    }, 3, function(ship) assert.are.equal(315, ship.shipHeadingDeg) end)
+    assert.are.equal(315, revived.message.shipHeadingDeg)
+
+    local single = session_registry.new({ runId = "single", spawnPoints = spawns, harbor = scene.harbor })
+    for _, spawn in ipairs(spawns) do
+      local result = session_registry.register_player(single, { accountKey = spawn.id }, 0)
+      assert.are.equal(spawn.headingDeg, result.session.shipHeadingDeg)
+      assert.are.same(spawn.position, result.session.shipPosition)
+    end
+  end)
+
   it("协议版本不匹配或伪造身份的同步请求被拒绝且不建入场与不出船", function()
     local reg = session_registry.new({
       runId = "srv-run-1",
