@@ -1,9 +1,14 @@
 local unit = "tests/unit/se_cannon100"
+local integration = unit .. "/integration"
 local slow = unit .. "/slow"
 local native = "tests/native"
+local cli = native .. "/cli"
+local probes = native .. "/probes"
+local load_probes = native .. "/load"
 local transport = native .. "/slow"
 local contracts = native .. "/repo_contracts_test.lua"
-local full = { ROOT = { native, transport, unit, slow } }
+local lint = native .. "/lint_test.lua"
+local full = { ROOT = { native, cli, probes, load_probes, transport, unit, integration, slow } }
 
 return {
   _all = {
@@ -15,12 +20,12 @@ return {
     output = "plainTerminal",
   },
   default = full,
-  fast = { ROOT = { unit, contracts } },
-  game = { ROOT = { unit, slow, contracts } },
-  tools = { ROOT = { native, transport } },
+  fast = { ROOT = { unit, contracts, lint } },
+  game = { ROOT = { unit, integration, slow, contracts, lint } },
+  tools = { ROOT = { native, cli, probes, load_probes, transport } },
   full = full,
   mutate = {
-    ROOT = { native, unit, slow },
+    ROOT = { native, cli, probes, unit, integration, slow },
     ["exclude-pattern"] = "m2_offline_enumeration_test",
   },
 }

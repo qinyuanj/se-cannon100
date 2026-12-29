@@ -61,6 +61,41 @@ local function dependency_violations(path, src, hits)
   end
 end
 
+-- 玩法单测目录（tests/unit/se_cannon100/**）禁止反向耦合 tools/（含 require 与 loadfile/dofile）。
+local function strip_comments(src)
+  local out = src:gsub("%-%-%[(=*)%[.-%]%1%]", "")
+  out = out:gsub("%-%-[^\n]*", "")
+  return out
+end
+
+local function unit_test_tools_violations(path, src, hits)
+  local extracted = arch_scan.scan_source(src)
+  for _, module in ipairs(extracted.requires) do
+    if module:match("^tools%.") or module == "tools" then
+      hits[#hits + 1] = path .. "：玩法测试禁止 require " .. module
+    end
+  end
+  local clean = strip_comments(src)
+  for fn, target in clean:gmatch("([%a_][%w_]*)%s*%(?%s*[\"'](tools/[^\"']+)[\"']") do
+    if fn == "loadfile" or fn == "dofile" then
+      hits[#hits + 1] = path .. "：玩法测试禁止 " .. fn .. " " .. target
+    end
+  end
+end
+
+local function path_in_inputs(file, inputs)
+  local included, excluded = false, false
+  for input in inputs:gmatch("%S+") do
+    local excl = input:match("^:%(exclude%)(.+)$")
+    if excl then
+      if file == excl or file:sub(1, #excl + 1) == excl .. "/" then excluded = true end
+    elseif input == "." or file == input or file:sub(1, #input + 1) == input .. "/" then
+      included = true
+    end
+  end
+  return included and not excluded
+end
+
 describe("仓库机械契约", function()
   it("地图描述、UML 根与测试车道互相对齐", function()
     assert.are.same({ isSEMap = true }, assert(json.decode(read("eggy.json"))))
@@ -75,15 +110,19 @@ describe("仓库机械契约", function()
     local cfg = assert(load(read(".busted"), "@.busted", "t", {}))()
     assert.is_false(cfg._all.recursive)
     assert.is_truthy(fs.exists(ROOT .. "/" .. cfg._all.helper))
-    local unit, slow = "tests/unit/se_cannon100", "tests/unit/se_cannon100/slow"
-    local contracts = "tests/native/repo_contracts_test.lua"
-    assert.are.same({ unit, contracts }, cfg.fast.ROOT)
-    assert.are.same({ unit, slow, contracts }, cfg.game.ROOT)
-    assert.are.same({ "tests/native", "tests/native/slow" }, cfg.tools.ROOT)
-    assert.are.same({ "tests/native", unit, slow }, cfg.mutate.ROOT)
+    local unit = "tests/unit/se_cannon100"
+    local integration = unit .. "/integration"
+    local slow = unit .. "/slow"
+    local native = "tests/native"
+    local cli, probes, load_probes, transport = native .. "/cli", native .. "/probes", native .. "/load", native .. "/slow"
+    local contracts, lint = native .. "/repo_contracts_test.lua", native .. "/lint_test.lua"
+    assert.are.same({ unit, contracts, lint }, cfg.fast.ROOT)
+    assert.are.same({ unit, integration, slow, contracts, lint }, cfg.game.ROOT)
+    assert.are.same({ native, cli, probes, load_probes, transport }, cfg.tools.ROOT)
+    assert.are.same({ native, cli, probes, unit, integration, slow }, cfg.mutate.ROOT)
     assert.are.equal("m2_offline_enumeration_test", cfg.mutate["exclude-pattern"])
     for _, lane in ipairs({ "default", "full" }) do
-      assert.are.same({ "tests/native", "tests/native/slow", unit, slow }, cfg[lane].ROOT)
+      assert.are.same({ native, cli, probes, load_probes, transport, unit, integration, slow }, cfg[lane].ROOT)
     end
     local emmy = assert(json.decode(read(".emmyrc.json")))
     assert.are.equal("Lua5.4", emmy.runtime.version)
@@ -114,13 +153,19 @@ describe("仓库机械契约", function()
     assert.are.same({}, messages)
   end)
 
-  it("每个测试文件恰好由一个 AgNesse 门禁页面运行，单独列出的文件也在 inputs 中", function()
+  it("每个测试文件恰好由一个 AgNesse 门禁页面运行，inputs 路径有效且不排除被测文件", function()
     local owners, pages, hits = {}, {}, {}
     walk("tools/agnesse/AgNesseRoot/Gates", pages)
     for _, page in ipairs(pages) do
       local body = read(page)
       local inputs = assert(body:match("| inputs | ([^|]+) |"), page .. "：缺少 inputs")
       local command = assert(body:match("| check | exit code of | ([^|]+) | 0 |"), page .. "：缺少命令")
+      for input in inputs:gmatch("%S+") do
+        local target = input:match("^:%(exclude%)(.+)$") or input
+        if not fs.exists(ROOT .. "/" .. target) then
+          hits[#hits + 1] = page .. "：inputs 路径不存在 " .. input
+        end
+      end
       for target in (command:match("^busted %-%-run=full (.+)$") or ""):gmatch("%S+") do
         local files = { target }
         if not target:match("%.lua$") then
@@ -131,11 +176,9 @@ describe("仓库机械契约", function()
         end
         for _, file in ipairs(files) do
           owners[file] = (owners[file] or 0) + 1
-          local declared = false
-          for input in inputs:gmatch("%S+") do
-            declared = declared or input == "." or file == input or file:sub(1, #input + 1) == input .. "/"
+          if not path_in_inputs(file, inputs) then
+            hits[#hits + 1] = page .. "：inputs 未包含或排除了 " .. file
           end
-          if not declared then hits[#hits + 1] = page .. "：inputs 未包含 " .. file end
         end
       end
     end
@@ -147,6 +190,29 @@ describe("仓库机械契约", function()
       end
     end
     assert.are.same({}, hits, table.concat(hits, "\n"))
+  end)
+
+  it("玩法测试目录（tests/unit/se_cannon100/**）禁止反向依赖 tools/", function()
+    local unit_files, hits = {}, {}
+    walk("tests/unit/se_cannon100", unit_files)
+    assert.is_true(#unit_files > 0)
+    for _, path in ipairs(unit_files) do
+      if path:match("%.lua$") then unit_test_tools_violations(path, read(path), hits) end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+
+    local sample_hits = {}
+    unit_test_tools_violations("tests/unit/se_cannon100/sample_test.lua", [==[
+-- require("tools.ignored")
+-- loadfile("tools/e2e/ignored.lua")
+local a = require("tools.art_gap_audit")
+local b = loadfile("tools/e2e/m2_load_client.lua", "t")
+return a, b
+]==], sample_hits)
+    assert.are.same({
+      "tests/unit/se_cannon100/sample_test.lua：玩法测试禁止 require tools.art_gap_audit",
+      "tests/unit/se_cannon100/sample_test.lua：玩法测试禁止 loadfile tools/e2e/m2_load_client.lua",
+    }, sample_hits)
   end)
   it("静态守卫区分注释、字符串和真正的跨层依赖或沙箱库调用", function()
     local hits = {}

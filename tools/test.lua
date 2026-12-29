@@ -6,9 +6,9 @@ local test_snapshot = require("tools.test_snapshot")
 local M = {}
 
 M.LANES = {
-  { name = "fast", summary = "日常快速反馈：轻量玩法与仓库机械契约" },
-  { name = "game", summary = "玩法完整车道：fast 加玩法慢测，含复活重放与状态枚举" },
-  { name = "tools", summary = "工具车道：CLI、工程守卫、探针、Git 与传输集成测试" },
+  { name = "fast", summary = "L0+L1 日常快速反馈：纯规则单测、仓库机械契约与语法/Luacheck" },
+  { name = "game", summary = "全玩法回归车道：fast 加宿主集成（integration）与矩阵/机器人慢测（slow）" },
+  { name = "tools", summary = "工程与工具车道：契约、Lint、CLI 单测、E2E/压测探针与传输集成测试" },
   { name = "full", summary = "完整车道：game 与 tools 的并集" },
 }
 M.DEFAULT_LANE = "fast"

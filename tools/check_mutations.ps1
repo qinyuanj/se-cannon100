@@ -43,7 +43,7 @@ $mutants = @(
     Module = 'server/rules/profile_store.lua'
     Anchor = "  local opId = params.opId`n  if is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then"
     Replacement = "  local opId = params.opId`n  if false and is_non_empty_string(opId) and draft.processedOps[opId] ~= nil then"
-    Spec = 'tests/unit/se_cannon100/profile_store_test.lua'
+    Spec = 'tests/unit/se_cannon100/integration/profile_store_test.lua'
     Filter = '#ledger_idempotent_replay'
   }
 )
