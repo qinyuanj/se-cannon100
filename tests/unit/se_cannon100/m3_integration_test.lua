@@ -549,3 +549,51 @@ it("M3 退局取最后落盘战绩，失败留脏，重新入场后补齐且已�
   assert.are.equal(1, stores.max_bounty.updateCalls)
   assert.are.same({}, nextBus:profile().historyRank.dirtyBoards)
 end)
+
+it("M3 查询发出后换连接或退局，迟到的历史页不得发往下一代", function()
+  local _, configure = ordered_engine()
+  local bus = start_two(nil, nil, nil, { configureHooks = configure })
+  local function request(id)
+    local snapshot = bus.client.syncState.currentSnapshot
+    bus.client:send_message(sea.build_stats_request(snapshot, id, "history", "net_kills"))
+  end
+  request("old")
+  bus.server:relay_client(bus.player)
+  bus:drain()
+  assert.is_nil(last_message(bus, "stats_sync", "history"))
+  request("current")
+  bus:drain()
+  local current = assert(last_message(bus, "stats_sync", "history"))
+  assert.are.equal("current", current.requestId)
+  request("gone")
+  bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  assert.are.equal(current, last_message(bus, "stats_sync", "history"))
+end)
+
+it("M3 有序库回执排队时主档新增击沉，只清旧修订并在下个窗口同步新值", function()
+  local stores, configure = ordered_engine()
+  local bus = start_two(nil, nil, nil, { configureHooks = configure })
+  sink(bus, "alpha", "bravo")
+  bus:drain()
+  bus:step(61)
+  assert.is_true(bus:drain_until(function() return stores.total_bounty:peek("alpha") == 60 end))
+  local before = bus:profile().historyRank.boardRevisions.net_kills
+  local result = bus.bridge.store:apply_account_mutation({
+    accountKey = "alpha", entryId = bus:session().entryId,
+    mutator = function(draft)
+      draft.statistics.history.kills = draft.statistics.history.kills + 1
+      return true
+    end,
+  }, bus.now)
+  assert.is_true(result.ok)
+  bus:drain()
+  local rank = bus:profile().historyRank
+  assert.is_true(rank.boardRevisions.net_kills > before)
+  assert.are.same({ net_kills = true }, rank.dirtyBoards)
+  bus:step(61)
+  bus:drain()
+  assert.are.equal(2, stores.net_kills:peek("alpha"))
+  assert.are.equal(1, stores.total_bounty.updateCalls)
+  assert.are.same({}, bus:profile().historyRank.dirtyBoards)
+end)
