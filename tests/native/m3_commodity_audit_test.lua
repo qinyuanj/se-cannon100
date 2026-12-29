@@ -109,6 +109,22 @@ describe("M3 商品绑定候选表", function()
     end
   end)
 
+  it("单道具商品凭 0/0 和道具双币定价核准全部 24 项", function()
+    local reply, proof, rows = full_receipt()
+    proof.priceSource, proof.coinIds = "commodity", nil
+    for _, goods in ipairs(reply.result.goods) do
+      goods.BuyCoinId, goods.BuyCoinNum = 0, 0
+    end
+    local report = audit.check(reply, proof)
+    assert.are.same({}, report.errors)
+    assert.are.equal(24, report.matched)
+    assert.is_true(report.ok)
+
+    rows.berry_50.goods.BuyCoinId = nil
+    rows.diamond_100.goods.BuyCoinNum = 100
+    assert.are.same({ "berry_50.BuyCoinId", "diamond_100.BuyCoinNum" }, audit.check(reply, proof).errors)
+  end)
+
   it("拒绝失败、异步、截断和缺少任一列表的回执", function()
     local reply, proof = full_receipt()
     reply.success = false

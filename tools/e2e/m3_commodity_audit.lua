@@ -112,10 +112,14 @@ local function check_item(errors, item, product, commodity, proof)
   local info = exact_array(infos, 1) and infos[1]
   expect("CommodityInfos", type(info) == "table" and info.CommodityId == commodity.Eid
     and info.CommodityNum == item.quantity)
-  -- 编辑态只认直接定价，折扣系数无法证明运行时折后价及其取整方式。
   expect("GetType", product.GetType == COIN_PURCHASE)
-  expect("BuyCoinId", product.BuyCoinId == proof.coinIds[item.currency])
-  expect("BuyCoinNum", product.BuyCoinNum == item.price)
+  -- PublishCommodityToShop 的单道具继承价在商品行保留两个显式的零。
+  local coinId, coinNum = 0, 0
+  if proof.priceSource ~= "commodity" then
+    coinId, coinNum = proof.coinIds[item.currency], item.price
+  end
+  expect("BuyCoinId", product.BuyCoinId == coinId)
+  expect("BuyCoinNum", product.BuyCoinNum == coinNum)
   expect("Discount", product.Discount == 1)
   expect("CurrencyType", commodity.CurrencyType == proof.commodityCurrencies[item.currency])
   expect("Price", commodity.Price == item.price)
@@ -159,8 +163,11 @@ function audit.check(reply, proof)
     return blocked("bindings")
   end
 
-  -- 同一 Eid 切换币种后读到的是编辑态货币 ID，两份列表分别按已核实的凭据校验。
-  for _, field in ipairs({ "coinIds", "commodityCurrencies" }) do
+  local fields = { "commodityCurrencies" }
+  if proof.priceSource ~= "commodity" then
+    table.insert(fields, 1, "coinIds")
+  end
+  for _, field in ipairs(fields) do
     local coins = proof[field]
     if type(coins) ~= "table" or math.type(coins.GOLD) ~= "integer"
       or math.type(coins.GALLERY) ~= "integer" or coins.GOLD == coins.GALLERY then
