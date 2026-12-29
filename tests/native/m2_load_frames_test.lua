@@ -1,5 +1,19 @@
 local signal = require("tests.support.ordered_signal")
+local fs = require("tests.support.fs_fixture")
 local seam = require("tools.seam")
+
+-- Windows 的命令行代码页可能改写中文断言，交给 pwsh 直接读取 UTF-8 脚本。
+local function check_powershell(script)
+  local dir = fs.temp_dir()
+  local ok, code, out = pcall(function()
+    local path = dir .. "/check.ps1"
+    fs.write_file(path, script)
+    return seam.capture({ argv = { "pwsh", "-NoProfile", "-File", path } })
+  end)
+  fs.rmrf(dir)
+  assert.is_true(ok, tostring(code))
+  assert.equal(0, code, out)
+end
 
 local function client(sink)
   local heartbeat, serverTime, previousTime = signal(), 0, 0
@@ -479,8 +493,7 @@ describe("负载客户端真实帧率", function()
       Read-M2View -Sample $sample | Out-Null;
       if ($report.loadFrameWindows.autoAim.status -ne 'missing_bounds') { throw 'legacy' }
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("服务端只核对到自瞄命中时不能作为首轮齐射回执", function()
@@ -496,8 +509,7 @@ describe("负载客户端真实帧率", function()
       Confirm-M2VolleyHit 'salvo:2:shot:4';
       if ($report.c3.volleyHit -ne 'salvo:2:shot:4') { throw 'missing volley receipt' }
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("Studio 同机日志轮转时只拼接目标会话，缺少该局起点交给 CLI 判缺证", function()
@@ -531,8 +543,7 @@ describe("负载客户端真实帧率", function()
         }
       }
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("满阶压测任一阶段缺证时保留具体原因，不能报整局通过", function()
@@ -561,8 +572,7 @@ describe("负载客户端真实帧率", function()
       if (!$report.c3.passed) { throw 'valid' }
       exit 0
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("操船来源按实际生效的输入区分摇杆与键盘，松手后仍可回读原序号", function()
@@ -661,8 +671,7 @@ describe("负载客户端真实帧率", function()
       }
       exit 0
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("持久负载门禁允许冷启动超额，拒绝稳态超额或缺少稳态回执", function()
@@ -729,8 +738,7 @@ describe("负载客户端真实帧率", function()
       }
       exit 0
     ]=]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 
   it("清场和读预算采集失败时保留原始异常，能读取时仍保存失败现场的预算", function()
@@ -774,7 +782,6 @@ describe("负载客户端真实帧率", function()
       };
       exit 0
     ]]
-    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
-    assert.equal(0, code, out)
+    check_powershell(script)
   end)
 end)
