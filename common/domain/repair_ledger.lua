@@ -25,9 +25,7 @@ local STATUS = {
   PENDING_VERIFICATION = "pending_verification",
   SUSPENDED_FOR_MANUAL_RULING = "suspended_for_manual_ruling",
   OFFLINE_QUEUED = "offline_queued",
-  READY_TO_APPLY = "ready_to_apply",
   CLOSED = "closed",
-  REJECTED = "rejected",
 }
 
 local VALID_STATUS = {
@@ -35,9 +33,7 @@ local VALID_STATUS = {
   [STATUS.PENDING_VERIFICATION] = true,
   [STATUS.SUSPENDED_FOR_MANUAL_RULING] = true,
   [STATUS.OFFLINE_QUEUED] = true,
-  [STATUS.READY_TO_APPLY] = true,
   [STATUS.CLOSED] = true,
-  [STATUS.REJECTED] = true,
 }
 
 local ALLOWED_TRANSITIONS = {
@@ -45,46 +41,30 @@ local ALLOWED_TRANSITIONS = {
     [STATUS.PENDING_VERIFICATION] = true,
     [STATUS.SUSPENDED_FOR_MANUAL_RULING] = true,
     [STATUS.OFFLINE_QUEUED] = true,
-    [STATUS.READY_TO_APPLY] = true,
     [STATUS.CLOSED] = true,
-    [STATUS.REJECTED] = true,
   },
   [STATUS.PENDING_VERIFICATION] = {
-    [STATUS.READY_TO_APPLY] = true,
     [STATUS.SUSPENDED_FOR_MANUAL_RULING] = true,
     [STATUS.OFFLINE_QUEUED] = true,
     [STATUS.CLOSED] = true,
-    [STATUS.REJECTED] = true,
   },
   [STATUS.OFFLINE_QUEUED] = {
     [STATUS.OPEN] = true,
     [STATUS.PENDING_VERIFICATION] = true,
     [STATUS.SUSPENDED_FOR_MANUAL_RULING] = true,
-    [STATUS.READY_TO_APPLY] = true,
     [STATUS.CLOSED] = true,
-    [STATUS.REJECTED] = true,
   },
   [STATUS.SUSPENDED_FOR_MANUAL_RULING] = {
-    [STATUS.READY_TO_APPLY] = true,
-    [STATUS.CLOSED] = true,
-    [STATUS.REJECTED] = true,
-  },
-  [STATUS.READY_TO_APPLY] = {
-    [STATUS.PENDING_VERIFICATION] = true,
-    [STATUS.SUSPENDED_FOR_MANUAL_RULING] = true,
     [STATUS.OFFLINE_QUEUED] = true,
     [STATUS.CLOSED] = true,
-    [STATUS.REJECTED] = true,
   },
   [STATUS.CLOSED] = {},
-  [STATUS.REJECTED] = {},
 }
 
 local EVIDENCE_KINDS = {
   PLATFORM_DELIVERY_ID = "platform_delivery_id",
   PLATFORM_CONFIRMATION = "platform_confirmation",
   TRUSTED_MANUAL_CREDENTIAL = "trusted_manual_credential",
-  PLATFORM_REVOCATION_RESULT = "platform_revocation_result",
   MONOTONIC_CUMULATIVE_COUNT = "monotonic_cumulative_count",
   SCREENSHOT = "screenshot",
   CLIENT_PROMPT = "client_prompt",
@@ -98,6 +78,7 @@ local TRUSTED_DELIVERY_EVIDENCE_KINDS = {
   [EVIDENCE_KINDS.PLATFORM_DELIVERY_ID] = true,
   [EVIDENCE_KINDS.PLATFORM_CONFIRMATION] = true,
   [EVIDENCE_KINDS.TRUSTED_MANUAL_CREDENTIAL] = true,
+  [EVIDENCE_KINDS.MONOTONIC_CUMULATIVE_COUNT] = true,
 }
 
 local UNTRUSTED_EVIDENCE_REASONS = {
@@ -128,8 +109,6 @@ local RESOLUTION_CODES = {
   COMPENSATION_GRANTED = "compensation_granted",
   DEATH_RECONCILED = "death_reconciled",
   PROFILE_RESTORED_AND_RANKS_REBUILT = "profile_restored_and_ranks_rebuilt",
-  DEFERRED_OFFLINE_TODO = "deferred_offline_todo",
-  REJECTED_UNTRUSTED_EVIDENCE = "rejected_untrusted_evidence",
 }
 
 local DELTA_FIELDS = { "diamonds", "beri", "units", "reviveNow", "reviveSafe" }
@@ -162,6 +141,12 @@ local function is_non_negative_integer(value)
   return is_valid_integer(value) and value >= 0
 end
 
+local function is_positive_integer(value)
+  return is_valid_integer(value) and value >= 1
+end
+
+---@param value any
+---@return any
 local function deep_copy(value)
   if type(value) ~= "table" then
     return value
@@ -212,17 +197,6 @@ local function normalize_known_delta(raw)
   return out, nil
 end
 
----生成与修复单号彻底解耦的原始交付去重主键。
----@param businessId string
----@param originalDeliveryId string
----@return string
-function repair_ledger.make_delivery_dedup_key(businessId, originalDeliveryId)
-  assert(is_non_empty_string(businessId), "businessId required")
-  assert(is_non_empty_string(originalDeliveryId), "originalDeliveryId required")
-  return businessId .. ":dlv:" .. originalDeliveryId
-end
-
----生成一次性额外补偿的幂等操作编号。
 ---@param compensationId string
 ---@return string
 function repair_ledger.make_compensation_op_id(compensationId)
@@ -239,7 +213,7 @@ local function pending_verdict(reason, kind)
   }
 end
 
----判别支付/补发凭据是否可信；严格拦截截图、客户端成功提示、随机/拼凑编号与仅可变库存。
+---判别支付/补发凭据可信度；拦截截图、客户端成功提示、随机/拼凑编号与仅可变库存，支持唯一交付与可靠累计份数。
 ---@param evidence any
 ---@param fallbackDeliveryId? string
 ---@return table
@@ -264,6 +238,29 @@ function repair_ledger.evaluate_delivery_evidence(evidence, fallbackDeliveryId)
 
   if not TRUSTED_DELIVERY_EVIDENCE_KINDS[kind] then
     return pending_verdict("unsupported_evidence_kind", kind)
+  end
+
+  if kind == EVIDENCE_KINDS.MONOTONIC_CUMULATIVE_COUNT then
+    if not is_non_negative_integer(evidence.observedCumulativeCount) then
+      return pending_verdict("invalid_observed_cumulative_count", kind)
+    end
+    local hasPlatformBasis = is_non_empty_string(evidence.sourceKey)
+      or is_non_empty_string(evidence.commodityVersion)
+      or is_positive_integer(evidence.commodityId)
+    if not hasPlatformBasis then
+      return pending_verdict("missing_platform_basis_identifier", kind)
+    end
+    return {
+      trusted = true,
+      outcome = "trusted",
+      reason = "trusted_monotonic_cumulative_count",
+      evidenceKind = kind,
+      originalDeliveryId = nil,
+      observedCumulativeCount = math.floor(evidence.observedCumulativeCount),
+      commodityVersion = is_non_empty_string(evidence.commodityVersion) and evidence.commodityVersion or nil,
+      sourceKey = is_non_empty_string(evidence.sourceKey) and evidence.sourceKey or nil,
+      commodityId = is_positive_integer(evidence.commodityId) and math.floor(evidence.commodityId) or nil,
+    }
   end
 
   local deliveryId = is_non_empty_string(evidence.deliveryId) and evidence.deliveryId
@@ -385,7 +382,6 @@ function repair_ledger.create_record(params)
   return record, nil
 end
 
----深拷贝单条修复台账记录。
 ---@param record table
 ---@return table?
 function repair_ledger.clone_record(record)
@@ -395,7 +391,6 @@ function repair_ledger.clone_record(record)
   return deep_copy(record)
 end
 
----校验修复台账记录结构与字段合法性。
 ---@param record any
 ---@return boolean, string?
 function repair_ledger.validate_record(record)
@@ -436,7 +431,6 @@ function repair_ledger.validate_record(record)
   return true, nil
 end
 
----检查状态机是否允许从 fromStatus 跃迁至 toStatus。
 ---@param fromStatus string
 ---@param toStatus string
 ---@return boolean
@@ -445,7 +439,7 @@ function repair_ledger.can_transition(fromStatus, toStatus)
   return type(targets) == "table" and targets[toStatus] == true
 end
 
----执行不可变状态机跃迁；非法跃迁、缺失补偿凭据或无平台结果强制扣回一律拒绝。
+---执行不可变状态机跃迁；非法跃迁、缺失补偿凭据或无平台核实结果直接扣回一律拒绝。
 ---@param record table
 ---@param transition table
 ---@return table?, string?
@@ -473,6 +467,13 @@ function repair_ledger.transition_record(record, transition)
 
   if transition.toStatus == STATUS.CLOSED and type(transition.resolution) ~= "table" then
     return nil, "resolution_required_for_close"
+  end
+
+  if type(transition.resolution) == "table"
+    and transition.resolution.code == RESOLUTION_CODES.REVOCATION_DEBITED
+    and transition.platformResultVerified ~= true
+    and transition.resolution.platformResultVerified ~= true then
+    return nil, "platform_result_verification_required"
   end
 
   local nextRecord = deep_copy(record)
@@ -510,16 +511,38 @@ function repair_ledger.transition_record(record, transition)
   return nextRecord, nil
 end
 
-local function make_suspend_preview(currentDiamonds, debitAmount, reason)
+local function account_in_list(list, accountKey)
+  for index = 1, #list do
+    if list[index] == accountKey then
+      return true
+    end
+  end
+  return false
+end
+
+local function make_suspend_preview(balances, shortfalls, reason)
+  local involvesSpent = shortfalls.diamonds > 0
+    or shortfalls.beri > 0
+    or shortfalls.reviveNow > 0
+    or shortfalls.reviveSafe > 0
   return {
     ok = true,
     canAutoApply = false,
-    involvesSpentBalance = currentDiamonds < debitAmount,
+    involvesSpentBalance = involvesSpent,
     recommendedAction = "suspend_for_manual_ruling",
     reason = reason,
-    currentDiamondBalance = currentDiamonds,
-    projectedDiamondBalance = currentDiamonds,
-    shortfallDiamonds = math.max(0, debitAmount - currentDiamonds),
+    currentDiamondBalance = balances.diamonds,
+    projectedDiamondBalance = balances.diamonds,
+    currentBeriBalance = balances.beri,
+    projectedBeriBalance = balances.beri,
+    currentReviveNow = balances.reviveNow,
+    projectedReviveNow = balances.reviveNow,
+    currentReviveSafe = balances.reviveSafe,
+    projectedReviveSafe = balances.reviveSafe,
+    shortfallDiamonds = shortfalls.diamonds,
+    shortfallBeri = shortfalls.beri,
+    shortfallReviveNow = shortfalls.reviveNow,
+    shortfallReviveSafe = shortfalls.reviveSafe,
   }
 end
 
@@ -552,41 +575,61 @@ function repair_ledger.preview_manual_adjustment(profile, plan)
     if type(plan.targetAccounts) ~= "table" or #plan.targetAccounts == 0 then
       return { ok = false, canAutoApply = false, reason = "empty_batch_scope" }
     end
+    if not account_in_list(plan.targetAccounts, profile.accountKey) then
+      return { ok = false, canAutoApply = false, reason = "account_not_in_batch_scope" }
+    end
   end
 
   local deltaDiamonds = plan.deltaDiamonds or 0
   local deltaBeri = plan.deltaBeri or 0
-  if not is_valid_integer(deltaDiamonds) or not is_valid_integer(deltaBeri) then
+  local deltaReviveNow = plan.deltaReviveNow or 0
+  local deltaReviveSafe = plan.deltaReviveSafe or 0
+  if not is_valid_integer(deltaDiamonds)
+    or not is_valid_integer(deltaBeri)
+    or not is_valid_integer(deltaReviveNow)
+    or not is_valid_integer(deltaReviveSafe) then
     return { ok = false, canAutoApply = false, reason = "invalid_adjustment_delta" }
   end
 
-  local currentDiamonds = profile.wallet.diamondBalance or 0
-  local currentBeri = profile.wallet.beriBalance or 0
-  if deltaDiamonds < 0 then
-    local debitAmount = -deltaDiamonds
+  local revives = type(profile.reviveCounts) == "table" and profile.reviveCounts or {}
+  local balances = {
+    diamonds = profile.wallet.diamondBalance or 0,
+    beri = profile.wallet.beriBalance or 0,
+    reviveNow = revives.revive_now or 0,
+    reviveSafe = revives.revive_safe or 0,
+  }
+  local shortfalls = {
+    diamonds = deltaDiamonds < 0 and math.max(0, -deltaDiamonds - balances.diamonds) or 0,
+    beri = deltaBeri < 0 and math.max(0, -deltaBeri - balances.beri) or 0,
+    reviveNow = deltaReviveNow < 0 and math.max(0, -deltaReviveNow - balances.reviveNow) or 0,
+    reviveSafe = deltaReviveSafe < 0 and math.max(0, -deltaReviveSafe - balances.reviveSafe) or 0,
+  }
+
+  local hasNegativeDebit = deltaDiamonds < 0
+    or deltaBeri < 0
+    or deltaReviveNow < 0
+    or deltaReviveSafe < 0
+    or plan.revokePermanentEntitlement == true
+
+  if hasNegativeDebit then
     if plan.platformResultVerified ~= true then
-      return make_suspend_preview(currentDiamonds, debitAmount, "platform_result_unverified")
+      return make_suspend_preview(balances, shortfalls, "platform_result_unverified")
     end
     if plan.disputed == true then
-      return make_suspend_preview(currentDiamonds, debitAmount, "disputed_revocation")
+      return make_suspend_preview(balances, shortfalls, "disputed_revocation")
     end
-    if currentDiamonds < debitAmount then
-      return make_suspend_preview(currentDiamonds, debitAmount, "insufficient_balance_spent")
+    if plan.revokePermanentEntitlement == true then
+      return make_suspend_preview(balances, shortfalls, "permanent_entitlement_revocation_requires_ruling")
     end
-  end
-
-  if deltaBeri < 0 and currentBeri < -deltaBeri then
-    return {
-      ok = true,
-      canAutoApply = false,
-      involvesSpentBalance = true,
-      recommendedAction = "suspend_for_manual_ruling",
-      reason = "insufficient_beri_spent",
-      currentDiamondBalance = currentDiamonds,
-      projectedDiamondBalance = currentDiamonds,
-      currentBeriBalance = currentBeri,
-      projectedBeriBalance = currentBeri,
-    }
+    if shortfalls.diamonds > 0 then
+      return make_suspend_preview(balances, shortfalls, "insufficient_balance_spent")
+    end
+    if shortfalls.beri > 0 then
+      return make_suspend_preview(balances, shortfalls, "insufficient_beri_spent")
+    end
+    if shortfalls.reviveNow > 0 or shortfalls.reviveSafe > 0 then
+      return make_suspend_preview(balances, shortfalls, "insufficient_revive_count_spent")
+    end
   end
 
   return {
@@ -595,15 +638,22 @@ function repair_ledger.preview_manual_adjustment(profile, plan)
     involvesSpentBalance = false,
     recommendedAction = "apply_adjustment",
     reason = "preview_passed",
-    currentDiamondBalance = currentDiamonds,
-    projectedDiamondBalance = currentDiamonds + deltaDiamonds,
-    currentBeriBalance = currentBeri,
-    projectedBeriBalance = currentBeri + deltaBeri,
+    currentDiamondBalance = balances.diamonds,
+    projectedDiamondBalance = balances.diamonds + deltaDiamonds,
+    currentBeriBalance = balances.beri,
+    projectedBeriBalance = balances.beri + deltaBeri,
+    currentReviveNow = balances.reviveNow,
+    projectedReviveNow = balances.reviveNow + deltaReviveNow,
+    currentReviveSafe = balances.reviveSafe,
+    projectedReviveSafe = balances.reviveSafe + deltaReviveSafe,
     shortfallDiamonds = 0,
+    shortfallBeri = 0,
+    shortfallReviveNow = 0,
+    shortfallReviveSafe = 0,
   }
 end
 
----构造离线账号修复待办任务，待下次取得合法写入权后再核对执行。
+---构造离线账号修复待办任务，支持全动作类型于下次取得合法写入权后串行回放。
 ---@param params table
 ---@return table?, string?
 function repair_ledger.create_offline_todo(params)
@@ -622,6 +672,8 @@ function repair_ledger.create_offline_todo(params)
   return {
     todoId = params.todoId,
     repairId = params.repairId,
+    actionType = is_non_empty_string(params.actionType) and params.actionType or "payment_delivery",
+    actionParams = type(params.actionParams) == "table" and deep_copy(params.actionParams) or nil,
     accountKey = params.accountKey,
     environment = params.environment,
     anomalyType = params.anomalyType,
