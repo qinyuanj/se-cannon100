@@ -120,7 +120,11 @@ describe("M3 客户端表现", function()
     assert.is_false(node(s, "list_top5Rows").Visible)
     assert.are.equal(46, node(s, "panel_top5Bounty").Size.y)
     sync(5, 2, { bounty(1, "one", "海鸥", 200), bounty(2, "two", "鲸", 60) })
+    local sent = #s.messages
+    sync(5, nil, { bounty(1, "two", "鲸", 600), bounty(2, "one", "海鸥") })
+    sync(5, 2, { bounty(1, "two", "鲸", 600) })
     sync(4, 2, { bounty(1, "one", "海鸥") })
+    assert.are.equal(sent, #s.messages)
     node(s, "btn_toggleTop5").OnClicked:Fire()
     assert.is_true(node(s, "list_top5Rows").Visible)
     assert.are.equal(256, node(s, "panel_top5Bounty").Size.y)
@@ -359,11 +363,13 @@ describe("M3 客户端表现", function()
     assert.matches("已经超神", text.Text)
     s:tick(4)
     assert.is_false(bar.Visible)
+    message.events[2].killerDisplayName = "重播改名"
     deliver(s, message)
     assert.is_false(bar.Visible)
     message.events[2].seq = 12
     deliver(s, message)
     assert.is_true(bar.Visible)
+    assert.matches("重播改名", text.Text)
     s.snapshot.connectionEpoch = 2
     s:apply()
     assert.is_false(bar.Visible)
@@ -642,11 +648,11 @@ describe("M3 客户端表现", function()
     node(s, "btn_entryActivity").OnClicked:Fire()
     local first = node(s, "btn_signInDay_1")
     local notice = node(s, "label_activityNotice")
-    local function update(version, id, reason)
+    local function update(version, id, reason, diamonds)
       deliver(s, {
         type = "activity_sync", version = version, requestId = id, reason = reason,
         state = {
-          wallet = { diamonds = 6800, beri = 0 }, signIn = { claimedDays = 0, claimedToday = false },
+          wallet = { diamonds = diamonds or 6800, beri = 0 }, signIn = { claimedDays = 0, claimedToday = false },
           dailyShare = { claimedCount = 0, claimedToday = false },
           permanentTasks = { claimed = {}, pendingVerification = {} },
           invite = { highestObservedCount = 0, claimedThresholds = {} },
@@ -664,9 +670,15 @@ describe("M3 客户端表现", function()
     update(3, "过期请求")
     assert.are.equal("领取中", first.ButtonText)
     assert.is_false(first.TouchEnabled)
-    update(2, claim.requestId, "retry")
+    -- 同版回执只结束本次领取，不能把先到的推送余额改回去。
+    update(2, claim.requestId, "retry", 0)
     assert.is_true(first.TouchEnabled)
     assert.matches("失败", notice.Text)
+    assert.matches("已够", node(s, "label_skinGoalHint").Text)
+    -- 同版主动推送也不能通过重新渲染擦掉领取失败提示。
+    update(2, nil, nil, 100)
+    assert.matches("失败", notice.Text)
+    assert.matches("已够", node(s, "label_skinGoalHint").Text)
     update(1)
     assert.matches("失败", notice.Text)
     node(s, "btn_activityRefresh").OnClicked:Fire()
