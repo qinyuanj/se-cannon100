@@ -871,6 +871,7 @@ describe("M3 场景脚本离线编排", function()
     return [=[
 local args = { ... }
 local logPath, statePath, badPose = os.getenv("M3_FAKE_LOG"), os.getenv("M3_FAKE_STATE"), os.getenv("M3_FAKE_BAD_POSE")
+local expanded = os.getenv("M3_FAKE_EXPANDED") == "1"
 local file, command
 for i = 1, #args do
   if args[i] == "--file" then file = args[i + 1] end
@@ -916,16 +917,26 @@ local function m1_objects()
   local spilled = statePath and io.open(statePath, "rb") ~= nil
   local query = spilled and "false" or "true"
   local position = badPose == "1" and "0.100,0.000,0.000" or "0.000,0.000,0.000"
-  return '1~SpawnLocationUnit|\\u51fa\\u751f\\u70b9|' .. position
+  local row = 'SpawnLocationUnit|\\u51fa\\u751f\\u70b9|' .. position
     .. '|0.00000,0.00000,0.00000,1.00000|1.00000,1.00000,1.00000|1|nil|nil|nil|'
     .. query .. '|nil|nil|nil|false'
+  if not expanded then return '1~' .. row end
+  local rows = { row }
+  for i = 1, 7 do rows[#rows + 1] = "Folder|owned_" .. i end
+  return #rows .. "~" .. table.concat(rows, "~")
 end
 
 if body:find("local run = (function()", 1, true) then
   local mode = body:match('return run%(editor,.-, "([^"]+)", %[%[')
   record("M1:" .. tostring(mode))
   if mode == "roots" then
-    ok("root1")
+    if expanded then
+      local roots = { "root1" }
+      for i = 1, 7 do roots[#roots + 1] = "owned_" .. i end
+      ok(table.concat(roots, "~"))
+    else
+      ok("root1")
+    end
   elseif mode == "prefabs" then
     local values = {}
     for i = 1, 92 do values[i] = "prefab_" .. i end
@@ -966,6 +977,11 @@ elseif mode == "Sites" then
   local values = {}
   for i = 1, 7 do values[i] = "owned_" .. i .. "|owned" end
   ok(table.concat(values, "~"))
+elseif mode == "Owned" then
+  record("Owned")
+  local values = {}
+  for i = 1, 7 do values[i] = "owned_" .. i end
+  ok(table.concat(values, "~"))
 else
   record(tostring(mode))
   fail("未知修订操作 " .. tostring(mode))
@@ -1001,16 +1017,18 @@ end
       .. query .. '|nil|nil|nil|false'
   end
 
-  local function before_json(objects)
+  local function before_json(objects, revision)
     local values = {}
     for i, row in ipairs(objects) do values[i] = '"' .. row .. '"' end
-    return '{"projectID":"test-map","dirty":false,"revision":"0123456789abcdef0123456789abcdef"'
+    local revisionField = revision == false and ""
+      or ',"revision":"0123456789abcdef0123456789abcdef"'
+    return '{"projectID":"test-map","dirty":false' .. revisionField
       .. ',"roots":["root1"],"poses":["pose"],"checks":["check_ok"],"prefabs":[' .. prefab_json()
       .. '],"objects":[' .. table.concat(values, ",") .. ']}'
   end
 
   local function run_script(test, action, objects, extra, env)
-    fs.write_file(test.out .. "/Before.json", before_json(objects))
+    fs.write_file(test.out .. "/Before.json", before_json(objects, not (env and env.M3_FAKE_LEGACY == "1")))
     os.remove(test.log)
     os.remove(test.state)
     local values = {
@@ -1047,6 +1065,30 @@ end
         assert.are.same({ "Sites", "CheckAll" }, calls(test))
         assert.matches("回退预演 " .. item[2] .. "：显式传 %-Apply 执行", output)
       end
+    end)
+    fs.rmrf(test.dir)
+    assert.is_true(ok, tostring(err))
+  end)
+
+  it("旧一岛一港样板无修订批次时 Check 与 Snapshot 只跑几何检查", function()
+    local test = harness()
+    local ok, err = pcall(function()
+      local code, output = run_script(test, "Check", { "placeholder" }, {}, { M3_FAKE_LEGACY = "1" })
+      assert.are.equal(0, code, output)
+      assert.are.same({ "Sites", "GeometryCheck" }, calls(test))
+
+      code, output = run_script(test, "Check", { "placeholder" })
+      assert.are.equal(0, code, output)
+      assert.are.same({ "Sites", "Check" }, calls(test))
+
+      local row = spawn_row("true", "0.000,0.000,0.000")
+      code, output = run_script(test, "Snapshot", { row }, {},
+        { M3_FAKE_LEGACY = "1", M3_FAKE_EXPANDED = "1" })
+      assert.are.equal(0, code, output)
+      local called = calls(test)
+      assert.are.same("Sites", called[1])
+      assert.are.same("GeometryCheck", called[2])
+      assert.is_true(fs.exists(test.out .. "/Snapshot.json"))
     end)
     fs.rmrf(test.dir)
     assert.is_true(ok, tostring(err))

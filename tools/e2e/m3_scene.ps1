@@ -232,7 +232,11 @@ if ($Action -eq "Place") {
   return
 }
 if ($Action -eq "Check") {
-  Invoke-Scene "Check"
+  if ((Test-Path -LiteralPath $beforeFile) -and !(Read-Before).revision) {
+    Invoke-Scene "GeometryCheck"
+  } else {
+    Invoke-Scene "Check"
+  }
   return
 }
 if ($Action -eq "Before") {
@@ -255,7 +259,9 @@ if ($Action -eq "Before") {
 }
 
 $before = Read-Before
-$checks = @(Invoke-Scene "Check" $before.revision)
+# 旧一岛一港样板扩建后没有修订批次，只做场景几何检查；现图修订后同时校验两阶段静态标记。
+$checkMode = if ($before.revision) { "Check" } else { "GeometryCheck" }
+$checks = @(Invoke-Scene $checkMode $before.revision)
 $now = Read-Inventory
 $now | Add-Member geometry $checks
 $now | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/current.json"
