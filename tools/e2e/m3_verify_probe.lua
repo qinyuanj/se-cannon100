@@ -3,7 +3,7 @@ local route_config = require("common.domain.route_config")
 local verify = {}
 local GATE_HALF_SWEEP_METERS = 12
 local GODLIKE_STREAK = require("common.domain.bounty_rules").GODLIKE_STREAK
-local CLIENT_TIMEOUT_SECONDS = 120
+local CLIENT_IDLE_TIMEOUT_SECONDS = 120
 local HULL_INTERVAL_SECONDS = 0.2
 
 local function offset(origin, toward, meters)
@@ -149,29 +149,32 @@ local function check_hull(hull, spec)
   assert(receipt:match("^M2_HULL ok=true case=(%S+)") == spec.id and receipt:match(" residual=0 cleanup=ok$"), receipt)
 end
 
-local function load_images(listen, log)
+local function load_images(listen, log, state)
   local catalog = require("common.assets.official_catalog")
   local images = require("common.assets.custom_image_manifest")
-  local aliases = require("data.CustomAsset").image
   local assets = game:GetService("AssetService")
   local pending, uris = {}, {}
   for _, key in ipairs(image_keys()) do
-    local uri = catalog.icon_uri(key, aliases)
+    -- Studio 客户端禁止导入 data.CustomAsset，沿用主屏在该环境下的目录映射。
+    local uri = catalog.icon_uri(key)
     assert(uri == images[key] and uri:match("^custom://.+") and not pending[uri], key)
     pending[uri] = key
     uris[#uris + 1] = uri
   end
-  listen(assets.AssetLoaded, function(uri)
-    if pending[uri] then
+  local function loaded(uri)
+    if state.status == "RUNNING" and pending[uri] then
       log("CASE", "id=" .. pending[uri])
       pending[uri] = nil
     end
-  end)
+  end
+  listen(assets.AssetLoaded, loaded)
   listen(assets.AssetFetchFailed, function(uri)
     assert(not pending[uri], pending[uri])
   end)
-  -- PreloadAsync 未约定各平台的 status 取值，成功证据只认逐 URI 的 AssetLoaded。
-  assets:PreloadAsync(uris, function() end)
+  -- 实机已缓存的皮肤图只回调 success。与加载信号共用同一份待验清单。
+  assets:PreloadAsync(uris, function(uri, status)
+    if status == "success" then loaded(uri) end
+  end)
   return pending
 end
 
@@ -191,21 +194,21 @@ local function check_client(main, run, hull, log, listen, finish)
   local floor = assert(game:GetService("World"):FindFirstChild("大地板"), "floor_missing")
   log("CASE", "id=first_screen hud=" .. hud.Name .. " floor_visible=" .. tostring(floor.ModelVisible))
   assert(floor.ModelVisible == false, "floor_visible")
-  local pending = load_images(listen, log)
+  local pending = load_images(listen, log, main.m3Verify)
   local states = hull_cases()
-  local index, elapsed, nextHullAt = 1, 0, 0
+  local index, idleSeconds = 1, 0
   listen(run.Heartbeat, function(dt)
-    elapsed = elapsed + dt
-    assert(elapsed <= CLIENT_TIMEOUT_SECONDS, "client_timeout")
+    idleSeconds = idleSeconds + dt
+    assert(idleSeconds <= CLIENT_IDLE_TIMEOUT_SECONDS, "client_timeout")
     local current = sync.currentSnapshot
     assert(sync.recoveryStatus == "ready" and current
       and current.entryId == snapshot.entryId and current.voyageId == snapshot.voyageId, "voyage_changed")
     local spec = states[index]
-    if spec and elapsed >= nextHullAt then
-      nextHullAt = elapsed + HULL_INTERVAL_SECONDS
+    if spec and idleSeconds >= HULL_INTERVAL_SECONDS then
       check_hull(hull, spec)
       log("CASE", "id=" .. spec.id)
       index = index + 1
+      idleSeconds = 0
     end
     if index > #states and not next(pending) then finish(true) end
   end)

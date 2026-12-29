@@ -96,10 +96,18 @@ local function client(ticket)
   local assets = mock.game:GetService("AssetService")
   assets.AssetLoaded = signal()
   assets.AssetFetchFailed = signal()
-  function assets:PreloadAsync(uris)
+  function assets:PreloadAsync(uris, callback)
     self.requested = uris
+    self.callback = callback
+    local images = require("common.assets.custom_image_manifest")
     for index, uri in ipairs(uris) do
-      if index ~= self.missing then self.AssetLoaded:emit(uri, {}) end
+      if index == self.missing then
+        callback(uri, "failed")
+      else
+        -- 已缓存的皮肤图只收到预加载成功回调，其他图也会触发加载信号。
+        if uri ~= images.icon_goods_skin_01 then self.AssetLoaded:emit(uri, {}) end
+        callback(uri, "success")
+      end
     end
   end
   local run = mock.game:GetService("RunService")
@@ -149,6 +157,7 @@ local function client(ticket)
   env.require = function(name)
     if name == "client.main" then return main end
     if name == "client.host.ship_presentation" then return presentation end
+    if name == "data.CustomAsset" then error("Studio 客户端禁止导入 data.CustomAsset") end
     return require(name)
   end
   return env, lines, heartbeat, mock, main
@@ -254,7 +263,8 @@ describe("M3 仅离线准备的注入文件", function()
   it("客户端按真实 M2 装配入口逐批切换 154 个状态并回收", function()
     local env, lines, heartbeat, mock, main = client(ticket)
     assert(loadfile(dir .. "/client.lua", "t", env))()
-    for _ = 1, 160 do heartbeat:emit(0.25) end
+    -- 后台实机每例可耗时数秒，持续完成新外观时不应触发整组超时。
+    for _ = 1, 154 do heartbeat:emit(3) end
     assert.matches("BEGIN .*run=cli%-one", lines[1])
     assert.matches("id=first_screen hud=panel_m3HudRoot floor_visible=false$", lines[3])
     assert.equal("PASS", main.m3Verify.status)
@@ -308,6 +318,7 @@ describe("M3 仅离线准备的注入文件", function()
     assert.matches("RESULT .*status=FAIL", lines[#lines])
     local before = #lines
     assets.AssetLoaded:emit(assets.requested[1], {})
+    assets.callback(assets.requested[1], "success")
     heartbeat:emit(0.25)
     assert.equal(before, #lines)
     assert.equal(0, heartbeat:listener_count())
