@@ -175,11 +175,22 @@ local function load_images(listen, log)
   return pending
 end
 
+local function ready_ticket(parent, current)
+  return "M3_READY parent=" .. parent .. " entry=" .. current.entryId .. " voyage=" .. current.voyageId
+end
+
 local function check_client(main, run, hull, log, listen, finish)
   local sync = main.runtime.syncState
   local snapshot = sync.currentSnapshot
-  assert(sync.recoveryStatus == "ready" and snapshot, "sync_not_ready")
+  assert(sync.recoveryStatus == "ready" and snapshot and snapshot.controllable
+    and main.shipPresentation.state.boundVoyageId == snapshot.voyageId, "sync_not_ready")
   log("CASE", "id=ready entry=" .. snapshot.entryId .. " voyage=" .. snapshot.voyageId)
+  -- #78 默认收起旧商店。先取真实主屏和原物属性，中央浅滩的最终显示另核游戏镜头。
+  local hud = main.combatHud.rootNode
+  assert(main.combatHud.uiBuilt and hud and hud.Name == "panel_m3HudRoot" and hud.Visible, "hud_not_ready")
+  local floor = assert(game:GetService("World"):FindFirstChild("大地板"), "floor_missing")
+  log("CASE", "id=first_screen hud=" .. hud.Name .. " floor_visible=" .. tostring(floor.ModelVisible))
+  assert(floor.ModelVisible == false, "floor_visible")
   local pending = load_images(listen, log)
   local states = hull_cases()
   local index, elapsed, nextHullAt = 1, 0, 0
@@ -210,6 +221,14 @@ function verify.start(side, scope, parent, hull)
     print(("[TEST][E2E] %s suite=m3_preflight parent=%s realm=%s run=%s %s"):format(
       event, parent, side, banner.runId, detail))
   end
+  -- 只有服务端能读到隔离域。外层核过同局后才把服务端回执交给客户端，限本次航行消费一次。
+  local state = {}
+  if side == "client" then
+    local snapshot = main.runtime.syncState.currentSnapshot
+    state = main.m3Verify
+    assert(state and not state.status and snapshot and state.ticket == ready_ticket(parent, snapshot), "client_ticket")
+    state.ticket, state.parent, state.status = nil, parent, "RUNNING"
+  end
   local connections, done = {}, false
   local function finish(ok)
     if done then return end
@@ -217,7 +236,9 @@ function verify.start(side, scope, parent, hull)
     for _, connection in ipairs(connections) do
       if not pcall(connection.Disconnect, connection) then ok = false end
     end
-    log("RESULT", ok and "status=PASS" or "status=FAIL")
+    state.stop = nil
+    state.status = ok and "PASS" or "FAIL"
+    log("RESULT", "status=" .. state.status)
   end
   local function listen(signal, callback)
     if done then return end
@@ -231,17 +252,23 @@ function verify.start(side, scope, parent, hull)
     end)
   end
   log("BEGIN", "build=" .. banner.buildTag .. " protocol=" .. banner.protocolVersion)
-  local ok, reason = pcall(function()
-    if side == "client" then return check_client(main, run, hull, log, listen, finish) end
+  local ok, result = pcall(function()
+    if side == "client" then
+      state.stop = function() finish(false) end
+      check_client(main, run, hull, log, listen, finish)
+      return state.status
+    end
     local player = player_session(main, scope)
     log("CASE", "id=ready entry=" .. player.entryId .. " voyage=" .. player.voyageId)
     sweep(main.runtime.registry, function(id) log("CASE", "id=" .. id) end)
     finish(true)
+    return ready_ticket(parent, player)
   end)
   if not ok then
     finish(false)
-    error(reason)
+    error(result)
   end
+  return result
 end
 
 return verify

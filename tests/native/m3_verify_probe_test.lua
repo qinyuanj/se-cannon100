@@ -89,7 +89,7 @@ local function server()
   return env, lines, casts, main, physics
 end
 
-local function client()
+local function client(ticket)
   -- 每个预设保留一个子件以覆盖装卸，完整子件数由原有装配用例核对。
   local mock = fixture.make_game({ modelDelta = -math.huge })
   local heartbeat = signal()
@@ -124,10 +124,20 @@ local function client()
     if name == "CameraService" then return { LiveCamera = camera } end
     return get(self, name)
   end
-  local main = { runtime = {
+  local main = { m3Verify = { ticket = ticket }, runtime = {
     banner = { runId = "cli-one", side = "client", buildTag = "sample", protocolVersion = 6 },
-    syncState = { recoveryStatus = "ready", currentSnapshot = { entryId = "entry1", voyageId = "boat1" } },
+    syncState = { recoveryStatus = "ready",
+      currentSnapshot = { entryId = "entry1", voyageId = "boat1", controllable = true } },
   } }
+  main.combatHud = { uiBuilt = true, rootNode = { Name = "panel_m3HudRoot", Visible = true } }
+  main.shipPresentation = { state = { boundVoyageId = "boat1" } }
+  mock.floor = { ModelVisible = false }
+  function mock.world:FindFirstChild(name)
+    if name == "大地板" then return mock.floor end
+    for _, child in ipairs(self:GetChildren()) do
+      if child.Name == name then return child end
+    end
+  end
   local lines = {}
   local env = setmetatable({
     game = mock.game,
@@ -145,11 +155,12 @@ local function client()
 end
 
 describe("M3 仅离线准备的注入文件", function()
-  local dir
+  local dir, ticket
   setup(function()
     dir = fs.temp_dir()
     local code, output = verify("-Prepare", "-TestScope", scope, "-OutDir", dir)
     assert.equal(0, code, output)
+    ticket = assert(loadfile(dir .. "/server.lua", "t", server()))()
   end)
   teardown(function() fs.rmrf(dir) end)
 
@@ -204,11 +215,50 @@ describe("M3 仅离线准备的注入文件", function()
     assert.matches("RESULT .*status=FAIL", lines[#lines])
   end)
 
+  it("客户端仅消费同轮服务端就绪回执一次，拒绝错船、默认入口和并发重复注入", function()
+    local env, lines, heartbeat, mock, main = client()
+    local probe = assert(loadfile(dir .. "/client.lua", "t", env))
+    assert.has_error(probe)
+    assert.matches("^M3_READY parent=%x+ entry=entry1 voyage=boat1$", ticket)
+    main.m3Verify.ticket = ticket:gsub("boat1", "boat2")
+    assert.has_error(probe)
+    assert.is_nil(mock.game:GetService("AssetService").requested)
+    main.m3Verify.ticket = ticket
+    assert.equal("RUNNING", probe())
+    assert.has_error(probe)
+    assert.equal(1, heartbeat:listener_count())
+    main.m3Verify.stop()
+    assert.equal("FAIL", main.m3Verify.status)
+    assert.is_nil(main.m3Verify.stop)
+    assert.equal(0, heartbeat:listener_count())
+    assert.equal(0, mock.game:GetService("AssetService").AssetLoaded:listener_count())
+    assert.matches("RESULT .*status=FAIL", lines[#lines])
+  end)
+
+  it("首屏要求真实出船绑定和 M3 主屏，中央大地板可见或缺失都留失败回执", function()
+    for _, change in ipairs({
+      function(_, main) main.combatHud.rootNode.Visible = false end,
+      function(_, main) main.shipPresentation.state.boundVoyageId = "other" end,
+      function(mock) mock.floor = nil end,
+      function(mock) mock.floor.ModelVisible = true end,
+    }) do
+      local env, lines, heartbeat, mock, main = client(ticket)
+      change(mock, main)
+      assert.has_error(assert(loadfile(dir .. "/client.lua", "t", env)))
+      assert.matches("RESULT .*status=FAIL", lines[#lines])
+      assert.is_nil(mock.game:GetService("AssetService").requested)
+      assert.equal(0, heartbeat:listener_count())
+    end
+  end)
+
   it("客户端按真实 M2 装配入口逐批切换 154 个状态并回收", function()
-    local env, lines, heartbeat, mock = client()
+    local env, lines, heartbeat, mock, main = client(ticket)
     assert(loadfile(dir .. "/client.lua", "t", env))()
     for _ = 1, 160 do heartbeat:emit(0.25) end
     assert.matches("BEGIN .*run=cli%-one", lines[1])
+    assert.matches("id=first_screen hud=panel_m3HudRoot floor_visible=false$", lines[3])
+    assert.equal("PASS", main.m3Verify.status)
+    assert.is_nil(main.m3Verify.stop)
     assert.matches("RESULT .*status=PASS", lines[#lines])
     local states = {}
     for _, line in ipairs(lines) do
@@ -248,7 +298,7 @@ describe("M3 仅离线准备的注入文件", function()
   end)
 
   it("客户端缺一张图时超时失败，迟到回执不再写入，监听和船体归零", function()
-    local env, lines, heartbeat, mock = client()
+    local env, lines, heartbeat, mock = client(ticket)
     local assets = mock.game:GetService("AssetService")
     assets.missing = 1
     assert(loadfile(dir .. "/client.lua", "t", env))()
@@ -269,7 +319,7 @@ describe("M3 仅离线准备的注入文件", function()
   it("按本轮双端日志复核逐件清单，漏一例、串运行号或截断终态均拒绝", function()
     local env, serverLog = server()
     assert(loadfile(dir .. "/server.lua", "t", env))()
-    local view, clientLog, heartbeat = client()
+    local view, clientLog, heartbeat = client(ticket)
     assert(loadfile(dir .. "/client.lua", "t", view))()
     for _ = 1, 160 do heartbeat:emit(0.25) end
     -- 同 M2 实机 Studio.log，print 的字符串带双引号，截断的末行不能作为成功回执。
@@ -277,7 +327,14 @@ describe("M3 仅离线准备的注入文件", function()
       local prefix = '[01:00:00.000] [info/' .. side .. '] "'
       return prefix .. table.concat(lines, '"\n' .. prefix) .. '"'
     end
-    local log = studio("server", serverLog) .. "\n" .. studio("client", clientLog)
+    local sceneView = require("tests.support.combat_scene").start(1280, 720)
+    local uiLog = {}
+    sceneView.env.print = function(line) uiLog[#uiLog + 1] = line end
+    local summary = assert(loadfile("client/test/ui/m3_ui_playtest.lua", "t", sceneView.env))()
+    assert.matches("passed=16 failed=0$", summary)
+    sceneView.runtime:stop()
+    local probes = studio("server", serverLog) .. "\n" .. studio("client", clientLog)
+    local log = probes .. "\n" .. studio("client", uiLog)
     local function review(content)
       fs.write_file(dir .. "/play.log", content)
       return verify("-VerifyOnly", "-OutDir", dir)
@@ -287,14 +344,19 @@ describe("M3 仅离线准备的注入文件", function()
     local result = assert(json.decode(output))
     assert.is_true(result.preflight_passed)
     assert.is_false(result.all_passed)
+    assert.not_equal(0, review(probes))
+    assert.not_equal(0, review(log:gsub("passed=16 failed=0", "passed=15 failed=1")))
+    assert.not_equal(0, review(log:gsub("七日签到", "五个入口")))
+    assert.not_equal(0, review(log:gsub("m3_hud", "other")))
+    assert.not_equal(0, review(log:gsub("floor_visible=false", "floor_visible=true")))
     assert.not_equal(0, review(log:gsub('[^\n]+id=t7_skin_10_tenkill"\n', "")))
     assert.not_equal(0, review(log:gsub("run=cli%-one", "run=cli-old", 1)))
-    assert.not_equal(0, review(log:sub(1, -2)))
+    assert.not_equal(0, review(log:gsub('status=PASS"\n', 'status=PASS\n', 1)))
     assert.not_equal(0, review(log:match("^(.*)\n")))
   end)
 
   it("客户端中途换船即停止，即使单个监听断开异常也回收其余监听", function()
-    local env, lines, heartbeat, mock, main = client()
+    local env, lines, heartbeat, mock, main = client(ticket)
     local assets = mock.game:GetService("AssetService")
     local connect = assets.AssetLoaded.Connect
     function assets.AssetLoaded:Connect(callback)

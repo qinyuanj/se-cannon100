@@ -1,4 +1,6 @@
 # 在仓库根运行，缺省只输出离线预检清单。-Prepare 在本机生成供集中验收注入的文件。
+# 先执行 server.lua。将同局返回的完整字符串交给 client.main 的 m3Verify = { ticket = 回执 }，
+# 再执行 client.lua，读取 m3Verify.status，超时调用 m3Verify.stop()。另注入 #78 的主屏自测。
 [CmdletBinding(DefaultParameterSetName="Plan")]
 param(
   [Parameter(ParameterSetName="Prepare")][switch]$Prepare,
@@ -9,16 +11,20 @@ param(
 $ErrorActionPreference = "Stop"
 $plan = & lua -e 'print(require("dkjson").encode(require("tools.e2e.m3_verify_probe").plan()))'
 if ($LASTEXITCODE -ne 0) { throw "生成 M3 预检清单失败" }
-function Read-M3Evidence([string]$Side, [string[]]$Expected) {
-  $tag = "suite=m3_preflight parent=$parent realm=$Side run="
+function Read-M3Messages([string]$Side, [string]$Tag) {
   # Studio 原始日志把 print 的字符串放在成对的引号内。只去掉完整外层，保留截断检测。
-  $lines = @(foreach ($line in $log) {
-    if (-not $line.Contains($tag)) { continue }
+  foreach ($line in $log) {
+    if (-not $line.Contains($Tag)) { continue }
     if ($line -cnotmatch "^(?:\[\d\d:\d\d:\d\d\.\d{3}\] )?\[info/$Side\]\s+(\x22?)([^\x22]+)\1$") {
       throw "$Side 日志来源或引号不完整"
     }
     $Matches[2]
-  })
+  }
+}
+
+function Read-M3Evidence([string]$Side, [string[]]$Expected) {
+  $tag = "suite=m3_preflight parent=$parent realm=$Side run="
+  $lines = @(Read-M3Messages $Side $tag)
   $prefix = '^\[TEST\]\[E2E\]'
   if ($lines.Count -ne $Expected.Count + 3 -or
       $lines[0] -cnotmatch "$prefix BEGIN $tag(\S+) (build=\S+ protocol=\d+)$") {
@@ -40,6 +46,8 @@ function Read-M3Evidence([string]$Side, [string[]]$Expected) {
     if ($id -cin $matrix.gates) {
       if ($fields -cnotmatch '^ out=clear in=clear left=(hit|clear) right=(hit|clear)$') { throw "$id 缺双向结果" }
       if ($fields.Contains("hit")) { $sideHits += "$id$fields" }
+    } elseif ($id -ceq 'first_screen') {
+      if ($fields -cne ' hud=panel_m3HudRoot floor_visible=false') { throw "主屏或大地板回读异常" }
     } elseif ($fields) { throw "$Side 检查点格式异常" }
   }
   if ($pending.Count -or $lines[-1] -cnotmatch "$prefix RESULT $identity status=PASS$") {
@@ -54,9 +62,17 @@ if ($VerifyOnly) {
   $matrix = $plan | ConvertFrom-Json
   $log = Get-Content -LiteralPath (Join-Path $OutDir "play.log") -Encoding utf8
   $server = Read-M3Evidence server ($matrix.gates + $matrix.routes.id)
-  $client = Read-M3Evidence client ($matrix.images + $matrix.hulls.id)
+  $client = Read-M3Evidence client (@("first_screen") + $matrix.images + $matrix.hulls.id)
   if ($server.run -ceq $client.run -or $server.version -cne $client.version -or $server.voyage -cne $client.voyage) {
     throw "双端版本、运行号或航次不匹配"
+  }
+  # #78 的主动自测由后台单独注入。截图请求只证明采集时点，实际画面另核。
+  $ui = @(Read-M3Messages client '[TEST:')
+  $passed = @($ui -cmatch '^\[TEST:PASS\] .+$' | Sort-Object -Unique)
+  if ($ui.Count -ne 19 -or $ui[0] -cne '[TEST:BEGIN] m3_ui_hud' -or
+      $ui[-1] -cne '[TEST:END] m3_ui_hud | passed=16 failed=0' -or
+      $passed.Count -ne 16 -or $ui -cnotcontains '[TEST:SCREENSHOT_REQUEST] m3_hud') {
+    throw "本局 M3 主屏自测缺项或失败"
   }
   return (@{ preflight_passed = $true; all_passed = $false; side_hits = $server.sideHits } | ConvertTo-Json -Compress)
 }
