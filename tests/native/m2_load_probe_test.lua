@@ -299,6 +299,7 @@ describe("样板负载 PC 探针", function()
     local bridge = bus.modules.datastore_bridge.new({
       testScope = scope,
       storage = datastore:open_handle("m2_load_stage_admission", scope, "world"),
+      throttleWindowSeconds = 0,
     })
     dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
     local store = bridge.store
@@ -446,8 +447,57 @@ describe("样板负载 PC 探针", function()
     })
     assert.is_true(mutate("j-312", bus.now).throttled)
     local after312 = bridge.readLoadStats()
+    assert.equal(before312.throttle312 + 1, after312.throttle312)
     assert.equal(before312.throttle311, after312.throttle311,
       "retry-after 数值 311 不得被误认成错误码 311")
+  end)
+
+  it("J 探针回执暴露固定窗配额快照与读写配额拒绝计数", function()
+    local datastore = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadquota"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope,
+      storage = datastore:open_handle("m2_load_stage_quota", scope, "world"),
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 6,
+      writeQuotaPerWindow = 3,
+    })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local store = bridge.store
+    bus.now = 100
+    assert.is_true(store:acquire_entry({
+      accountKey = "alpha", entryId = "quota-a", ownerId = "owner-quota",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }, bus.now).ok)
+    local function mutate(opId)
+      return store:apply_account_mutation({
+        accountKey = "alpha", entryId = "quota-a", opType = "test_progress", opId = opId,
+        mutator = function(draft)
+          draft.testProgress = draft.testProgress + 1
+          return true, { testProgress = draft.testProgress }
+        end,
+      }, bus.now)
+    end
+    assert.is_true(mutate("quota-1").ok)
+    assert.is_true(mutate("quota-2").ok)
+    local calls = #datastore.calls
+    local denied = mutate("quota-3")
+    assert.is_true(denied.notDispatched)
+    assert.is_true(denied.queued)
+    assert.is_false(denied.throttled)
+    assert.equal(calls, #datastore.calls, "配额拒绝不得派发到存储")
+    local stats = bridge.readLoadStats()
+    assert.equal(1, stats.admission.deniedWriteQuota)
+    assert.equal(0, stats.admission.deniedReadQuota)
+    assert.equal(4, stats.quota.readsUsed)
+    assert.equal(3, stats.quota.writesUsed)
+    assert.equal(3, stats.fixed60sPeakUpdates)
+    assert.equal(3, stats.rolling60sPeakUpdates)
+    assert.equal(6, stats.quota.readLimit)
+    assert.equal(3, stats.quota.writeLimit)
+    assert.equal(0, stats.quota.reserved)
+    assert.equal(20, denied.retryAfterSeconds)
   end)
 
   it("J Update 空回包后真实再次派发计作变更重试，回读本身不计数", function()
@@ -768,7 +818,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(retriesBefore, bridge.loadStats.acquireRetries)
   end)
 
-  local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize)
+  local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize, nearLimit)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -866,8 +916,25 @@ describe("样板负载 PC 探针", function()
         return update(key, transform)
       end
     end
+    if nearLimit then
+      -- 复现 #94 的 29/32：首批派发前只剩 29 次普通读，8 秒后跨窗。
+      store.governor = datastore_governor.new({
+        throttleWindowSeconds = bus.now + 8,
+        readQuotaPerWindow = 100, writeQuotaPerWindow = 100,
+        nowClock = function() return bus.now end,
+      })
+      for _ = 1, 71 do assert.is_true(store:read_account_profile(player).ok) end
+    end
     probe.fire(full)
     if initialFleetSize then
+      if nearLimit then
+        for _ = 1, 79 do bus:frame(0.1) end
+        local waiting = read()
+        assert.equal(0, waiting.requested)
+        assert.equal(0, waiting.aimWrites)
+        assert.equal(0, waiting.steadySeconds)
+        bus:frame(0.11)
+      end
       local first = read()
       assert.equal(1, first.requested)
       bus:frame(0.1)
@@ -875,7 +942,14 @@ describe("样板负载 PC 探针", function()
       for _ = 1, 35 do bus:frame(0.1) end
       local enabled = read()
       assert.equal(initialFleetSize, enabled.enabled)
+      assert.equal(initialFleetSize, enabled.aimWrites)
       assert.is_true(enabled.rampSeconds >= 2.8)
+      if nearLimit then
+        assert.is_true(enabled.rampSeconds >= 10.8)
+        assert.is_true(enabled.autoCannon + enabled.autoTorpedo > 0)
+      end
+      probe.stop()
+      bus:flush_tasks()
       return
     end
     if full then
@@ -961,6 +1035,10 @@ describe("样板负载 PC 探针", function()
 
   it("32 艘初始舰分批解锁自瞄", function()
     exercise(false, false, nil, nil, nil, 32)
+  end)
+
+  it("32 艘初始舰在余量不足时跨窗后整队分批解锁，等待期不计入稳态", function()
+    exercise(false, false, nil, nil, nil, 32, true)
   end)
 
   it("读预算 JSON 的键和值保留引号、反斜杠、换行和控制字符", function()

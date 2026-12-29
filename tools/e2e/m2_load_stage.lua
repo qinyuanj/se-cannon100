@@ -28,8 +28,9 @@ return function(engine, bridge, full, persistent)
   local world
   pcall(function() world = engine:GetService("World") end)
 
-  local READ_WINDOW_SECONDS = 60
-  local SINGLE_CLIENT_READ_LIMIT = 100
+  local governorRules = require("server.rules.datastore_governor")
+  local READ_WINDOW_SECONDS = governorRules.DEFAULT_THROTTLE_WINDOW_SECONDS
+  local SINGLE_CLIENT_READ_LIMIT = governorRules.scene_quota(1)
   local STAGE_ORDER = {
     "forming", "departure", "firstChoice", "autoAim", "settlement",
     "revival", "leaveSave", "release", "renewal", "other",
@@ -39,7 +40,7 @@ return function(engine, bridge, full, persistent)
     writeErrors = 0, writing = 0, lastError = "none",
     releaseAttempts = 0, releaseRetries = 0, releaseFailures = 0,
     explicitReads = 0, updateReads = 0, readbacks = 0, readBudget = 0,
-    retries = 0, throttle311 = 0, fixed60sPeakReads = 0, rolling60sPeakReads = 0,
+    retries = 0, throttle311 = 0, throttle312 = 0, fixed60sPeakReads = 0, rolling60sPeakReads = 0,
     renewRetries = 0, mutationRetries = 0, acquireRetries = 0, readRetries = 0,
   }
   local function new_window()
@@ -47,6 +48,7 @@ return function(engine, bridge, full, persistent)
       fixed60sPeakReads = 0, rolling60sPeakReads = 0 }
   end
   local metrics = new_window()
+  local updateWindow = new_window()
   metrics.byStage = {}
   local stageWindows = {}
   local periods = { coldStart = new_window(), steady = new_window(), cleanup = new_window() }
@@ -54,7 +56,7 @@ return function(engine, bridge, full, persistent)
   local requestByThread = {}
   for _, stage in ipairs(STAGE_ORDER) do
     metrics.byStage[stage] = {
-      explicitReads = 0, updateReads = 0, readbacks = 0, retries = 0, throttle311 = 0, totalReads = 0,
+      explicitReads = 0, updateReads = 0, readbacks = 0, retries = 0, throttle311 = 0, throttle312 = 0, totalReads = 0,
       fixed60sPeakReads = 0, rolling60sPeakReads = 0,
     }
     stageWindows[stage] = new_window()
@@ -72,7 +74,7 @@ return function(engine, bridge, full, persistent)
       totalReads = window.totalReads, fixed60sPeakReads = window.fixed60sPeakReads,
       rolling60sPeakReads = window.rolling60sPeakReads, fixedRemaining = limit - window.fixed60sPeakReads,
       rollingRemaining = limit - window.rolling60sPeakReads,
-      withinLimit = window.rolling60sPeakReads <= limit,
+      withinLimit = window.fixed60sPeakReads <= limit and window.rolling60sPeakReads <= limit,
     }
   end
 
@@ -109,6 +111,8 @@ return function(engine, bridge, full, persistent)
       deniedConcurrency = admission.deniedConcurrency or 0,
       deniedProbeInProgress = admission.deniedProbeInProgress or 0,
       deniedRenewInFlight = admission.deniedRenewInFlight or 0,
+      deniedReadQuota = admission.deniedReadQuota or 0,
+      deniedWriteQuota = admission.deniedWriteQuota or 0,
     }
     stats.dispatches = dispatches.actual
     stats.readDispatches = dispatches.reads
@@ -119,6 +123,8 @@ return function(engine, bridge, full, persistent)
     stats.deniedCooldown = admissionStats.deniedCooldown
     stats.deniedConcurrency = admissionStats.deniedConcurrency
     stats.deniedProbeInProgress = admissionStats.deniedProbeInProgress
+    stats.deniedReadQuota = admissionStats.deniedReadQuota
+    stats.deniedWriteQuota = admissionStats.deniedWriteQuota
     local unknown = {
       readbacks = stats.readbacks,
       unresolvedSaves = #store:list_unresolved_saves(),
@@ -139,9 +145,12 @@ return function(engine, bridge, full, persistent)
       unknownReadbacks = stats.readbacks,
       explicitReads = stats.explicitReads, updateReads = stats.updateReads,
       readbacks = stats.readbacks, totalReads = stats.readBudget,
-      retries = stats.retries, throttle311 = stats.throttle311,
+      retries = stats.retries, throttle311 = stats.throttle311, throttle312 = stats.throttle312,
+      fixed60sPeakUpdates = updateWindow.fixed60sPeakReads,
+      rolling60sPeakUpdates = updateWindow.rolling60sPeakReads,
       fixed60sPeakReads = stats.fixed60sPeakReads, rolling60sPeakReads = stats.rolling60sPeakReads,
       byStage = schema.deep_copy(metrics.byStage),
+      quota = snapshot.quota,
     }
   end
 
@@ -149,10 +158,6 @@ return function(engine, bridge, full, persistent)
     return requestByThread[coroutine.running()]
   end
 
-  local function is_311(value)
-    local ok, classified = pcall(profileStore.classify_datastore_error, value)
-    return ok and type(classified) == "table" and classified.code == 311
-  end
   local function error_text(value)
     if type(value) == "table" then
       for _, key in ipairs({ "message", "Message", "error", "Error" }) do
@@ -200,6 +205,7 @@ return function(engine, bridge, full, persistent)
     add_read_event(stage, at)
   end
   local function record_update_read(stage, at)
+    track_window(updateWindow, at)
     local record = metrics.byStage[stage]
     record.updateReads = record.updateReads + 1
     stats.updateReads = stats.updateReads + 1
@@ -210,10 +216,14 @@ return function(engine, bridge, full, persistent)
     record.retries = record.retries + 1
     stats.retries = stats.retries + 1
   end
-  local function record_311(stage)
+  local function record_throttle(stage, value)
+    local ok, classified = pcall(profileStore.classify_datastore_error, value)
+    if not ok or type(classified) ~= "table" then return end
+    if classified.code ~= 311 and classified.code ~= 312 then return end
+    local field = "throttle" .. classified.code
     local record = metrics.byStage[stage]
-    record.throttle311 = record.throttle311 + 1
-    stats.throttle311 = stats.throttle311 + 1
+    record[field] = record[field] + 1
+    stats[field] = stats[field] + 1
   end
 
   local function try_with_frame(frame, fn, ...)
@@ -286,7 +296,7 @@ return function(engine, bridge, full, persistent)
       end
     end
     if not ok then
-      if is_311(value) then record_311(stage) end
+      record_throttle(stage, value)
       error(value, 0)
     end
     return value, keyInfo
@@ -340,7 +350,7 @@ return function(engine, bridge, full, persistent)
     if not ok then
       stats.writeErrors = stats.writeErrors + 1
       stats.lastError = error_text(value):gsub("%s+", "_"):sub(1, 180)
-      if is_311(value) then record_311(stage) end
+      record_throttle(stage, value)
       print("M2_LOAD_WRITE error=" .. stats.lastError .. " attempt=" .. attempt)
       error(value, 0)
     elseif value == nil then

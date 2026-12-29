@@ -73,14 +73,20 @@ local function new_bridge(backend, clock, options)
     print = function() end,
   }, { __index = _G })
   local module = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
-  return module.new({
+  local bridge = module.new({
     storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "bridge"),
     testScope = "governor_scope",
     dataStoreName = "se_cannon100_governor_test",
     environment = "server_test",
     leaseTtlSeconds = 45,
     shutdownWaitTimeoutSeconds = opts.shutdownWaitTimeoutSeconds,
+    throttleWindowSeconds = opts.throttleWindowSeconds,
+    scenePlayerQuota = opts.scenePlayerQuota,
+    readQuotaPerWindow = opts.readQuotaPerWindow,
+    writeQuotaPerWindow = opts.writeQuotaPerWindow,
+    reservedQuotaPerLease = opts.reservedQuotaPerLease,
   })
+  return bridge, module
 end
 
 describe("DataStore 共享准入回归", function()
@@ -120,6 +126,61 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(0, snapshot.inFlight)
     assert.is_false(snapshot.probePending)
     assert.is_false(snapshot.coolingDown)
+  end)
+
+  it("A 无结构化 retry-after 的 311 等到固定窗重置，结构化回执与无窗退避保持原语义", function()
+    local clock = { now = 100 }
+    local timed = datastore_governor.new({
+      throttleWindowSeconds = 60,
+      nowClock = function() return clock.now end,
+    })
+    local function throttle_at(nowSeconds, retryAfterSeconds)
+      clock.now = nowSeconds
+      local ticket = assert(timed:acquire({ kind = "update", nowSeconds = nowSeconds }))
+      return timed:complete(ticket, {
+        throttled = true,
+        retryAfterSeconds = retryAfterSeconds,
+        nowSeconds = nowSeconds,
+      })
+    end
+
+    local first = throttle_at(100)
+    assert.are.equal(120, first.deadlineSeconds)
+    assert.are.equal(20, first.retryAfterSeconds)
+    local early, denied = timed:acquire({ kind = "update", nowSeconds = 119.99 })
+    assert.is_nil(early)
+    assert.is_true(denied.notDispatched)
+    assert.are.equal("cooldown", denied.reason)
+    assert.is_true(math.abs(denied.retryAfterSeconds - 0.01) < 1e-9)
+    assert.are.equal(180, throttle_at(120).deadlineSeconds)
+    assert.are.equal(240, throttle_at(180).deadlineSeconds)
+
+    local structuredGovernor = datastore_governor.new({ throttleWindowSeconds = 60 })
+    local structuredTicket = assert(structuredGovernor:acquire({ kind = "update", nowSeconds = 100 }))
+    local structured = structuredGovernor:complete(structuredTicket, {
+      throttled = true, retryAfterSeconds = 7, nowSeconds = 100,
+    })
+    assert.are.equal(107, structured.deadlineSeconds)
+    assert.are.equal(7, structured.retryAfterSeconds)
+
+    local legacy = datastore_governor.new({})
+    local legacyDeadlines = {}
+    for index, nowSeconds in ipairs({ 100, 102, 106 }) do
+      local ticket = assert(legacy:acquire({ kind = "update", nowSeconds = nowSeconds }))
+      legacyDeadlines[index] = legacy:complete(ticket, {
+        throttled = true, nowSeconds = nowSeconds,
+      }).deadlineSeconds
+    end
+    assert.are.same({ 102, 106, 114 }, legacyDeadlines)
+  end)
+
+  it("A 真实宿主桥默认按 60 秒固定窗对齐，显式关闭时不启用窗界", function()
+    local defaultBridge = new_bridge(datastore_fixture.new(), { now = 100 })
+    assert.are.equal(60, defaultBridge.store.governor:snapshot(100).throttleWindowSeconds)
+    local disabledBridge = new_bridge(datastore_fixture.new(), { now = 100 }, {
+      throttleWindowSeconds = 0,
+    })
+    assert.is_nil(disabledBridge.store.governor:snapshot(100).throttleWindowSeconds)
   end)
 
   it("B 写明已提交或未提交的丢回包，回读被普通并发槽拒绝后下一次先回读再决定", function()
@@ -591,6 +652,52 @@ describe("DataStore 共享准入回归", function()
     local saved = store:read_account_profile({ accountKey = "alpha", nowSeconds = clock.now }).record
     assert.are.equal(5, saved.testProgress)
     assert.is_nil(saved.lease.ownerId)
+  end)
+
+  it("C 普通离场终写覆盖一个完整固定窗，关服排空仍受关服截止硬限", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 100 }
+    local bridge = new_bridge(backend, clock, { shutdownWaitTimeoutSeconds = 5 })
+    local store = bridge.store
+    local alpha = account("alpha", "entry-alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 311, message = "read throttled",
+    })
+    local throttled = mutation(store, alpha, "prime-window", clock.now)
+    assert.is_true(throttled.throttled)
+    assert.are.equal(120, throttled.retryAtSeconds)
+
+    local attempts, settled = {}, nil
+    bridge:schedule_leave_save({
+      accountKey = alpha.accountKey, entryId = alpha.entryId, actorKind = alpha.actorKind,
+      beforeRelease = function(now)
+        attempts[#attempts + 1] = now
+        local result = store:apply_account_mutation({
+          accountKey = alpha.accountKey, entryId = alpha.entryId,
+          opId = "final-save", opType = "leave_save", mutator = progress(5),
+        }, now)
+        if not result.ok then return profile_store.failure_receipt("final-save", result) end
+      end,
+    }, function(result) settled = result end)
+    assert.are.same({ 100, 120 }, attempts)
+    assert.is_true(settled.ok)
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
+    local saved = backend:peek_raw("se_cannon100_governor_test", "governor_scope", "alpha")
+    assert.are.equal(5, saved.testProgress)
+    assert.is_nil(saved.lease.ownerId)
+
+    local closingBridge = new_bridge(datastore_fixture.new(), { now = 100 }, {
+      shutdownWaitTimeoutSeconds = 5,
+    })
+    local beta = account("beta", "entry-beta")
+    assert.is_true(closingBridge.store:acquire_entry(beta, 100).ok)
+    closingBridge.closeDeadline = 105
+    local task = closingBridge:schedule_leave_save({
+      accountKey = beta.accountKey, entryId = beta.entryId, actorKind = beta.actorKind,
+    })
+    assert.are.equal(105, task.deadline)
   end)
 
   it("G 普通读先占恢复探测时高优先级补写与释放仍获保留容量，普通业务不得抢占", function()
@@ -2410,5 +2517,281 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(3, active.profile.revision)
     assert.is_table(active.keyInfo)
     assert.are.equal("v3", active.keyInfo.Version, "释放待核对回读推进档案后必须采用同一快照的 KeyInfo")
+  end)
+
+  it("H 已登记离场的租约不再占续租额度，过期后终写丢回包仍核对并释放原入场", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 60 }
+    local bridge = new_bridge(backend, clock, { scenePlayerQuota = true })
+    local store = bridge.store
+    local alpha = account("alpha")
+    local acquired = store:acquire_entry(alpha, clock.now)
+    assert.is_true(acquired.ok)
+    assert.are.equal(1, store.governor:snapshot().quota.reserved)
+    clock.now = 106
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+    local settled
+    bridge:schedule_leave_save({
+      accountKey = alpha.accountKey, entryId = alpha.entryId, actorKind = alpha.actorKind,
+      beforeRelease = function(now)
+        local result = mutation(store, alpha, "final", now)
+        if not result.ok then return profile_store.failure_receipt("final", result) end
+        assert.is_true(result.recoveredFromUnknown)
+        assert.are.equal(105, result.profile.lease.expiresAtSeconds)
+        assert.are.equal(0, store.governor:snapshot().quota.reserved)
+      end,
+    }, function(result) settled = result end)
+    assert.is_true(settled.ok, settled.reason)
+    local record = store:read_account_profile(alpha).record
+    assert.are.equal(1, record.testProgress)
+    assert.is_nil(record.lease.ownerId)
+    assert.are.equal(0, #store:list_unresolved_saves())
+  end)
+
+  it("H 同一持有者换入场号后，旧入场不得续租、写业务或带终写释放新入场", function()
+    for _, operation in ipairs({ "renew", "mutate", "release" }) do
+      local backend, clock = datastore_fixture.new(), { now = 100 }
+      local previous = new_bridge(backend, clock).store
+      local current = new_bridge(backend, clock).store
+      local old = account("alpha", "entry-1")
+      local new = account("alpha", "entry-2")
+      assert.is_true(previous:acquire_entry(old, clock.now).ok)
+      clock.now = 101
+      assert.is_true(current:acquire_entry(new, clock.now).ok)
+      local before = current:read_account_profile(new).record
+      assert.are.equal(new.entryId, before.lease.entryId)
+      clock.now = 102
+      local result
+      if operation == "renew" then
+        result = previous:renew_lease(old.accountKey, old.entryId, clock.now)
+      elseif operation == "mutate" then
+        result = mutation(previous, old, "old-mutation", clock.now)
+      else
+        local release = release_params(old, "old-release")
+        release.finalMutator = progress()
+        result = previous:release_entry(release, clock.now)
+      end
+      assert.is_false(result.ok, operation)
+      assert.are.equal("lease_lost", result.reason)
+      assert.are.same(before, current:read_account_profile(new).record)
+    end
+  end)
+
+  it("H 帮离场者登记线索的在线账号仍按自身租约到期点拒写", function()
+    local clock = { now = 60 }
+    local bridge = new_bridge(datastore_fixture.new(), clock)
+    local store = bridge.store
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    clock.now = 106
+    local result = store:with_leave_write(alpha.accountKey, function()
+      return mutation(store, alpha, "other-entry", clock.now)
+    end)
+    assert.is_false(result.ok)
+    assert.are.equal("lease_expired", result.reason)
+    assert.are.equal(0, store:read_account_profile(alpha).record.testProgress)
+  end)
+
+  it("H 固定窗读写配额在派发前计数，普通业务不能占用续租保留额度，重置后恢复", function()
+    local clock = { now = 100 }
+    local governor = datastore_governor.new({
+      nowClock = function() return clock.now end,
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 10,
+      writeQuotaPerWindow = 5,
+      reservedQuotaPerLease = 1,
+    })
+    governor:set_quota_lease_count_provider(function() return 2 end)
+    local function dispatch(kind, priority, now)
+      local ticket = assert(governor:acquire({
+        kind = kind, priority = priority or datastore_governor.PRIORITY.BUSINESS, nowSeconds = now,
+      }))
+      governor:complete(ticket, { ok = true, nowSeconds = now })
+    end
+    for _ = 1, 3 do dispatch("update", nil, 100) end
+    local deniedBusiness, businessAdmission = governor:acquire({
+      kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = 101,
+    })
+    assert.is_nil(deniedBusiness)
+    assert.are.equal("write_quota", businessAdmission.reason)
+    assert.is_true(businessAdmission.notDispatched)
+    assert.is_true(businessAdmission.queued)
+    assert.is_false(businessAdmission.throttled)
+    assert.are.equal(19, businessAdmission.retryAfterSeconds)
+
+    dispatch("update", datastore_governor.PRIORITY.RENEWAL, 102)
+    dispatch("update", datastore_governor.PRIORITY.RENEWAL, 103)
+    local deniedRenew, renewAdmission = governor:acquire({
+      kind = "update", priority = datastore_governor.PRIORITY.RENEWAL, nowSeconds = 104,
+    })
+    assert.is_nil(deniedRenew)
+    assert.are.equal("write_quota", renewAdmission.reason)
+    local snapshot = governor:snapshot(104)
+    assert.are.equal(5, snapshot.quota.readsUsed)
+    assert.are.equal(5, snapshot.quota.writesUsed)
+    assert.are.equal(10, snapshot.quota.readLimit)
+    assert.are.equal(5, snapshot.quota.writeLimit)
+    assert.are.equal(2, snapshot.quota.reserved)
+
+    clock.now = 120
+    dispatch("update", datastore_governor.PRIORITY.BUSINESS, 120)
+    snapshot = governor:snapshot(120)
+    assert.are.equal(1, snapshot.quota.readsUsed)
+    assert.are.equal(1, snapshot.quota.writesUsed)
+
+    local readGovernor = datastore_governor.new({
+      throttleWindowSeconds = 60, readQuotaPerWindow = 4, writeQuotaPerWindow = 10,
+      reservedQuotaPerLease = 1,
+    })
+    readGovernor:set_quota_lease_count_provider(function() return 2 end)
+    for _ = 1, 2 do
+      local ticket = assert(readGovernor:acquire({
+        kind = "read", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = 100,
+      }))
+      readGovernor:complete(ticket, { ok = true, nowSeconds = 100 })
+    end
+    local deniedRead, readAdmission = readGovernor:acquire({
+      kind = "read", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = 101,
+    })
+    assert.is_nil(deniedRead)
+    assert.are.equal("read_quota", readAdmission.reason)
+    assert.are.equal(19, readAdmission.retryAfterSeconds)
+  end)
+
+  it("H 宿主场景配额按当前窗峰值实连人数计算 60+40×S，离开不追溯降低本窗额度", function()
+    local clock = { now = 100 }
+    local governor = datastore_governor.new({
+      nowClock = function() return clock.now end,
+      throttleWindowSeconds = 60,
+      scenePlayerQuota = true,
+    })
+    governor:set_scene_player_count(1)
+    local snapshot = governor:snapshot(100)
+    assert.are.equal(100, snapshot.quota.readLimit)
+    assert.are.equal(100, snapshot.quota.writeLimit)
+    clock.now = 110
+    governor:set_scene_player_count(0)
+    snapshot = governor:snapshot(110)
+    assert.are.equal(100, snapshot.quota.readLimit)
+    assert.are.equal(100, snapshot.quota.writeLimit)
+    clock.now = 120
+    snapshot = governor:snapshot(120)
+    assert.are.equal(60, snapshot.quota.readLimit)
+    assert.are.equal(60, snapshot.quota.writeLimit)
+    governor:set_scene_player_count(3)
+    snapshot = governor:snapshot(121)
+    assert.are.equal(180, snapshot.quota.readLimit)
+    assert.are.equal(180, snapshot.quota.writeLimit)
+  end)
+
+  it("H 动态续租保留量只允许续租动用，普通业务和释放写都不得挤占", function()
+    local governor = datastore_governor.new({
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 20,
+      writeQuotaPerWindow = 10,
+      reservedQuotaPerLease = 2,
+    })
+    local dueRenewals = 2
+    governor:set_quota_reservation_provider(function(_, windowEndSeconds, perLeaseCap)
+      assert.are.equal(perLeaseCap, 2)
+      assert.is_true(windowEndSeconds == 120 or windowEndSeconds == 180)
+      return dueRenewals
+    end)
+    local function dispatch(kind, priority)
+      local ticket = assert(governor:acquire({ kind = kind, priority = priority, nowSeconds = 100 }))
+      governor:complete(ticket, { ok = true, nowSeconds = 100 })
+    end
+    for _ = 1, 8 do dispatch("update", datastore_governor.PRIORITY.BUSINESS) end
+    local deniedBusiness, business = governor:acquire({
+      kind = "update", priority = datastore_governor.PRIORITY.BUSINESS, nowSeconds = 100,
+    })
+    assert.is_nil(deniedBusiness)
+    assert.are.equal("write_quota", business.reason)
+    local deniedRelease, release = governor:acquire({
+      kind = "update", priority = datastore_governor.PRIORITY.RELEASE, nowSeconds = 100,
+    })
+    assert.is_nil(deniedRelease)
+    assert.are.equal("write_quota", release.reason)
+    dispatch("update", datastore_governor.PRIORITY.RENEWAL)
+    dispatch("update", datastore_governor.PRIORITY.RENEWAL)
+    dueRenewals = 0
+    local snapshot = governor:snapshot(100)
+    assert.are.equal(10, snapshot.quota.writesUsed)
+    assert.are.equal(0, snapshot.quota.reserved)
+    assert.are.equal(2, snapshot.admission.deniedWriteQuota)
+    local resetTicket = assert(governor:acquire({
+      kind = "update", priority = datastore_governor.PRIORITY.RELEASE, nowSeconds = 120,
+    }))
+    governor:complete(resetTicket, { ok = true, nowSeconds = 120 })
+    snapshot = governor:snapshot(120)
+    assert.are.equal(1, snapshot.quota.writesUsed)
+    assert.are.equal(0, snapshot.quota.reserved)
+  end)
+
+  it("H 普通业务耗尽配额后，两个活动租约仍可用保留额度续租并在下一窗恢复普通写", function()
+    local backend = datastore_fixture.new()
+    local now = 100
+    local store = profile_store.new({
+      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "quota-renew"),
+      isolation = isolation(),
+      nowClock = function() return now end,
+      leaseTtlSeconds = 45,
+      leaseRenewIntervalSeconds = 10,
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 8,
+      writeQuotaPerWindow = 6,
+      reservedQuotaPerLease = 1,
+    })
+    local alpha, beta = account("alpha"), account("beta")
+    assert.is_true(store:acquire_entry(alpha, now).ok)
+    assert.is_true(store:acquire_entry(beta, now).ok)
+    assert.is_true(mutation(store, alpha, "quota-alpha", 100).ok)
+    assert.is_true(mutation(store, beta, "quota-beta", 101).ok)
+    assert.are.equal(2, store.governor:snapshot(102).quota.reserved,
+      "只为本窗实际到期的两笔续租预留额度")
+
+    local denied = mutation(store, alpha, "quota-overflow", 102)
+    assert.is_false(denied.ok)
+    assert.is_true(denied.notDispatched)
+    assert.is_true(denied.retryable)
+    assert.are.equal(120, denied.retryAtSeconds)
+    local calls = #backend.calls
+    assert.is_true(store:renew_lease("alpha", alpha.entryId, 110).ok)
+    assert.is_true(store:renew_lease("beta", beta.entryId, 111).ok)
+    assert.are.equal(155, store:get_active_lease("alpha").expiresAtSeconds)
+    assert.are.equal(156, store:get_active_lease("beta").expiresAtSeconds)
+    local exhausted = store:renew_lease("alpha", alpha.entryId, 112)
+    assert.is_false(exhausted.ok)
+    assert.is_true(exhausted.notDispatched)
+    assert.are.equal(8, exhausted.retryAfterSeconds)
+    assert.are.equal(calls + 2, #backend.calls)
+
+    now = 120
+    local resumed = mutation(store, alpha, "quota-overflow", now)
+    assert.is_true(resumed.ok)
+    assert.are.equal(2, resumed.profile.testProgress)
+    assert.are.equal(calls + 3, #backend.calls)
+  end)
+
+  it("H 宿主桥启用场景配额并随真实玩家加入更新 S，会话清理后本窗不追溯降额", function()
+    local bridge, module = new_bridge(datastore_fixture.new(), { now = 100 }, {
+      throttleWindowSeconds = 60,
+      scenePlayerQuota = true,
+    })
+    local snapshot = bridge.store.governor:snapshot(100)
+    assert.is_true(snapshot.quota.scenePlayerQuota)
+    assert.are.equal(60, snapshot.quota.readLimit)
+    assert.are.equal(60, snapshot.quota.writeLimit)
+    local hooks = module.create_runtime_hooks(bridge, {})
+    local runtimeInstance = { registry = {}, playersByAccount = { player = {} } }
+    hooks.onPlayerJoined(runtimeInstance, { GetName = function() return "player" end }, nil)
+    snapshot = bridge.store.governor:snapshot(101)
+    assert.are.equal(100, snapshot.quota.readLimit)
+    assert.are.equal(1, snapshot.quota.peakScenePlayers)
+    runtimeInstance.playersByAccount = {}
+    hooks.onSessionCleanup(runtimeInstance, nil, nil)
+    snapshot = bridge.store.governor:snapshot(102)
+    assert.are.equal(100, snapshot.quota.readLimit)
+    assert.are.equal(0, snapshot.quota.liveScenePlayers)
   end)
 end)

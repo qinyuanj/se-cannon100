@@ -111,7 +111,11 @@ local function start_bus(options)
   bus.run = runService
   bus.world = world
 
-  local profileBridge = modules.datastore_bridge.new({ testScope = opts.scope })
+  local profileBridge = modules.datastore_bridge.new({
+    testScope = opts.scope,
+    -- 旧用例以纯指数退避为基线；固定窗语义由显式设置 throttleWindowSeconds 的用例覆盖。
+    throttleWindowSeconds = opts.throttleWindowSeconds or 0,
+  })
   local routeTracker = modules.route_tracker.new({ profileBridge = profileBridge })
   local controller = ship_control.new({ seaBounds = scene.sea })
   local shipBody = {

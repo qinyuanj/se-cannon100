@@ -46,6 +46,8 @@ local function start_two(seedProfile, previous, now, options)
     testAccountAlias = "kill_it_alpha",
     leaseTtlSeconds = opts.leaseTtlSeconds or 300,
     shutdownWaitTimeoutSeconds = opts.shutdownWaitTimeoutSeconds,
+    -- 默认夹具只验证指数退避与租约语义；固定窗对齐由显式传入 throttleWindowSeconds 的用例覆盖。
+    throttleWindowSeconds = opts.throttleWindowSeconds or 0,
   })
   local service = progression.new(bridge)
   local hooks = {

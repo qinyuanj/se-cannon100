@@ -41,6 +41,7 @@ local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
 local finalSample, matched, autoMatched, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
+local rampStart
 local aimRetries = {}
 local windows = {}
 local frameBounds = {}
@@ -231,6 +232,10 @@ function probe.start(size)
   return probe.read()
 end
 
+local function aim_deadline()
+  return aiming + (stats.aimWaitSeconds or 0) + AIM_TIMEOUT
+end
+
 local function enable_aim(session)
   local params = {
     accountKey = session.accountKey, entryId = session.entryId, businessId = catalog.BUSINESS_IDS.AUTO_AIM,
@@ -238,7 +243,7 @@ local function enable_aim(session)
     trigger = "M2Load",
   }
   bridge:enqueue_write(runtime, params, function(_, request, at)
-    if stopped or at >= aiming + AIM_TIMEOUT then return { ok = false, reason = "aim_timeout" } end
+    if stopped or at >= aim_deadline() then return { ok = false, reason = "aim_timeout" } end
     request.nowSeconds = at
     return main.entitlementLedger:reconcile_business_item(request)
   end, function(result, valid)
@@ -248,7 +253,7 @@ local function enable_aim(session)
       local reason = result.reason or result.error or "aim_failed"
       if valid and (result.retryable or reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
         local at = now() + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, result.retryAfterSeconds or 0)
-        if at < aiming + AIM_TIMEOUT then
+        if at < aim_deadline() then
           aimRetries[session.accountKey] = { session = session, at = at }
           return
         end
@@ -282,7 +287,9 @@ local function advance_aim(at)
     enable_aim(retry.session)
   end
   if not aimQueue then return end
-  local due = math.min(#aimQueue, 1 + math.floor((at - aiming) * #aimQueue / RAMP_SECONDS))
+  if at < rampStart then return end
+  if stats.requested == 0 then rampStart = at end
+  local due = math.min(#aimQueue, 1 + math.floor((at - rampStart) * #aimQueue / RAMP_SECONDS))
   while stats.requested < due do
     stats.requested = stats.requested + 1
     enable_aim(aimQueue[stats.requested])
@@ -301,6 +308,17 @@ function probe.aim(redeploy)
   local sessions = registry.list_active_sessions(reg)
   if batch.size > 8 then
     aimQueue, stats.requested = sessions, 0
+    rampStart = aiming
+    -- #94 首艘解锁后就会交火。先为整队选定有足够余额的起始窗，避免击沉结算挤占尾批解锁。
+    local quota = store.governor:snapshot(aiming).quota
+    if quota then
+      local reads = (quota.readLimit or math.huge) - quota.readsUsed
+      local writesLeft = (quota.writeLimit or math.huge) - quota.writesUsed
+      if math.min(reads, writesLeft) - quota.reserved < #sessions then
+        rampStart = (quota.windowId + 1) * quota.windowSeconds
+      end
+      stats.aimWaitSeconds = rampStart - aiming
+    end
     advance_aim(aiming)
   else
     for _, session in ipairs(sessions) do enable_aim(session) end
@@ -331,7 +349,7 @@ local function supervise()
   if failure then reason = "failed"
   elseif completedAt and at - completedAt >= 1 then reason = "complete"
   elseif not aiming and at - firing >= VOLLEY_TIMEOUT then reason = "volley_timeout"
-  elseif aiming and at - aiming >= AIM_TIMEOUT then reason = "aim_timeout"
+  elseif aiming and at >= aim_deadline() then reason = "aim_timeout"
   end
   if reason then
     stats.stopReason = reason
