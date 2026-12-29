@@ -2,15 +2,16 @@
 local constants = require("common.core.constants")
 local official_catalog = require("common.assets.official_catalog")
 local weapon_gesture = require("client.rules.weapon_gesture")
+local destroy_root = require("client.host.hud_widgets").remove
 
 local weapon_controls = {}
 weapon_controls.__index = weapon_controls
 local FULL_DRAG_WIDTH_FRACTION = 0.078
 local FULL_DRAG_HEIGHT_FRACTION = 0.13
 
-local function create_button(world, root, title, iconKey, position, size, color)
+local function create_button(world, root, title, iconKey, position, size, color, name)
   local button = world:CreateUnit("EUIButton", {
-    Parent = root, Name = "btn_" .. title,
+    Parent = root, Name = name or "btn_" .. title,
     Position = position, Size = Vector2.New(size, size),
     NormalImage = "official://image/11018", PressImage = "official://image/11018",
     ButtonNormalColor = color, ButtonPressColor = Color.New(255, 244, 187, 255),
@@ -35,13 +36,6 @@ local function create_button(world, root, title, iconKey, position, size, color)
   })
   if not icon or not label then return nil end
   return { button = button, label = label }
-end
-
-local function destroy_root(root)
-  root.Visible = false
-  root:RemoveFromParent()
-  -- 部分宿主会在移出节点树时直接释放底层节点。
-  pcall(function() root:Destroy() end)
 end
 
 local function hide_action_buttons()
@@ -74,19 +68,32 @@ function weapon_controls.Init(preview, readView, submit, isBlocked, options)
   local screen = manager:GetDeviceResolution()
   if not screen or screen.x <= 0 or screen.y <= 0 then return nil end
   local radius = math.min(screen.x * FULL_DRAG_WIDTH_FRACTION, screen.y * FULL_DRAG_HEIGHT_FRACTION)
+  local mount = options and options.mount
+  local offsetX, offsetY = 0, 0
+  if mount then
+    parent = mount.root
+    offsetX, offsetY = mount.frame.x, screen.y - mount.frame.bottom
+  end
   local root = world:CreateUnit("EUILayout", {
     Name = "panel_武器", Parent = parent,
-    Position = Vector2.New(0, 0), Anchor = Vector2.New(0, 0), Size = screen,
+    Position = Vector2.New(0, 0), Anchor = Vector2.New(0, 0), Size = mount and parent.Size or screen,
     TouchEnabled = false, Visible = true,
   })
   if not root then return nil end
-  local cannon = create_button(world, root, "火炮", "icon_accessory_14",
-    Vector2.New(screen.x - 1.9 * radius, 1.85 * radius), radius * 1.16, Color.New(255, 200, 80, 255))
-  local torpedo = create_button(world, root, "鱼雷", "icon_accessory_20",
-    Vector2.New(screen.x - 3.35 * radius, 1.6 * radius), radius, Color.New(111, 210, 255, 255))
+  local function weapon_button(key, title, icon, x, y, size, color)
+    local rect = mount and mount.actions[key]
+    if rect then x, y, size = rect.centerX, screen.y - rect.centerY, rect.width end
+    return create_button(world, root, title, icon, Vector2.New(x - offsetX, y - offsetY), size, color,
+      rect and rect.name)
+  end
+  local cannon = weapon_button("fireCannon", "火炮", "icon_accessory_14",
+    screen.x - 1.9 * radius, 1.85 * radius, radius * 1.16, Color.New(255, 200, 80, 255))
+  local torpedo = weapon_button("fireTorpedo", "鱼雷", "icon_accessory_20",
+    screen.x - 3.35 * radius, 1.6 * radius, radius, Color.New(111, 210, 255, 255))
+  local cancelCenter = Vector2.New(screen.x - 2.6 * radius, 3.6 * radius)
   local cancel = world:CreateUnit("EUIButton", {
     Name = "btn_取消瞄准", Parent = root,
-    Position = Vector2.New(screen.x - 2.6 * radius, 3.6 * radius),
+    Position = Vector2.New(cancelCenter.x - offsetX, cancelCenter.y - offsetY),
     Size = Vector2.New(1.75 * radius, 0.68 * radius),
     NormalImage = "official://image/10067", ButtonText = "拖至此处取消",
     ButtonTextFontSize = math.floor(radius * 0.18),
@@ -155,8 +162,8 @@ function weapon_controls.Init(preview, readView, submit, isBlocked, options)
   local function over_cancel(point)
     if not point then return false end
     if isBlocked and isBlocked(point) then return true end
-    return math.abs(point.x - cancel.Position.x) <= cancel.Size.x / 2
-      and math.abs(point.y - cancel.Position.y) <= cancel.Size.y / 2
+    return math.abs(point.x - cancelCenter.x) <= cancel.Size.x / 2
+      and math.abs(point.y - cancelCenter.y) <= cancel.Size.y / 2
   end
 
   local function bind(weapon, button)

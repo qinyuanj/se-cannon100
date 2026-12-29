@@ -1,4 +1,5 @@
 local skill_view = require("client.rules.skill_view")
+local widgets = require("client.host.hud_widgets")
 local set_button_enabled = require("client.host.set_button_enabled")
 local hasAssets, assets = pcall(require, "data.CustomAsset")
 local customImages = hasAssets and assets.image
@@ -268,6 +269,7 @@ function PanelMethods:_clear_refs()
   self.passiveLabel = nil
   self.feedbackLabel = nil
   self.collapseButton = nil
+  self.skillMount = nil
   self.pendingButton = nil
   self.repairButton = nil
   self.repairTitleLabel = nil
@@ -377,6 +379,87 @@ local function compute_layout(screenWidth, screenHeight)
   }
 end
 
+local function build_standalone_buttons(self, root, layout, screenHeight)
+  local pendingButton = self:_create_unit("EUIButton", {
+    Parent = root,
+    Name = "m1_skill_pending_btn",
+    Anchor = Vector2.New(0, 1),
+    Position = Vector2.New(layout.pendingLeft, screenHeight - layout.pendingTop),
+    Size = Vector2.New(layout.pendingWidth, layout.pendingHeight),
+    ButtonText = "待选 0 项 · 展开选卡",
+    NormalImage = BUTTON_IMAGE,
+    PressImage = BUTTON_PRESS_IMAGE,
+    DisableImage = BUTTON_IMAGE,
+    ButtonNormalColor = self.colors.gold,
+    ButtonPressColor = self.colors.cyan,
+    ButtonDisableColor = self.colors.buttonDisabled,
+    ButtonTextColor = self.colors.darkText,
+    ButtonTextFontSize = layout.fontButton,
+    TouchEnabled = true,
+    SwallowTouchEnabled = true,
+    Disabled = true,
+    Visible = false,
+    LocalZOrder = 52,
+  })
+  if not pendingButton then
+    self:_destroy_ui()
+    return false
+  end
+  self.pendingButton = pendingButton
+  local repairButton = self:_create_button(
+    root,
+    "m1_skill_repair_btn",
+    layout.repairLeft,
+    layout.repairTop,
+    layout.repairSize,
+    layout.repairSize,
+    "",
+    layout.fontButton,
+    screenHeight
+  )
+  if not repairButton then
+    self:_destroy_ui()
+    return false
+  end
+  repairButton.LocalZOrder = 52
+  self.repairButton = repairButton
+  local repairTitle = self:_create_label(
+    repairButton,
+    "m1_skill_repair_title",
+    0,
+    layout.repairSize * 0.13,
+    layout.repairSize,
+    layout.repairSize * 0.38,
+    "损管",
+    layout.fontBody,
+    Enums.EUITextHorizontalAlignment.Center,
+    self.colors.darkText,
+    layout.repairSize
+  )
+  local repairState = self:_create_label(
+    repairButton,
+    "m1_skill_repair_state",
+    0,
+    layout.repairSize * 0.50,
+    layout.repairSize,
+    layout.repairSize * 0.32,
+    "未习得",
+    layout.fontSmall,
+    Enums.EUITextHorizontalAlignment.Center,
+    self.colors.darkText,
+    layout.repairSize
+  )
+  if not repairTitle or not repairState then
+    self:_destroy_ui()
+    return false
+  end
+  repairTitle.OutlineEnabled = false
+  repairState.OutlineEnabled = false
+  self.repairTitleLabel = repairTitle
+  self.repairStateLabel = repairState
+  return true
+end
+
 function PanelMethods:_ensure_ui()
   if self.stopped then
     return false
@@ -395,10 +478,11 @@ function PanelMethods:_ensure_ui()
     return false
   end
 
+  local mount = self.getSkillMount and self.getSkillMount()
   if self.uiBuilt then
     if self.rootNode and self.rootNode.Parent == nil then
       self:_invalidate_ui()
-    elseif self.screenWidth == screenWidth and self.screenHeight == screenHeight then
+    elseif self.screenWidth == screenWidth and self.screenHeight == screenHeight and self.skillMount == mount then
       return true
     else
       self:_destroy_ui()
@@ -617,95 +701,19 @@ function PanelMethods:_ensure_ui()
     end)
   end
 
-  local pendingButton = self:_create_unit("EUIButton", {
-    Parent = root,
-    Name = "m1_skill_pending_btn",
-    Anchor = Vector2.New(0, 1),
-    Position = Vector2.New(layout.pendingLeft, screenHeight - layout.pendingTop),
-    Size = Vector2.New(layout.pendingWidth, layout.pendingHeight),
-    ButtonText = "待选 0 项 · 展开选卡",
-    NormalImage = BUTTON_IMAGE,
-    PressImage = BUTTON_PRESS_IMAGE,
-    DisableImage = BUTTON_IMAGE,
-    ButtonNormalColor = self.colors.gold,
-    ButtonPressColor = self.colors.cyan,
-    ButtonDisableColor = self.colors.buttonDisabled,
-    ButtonTextColor = self.colors.darkText,
-    ButtonTextFontSize = layout.fontButton,
-    TouchEnabled = true,
-    SwallowTouchEnabled = true,
-    Disabled = true,
-    Visible = false,
-    LocalZOrder = 52,
-  })
-  if not pendingButton then
-    self:_destroy_ui()
+  self.skillMount = mount
+  if mount then
+    self.pendingButton, self.repairButton, self.repairStateLabel = mount.pending, mount.repair, mount.state
+  elseif not build_standalone_buttons(self, root, layout, screenHeight) then
     return false
   end
-  self.pendingButton = pendingButton
-  self:_listen(pendingButton.OnTouchBegan, function()
-    self:_interrupt_input()
-  end)
-  self:_listen(pendingButton.OnClicked, function()
+  self:_listen(self.pendingButton.OnTouchBegan, function() self:_interrupt_input() end)
+  self:_listen(self.pendingButton.OnClicked, function()
     self:_interrupt_input()
     self:expand()
   end)
-
-  local repairButton = self:_create_button(
-    root,
-    "m1_skill_repair_btn",
-    layout.repairLeft,
-    layout.repairTop,
-    layout.repairSize,
-    layout.repairSize,
-    "",
-    layout.fontButton,
-    screenHeight
-  )
-  if not repairButton then
-    self:_destroy_ui()
-    return false
-  end
-  repairButton.LocalZOrder = 52
-  self.repairButton = repairButton
-  local repairTitle = self:_create_label(
-    repairButton,
-    "m1_skill_repair_title",
-    0,
-    layout.repairSize * 0.13,
-    layout.repairSize,
-    layout.repairSize * 0.38,
-    "损管",
-    layout.fontBody,
-    Enums.EUITextHorizontalAlignment.Center,
-    self.colors.darkText,
-    layout.repairSize
-  )
-  local repairState = self:_create_label(
-    repairButton,
-    "m1_skill_repair_state",
-    0,
-    layout.repairSize * 0.50,
-    layout.repairSize,
-    layout.repairSize * 0.32,
-    "未习得",
-    layout.fontSmall,
-    Enums.EUITextHorizontalAlignment.Center,
-    self.colors.darkText,
-    layout.repairSize
-  )
-  if not repairTitle or not repairState then
-    self:_destroy_ui()
-    return false
-  end
-  repairTitle.OutlineEnabled = false
-  repairState.OutlineEnabled = false
-  self.repairTitleLabel = repairTitle
-  self.repairStateLabel = repairState
-  self:_listen(repairButton.OnTouchBegan, function()
-    self:_interrupt_input()
-  end)
-  self:_listen(repairButton.OnClicked, function()
+  self:_listen(self.repairButton.OnTouchBegan, function() self:_interrupt_input() end)
+  self:_listen(self.repairButton.OnClicked, function()
     self:_interrupt_input()
     self:request_repair()
   end)
@@ -870,7 +878,13 @@ function PanelMethods:_render(view)
     local visible = view.needsPrompt and view.collapsed and not view.open
     self.pendingButton.Visible = visible
     set_button_enabled(self.pendingButton, view.ready)
-    self.pendingButton.ButtonText = view.pendingPrompt
+    if self.skillMount then
+      self.skillMount.count.Text = tostring(view.pendingCount)
+      self.skillMount.ram.Text = "撞击\n" .. view.ramLabel
+      widgets.update_cooldown(self.skillMount.ring, view.repairCooldownRemaining, view.repairCooldownTotal)
+    else
+      self.pendingButton.ButtonText = view.pendingPrompt
+    end
   end
   if self.repairButton then
     local visible = view.showRepair and not view.open
@@ -1323,6 +1337,7 @@ function skill_panel.compose_runtime_hooks(panel, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
   local composed = shallow_copy_hooks(base)
 
+  panel.getSkillMount = base.getSkillMount
   panel.interruptInput = function()
     safe_call(base.onInputInterrupted, panel.runtimeInstance)
   end

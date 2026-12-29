@@ -455,6 +455,31 @@ end)
 describe("M3-D1 船顶称号样式排序与双广播走马灯视图模型", function()
   local broadcast_view = require("client.rules.broadcast_banner_view")
 
+  it("广播优先展示显式同名，保留两个稳定身份、终结先序与旧包名称回退", function()
+    local pair = {
+      {
+        seq = 8, type = "shutdown", killerPlayerId = "one", victimPlayerId = "two",
+        killerDisplayName = "海星", victimDisplayName = "海星", endedStreak = 5, frozenBounty = 12000,
+      },
+      { seq = 9, type = "streak", killerPlayerId = "one", killerDisplayName = "海星", streak = 10 },
+    }
+    local list = broadcast_view.project_server_broadcasts(pair)
+    assert.are.equal("shutdown", list[1].type)
+    assert.are.equal("streak", list[2].type)
+    assert.are.equal("海星", list[1].killerName)
+    assert.are.equal("海星", list[1].victimName)
+    assert.are.equal("海星", list[2].killerName)
+    assert.are.equal("one", pair[1].killerPlayerId)
+    assert.are.equal("two", pair[1].victimPlayerId)
+    local legacy = broadcast_view.project_server_broadcasts({
+      { type = "shutdown", killerAccountKey = "a", killerPlayerId = "p", victimPlayerId = "v" },
+      { type = "streak", killerAccountKey = "a", killerPlayerId = "p", killerDisplayName = "新名" },
+    }, { a = "旧名" })
+    assert.are.equal("旧名", legacy[1].killerName)
+    assert.are.equal("v", legacy[1].victimName)
+    assert.are.equal("新名", legacy[2].killerName)
+  end)
+
   it("船顶五榜称号按固定顺序排列后再排临时称号，且严格比名字大 3 字号、红字金边并显式区分体积与单轴缩放", function()
     local bounty_rules = require("common.domain.bounty_rules")
     assert.are.equal(1.5, broadcast_view.GODLIKE_VOLUME_FACTOR)

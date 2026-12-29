@@ -2,9 +2,12 @@ local official_catalog = require("common.assets.official_catalog")
 ---@diagnostic disable-next-line: unresolved-require
 local spoke = require("common.packages.spoke.api")
 local ballistics = require("common.domain.ballistics")
-local scene_config = require("common.domain.scene_config")
+local sea_map = require("common.domain.sea_map")
 local combat_view = require("client.rules.combat_view")
 local combat_vfx = require("client.host.combat_vfx")
+local sea_hud = require("client.host.sea_hud")
+local widgets = require("client.host.hud_widgets")
+local hud_layout = require("client.rules.hud_layout")
 local hasAssets, assets = pcall(require, "data.CustomAsset")
 local customImages = hasAssets and assets.image
 
@@ -103,7 +106,7 @@ function combat_hud.new(options)
         sceneGui = sceneGui,
         vfx = options.vfx or combat_vfx.new({ world = world, sceneGui = sceneGui }),
         shipPresentation = options.shipPresentation,
-        scene = scene_config.get_scene(),
+        scene = options.scene or sea_map.get_scene(),
         uiBuilt = false,
         stopped = false,
         nodes = {},
@@ -122,6 +125,7 @@ function combat_hud.new(options)
         areaNeedsResync = false,
         lastSnapshot = nil,
         shipActionRequests = 0,
+        seaRequestSerial = 0,
         colors = {
             text = Color.New(245, 248, 255, 255),
             darkText = Color.New(15, 30, 46, 255),
@@ -262,7 +266,7 @@ function Methods:_ensure_ui()
     local root = self:_track(safe_call(function()
         return self.world:CreateUnit("EUILayout", {
             Parent = parentRoot,
-            Name = "panel_战斗HUD",
+            Name = "panel_m3HudRoot",
             Anchor = Vector2.New(0, 0),
             Position = Vector2.New(0, 0),
             Size = Vector2.New(screen.x, screen.y),
@@ -292,158 +296,54 @@ function Methods:_ensure_ui()
         end
     end)
 
-    local radius = math.min(screen.x * 0.078, screen.y * 0.13)
-    local panelW = math.min(640, math.max(360, screen.x * 0.36))
-    local panelH = 180
-    local panel = self:_track(safe_call(function()
-        return self.world:CreateUnit("EUIImage", {
-            Parent = root,
-            Name = "panel_生命弹位",
-            Anchor = Vector2.New(0.5, 0),
-            Position = Vector2.New(screen.x * 0.5, 36),
-            Size = Vector2.New(panelW, panelH),
-            Image = IMAGE_PANEL,
-            Color = self.colors.panel,
-            TouchEnabled = false,
-            Visible = true,
-        })
-    end))
-    if not panel then
-        self:destroy_ui()
-        return false
+    self.sea = sea_hud.Init(self, root, screen)
+    self.sea:sync(self.runtimeInstance, self:_current_snapshot(self.runtimeInstance))
+    local ui = self.sea.ui
+    local bottom, bars = ui.geometry.topLevel.bottomCenter, ui.geometry.bottomBars
+    local panel = ui:rect(root, "EUIImage", bottom, nil, { Color = ui.colors.BG_PANEL })
+    self.sea:mount_skills(panel)
+    local width = bottom.width / ui.scale
+    local function progress(rect, label, color, font)
+        local bg = { name = "img_" .. rect.name, x = rect.x, y = rect.y, width = rect.width, height = rect.height }
+        ui:rect(panel, "EUIImage", bg, bottom, { Image = IMAGE_HP_BG, Color = ui.colors.BG_CARD })
+        local bar = ui:rect(panel, "EUILoadingBar", rect, bottom, { Image = IMAGE_HP_FILL, Color = color })
+        local text = ui:label(bar, label, 0, 0, rect.width / ui.scale, rect.height / ui.scale, "", font)
+        return bar, text
     end
+    self.hpBar, self.hpLabel = progress(bars.hpBar, "label_hp", self.colors.hp, 21)
+    self.xpBar, self.growthLabel = progress(bars.xpBar, "label_levelXp", ui.colors.BORDER_STEEL, 18)
+    self.shieldLabel = ui:label(panel, "label_自身护盾", width / 3, -30, width / 3, 28, "", 19, self.colors.cyan)
+    self.effectsLabel = ui:label(panel, "label_持续效果", 0, -58, width, 28, "", 20, self.colors.warning)
+    self.statusLabel = ui:label(panel, "label_战斗状态", 0, -30, width / 3, 28, "", 19)
+    self.ammoNameLabel = ui:label(panel, "label_当前弹种", width * 2 / 3, -30, width / 3, 28, "", 19, self.colors.gold)
 
-    local hpBg = self:_track(safe_call(function()
-        return self.world:CreateUnit("EUIImage", {
-            Parent = panel, Name = "img_生命底",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 126),
-            Size = Vector2.New(panelW - 48, 28), Image = IMAGE_HP_BG,
-            Color = Color.New(30, 42, 54, 240), TouchEnabled = false,
-        })
-    end))
-    local hpBar = self:_track(safe_call(function()
-        return self.world:CreateUnit("EUILoadingBar", {
-            Parent = panel, Name = "bar_自身生命",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(panelW * 0.5, 126),
-            Size = Vector2.New(panelW - 56, 22), Image = IMAGE_HP_FILL,
-            Percent = 100, Color = self.colors.hp, TouchEnabled = false,
-        })
-    end))
-    local hpLabel = self:_label(panel, "label_自身生命", "500 / 500", 22, self.colors.text,
-        Vector2.New(panelW * 0.5, 126), Vector2.New(panelW - 56, 30))
-    self.growthLabel = self:_label(panel, "label_等级经验", "", 19, self.colors.gold,
-        Vector2.New(panelW * 0.25, 160), Vector2.New(panelW * 0.5, 24))
-    local shieldLabel = self:_label(panel, "label_自身护盾", "", 19, self.colors.cyan,
-        Vector2.New(panelW * 0.75, 160), Vector2.New(panelW * 0.5, 24))
-    if shieldLabel then shieldLabel.Visible = false end
-    self.effectsLabel = self:_label(panel, "label_持续效果", "", 20, self.colors.warning,
-        Vector2.New(panelW * 0.5, 198), Vector2.New(panelW, 28))
-    local statusLabel = self:_label(panel, "label_战斗状态", "就绪", 19, self.colors.text,
-        Vector2.New(panelW * 0.25, 97), Vector2.New(panelW * 0.5, 26))
-    local ammoNameLabel = self:_label(panel, "label_当前弹种", "当前：霰弹", 19, self.colors.gold,
-        Vector2.New(panelW * 0.75, 97), Vector2.New(panelW * 0.5, 26))
-
-    if not hpBg or not hpBar or not hpLabel or not statusLabel or not ammoNameLabel then
-        self:destroy_ui()
-        return false
-    end
-    self.hpBar, self.hpLabel = hpBar, hpLabel
-    self.shieldLabel, self.statusLabel, self.ammoNameLabel = shieldLabel, statusLabel, ammoNameLabel
-
-    local slotWidth = (panelW - 24) / #combat_view.AMMO_ORDER
-    for slotIndex, ammoId in ipairs(combat_view.AMMO_ORDER) do
-        local x = 12 + slotWidth * (slotIndex - 0.5)
-        local button = self:_track(safe_call(function()
-            return self.world:CreateUnit("EUIButton", {
-                Parent = panel,
-                Name = "btn_弹位_" .. tostring(ammoId),
-                Anchor = Vector2.New(0.5, 0.5),
-                Position = Vector2.New(x, 55),
-                Size = Vector2.New(58, 58),
-                NormalImage = IMAGE_BUTTON,
-                PressImage = IMAGE_BUTTON,
-                ButtonNormalColor = self.colors.owned,
-                ButtonPressColor = self.colors.gold,
-                TouchEnabled = true,
-                SwallowTouchEnabled = true,
-                Disabled = false,
-                Visible = true,
-            })
-        end))
-        if button then
-            local icon = self:_track(safe_call(function()
-                return self.world:CreateUnit("EUIImage", {
-                    Parent = button, Name = "img_弹位图标",
-                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(29, 29),
-                    Size = Vector2.New(36, 36), Image = self.assetSelection.ammoIcons[ammoId],
-                    TouchEnabled = false,
-                })
-            end))
-            local nameLabel = self:_label(panel, "label_弹种_" .. slotIndex, combat_view.AMMO_NAMES[ammoId],
-                17, self.colors.text, Vector2.New(x, 14), Vector2.New(slotWidth, 24))
-            local lockIcon = self:_track(safe_call(function()
-                return self.world:CreateUnit("EUIImage", {
-                    Parent = button, Name = "img_弹位锁",
-                    Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(49, 11),
-                    Size = Vector2.New(24, 24), Image = IMAGE_LOCK,
-                    TouchEnabled = false, Visible = false,
-                })
-            end))
-            if lockIcon then lockIcon.Visible = false end
-            self.ammoWidgets[ammoId] = {
-                button = button, icon = icon, lockIcon = lockIcon, nameLabel = nameLabel, slotIndex = slotIndex,
-            }
-            self:_listen(button.OnTouchBegan, function()
-                self:_interrupt_input()
-            end)
-            self:_listen(button.OnClicked, function()
-                self:_interrupt_input()
-                self:_request_select_ammo(ammoId)
-            end)
-        end
-    end
-
-    local sprintSize = math.max(64, math.min(94, radius * 0.62))
-    local sprintButton = self:_track(safe_call(function()
-        return self.world:CreateUnit("EUIButton", {
-            Parent = root, Name = "btn_冲刺",
-            Anchor = Vector2.New(0.5, 0.5),
-            Position = Vector2.New(screen.x - 4.15 * radius, 2.55 * radius),
-            Size = Vector2.New(sprintSize, sprintSize),
-            NormalImage = IMAGE_BUTTON, PressImage = IMAGE_BUTTON,
-            ButtonNormalColor = self.colors.cyan, ButtonPressColor = self.colors.gold,
-            TouchEnabled = true, SwallowTouchEnabled = true, Disabled = false, Visible = true,
-        })
-    end))
-    if sprintButton then
-        self.sprintButton = sprintButton
-        self.sprintIcon = self:_track(safe_call(function()
-            return self.world:CreateUnit("EUIImage", {
-                Parent = sprintButton, Name = "img_冲刺图标",
-                Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(sprintSize * 0.5, sprintSize * 0.60),
-                Size = Vector2.New(sprintSize * 0.48, sprintSize * 0.48), Image = IMAGE_SPRINT,
-                TouchEnabled = false,
-            })
-        end))
-        local sprintLabel = self:_label(sprintButton, "label_冲刺", "冲刺", 18, self.colors.darkText,
-            Vector2.New(sprintSize * 0.5, sprintSize * 0.22), Vector2.New(sprintSize * 0.9, 24))
-        if sprintLabel then
-            sprintLabel.OutlineEnabled = false
-        end
-        self.sprintLabel = sprintLabel
-        self:_listen(sprintButton.OnTouchBegan, function()
+    local first = ui.geometry.ammoSlots[1]
+    local ammo = ui:node(panel, "EUILayout", "panel_ammoBar",
+        (first.x - bottom.x) / ui.scale, (first.y - bottom.y) / ui.scale,
+        bars.xpBar.width / ui.scale, first.height / ui.scale)
+    for i, slot in ipairs(hud_layout.build_ammo_slots().slots) do
+        local rect = ui.geometry.ammoSlots[i]
+        local w, height = rect.width / ui.scale, rect.height / ui.scale
+        local button = ui:button(ammo, slot.nodeName, (rect.x - first.x) / ui.scale, 0, w, height, "", function()
             self:_interrupt_input()
+            self:_request_select_ammo(slot.ammoId)
         end)
-        self:_listen(sprintButton.OnClicked, function()
-            self:_interrupt_input()
-            self:_request_sprint()
-        end)
+        self.ammoWidgets[slot.ammoId] = {
+            button = button, slotIndex = i,
+            icon = ui:node(button, "EUIImage", "img_ammoIcon_" .. i, (w - 54) / 2, 7, 54, 54,
+                { Image = self.assetSelection.ammoIcons[slot.ammoId] }),
+            lockIcon = ui:node(button, "EUIImage", "img_ammoLock_" .. i, w - 32, 6, 26, 26,
+                { Image = IMAGE_LOCK, Visible = false }),
+            nameLabel = ui:label(button, "label_ammoName_" .. i, 0, height - 34, w, 30, slot.name, 20),
+        }
     end
+
+    self.sprintButton, self.sprintLabel = self.sea.sprint, self.sea.sprintLabel
 
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root, Name = "panel_战斗提示",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, panelH + 90),
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, screen.y - bottom.y + 82 * ui.scale),
             Size = Vector2.New(264, 34), Image = IMAGE_PANEL,
             Color = Color.New(24, 34, 48, 225), TouchEnabled = false, Visible = false,
         })
@@ -539,11 +439,11 @@ function Methods:_create_preview_nodes()
 end
 
 function Methods:_clear_ui_refs()
-    self.hpBar, self.hpLabel = nil, nil
+    self.sea = nil
+    self.hpBar, self.hpLabel, self.xpBar = nil, nil, nil
     self.shieldLabel, self.statusLabel, self.ammoNameLabel = nil, nil, nil
     self.growthLabel, self.effectsLabel = nil, nil
     self.sprintButton = nil
-    self.sprintIcon = nil
     self.sprintLabel = nil
     self.toastNode, self.toastLabel = nil, nil
     self.ammoWidgets = {}
@@ -598,14 +498,14 @@ function Methods:_send_ship_action(action)
         self:notify("战斗请求发送失败", "send_failed")
         return false
     end
-    if result == false then
+    if not result then
         return false
     end
     if type(result) == "table" and result.accepted == false then
         self:_notify_rejection(result)
         return false
     end
-    return true
+    return true, type(result) == "table" and result.operationId or nil
 end
 
 function Methods:_request_sprint()
@@ -622,10 +522,10 @@ function Methods:_request_select_ammo(ammoId)
         self:notify(combat_view.reason_text("ammo_locked", nil, now), "ammo_locked")
         return false
     end
-    local sent = self:_send_ship_action({ action = "select_ammo", ammoId = ammoId })
+    local sent, id = self:_send_ship_action({ action = "select_ammo", ammoId = ammoId })
     if sent then
-        local now = self:_now(self.runtimeInstance)
-        self.ammoFlashUntil[ammoId] = now + 0.2
+        -- 只预选外观。装备和装填仍从权威快照读取。
+        self.pendingAmmo = { operationId = id, ammoId = ammoId }
     end
     self:_render_now()
     return sent
@@ -689,7 +589,8 @@ function Methods:_apply_view(view)
     if self.hpLabel then
         self.hpLabel.Text = string.format("%d / %d", math.floor(view.hp + 0.5), math.floor(view.maxHp + 0.5))
     end
-    if self.growthLabel then self.growthLabel.Text = view.growthText end
+    self.xpBar.Percent = view.xpRatio * 100
+    self.growthLabel.Text = view.growthText
     if self.effectsLabel then self.effectsLabel.Text = view.dead and "" or view.effectsText end
     if self.shieldLabel then
         self.shieldLabel.Visible = view.shieldActive
@@ -723,14 +624,17 @@ function Methods:_apply_view(view)
         self.ammoNameLabel.TextColor = view.selectedAmmoOwned and self.colors.gold or self.colors.warning
     end
 
+    local pending = self.pendingAmmo
+    local highlight = pending and view.ownedSet[pending.ammoId] and pending.ammoId or view.selectedAmmoId
     for ammoId, widget in pairs(self.ammoWidgets) do
         local slot = view.slots[widget.slotIndex]
         if slot and widget.button then
             local flashing = (self.ammoFlashUntil[ammoId] or 0) > now
-            if flashing then
-                widget.button.ButtonNormalColor = self.colors.warning
-            elseif slot.selected then
+            local selected = slot.owned and ammoId == highlight
+            if selected then
                 widget.button.ButtonNormalColor = self.colors.gold
+            elseif flashing then
+                widget.button.ButtonNormalColor = self.colors.warning
             elseif slot.locked then
                 widget.button.ButtonNormalColor = self.colors.locked
             else
@@ -741,13 +645,14 @@ function Methods:_apply_view(view)
             end
             if widget.lockIcon then widget.lockIcon.Visible = slot.locked end
             if widget.nameLabel then
-                widget.nameLabel.TextColor = slot.selected and self.colors.gold
+                widget.nameLabel.TextColor = selected and self.colors.darkText
                     or (slot.locked and self.colors.disabledIcon or self.colors.text)
             end
         end
     end
 
     if self.sprintButton then
+        widgets.update_cooldown(self.sea.sprintRing, view.sprintCooldown, view.sprintTotal)
         local flashing = (self.weaponFlashUntil.sprint or 0) > now
         if flashing then
             self.sprintButton.ButtonNormalColor = self.colors.danger
@@ -788,16 +693,16 @@ function Methods:_make_weapon_overlay(weapon, button)
     end
     local ring = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIProgressTimer", {
-            Parent = overlay, Name = "ring_装填遮罩",
+            Parent = overlay, Name = "ring_" .. weapon .. "CD",
             Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(size.x * 0.5, size.y * 0.5),
             Size = Vector2.New(size.x * 0.96, size.y * 0.96), Image = IMAGE_CD_RING,
             Percent = 0, Color = self.colors.ringMask, TouchEnabled = false, Visible = false,
         })
     end), true)
-    local text = self:_label(overlay, "label_冷却秒数", "", math.max(13, math.floor(size.x * 0.20)),
+    local text = self:_label(overlay, "label_冷却秒数_" .. weapon, "", math.max(13, math.floor(size.x * 0.20)),
         self.colors.text, Vector2.New(size.x * 0.5, size.y * 0.48), Vector2.New(size.x * 0.9, 26), nil, true)
     if text then text.Visible = false end
-    local limit = self:_label(overlay, "label_武器限制", "", 13, self.colors.warning,
+    local limit = self:_label(overlay, "label_武器限制_" .. weapon, "", 13, self.colors.warning,
         Vector2.New(size.x * 0.5, size.y + 12), Vector2.New(size.x * 1.45, 22), nil, true)
     if limit then limit.Visible = false end
     return { root = overlay, ring = ring, text = text, limit = limit }
@@ -828,8 +733,7 @@ function Methods:_sync_weapon_overlays(view)
                 local remaining = pair.key == "cannon" and view.cannonCooldown or view.torpedoCooldown
                 local total = pair.key == "cannon" and view.cannonTotal or view.torpedoTotal
                 if current.ring then
-                    current.ring.Visible = remaining > 0.02
-                    current.ring.Percent = math.min(100, remaining / math.max(1, total) * 100)
+                    widgets.update_cooldown(current.ring, remaining, total)
                 end
                 if current.text then
                     current.text.Visible = remaining > 0.05
@@ -932,21 +836,21 @@ function Methods:_render_preview(runtimeInstance)
         local physics = safe_call(function()
             return game:GetService("PhysicsService")
         end)
-        local island = safe_call(function()
-            return self.world:FindFirstChild(self.scene.island.name)
-        end)
+
         local canRaycast = physics and physics.Raycast and rawget(_G, "RaycastParams")
             and Enums and Enums.RaycastFilterType
         if canRaycast then
             local params = safe_call(function()
                 local p = RaycastParams.New()
-                if island and Enums.RaycastFilterType.Include then
-                    p.FilterType = Enums.RaycastFilterType.Include
-                    p.FilterDescendantsInstances = { island }
-                else
-                    p.FilterType = Enums.RaycastFilterType.Exclude
-                    p.FilterDescendantsInstances = {}
+                local roots = {}
+                local function include(name)
+                    local root = name and self.world:FindFirstChild(name)
+                    if root then roots[#roots + 1] = root end
                 end
+                for _, island in ipairs(self.scene.islands or { self.scene.island }) do include(island.name) end
+                for _, harbor in ipairs(self.scene.harbors or { self.scene.harbor }) do include(harbor.id) end
+                p.FilterType = Enums.RaycastFilterType.Include
+                p.FilterDescendantsInstances = roots
                 return p
             end)
             local tx, tz = projected.surfaceTarget.x, projected.surfaceTarget.z
@@ -1002,7 +906,7 @@ function Methods:_check_scope(runtimeInstance, snapshot)
     local key = self._scope_key(runtimeInstance, snapshot)
     if key and self.lastScopeKey and key ~= self.lastScopeKey then
         self:clear_effects()
-        self.lastFeedback = nil
+        self.lastFeedback, self.pendingAmmo = nil, nil
         self.lastAreaObjects = {}
         self.areaNeedsResync = false
         self.currentPreview = nil
@@ -1035,8 +939,12 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
     self.runtimeInstance = runtimeInstance
     if snapshot then self.lastSnapshot = snapshot end
     self:_check_scope(runtimeInstance, snapshot)
+    if self.pendingAmmo and snapshot and snapshot.combat and snapshot.combat.ammoId == self.pendingAmmo.ammoId then
+        self.pendingAmmo = nil
+    end
     self:_resume_area(runtimeInstance)
     if not self.uiBuilt then self:_ensure_ui() end
+    if self.sea then self.sea:sync(runtimeInstance, snapshot) end
     self:_render_now()
 end
 
@@ -1068,12 +976,15 @@ function Methods:on_receipt(runtimeInstance, msg)
         return
     end
     local snapshot = self:_current_snapshot(runtimeInstance)
+    if self.pendingAmmo and msg.action == "select_ammo" and self.pendingAmmo.operationId == msg.operationId then
+        self.pendingAmmo = nil
+    end
     if msg.snapshotVersion and msg.snapshotVersion < (snapshot and snapshot.snapshotVersion or 0) then
         return
     end
     local now = self:_now(runtimeInstance)
     if msg.accepted and msg.salvo then
-        self.vfx:observe_salvo(msg.salvo, now)
+        self.vfx:observe_salvo(msg.salvo, now, snapshot and snapshot.combat and snapshot.combat.skin)
     end
 
     if msg.action == "sprint" then
@@ -1137,7 +1048,8 @@ end
 
 function Methods:is_input_blocked(point)
     if not point or not self.uiBuilt then return false end
-    local candidates = { self.sprintButton }
+    if self.sea and self.sea.mask.Visible then return true end
+    local candidates = { self.sprintButton, self.sea.aim }
     for _, widget in pairs(self.ammoWidgets or {}) do
         candidates[#candidates + 1] = widget.button
     end
@@ -1145,11 +1057,6 @@ function Methods:is_input_blocked(point)
         if node and safe_call(function() return node.Visible end) then
             local hit = safe_call(function() return node:HitTest(point) end)
             if hit == true then return true end
-            local pos, size = node.Position, node.Size
-            if pos and size and math.abs(point.x - pos.x) <= size.x * 0.5
-                and math.abs(point.y - pos.y) <= size.y * 0.5 then
-                return true
-            end
         end
     end
     return false
@@ -1176,6 +1083,9 @@ function Methods:tick(runtimeInstance)
     self.areaShipsAt, self.areaSnapshot = nil, nil
     self.vfx:update(now)
     self:render(snapshot, now)
+    if self.sea and self.shipPresentation and self.shipPresentation.get_steering then
+        self.sea:steer(self.shipPresentation:get_steering())
+    end
     self:_render_preview(runtimeInstance)
 end
 
@@ -1241,14 +1151,27 @@ end
 function combat_hud.compose_runtime_hooks(hud, baseHooks)
     local base = type(baseHooks) == "table" and baseHooks or {}
     local composed = shallow_hooks(base)
+    composed.onShopChanged = function(shop)
+        hud.shop = shop
+        if hud.sea then hud.sea:show_wallet() end
+    end
     composed.isWeaponInputBlocked = function(point)
         return hud:is_input_blocked(point) or safe_call(base.isWeaponInputBlocked, point) == true
+    end
+    composed.getSkillMount = function() return hud.sea and hud.sea.skillMount end
+    composed.getWeaponMount = function()
+        if not hud.uiBuilt then hud:_ensure_ui() end
+        return hud.sea and hud.sea.weaponMount
     end
     composed.canUseWeapon = function(weapon)
         return hud:can_use_weapon(weapon)
     end
     composed.onWeaponDenied = function(weapon, reason)
         hud:on_weapon_denied(weapon, reason)
+    end
+    composed.onCustomMessage = function(runtimeInstance, msg)
+        if hud.sea and hud.sea:receive(msg) then return true end
+        return safe_call(base.onCustomMessage, runtimeInstance, msg)
     end
     composed.onSnapshotApplied = function(runtimeInstance, snapshot)
         safe_call(base.onSnapshotApplied, runtimeInstance, snapshot)
@@ -1269,6 +1192,7 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
     composed.onHeartbeat = function(runtimeInstance, deltaTime, elapsedSeconds)
         safe_call(base.onHeartbeat, runtimeInstance, deltaTime, elapsedSeconds)
         hud:tick(runtimeInstance)
+        if hud.sea then hud.sea.banner:tick(deltaTime) end
     end
     composed.onCharacterRemoving = function(runtimeInstance)
         safe_call(base.onCharacterRemoving, runtimeInstance)
@@ -1279,6 +1203,7 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
         safe_call(base.onStop, runtimeInstance)
     end
     composed.onWeaponTimeout = function(runtimeInstance, operationId)
+        if hud.pendingAmmo and hud.pendingAmmo.operationId == operationId then hud.pendingAmmo = nil end
         hud:notify(combat_view.reason_text("weapon_timeout", nil, hud:_now(runtimeInstance)), "weapon_timeout")
         safe_call(base.onWeaponTimeout, runtimeInstance, operationId)
     end
