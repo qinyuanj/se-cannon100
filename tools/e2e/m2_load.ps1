@@ -52,7 +52,7 @@ function Assert-M2SteadyReadBudget {
   }
   Save-Report
   if (!$steady) { throw "缺少稳态读预算回执 $($report.readStatsError)" }
-  throw "单实连稳态滚动读峰值 $($steady.rolling60sPeakReads) 超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
+  throw "单实连稳态读峰值（固定窗 $($steady.fixed60sPeakReads)，滚动窗 $($steady.rolling60sPeakReads)）超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
 }
 
 function Get-M2FrameWindows($Sample, $View) {
@@ -174,12 +174,13 @@ function Invoke-M2Load {
     if ($matchHit.matched -ne "true") { throw "双端命中不符 $($impact.sample)" }
     Save-M2Checkpoint impactMatched
     Save-C3Step impact $impact
+    $impactTimeout = 60 + [Math]::Ceiling([double]$aim.aimWaitSeconds)
     $autoImpact = Wait-Duel {
       $view = Read-M2View
       if ($view.latest -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "自瞄受击标识异常" }
       $matchHit = Read-M2Load "read('$($view.latest)')"
       if ($matchHit.autoMatched -eq "true") { return $view }
-    } "缺少双端一致的自瞄命中" 60
+    } "缺少双端一致的自瞄命中" $impactTimeout
     Save-M2Checkpoint autoMatched
     Save-C3Step autoImpact $autoImpact
     $firing = Wait-Duel {

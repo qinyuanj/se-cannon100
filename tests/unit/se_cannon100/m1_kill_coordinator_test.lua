@@ -429,6 +429,42 @@ describe("#36 击沉四步协调器", function()
     assert.is_nil(bus:session("alpha").combat.killReward)
   end)
 
+  it("受害方无法确认时权威回读有上限，保留原线索并停止本局轮询", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local deathId = shoot_sink(bus, "alpha", "bravo", "bounded_confirm")
+    assert.is_true(bus:drain_until(function()
+      local lease = store:get_active_lease("alpha")
+      return lease and kill_settlement.find_record(lease.profile.reconciliation.incomingKills, deathId) ~= nil
+    end))
+    bus:drop_pending_tasks()
+    -- 模拟本机已无乙的确认快照：每次都只能走权威回读，且乙档始终没有可核对的确认记录。
+    store.activeLeases["bravo"] = nil
+
+    local reads = 0
+    local read = store.read_account_profile
+    function store:read_account_profile(params)
+      if params.accountKey == "bravo" then reads = reads + 1 end
+      return read(self, params)
+    end
+    local coordinator = kill_coordinator.new(bus.service)
+    bus.service.revival.kills = coordinator
+    coordinator:reconcile_session(bus.server, bus:session("alpha"))
+    bus:drain()
+    for _ = 1, 100 do
+      bus.now = bus.now + 1
+      coordinator:step(bus.server, bus.now)
+      bus:drain()
+    end
+
+    assert.are.equal(6, reads)
+    assert.is_nil(coordinator:find_flow(deathId))
+    assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
+    local saved = read(store, { accountKey = "alpha" }).record
+    local clue = assert(kill_settlement.find_record(saved.reconciliation.incomingKills, deathId))
+    assert.are.equal(kill_settlement.INCOMING.CLUE_PENDING, clue.status)
+  end)
+
   it("第 1 步后中断并丢失协调器内存，凭持久线索经 reconcile_kills 恢复且 reviveAt 不漂移", function()
     local bus = start_two()
     local deathId = shoot_sink(bus, "alpha", "bravo", "breakpoint")

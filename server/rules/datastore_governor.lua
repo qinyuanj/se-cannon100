@@ -9,6 +9,10 @@ local DEFAULT_MAX_BACKOFF_SECONDS = 60
 local BACKOFF_STREAK_RESET_SECONDS = 60
 local RECOVERY_SUCCESSES_PER_LEVEL = 2
 local QUEUE_RETRY_AFTER_SECONDS = 0.1
+local DEFAULT_THROTTLE_WINDOW_SECONDS = 60
+local SCENE_QUOTA_BASE = 60
+local SCENE_QUOTA_PER_PLAYER = 40
+local DEFAULT_RESERVED_QUOTA_PER_LEASE = 2
 
 governor.PRIORITY = {
   LOW = 10,
@@ -17,6 +21,11 @@ governor.PRIORITY = {
   RELEASE = 40,
 }
 governor.QUEUE_RETRY_AFTER_SECONDS = QUEUE_RETRY_AFTER_SECONDS
+governor.DEFAULT_THROTTLE_WINDOW_SECONDS = DEFAULT_THROTTLE_WINDOW_SECONDS
+
+function governor.scene_quota(peakPlayers)
+  return SCENE_QUOTA_BASE + SCENE_QUOTA_PER_PLAYER * peakPlayers
+end
 
 local function is_finite_number(value)
   return type(value) == "number"
@@ -28,6 +37,13 @@ end
 local function normalize_retry_after(value)
   if is_finite_number(value) and value > 0 then
     return value
+  end
+  return nil
+end
+
+local function normalize_quota(value)
+  if is_finite_number(value) and value >= 0 then
+    return math.floor(value)
   end
   return nil
 end
@@ -58,12 +74,37 @@ function governor.new(config)
   local baseBackoff = normalize_retry_after(cfg.baseBackoffSeconds) or DEFAULT_BASE_BACKOFF_SECONDS
   local maxBackoff = normalize_retry_after(cfg.maxBackoffSeconds) or DEFAULT_MAX_BACKOFF_SECONDS
   if maxBackoff < baseBackoff then maxBackoff = baseBackoff end
+  -- 固定窗配额按墙钟整窗重置；311 表示本窗额度已耗尽，无结构化 retry-after 时至少等待下一个整窗边界。
+  local throttleWindowSeconds = normalize_retry_after(cfg.throttleWindowSeconds)
+  local readQuotaPerWindow = normalize_quota(cfg.readQuotaPerWindow)
+  local writeQuotaPerWindow = normalize_quota(cfg.writeQuotaPerWindow)
+  local scenePlayerQuota = cfg.scenePlayerQuota == true
+  local quotaEnabled = scenePlayerQuota or readQuotaPerWindow ~= nil or writeQuotaPerWindow ~= nil
+  local quota = nil
+  if quotaEnabled then
+    quota = {
+      windowSeconds = throttleWindowSeconds or DEFAULT_THROTTLE_WINDOW_SECONDS,
+      readQuotaPerWindow = readQuotaPerWindow,
+      writeQuotaPerWindow = writeQuotaPerWindow,
+      scenePlayerQuota = scenePlayerQuota,
+      reservedPerLease = normalize_quota(cfg.reservedQuotaPerLease) or DEFAULT_RESERVED_QUOTA_PER_LEASE,
+      leaseCountProvider = nil,
+      reservationProvider = nil,
+      liveScenePlayers = 0,
+      peakScenePlayers = 0,
+      windowId = nil,
+      readsUsed = 0,
+      writesUsed = 0,
+    }
+  end
   local self = setmetatable({
     nowClock = type(cfg.nowClock) == "function" and cfg.nowClock or nil,
     maxInFlight = maxInFlight,
     reservedHighPrioritySlots = reserved,
     baseBackoffSeconds = baseBackoff,
     maxBackoffSeconds = maxBackoff,
+    throttleWindowSeconds = throttleWindowSeconds,
+    quota = quota,
     inFlight = 0,
     activeTickets = {},
     ticketSeq = 0,
@@ -92,9 +133,80 @@ function governor.new(config)
       deniedConcurrency = 0,
       deniedProbeInProgress = 0,
       deniedRenewInFlight = 0,
+      deniedReadQuota = 0,
+      deniedWriteQuota = 0,
     },
   }, Methods)
   return self
+end
+
+-- 配额按平台固定窗统计；新窗沿用当前实连人数作为峰值起点，窗内离开不追溯降低 S。
+function Methods:_ensure_quota_window(nowSeconds)
+  local quota = self.quota
+  if not quota then return nil end
+  local windowId = math.floor(nowSeconds / quota.windowSeconds)
+  if quota.windowId == nil or windowId > quota.windowId then
+    quota.windowId = windowId
+    quota.readsUsed = 0
+    quota.writesUsed = 0
+    quota.peakScenePlayers = quota.liveScenePlayers
+  end
+  return quota
+end
+
+-- 只由真实在线玩家数驱动，机器人不增加平台场景额度。
+function Methods:set_scene_player_count(count)
+  local quota = self.quota
+  if not quota or not quota.scenePlayerQuota then return end
+  local nowSeconds = resolve_now(self, nil)
+  local players = normalize_quota(count) or 0
+  quota.liveScenePlayers = players
+  self:_ensure_quota_window(nowSeconds)
+  if players > quota.peakScenePlayers then quota.peakScenePlayers = players end
+end
+
+function Methods:set_quota_lease_count_provider(provider)
+  if self.quota then self.quota.leaseCountProvider = type(provider) == "function" and provider or nil end
+end
+
+-- 实时宿主按本窗实际到期的续租数量提供硬保留量；它同时保护续租写和读取，释放写不得占用。
+function Methods:set_quota_reservation_provider(provider)
+  if self.quota then self.quota.reservationProvider = type(provider) == "function" and provider or nil end
+end
+
+local function active_quota_lease_count(self)
+  local quota = self.quota
+  if quota.leaseCountProvider then
+    local ok, count = pcall(quota.leaseCountProvider)
+    if ok and is_finite_number(count) and count >= 0 then return math.floor(count) end
+  end
+  return 0
+end
+
+local function quota_limits(self, nowSeconds)
+  local quota = self:_ensure_quota_window(nowSeconds)
+  if not quota then return nil end
+  local readLimit = quota.readQuotaPerWindow or math.huge
+  local writeLimit = quota.writeQuotaPerWindow or math.huge
+  if quota.scenePlayerQuota then
+    local sceneLimit = governor.scene_quota(quota.peakScenePlayers)
+    readLimit = math.min(readLimit, sceneLimit)
+    writeLimit = math.min(writeLimit, sceneLimit)
+  end
+  local reserved
+  if quota.reservationProvider then
+    local ok, value = pcall(
+      quota.reservationProvider,
+      nowSeconds,
+      (quota.windowId + 1) * quota.windowSeconds,
+      quota.reservedPerLease
+    )
+    reserved = ok and normalize_quota(value)
+      or active_quota_lease_count(self) * quota.reservedPerLease
+  else
+    reserved = active_quota_lease_count(self) * quota.reservedPerLease
+  end
+  return quota, readLimit, writeLimit, reserved
 end
 
 function Methods:_admission_limit(priority)
@@ -117,6 +229,10 @@ function Methods:_deny(reason, nowSeconds, kind, priority, queued, retryAfterSec
     stats.deniedProbeInProgress = stats.deniedProbeInProgress + 1
   elseif reason == "renew_in_flight" then
     stats.deniedRenewInFlight = stats.deniedRenewInFlight + 1
+  elseif reason == "read_quota" then
+    stats.deniedReadQuota = stats.deniedReadQuota + 1
+  elseif reason == "write_quota" then
+    stats.deniedWriteQuota = stats.deniedWriteQuota + 1
   else
     stats.deniedConcurrency = stats.deniedConcurrency + 1
   end
@@ -155,6 +271,20 @@ function Methods:acquire(options)
       self.cooldownUntilSeconds - nowSeconds
     )
   end
+  if self.quota then
+    local quota, readLimit, writeLimit, reserved = quota_limits(self, nowSeconds)
+    -- 动态保留量只给续租用；释放与普通业务共享其余额度，避免清场齐发把下一笔续租挤出本窗。
+    local usesRenewalReserve = priority == governor.PRIORITY.RENEWAL
+    local availableReads = usesRenewalReserve and readLimit or math.max(0, readLimit - reserved)
+    local availableWrites = usesRenewalReserve and writeLimit or math.max(0, writeLimit - reserved)
+    local retryAfterSeconds = (quota.windowId + 1) * quota.windowSeconds - nowSeconds
+    if quota.readsUsed + 1 > availableReads then
+      return self:_deny("read_quota", nowSeconds, kind, priority, true, retryAfterSeconds)
+    end
+    if kind == "update" and quota.writesUsed + 1 > availableWrites then
+      return self:_deny("write_quota", nowSeconds, kind, priority, true, retryAfterSeconds)
+    end
+  end
   if self.recovering and self.probePending and self.inFlight > 0
     and not is_high_priority(priority) then
     return self:_deny("probe_in_progress", nowSeconds, kind, priority, true, QUEUE_RETRY_AFTER_SECONDS)
@@ -181,6 +311,11 @@ function Methods:acquire(options)
   else
     self.stats.actualUpdates = self.stats.actualUpdates + 1
   end
+  if self.quota then
+    local quota = self:_ensure_quota_window(nowSeconds)
+    quota.readsUsed = quota.readsUsed + 1
+    if kind == "update" then quota.writesUsed = quota.writesUsed + 1 end
+  end
   return ticket, {
     allowed = true,
     notDispatched = false,
@@ -206,6 +341,13 @@ function Methods:_record_new_throttle(ticket, nowSeconds, structuredRetryAfter)
       self.maxBackoffSeconds,
       self.baseBackoffSeconds * (2 ^ math.min(self.backoffStreak - 1, 16))
     )
+    if self.throttleWindowSeconds then
+      local windowEnd = (math.floor(nowSeconds / self.throttleWindowSeconds) + 1) * self.throttleWindowSeconds
+      local untilWindowEnd = windowEnd - nowSeconds
+      if untilWindowEnd > delaySeconds then
+        delaySeconds = untilWindowEnd
+      end
+    end
   end
   self.cooldownUntilSeconds = nowSeconds + delaySeconds
   self.lastThrottleAtSeconds = nowSeconds
@@ -343,6 +485,23 @@ function Methods:snapshot(nowSeconds)
   local now = resolve_now(self, nowSeconds)
   local stats = {}
   for key, value in pairs(self.stats) do stats[key] = value end
+  local quotaView = nil
+  if self.quota then
+    local quota, readLimit, writeLimit, reserved = quota_limits(self, now)
+    quotaView = {
+      windowSeconds = quota.windowSeconds,
+      windowId = quota.windowId,
+      readsUsed = quota.readsUsed,
+      writesUsed = quota.writesUsed,
+      readLimit = readLimit < math.huge and readLimit or nil,
+      writeLimit = writeLimit < math.huge and writeLimit or nil,
+      reserved = reserved,
+      scenePlayerQuota = quota.scenePlayerQuota,
+      liveScenePlayers = quota.liveScenePlayers,
+      peakScenePlayers = quota.peakScenePlayers,
+      activeLeaseCount = active_quota_lease_count(self),
+    }
+  end
   return {
     inFlight = self.inFlight,
     maxInFlight = self.maxInFlight,
@@ -352,10 +511,12 @@ function Methods:snapshot(nowSeconds)
     retryAfterSeconds = math.max(0, self.cooldownUntilSeconds - now),
     throttleGeneration = self.throttleGeneration,
     backoffStreak = self.backoffStreak,
+    throttleWindowSeconds = self.throttleWindowSeconds,
     recovering = self.recovering,
     recoveryLimit = self.recoveryLimit,
     probePending = self.probePending,
     admission = stats,
+    quota = quotaView,
   }
 end
 

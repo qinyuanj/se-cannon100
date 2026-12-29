@@ -8,6 +8,10 @@ local kill_coordinator = {}
 local Methods = {}
 Methods.__index = Methods
 
+-- 受害方不可写且回读迟迟没有结论时的轮询上限：先按逐次翻倍的退避等待，达到次数后停止本局核对，线索保留待下次恢复。
+local MAX_VICTIM_CONFIRM_STALLS = 6
+local VICTIM_CONFIRM_STALL_MAX_RETRY_SECONDS = 32
+
 function kill_coordinator.new(progression)
   return setmetatable({ progression = progression, bridge = progression.bridge, flows = {} }, Methods)
 end
@@ -52,7 +56,7 @@ local function cancel(self, runtime, flow)
   publish(runtime, flow, fields)
 end
 
-local function retry(self, flow, operation, sharedRetryAfterSeconds)
+local function retry(self, flow, operation, sharedRetryAfterSeconds, maxDelaySeconds)
   flow.retryAttempts = (flow.retryAttempts or 0) + 1
   local key = table.concat({
     tostring(flow.killerAccountKey or ""),
@@ -61,7 +65,17 @@ local function retry(self, flow, operation, sharedRetryAfterSeconds)
     "kill",
     tostring(operation or "retry"),
   }, ":")
-  flow.retryAt = self.bridge:_settlement_retry_at(key, flow.retryAttempts, sharedRetryAfterSeconds)
+  flow.retryAt = self.bridge:_settlement_retry_at(key, flow.retryAttempts, sharedRetryAfterSeconds, maxDelaySeconds)
+end
+
+-- 确认步骤遇到无法推进的权威回读时保留线索，只停本局的轮询；连续停滞达到上限后交给下次 reconcile_kills 重新核对。
+local function stall(self, flow, operation)
+  flow.confirmStalls = (flow.confirmStalls or 0) + 1
+  if flow.confirmStalls >= MAX_VICTIM_CONFIRM_STALLS then
+    self.flows[flow.deathId] = nil
+    return
+  end
+  retry(self, flow, operation, nil, VICTIM_CONFIRM_STALL_MAX_RETRY_SECONDS)
 end
 
 local function read(self, flow, accountKey, actorKind, complete)
@@ -189,10 +203,10 @@ local function confirm(self, runtime, flow)
     end
     local victim = self.bridge.store:get_active_lease(flow.victimAccountKey)
     if not victim or victim.entryId ~= flow.victimEntryId or victim.epoch ~= flow.victimEpoch then
-      return retry(self, flow, "victim_changed")
+      return stall(self, flow, "victim_changed")
     end
     if settlement.find_record(victim.profile.reconciliation.outgoingDeaths, flow.deathId) then
-      return retry(self, flow, "victim_confirmation_wait")
+      return stall(self, flow, "victim_confirmation_wait")
     end
     write(self, runtime, flow, victim, "confirm_kill_death", function()
       confirm(self, runtime, flow)

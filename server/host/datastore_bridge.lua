@@ -1,6 +1,7 @@
 -- 服务端 DataStore 薄装配层：桥接 SE DataStoreService、BindToClose 30 秒汇合与本地快照降级标注。
 local constants = require("common.core.constants")
 local host_utils = require("server.host.host_utils")
+local datastore_governor = require("server.rules.datastore_governor")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
 local session_registry = require("server.rules.session_registry")
@@ -71,6 +72,11 @@ function datastore_bridge.new(config)
   local dataStoreName = cfg.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME
   local testScope = cfg.testScope or profile_schema.DEFAULT_TEST_SCOPE
   local testAccountAlias = cfg.testAccountAlias or profile_schema.DEFAULT_TEST_ACCOUNT_ALIAS
+  -- SE 的普通读写配额使用 60 秒固定窗，本地按服务端时间分桶。
+  local throttleWindowSeconds = cfg.throttleWindowSeconds
+  if throttleWindowSeconds == nil then
+    throttleWindowSeconds = datastore_governor.DEFAULT_THROTTLE_WINDOW_SECONDS
+  end
 
   local isolation = profile_schema.build_isolation_metadata({
     mapId = mapId,
@@ -104,6 +110,11 @@ function datastore_bridge.new(config)
       profile_schema.format_isolation_metadata(isolation)
     ))
   end
+  -- 真实宿主按官方单场景公式 60+40×S 预先守住固定窗额度；注入存储的离线夹具默认不受此限。
+  local scenePlayerQuota = cfg.scenePlayerQuota
+  if scenePlayerQuota == nil then
+    scenePlayerQuota = cfg.storage == nil and storageHandle ~= nil
+  end
 
   local bridge = {
     world = world,
@@ -131,6 +142,11 @@ function datastore_bridge.new(config)
     leaseWaitRetrySeconds = cfg.leaseWaitRetrySeconds,
     maxConflictRetries = cfg.maxConflictRetries,
     shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
+    throttleWindowSeconds = throttleWindowSeconds,
+    scenePlayerQuota = scenePlayerQuota,
+    readQuotaPerWindow = cfg.readQuotaPerWindow,
+    writeQuotaPerWindow = cfg.writeQuotaPerWindow,
+    reservedQuotaPerLease = cfg.reservedQuotaPerLease,
     getWriteDeadline = function(accountKey)
       return bridge:_effective_write_deadline(bridge.leaveWriteDeadlines[accountKey])
     end,
@@ -145,13 +161,15 @@ function BridgeMethods:_now()
   return server_now(self.world)
 end
 
-function BridgeMethods:_settlement_retry_at(key, attempt, sharedRetryAfterSeconds)
+function BridgeMethods:_settlement_retry_at(key, attempt, sharedRetryAfterSeconds, maxDelaySeconds)
   -- 只有带共享截止语义的回执才按绝对等待；普通提前错峰建议继续按 attempt 退避。
   if type(sharedRetryAfterSeconds) == "number" and sharedRetryAfterSeconds == sharedRetryAfterSeconds
     and sharedRetryAfterSeconds > 0 and sharedRetryAfterSeconds ~= math.huge then
     return self:_now() + sharedRetryAfterSeconds
   end
-  local base = math.min(MAX_SETTLEMENT_RETRY_SECONDS, constants.SYNC_RETRY_INTERVAL_SECONDS * 2 ^ (attempt - 1))
+  local cap = type(maxDelaySeconds) == "number" and maxDelaySeconds > 0 and maxDelaySeconds
+    or MAX_SETTLEMENT_RETRY_SECONDS
+  local base = math.min(cap, constants.SYNC_RETRY_INTERVAL_SECONDS * 2 ^ (attempt - 1))
   return self:_now() + profile_store.staggered_retry_delay(key, base)
 end
 
@@ -518,6 +536,16 @@ local function release_with_retry(self, taskInfo, failure)
   })
 end
 
+-- 普通离场不受关服 30 秒回调上限约束：除排空时间外再留一个完整配额窗，等待 311 后的整窗重置。
+local function leave_save_timeout_seconds(store)
+  local base = store.shutdownWaitTimeoutSeconds
+  local window = store.governor and store.governor.throttleWindowSeconds
+  if type(window) == "number" and window > 0 then
+    return base + window
+  end
+  return base
+end
+
 function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   if not cleanup or not cleanup.accountKey or not cleanup.entryId then
     safe_call(onComplete, nil)
@@ -545,7 +573,7 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   self.inFlightSaveTasks[taskInfo.taskKey] = true
 
   local beforeRelease, prerequisite = cleanup.beforeRelease, cleanup.prerequisite
-  taskInfo.deadline = math.min(self.closeDeadline or math.huge, started + self.store.shutdownWaitTimeoutSeconds)
+  taskInfo.deadline = math.min(self.closeDeadline or math.huge, started + leave_save_timeout_seconds(self.store))
   local function finish(writer, write)
     self.leaveWriteDeadlines[writer.accountKey] = taskInfo.deadline
     local ok, result = pcall(finish_writes, self, taskInfo, writer, write)
@@ -676,6 +704,14 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   local extra = host_utils.shallow_copy_hooks(extraHooks)
   local composed = host_utils.shallow_copy_hooks(extra)
 
+  local function sync_scene_player_quota(runtimeInstance)
+    local governor = bridge.store and bridge.store.governor
+    if not governor or type(governor.set_scene_player_count) ~= "function" then return end
+    local count = 0
+    for _ in pairs(runtimeInstance and runtimeInstance.playersByAccount or {}) do count = count + 1 end
+    governor:set_scene_player_count(count)
+  end
+
   composed.onRegisterPlatformCallbacks = function(runtimeInstance)
     bridge.runtime = runtimeInstance
     subscribe(bridge, runtimeInstance)
@@ -694,6 +730,7 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   end
 
   composed.onPlayerJoined = function(runtimeInstance, player, session)
+    sync_scene_player_quota(runtimeInstance)
     if session and session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
       bridge:start_recovery(runtimeInstance, player, session)
     end
@@ -701,6 +738,7 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   end
 
   composed.onSessionCleanup = function(runtimeInstance, cleanup, player)
+    sync_scene_player_quota(runtimeInstance)
     bridge:schedule_leave_save(cleanup)
     safe_call(extra.onSessionCleanup, runtimeInstance, cleanup, player)
   end

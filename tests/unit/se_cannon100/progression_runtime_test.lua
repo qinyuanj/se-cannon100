@@ -35,6 +35,8 @@ local function start(seed, config)
     leaseTtlSeconds = cfg.leaseTtlSeconds or 300,
     leaseRenewIntervalSeconds = 10,
     shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
+    -- 旧用例以纯指数退避为基线；固定窗语义由显式设置 throttleWindowSeconds 的用例覆盖。
+    throttleWindowSeconds = cfg.throttleWindowSeconds or 0,
   })
   local service = progression.new(bridge)
   local serverHooks = {
@@ -1023,7 +1025,7 @@ describe("拾取回执与个人主档", function()
     return bus, store, bridge, storage, fail_write
   end
 
-  it("续租连续限流时离场退避，恢复后拾瓶写后丢回包仍按原批次只入账一次", function()
+  it("续租限流后离场终写不等续租闸门，恢复后拾瓶写后丢回包仍按原批次只入账一次", function()
     local bus, store, _, storage, fail_write = pending_after_throttle()
     local started = bus.now
     fail_write("before_transform_error")
@@ -1031,7 +1033,7 @@ describe("拾取回执与个人主档", function()
     for _ = 1, 2 do storage:queue_update_fault("alpha", { kind = "unknown_after_commit" }) end
     bus.players.PlayerRemoving:emit(bus.player)
     bus:drain()
-    assert.is_true(bus.now - started >= 7 and bus.now - started < 20)
+    assert.is_true(bus.now - started >= constants.SYNC_RETRY_INTERVAL_SECONDS and bus.now - started < 20)
     local saved = store:read_account_profile({ accountKey = "alpha" }).record
     assert.are.equal(50, saved.wallet.beriBalance)
     assert.is_not_nil(saved.processedOps["pickup:leave:bottle:1"])
@@ -1041,11 +1043,10 @@ describe("拾取回执与个人主档", function()
     assert.are.equal(0, #store:list_unresolved_saves())
   end)
 
-  it("续租持续限流到租约过期，离场停写并保留原拾取编号", function()
+  it("续租限流到租约过期后离场仍尝试到截止，失败保留原拾取编号并记为离场写超时", function()
     local bus, store, fail_write, bridge, storage = collect_on_exit()
     bus:drain()
     local expires = bus:record().lease.expiresAtSeconds
-    local before = #storage.calls
     throttle_renewal(bus, bridge, storage)
     for _ = 1, 30 do fail_write("before_transform_error") end
     bus.players.PlayerRemoving:emit(bus.player)
@@ -1053,12 +1054,45 @@ describe("拾取回执与个人主档", function()
     local unresolved = store:list_unresolved_saves()
     assert.are.equal(1, #unresolved)
     assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
-    assert.are.equal("lease_expired", unresolved[1].reason)
-    assert.are.equal(expires, bus.now)
-    assert.is_true(#storage.calls - before <= 14)
+    assert.are.equal("leave_write_timeout", unresolved[1].reason)
+    assert.is_true(bus.now > expires)
+    assert.is_true(bus.now < expires + store.shutdownWaitTimeoutSeconds + 1)
     assert.are.equal(0, storage:peek_raw("progression", "test", "alpha").wallet.beriBalance)
     assert.is_nil(store:get_active_lease("alpha"))
     assert.are.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("续租退避中租约已过期但未被接管，离场终写与释放仍落盘且原拾取编号只入账一次", function()
+    local bus, store, _, bridge, storage = collect_on_exit()
+    bus:drain()
+    local expires = bus:record().lease.expiresAtSeconds
+    throttle_renewal(bus, bridge, storage)
+    assert.is_not_nil(store.activeLeases["alpha"].renewRetry)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus.now = expires + 1
+    local blocked = store:apply_account_mutation({
+      accountKey = "alpha",
+      entryId = bus:session().entryId,
+      opId = "ordinary-after-expiry",
+      opType = "test_progress",
+      mutator = function(draft)
+        draft.testProgress = draft.testProgress + 1
+        return true
+      end,
+    }, bus.now)
+    assert.is_false(blocked.ok)
+    assert.are.equal("lease_renew_failed", blocked.reason)
+
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local saved = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, saved.wallet.beriBalance)
+    assert.is_not_nil(saved.processedOps["pickup:leave:bottle:1"])
+    assert.is_nil(saved.processedOps["ordinary-after-expiry"])
+    assert.is_nil(saved.lease.ownerId)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
   end)
 
   it("续租退避期间新服接管，旧服立即停止补账和释放", function()
