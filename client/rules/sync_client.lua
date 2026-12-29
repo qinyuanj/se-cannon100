@@ -305,7 +305,7 @@ local function check_versions(state, msg, nowSeconds)
   return { action = "noop" }
 end
 
-function sync_client.handle_server_message(state, payload, nowSeconds)
+function sync_client.handle_server_message(state, payload, nowSeconds, options)
   if type(payload) ~= "table" then
     return { action = "ignored_invalid" }
   end
@@ -339,6 +339,12 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   end
 
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT then return { action = "unhandled" } end
+  if type(options) == "table" and type(options.verify_snapshot) == "function" then
+    local verdict = options.verify_snapshot(payload)
+    if type(verdict) ~= "table" or verdict.ok ~= true then
+      return { action = "release_rejected", verdict = verdict }
+    end
+  end
   local ok = protocol.validate_sync_snapshot(payload)
   if not ok then
     return { action = "ignored_invalid" }
