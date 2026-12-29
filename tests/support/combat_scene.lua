@@ -304,33 +304,6 @@ end
 local function start(width, height)
   local scene = create(width, height)
   local env, services = scene.env, scene.services
-  local require_module = env.require
-  env.require = function(name)
-    if name == "common.protocol.sea_protocol" then
-      local available, protocol = pcall(require, name)
-      if available then return protocol end
-      -- #77 合入前只模拟已约定的外部收发边界。
-      return {
-        build_stats_request = function(snapshot, requestId, mode, tabId)
-          return {
-            type = "stats_request", entryId = snapshot.entryId, connectionEpoch = snapshot.connectionEpoch,
-            requestId = requestId, mode = mode, tabId = tabId,
-          }
-        end,
-        build_activity_request = function(snapshot, requestId, action)
-          return {
-            type = "activity_request", entryId = snapshot.entryId, connectionEpoch = snapshot.connectionEpoch,
-            requestId = requestId, action = action,
-          }
-        end,
-        valid_message = function(msg, snapshot)
-          return msg.entryId == snapshot.entryId and msg.connectionEpoch == snapshot.connectionEpoch
-            and msg.protocolVersion == constants.PROTOCOL_VERSION and msg.buildTag == constants.BUILD_TAG
-        end,
-      }
-    end
-    return require_module(name)
-  end
   local player = services.Players.LocalPlayer
   player.CharacterAdded, player.CharacterRemoving = signal(), signal()
   player.Character = {}

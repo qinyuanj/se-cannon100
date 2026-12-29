@@ -828,4 +828,28 @@ describe("M3 客户端表现", function()
     assert.are_not.equal(prior.requestId, current.requestId)
     s.runtime:stop()
   end)
+
+  it("旧广播可分别省略展示名，私有字段被拒后仍接收同序的合法消息", function()
+    local s = scene.start()
+    local bar = node(s, "panel_marqueeBar")
+    local text = node(s, "rtxt_marqueeBanner")
+    local event = {
+      seq = 1, type = "shutdown", killerPlayerId = "one", victimPlayerId = "two",
+      endedStreak = 5, frozenBounty = 180, killerDisplayName = "海星",
+    }
+    local message = { type = "kill_broadcast", events = { event } }
+    event.killerAccountKey = "private"
+    deliver(s, message)
+    assert.is_false(bar.Visible)
+    event.killerAccountKey = nil
+    deliver(s, message)
+    assert.matches("#f(c:4CE88A)海星#l", text.Text, 1, true)
+    assert.matches("#f(c:FF4D4F)two#l", text.Text, 1, true)
+    s:tick(4)
+    event.seq, event.killerDisplayName, event.victimDisplayName = 2, nil, "鲸"
+    deliver(s, message)
+    assert.matches("#f(c:4CE88A)one#l", text.Text, 1, true)
+    assert.matches("#f(c:FF4D4F)鲸#l", text.Text, 1, true)
+    s.runtime:stop()
+  end)
 end)

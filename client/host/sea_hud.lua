@@ -1,4 +1,5 @@
 local constants = require("common.core.constants")
+local protocol = require("common.protocol.sea_protocol")
 local catalog = require("common.core.catalog")
 local shop_view = require("client.rules.shop_view")
 local set_enabled = require("client.host.set_button_enabled")
@@ -171,9 +172,8 @@ end
 
 function sea_hud.Init(hud, root, screen)
     local ui = widgets.Init(hud, screen)
-    local ok, protocol = pcall(require, "common.protocol.sea_protocol")
     local self = setmetatable({
-        ui = ui, top = build_top(ui, root), protocol = ok and protocol or nil,
+        ui = ui, top = build_top(ui, root),
         requests = {}, banner = banner.Init(ui, root),
     }, Methods)
     build_actions(self, root)
@@ -202,7 +202,7 @@ function Methods:request_activity(action)
     self.activityId = next_request_id(self.ui.hud, "activity")
     self.claiming = action == "sign_in"
     self.activity:render(self.activityModel, self.claiming)
-    self.runtime:send_message(self.protocol.build_activity_request(self.snapshot, self.activityId, action))
+    self.runtime:send_message(protocol.build_activity_request(self.snapshot, self.activityId, action))
 end
 
 function Methods:receive_activity(msg)
@@ -222,7 +222,7 @@ end
 function Methods:request(mode, tabId)
     if not self.ready then return end
     local id = next_request_id(self.ui.hud, "stats")
-    local message = self.protocol.build_stats_request(self.snapshot, id, mode, tabId)
+    local message = protocol.build_stats_request(self.snapshot, id, mode, tabId)
     if mode ~= "hud" then self.requests.realtime, self.requests.history = nil, nil end
     if mode ~= "close" then self.requests[mode] = { id = id, tabId = tabId or "bounty" } end
     self.runtime:send_message(message)
@@ -259,7 +259,7 @@ function Methods:sync(runtime, snapshot)
     if self.entryId ~= snapshot.entryId or self.epoch ~= snapshot.connectionEpoch then
         self:reset_scope(snapshot)
     end
-    self.ready = self.protocol and ready(snapshot)
+    self.ready = ready(snapshot)
     if snapshot.combat and snapshot.combat.death then self:close() end
     if self.ready then self:subscribe() end
 end
@@ -315,12 +315,12 @@ function Methods:receive_stats(msg)
 end
 
 function Methods:receive(msg)
-    if not self.ready or not self.protocol.valid_message(msg, self.snapshot) then return false end
-    if msg.type == "kill_broadcast" then
+    if not self.ready or not protocol.valid_message(msg, self.snapshot) then return false end
+    if msg.type == constants.MESSAGE_TYPES.KILL_BROADCAST then
         self.banner:receive(msg.events)
-    elseif msg.type == "activity_sync" then
+    elseif msg.type == constants.MESSAGE_TYPES.ACTIVITY_SYNC then
         self:receive_activity(msg)
-    elseif msg.type == "stats_sync" then
+    elseif msg.type == constants.MESSAGE_TYPES.STATS_SYNC then
         self:receive_stats(msg)
     else
         return false
