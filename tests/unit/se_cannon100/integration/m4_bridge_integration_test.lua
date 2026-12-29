@@ -769,3 +769,598 @@ describe("server.host.shutdown_bridge (M4-B1 重启排空与 BindToClose 30 秒�
     assert.are.equal("closed", bridge:get_phase())
   end)
 end)
+
+local constants = require("common.core.constants")
+local protocol = require("common.protocol.protocol")
+local release_manifest = require("common.domain.release_manifest")
+local profile_schema = require("server.rules.profile_schema")
+
+local function make_m4_host_game(options)
+  local opts = options or {}
+  local state = {
+    clock = opts.clock or 10,
+    isStudio = opts.isStudio == true,
+    forwardToServer = opts.forwardToServer == true,
+    forwardToClient = opts.forwardToClient == true,
+    serverMessages = {},
+    clientMessages = {},
+    bindToCloseCallbacks = {},
+    bindToCloseRegistrations = 0,
+    restartSignal = ordered_signal(),
+    datastoreBindToCloseRegistrations = 0,
+    datastoreConfig = nil,
+  }
+  local remote = {
+    OnServerEvent = ordered_signal(),
+    OnClientEvent = ordered_signal(),
+    serverMessages = {},
+    clientMessages = {},
+  }
+  state.remote = remote
+  local player = {
+    UserId = "1001",
+    CharacterAdded = ordered_signal(),
+    CharacterRemoving = ordered_signal(),
+    LoseClient = ordered_signal(),
+    OnRelay = ordered_signal(),
+  }
+  function player:GetName() return "alpha" end
+  state.player = player
+  local spawnUnit = {
+    Name = "Spawn",
+    Capacity = 3,
+    Position = { x = 0, y = 0, z = 0 },
+    CFrame = { LookVector = { x = 0, y = 0, z = 1 } },
+  }
+  function spawnUnit:IsA(name) return name == "SpawnLocationUnit" end
+  local world = { GetServerTime = function() return state.clock end }
+  function world:GetDescendants() return { spawnUnit } end
+  local playersService = {
+    PlayerAdded = ordered_signal(),
+    PlayerRemoving = ordered_signal(),
+    LocalPlayer = opts.withLocalPlayer and player or nil,
+  }
+  function playersService:GetPlayers() return {} end
+  function playersService:GetPlayerByUserId(userId)
+    if tostring(userId) == tostring(player.UserId) then
+      return player
+    end
+    return nil
+  end
+  local runService = {
+    Heartbeat = ordered_signal(),
+    PreSimulation = ordered_signal(),
+    PostSimulation = ordered_signal(),
+  }
+  function runService:IsStudio() return state.isStudio end
+  local replicatedStorage = {}
+  function replicatedStorage:FindFirstChild(name)
+    if name == constants.REMOTE_EVENT_NAME then
+      return remote
+    end
+    return nil
+  end
+  local taskService = {
+    Wait = function(_, seconds) state.clock = state.clock + seconds end,
+    Spawn = function(_, fn) fn() end,
+  }
+  local configService = make_fake_config_service(make_combat_config(), { isStudio = state.isStudio })
+  local logService = make_fake_log_service()
+  local analyticsService = make_fake_analytics()
+  state.configService = configService
+  state.logService = logService
+  state.analyticsService = analyticsService
+
+  function remote:FireServer(payload)
+    self.serverMessages[#self.serverMessages + 1] = payload
+    state.serverMessages[#state.serverMessages + 1] = payload
+    if state.forwardToServer then
+      self.OnServerEvent:emit(player, payload)
+    end
+  end
+  function remote:FireClient(_recipient, payload)
+    self.clientMessages[#self.clientMessages + 1] = payload
+    state.clientMessages[#state.clientMessages + 1] = payload
+    if state.forwardToClient then
+      self.OnClientEvent:emit(payload)
+    end
+  end
+
+  local services = {
+    World = world,
+    Players = playersService,
+    RunService = runService,
+    ReplicatedStorage = replicatedStorage,
+    Task = taskService,
+    ConfigService = configService,
+    LogService = logService,
+    AnalyticsService = analyticsService,
+  }
+  local guidSeq = 0
+  local gameObject = {
+    JobId = "job-m4-test",
+    PlaceId = "place-m4-test",
+    ServerRestartScheduled = state.restartSignal,
+  }
+  function gameObject:GetService(name) return services[name] end
+  function gameObject:GenerateGUID()
+    guidSeq = guidSeq + 1
+    return "m4-guid-" .. tostring(guidSeq)
+  end
+  function gameObject:BindToClose(callback)
+    state.bindToCloseRegistrations = state.bindToCloseRegistrations + 1
+    state.bindToCloseCallbacks[#state.bindToCloseCallbacks + 1] = callback
+  end
+  function state:fireBindToClose(reason)
+    for _, callback in ipairs(self.bindToCloseCallbacks) do
+      callback(reason)
+    end
+  end
+  return gameObject, state
+end
+
+local function make_runtime_host_utils(gameState)
+  return {
+    safe_call = function(fn, ...)
+      if type(fn) == "function" then
+        return fn(...)
+      end
+      return nil
+    end,
+    disconnect_list = function(connections)
+      if type(connections) ~= "table" then
+        return
+      end
+      for index = #connections, 1, -1 do
+        local connection = connections[index]
+        if connection and connection.Disconnect then
+          connection:Disconnect()
+        end
+        connections[index] = nil
+      end
+    end,
+    server_now = function(world, fallbackSeconds)
+      if world and world.GetServerTime then
+        return world:GetServerTime()
+      end
+      return fallbackSeconds or 0
+    end,
+    iter_players_sorted = function() return {} end,
+    resolve_server_remote_event = function() return gameState.remote end,
+    shallow_copy_hooks = function(hooks)
+      local copy = {}
+      for key, value in pairs(hooks or {}) do
+        copy[key] = value
+      end
+      return copy
+    end,
+  }
+end
+
+local function load_server_runtime_module(gameObject, state)
+  local stubs = { ["server.host.host_utils"] = make_runtime_host_utils(state) }
+  local env = make_host_env(gameObject, { __stubs = stubs })
+  return load_host_module("server/host/runtime.lua", env), env
+end
+
+local function load_server_main(gameObject, state)
+  local stubs = { ["server.host.host_utils"] = make_runtime_host_utils(state) }
+  local env = make_host_env(gameObject, { __stubs = stubs })
+  stubs["server.host.runtime"] = load_host_module("server/host/runtime.lua", env)
+  stubs["server.host.bot_runner"] = load_host_module("server/host/bot_runner.lua", env)
+  stubs["server.host.config_bridge"] = load_host_module("server/host/config_bridge.lua", env)
+  stubs["server.host.telemetry_bridge"] = load_host_module("server/host/telemetry_bridge.lua", env)
+  stubs["server.host.shutdown_bridge"] = load_host_module("server/host/shutdown_bridge.lua", env)
+  stubs["server.host.ship_body"] = {
+    create = function()
+      return { hooks = {}, controller = {}, set_on_after_step = function() end }
+    end,
+  }
+  stubs["server.host.projectile_cast"] = {
+    new = function()
+      return function() return {} end, function() return false end
+    end,
+  }
+  stubs["server.host.route_tracker"] = {
+    new = function()
+      return {
+        compose_hooks = function(_, hooks) return hooks end,
+        handle_after_step = function() end,
+      }
+    end,
+  }
+  stubs["server.host.commodity_bridge"] = {
+    new = function()
+      return {
+        ledger = {},
+        diamondLedger = {},
+      }
+    end,
+    compose_runtime_hooks = function(_, hooks) return hooks or {} end,
+  }
+  stubs["server.host.progression"] = {
+    new = function() return { revival = nil } end,
+  }
+  stubs["server.host.history_rank_bridge"] = {
+    new = function() return {} end,
+  }
+  stubs["server.host.social_bridge"] = {
+    new = function()
+      return { listen = function() end, enter = function() end, leave = function() end, stop = function() end }
+    end,
+  }
+  stubs["server.host.datastore_bridge"] = {
+    new = function(config)
+      state.datastoreConfig = config
+      local bridge = { isolation = config or {}, store = {}, closeBound = false }
+      function bridge:bind_to_close(runtimeInstance)
+        if self.closeBound then
+          return
+        end
+        self.closeBound = true
+        self.boundRuntime = runtimeInstance
+        state.datastoreBindToCloseRegistrations = state.datastoreBindToCloseRegistrations + 1
+        gameObject:BindToClose(function()
+          if runtimeInstance and type(runtimeInstance.begin_shutdown) == "function" then
+            runtimeInstance:begin_shutdown()
+          end
+        end)
+        gameObject.ServerRestartScheduled:Connect(function()
+          if runtimeInstance and type(runtimeInstance.begin_shutdown) == "function" then
+            runtimeInstance:begin_shutdown()
+          end
+        end)
+      end
+      return bridge
+    end,
+    create_runtime_hooks = function(_, extraHooks) return extraHooks or {} end,
+  }
+  local main = load_host_module("server/main.lua", env)
+  return main, env
+end
+
+describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手接线)", function()
+  it("正式服务器默认发布模式：正式存档作用域生效、机器人/故障注入/观察模式全部不可达", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+    assert.are.equal("server", main.side)
+    assert.are.equal("server", main.banner.side)
+    assert.are.equal(constants.BUILD_TAG, main.banner.buildTag)
+    assert.are.equal(constants.PROTOCOL_VERSION, main.banner.protocolVersion)
+    assert.are.equal(release_manifest.fingerprint(), main.banner.releaseFingerprint)
+    assert.are.equal(main.releaseHandshake, main.banner.releaseHandshake)
+    assert.are.equal("server", main.releaseHandshake.side)
+    assert.is_true(release_manifest.verify_banner_fields(main.banner).ok)
+
+    assert.is_true(main.storageScope.production)
+    assert.are.equal("production", main.storageScope.environment)
+    assert.are.equal("production", main.storageScope.testScope)
+    assert.are.equal("production", state.datastoreConfig.environment)
+    assert.are.equal("production", state.datastoreConfig.testScope)
+
+    assert.are.equal("production", main.testGates.mode)
+    assert.is_false(main.testGates.testEntriesEnabled)
+    assert.is_false(main.testGates.localBotEnabled)
+    assert.is_false(main.testGates.faultInjectionEnabled)
+    assert.is_false(main.testGates.observerModeEnabled)
+    assert.are.equal("test_mode_disabled", main.testGates.reason)
+
+    assert.is_false(main.botRunner.enabled)
+    assert.are.equal("not_studio", main.botRunner.gateReason)
+    local botResult = main.runtime:register_bot({ accountKey = "bot_probe", playerId = "bot_probe" })
+    assert.are.equal("rejected", botResult.action)
+    assert.are.equal("not_studio", botResult.reason)
+    assert.are.equal(nil, main.runtime.registry.sessionsByAccount["bot_probe"])
+
+    local faultResult = main.runtime:register_fault_injector("drop_save", function() end)
+    assert.is_false(faultResult.ok)
+    assert.is_false(faultResult.applied)
+    assert.are.equal("test_mode_disabled", faultResult.reason)
+    assert.are.equal(nil, next(main.runtime.faultInjectors))
+
+    local observeResult = main.runtime:set_observer_mode(true)
+    assert.is_false(observeResult.ok)
+    assert.is_false(observeResult.applied)
+    assert.is_false(observeResult.enabled)
+    assert.are.equal("test_mode_disabled", observeResult.reason)
+    assert.is_false(main.runtime.observerMode)
+    assert.is_nil(main.runtime.observerOptions)
+
+    assert.are.equal(state.configService, main.configBridge.configService)
+    assert.is_true(main.configBridge.lastLoad.ok)
+    assert.are.equal(1.0, main.configBridge:get_value("bountyMultiplier"))
+    assert.are.equal(state.logService, main.telemetryBridge.logService)
+    state.logService:Error("bridge smoke")
+    assert.are.equal(1, main.telemetryBridge:get_log_stats().totalCaptured)
+    assert.are.equal("delegated", main.shutdownBridge.mode)
+    assert.are.equal("datastore_bridge", main.shutdownBridge.attachResult.bindToCloseOwner)
+    assert.are.equal(1, state.datastoreBindToCloseRegistrations)
+    assert.are.equal(1, state.bindToCloseRegistrations)
+
+    state.restartSignal:emit(500, "restart", { reason = "release" })
+    assert.is_not_nil(main.shutdownBridge.lastReport)
+    assert.is_true(main.shutdownBridge.restartScheduled)
+    assert.are.equal(1, #state.bindToCloseCallbacks)
+  end)
+
+  it("Studio 默认模式同样强制关测，存档作用域仍隔离在测试档不写正式档", function()
+    local gameObject, state = make_m4_host_game({ isStudio = true })
+    local main = load_server_main(gameObject, state)
+    assert.is_false(main.storageScope.production)
+    assert.are.equal("studio_test", main.storageScope.environment)
+    assert.are.equal("m0_test", main.storageScope.testScope)
+    assert.are.equal("studio_test", state.datastoreConfig.environment)
+    assert.are.equal("m0_test", state.datastoreConfig.testScope)
+    assert.are.equal("production", main.testGates.mode)
+    assert.is_false(main.botRunner.enabled)
+    assert.are.equal("test_disabled", main.botRunner.gateReason)
+    assert.are.equal("test_mode_disabled", main.runtime:register_bot({ accountKey = "bot_studio" }).reason)
+    assert.is_false(main.runtime:register_fault_injector("fault", function() end).ok)
+    assert.is_false(main.runtime:set_observer_mode(true).ok)
+  end)
+
+  it("显式 test 模式且 Studio 隔离作用域下三类入口可达，正式作用域下即使 test 模式也拒绝", function()
+    local gameObject, state = make_m4_host_game({ isStudio = true })
+    local runtimeModule, env = load_server_runtime_module(gameObject, state)
+    local openGates = profile_schema.resolve_test_gates({
+      mode = "test",
+      isStudio = true,
+      environment = "studio_test",
+      testScope = "m0_test",
+    })
+    local instance = runtimeModule.start({ testGates = openGates })
+    assert.is_true(instance.testGates.localBotEnabled)
+    assert.is_true(instance.testGates.faultInjectionEnabled)
+    assert.is_true(instance.testGates.observerModeEnabled)
+    local faultResult = instance:register_fault_injector("drop_save", function() end)
+    assert.is_true(faultResult.ok)
+    assert.is_true(faultResult.applied)
+    assert.are.equal("function", type(instance.faultInjectors.drop_save))
+    local observeResult = instance:set_observer_mode(true, { rate = 0.5 })
+    assert.is_true(observeResult.ok)
+    assert.is_true(instance.observerMode)
+    assert.are.equal(0.5, instance.observerOptions.rate)
+    local botResult = instance:register_bot({
+      accountKey = "bot_open", playerId = "bot_open", displayName = "probe_bot",
+    })
+    assert.are_not.equal("test_mode_disabled", botResult.reason)
+    assert.are.equal("function", type(env.require))
+
+    local productionGates = profile_schema.resolve_test_gates({
+      mode = "test",
+      isStudio = true,
+      environment = "studio_test",
+      testScope = "production",
+    })
+    local secondGame, secondState = make_m4_host_game({ isStudio = true })
+    local secondRuntime = load_server_runtime_module(secondGame, secondState)
+    local blocked = secondRuntime.start({ testGates = productionGates })
+    assert.is_false(blocked.testGates.localBotEnabled)
+    assert.is_false(blocked:register_fault_injector("drop_save", function() end).ok)
+    assert.is_false(blocked:set_observer_mode(true).ok)
+    assert.are.equal("production_scope", blocked:register_bot({ accountKey = "bot_blocked" }).reason)
+  end)
+
+  it("严格握手模式：缺失或不一致清单的 sync_request 被拒且不建会话，一致时回快照并附带服务端清单", function()
+    local gameObject, state = make_m4_host_game({ isStudio = false })
+    local main = load_server_main(gameObject, state)
+
+    state.remote.OnServerEvent:emit(state.player, protocol.build_sync_request("req-missing"))
+    assert.are.equal(1, #state.clientMessages)
+    local rejectMissing = state.clientMessages[1]
+    assert.are.equal(constants.MESSAGE_TYPES.SYNC_REJECTED, rejectMissing.type)
+    assert.are.equal("req-missing", rejectMissing.requestId)
+    assert.are.equal("release_mismatch", rejectMissing.reason)
+    assert.are.equal("missing_release_handshake", rejectMissing.detail)
+    assert.is_nil(main.runtime.registry.sessionsByAccount["1001"])
+    assert.is_false(main.releaseGate.ok)
+    assert.are.equal("missing_release_handshake", main.releaseGate.reason)
+
+    local tamperedVersions = release_manifest.get_versions()
+    tamperedVersions.protocol = constants.PROTOCOL_VERSION - 1
+    local mismatchedRequest = protocol.build_sync_request("req-bad")
+    mismatchedRequest.releaseHandshake = release_manifest.build_handshake(
+      constants.SIDES.CLIENT,
+      tamperedVersions
+    )
+    state.remote.OnServerEvent:emit(state.player, mismatchedRequest)
+    assert.are.equal(2, #state.clientMessages)
+    local rejectBad = state.clientMessages[2]
+    assert.are.equal(constants.MESSAGE_TYPES.SYNC_REJECTED, rejectBad.type)
+    assert.are.equal("req-bad", rejectBad.requestId)
+    assert.are.equal("release_mismatch", rejectBad.reason)
+    assert.are.equal("release_mismatch", rejectBad.detail)
+    assert.are.equal("protocol", main.releaseGate.mismatches[1].kind)
+    assert.is_nil(main.runtime.registry.sessionsByAccount["1001"])
+
+    local validRequest = protocol.build_sync_request("req-good")
+    validRequest.releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+    state.remote.OnServerEvent:emit(state.player, validRequest)
+    assert.are.equal(3, #state.clientMessages)
+    local reply = state.clientMessages[3]
+    assert.are.equal(constants.MESSAGE_TYPES.SYNC_SNAPSHOT, reply.type)
+    assert.are.equal("req-good", reply.requestId)
+    assert.are.equal("server", reply.releaseHandshake.side)
+    assert.is_true(release_manifest.verify(main.releaseHandshake, reply.releaseHandshake).ok)
+    assert.is_true(main.releaseGate.ok)
+    assert.is_true(main.releaseGate.verified)
+    assert.is_not_nil(main.runtime.registry.sessionsByAccount["1001"])
+  end)
+end)
+
+local function make_m4_client_game()
+  local state = { sent = {} }
+  local remote = { OnClientEvent = ordered_signal() }
+  function remote:FireServer(payload)
+    state.sent[#state.sent + 1] = payload
+  end
+  local localPlayer = {
+    Character = nil,
+    CharacterAdded = ordered_signal(),
+    CharacterRemoving = ordered_signal(),
+  }
+  local services = {
+    Players = { LocalPlayer = localPlayer },
+    RunService = {
+      Heartbeat = ordered_signal(),
+      IsStudio = function() return true end,
+    },
+    ReplicatedStorage = {
+      FindFirstChild = function(_, name)
+        if name == constants.REMOTE_EVENT_NAME then
+          return remote
+        end
+        return nil
+      end,
+    },
+  }
+  local guidSeq = 0
+  local gameObject = {
+    IsLoaded = function() return true end,
+    GetService = function(_, name) return services[name] end,
+    GenerateGUID = function()
+      guidSeq = guidSeq + 1
+      return "m4-client-guid-" .. tostring(guidSeq)
+    end,
+  }
+  state.remote = remote
+  return gameObject, state
+end
+
+local function load_m4_client_main(gameObject, state)
+  local applied = {}
+  local baseHooks = {
+    onSnapshotApplied = function(_, snapshot)
+      applied[#applied + 1] = snapshot
+    end,
+  }
+  local stubs = {
+    ["client.host.ship_presentation"] = {
+      create = function() return { hooks = baseHooks } end,
+    },
+    ["client.host.reward_presenter"] = {
+      new = function() return {} end,
+      compose_runtime_hooks = function(_, hooks) return hooks end,
+    },
+    ["client.host.shop_panel"] = {
+      create = function() return {} end,
+      compose_runtime_hooks = function(_, hooks) return hooks end,
+    },
+    ["client.host.combat_hud"] = {
+      new = function() return {} end,
+      compose_runtime_hooks = function(_, hooks) return hooks end,
+    },
+    ["client.host.skill_panel"] = {
+      create = function() return {} end,
+      compose_runtime_hooks = function(_, hooks) return hooks end,
+    },
+    ["client.host.revival_panel"] = {
+      attach = function(_, hooks) return { hooks = hooks } end,
+    },
+  }
+  local env = make_host_env(gameObject, { __stubs = stubs })
+  stubs["client.host.runtime"] = load_host_module("client/host/runtime.lua", env)
+  local main = load_host_module("client/main.lua", env)
+  state.applied = applied
+  return main
+end
+
+local function build_m4_client_snapshot(requestId, peerHandshake)
+  local snapshot = protocol.build_sync_snapshot({
+    requestId = requestId,
+    recoveryStatus = constants.RECOVERY_STATUS.RECOVERING,
+    entryId = "entry-m4",
+    snapshotVersion = 1,
+    connectionEpoch = 1,
+    controllable = false,
+  })
+  snapshot.releaseHandshake = peerHandshake
+  return snapshot
+end
+
+describe("client/main (M4-B1 版本握手接入)", function()
+  it("启动横幅与首个 sync_request 均携带发布清单，协议构造函数启动后还原且后续同步请求仍带清单", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+
+    assert.are.equal("client", main.side)
+    assert.are.equal("client", main.banner.side)
+    assert.are.equal(constants.SIDES.CLIENT, main.releaseHandshake.side)
+    assert.are.equal(release_manifest.fingerprint(), main.releaseHandshake.fingerprint)
+    assert.is_true(release_manifest.verify_banner_fields(main.banner).ok)
+    assert.is_false(main.releaseGate.ok)
+    assert.is_false(main.releaseGate.verified)
+    assert.are.equal("awaiting_server_handshake", main.releaseGate.reason)
+    assert.is_not_nil(main.runtime)
+    assert.is_not_nil(main.shipPresentation)
+    assert.is_not_nil(main.shopPanel)
+    assert.is_not_nil(main.combatHud)
+    assert.is_not_nil(main.rewardPresenter)
+    assert.is_not_nil(main.skillPanel)
+    assert.is_not_nil(main.revivalPanel)
+
+    assert.are.equal(1, #state.sent)
+    local first = state.sent[1]
+    assert.are.equal(constants.MESSAGE_TYPES.SYNC_REQUEST, first.type)
+    assert.is_table(first.releaseHandshake)
+    assert.are.equal("client", first.releaseHandshake.side)
+    assert.is_true(release_manifest.verify(main.releaseHandshake, first.releaseHandshake).ok)
+
+    local plain = protocol.build_sync_request("req-after-boot")
+    assert.is_nil(plain.releaseHandshake)
+    main.runtime:send_message(plain)
+    assert.are.equal(2, #state.sent)
+    assert.are.equal(main.releaseHandshake, state.sent[2].releaseHandshake)
+  end)
+
+  it("服务端快照清单一致时握手通过并正常应用快照", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+    local requestId = state.sent[1].requestId
+    local serverHandshake = release_manifest.build_handshake(constants.SIDES.SERVER)
+
+    state.remote.OnClientEvent:emit(build_m4_client_snapshot(requestId, serverHandshake))
+
+    assert.is_true(main.releaseGate.ok)
+    assert.is_true(main.releaseGate.verified)
+    assert.is_nil(main.releaseGate.reason)
+    assert.are.equal(0, #main.releaseGate.mismatches)
+    assert.are.equal(1, #state.applied)
+    assert.are.equal("entry-m4", state.applied[1].entryId)
+    assert.is_falsy(main.runtime.stopped)
+  end)
+
+  it("服务端快照清单任一版本不一致时拒绝并停止运行时且不应用快照", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+    local requestId = state.sent[1].requestId
+    local tamperedVersions = release_manifest.get_versions()
+    tamperedVersions.build = constants.BUILD_TAG .. "-tampered"
+    local badHandshake = release_manifest.build_handshake(constants.SIDES.SERVER, tamperedVersions)
+
+    state.remote.OnClientEvent:emit(build_m4_client_snapshot(requestId, badHandshake))
+
+    assert.is_false(main.releaseGate.ok)
+    assert.is_false(main.releaseGate.verified)
+    assert.are.equal("release_mismatch", main.releaseGate.reason)
+    assert.are.equal("build", main.releaseGate.mismatches[1].kind)
+    assert.are.equal(constants.BUILD_TAG, main.releaseGate.mismatches[1].localValue)
+    assert.are.equal(constants.BUILD_TAG .. "-tampered", main.releaseGate.mismatches[1].peerValue)
+    assert.is_true(main.runtime.stopped)
+    assert.are.equal(0, #state.applied)
+  end)
+
+  it("服务端快照缺失发布清单时拒绝并停止运行时且不应用快照", function()
+    local gameObject, state = make_m4_client_game()
+    local main = load_m4_client_main(gameObject, state)
+    local requestId = state.sent[1].requestId
+
+    state.remote.OnClientEvent:emit(build_m4_client_snapshot(requestId, nil))
+
+    assert.is_false(main.releaseGate.ok)
+    assert.is_false(main.releaseGate.verified)
+    assert.are.equal("missing_release_handshake", main.releaseGate.reason)
+    assert.is_true(main.runtime.stopped)
+    assert.are.equal(0, #state.applied)
+  end)
+end)

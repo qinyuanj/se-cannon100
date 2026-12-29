@@ -1,6 +1,7 @@
 -- 服务端引擎薄装配层：严格按「建 RemoteEvent 并绑定接收 → 平台回调 → 玩家加入/离开 → GetPlayers 补齐」启动。
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
+local release_manifest = require("common.domain.release_manifest")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
@@ -13,6 +14,18 @@ local sea = require("common.protocol.sea_protocol")
 local sea_rankings = require("server.host.sea_rankings")
 
 local runtime = {}
+
+runtime.DEFAULT_TEST_GATE_MODE = schema.DEFAULT_TEST_GATE_MODE
+runtime.TEST_GATE_MODES = schema.TEST_GATE_MODES
+
+function runtime.resolve_storage_scope(params)
+  return schema.resolve_storage_scope(params)
+end
+
+function runtime.resolve_test_gates(params)
+  return schema.resolve_test_gates(params)
+end
+
 local safe_call = host_utils.safe_call
 local disconnect_list = host_utils.disconnect_list
 
@@ -71,6 +84,33 @@ function runtime.start(hooks)
     playSessionId = playSessionId,
     runId = runId,
   })
+  local releaseHandshake = release_manifest.attach_to_banner(banner, constants.SIDES.SERVER)
+  local requireReleaseHandshake = activeHooks.requireReleaseHandshake == true
+  local configuredGates = type(activeHooks.testGates) == "table" and activeHooks.testGates or nil
+  local testGates
+  if configuredGates ~= nil then
+    -- 关测开关接入后，机器人与故障/观察入口必须同时满足显式 test 模式与 Studio 运行。
+    testGates = {
+      mode = configuredGates.mode,
+      productionScope = configuredGates.productionScope == true,
+      testEntriesEnabled = configuredGates.testEntriesEnabled == true,
+      localBotEnabled = configuredGates.localBotEnabled == true and isStudio,
+      faultInjectionEnabled = configuredGates.faultInjectionEnabled == true and isStudio,
+      observerModeEnabled = configuredGates.observerModeEnabled == true and isStudio,
+      reason = configuredGates.reason,
+    }
+  else
+    -- 兼容未接入关测开关的旧宿主与离线夹具：保持原有 Studio 机器人行为，故障注入与观察模式默认关闭。
+    testGates = {
+      mode = "legacy",
+      productionScope = false,
+      testEntriesEnabled = false,
+      localBotEnabled = isStudio,
+      faultInjectionEnabled = false,
+      observerModeEnabled = false,
+      reason = nil,
+    }
+  end
   print(protocol.format_runtime_banner(banner))
 
   local spawnPoints = read_spawn_points(world)
@@ -105,6 +145,19 @@ function runtime.start(hooks)
   local instance = {
     side = constants.SIDES.SERVER,
     banner = banner,
+    releaseHandshake = releaseHandshake,
+    requireReleaseHandshake = requireReleaseHandshake,
+    releaseGate = {
+      ok = true,
+      verified = false,
+      reason = nil,
+      mismatches = {},
+      mode = requireReleaseHandshake and "strict" or "compat",
+    },
+    testGates = testGates,
+    faultInjectors = {},
+    observerMode = false,
+    observerOptions = nil,
     registry = registry,
     areaState = field,
     effectsByAccount = fighting and fighting.effects.byAccount,
@@ -119,6 +172,49 @@ function runtime.start(hooks)
     remoteEvent = nil,
     connectionSeq = 0,
   }
+
+  function instance:verify_peer_release(peer)
+    local verdict = release_manifest.verify(self.releaseHandshake, peer)
+    self.releaseGate.ok = verdict.ok
+    self.releaseGate.verified = verdict.ok == true
+    self.releaseGate.reason = verdict.reason
+    self.releaseGate.mismatches = verdict.mismatches or {}
+    self.releaseGate.peerFingerprint = verdict.peerFingerprint
+    return verdict
+  end
+
+  -- 故障注入入口与本地机器人共用同一关测门控；正式模式下拒绝且不留下任何注入器状态。
+  function instance:register_fault_injector(name, injector)
+    if self.testGates.faultInjectionEnabled ~= true then
+      return {
+        ok = false,
+        applied = false,
+        reason = self.testGates.reason or "test_disabled",
+      }
+    end
+    if type(name) ~= "string" or #name == 0 or type(injector) ~= "function" then
+      return { ok = false, applied = false, reason = "invalid_fault_injector" }
+    end
+    if self.faultInjectors[name] ~= nil then
+      return { ok = false, applied = false, reason = "duplicate_fault_injector" }
+    end
+    self.faultInjectors[name] = injector
+    return { ok = true, applied = true, name = name }
+  end
+
+  function instance:set_observer_mode(enabled, options)
+    if self.testGates.observerModeEnabled ~= true then
+      return {
+        ok = false,
+        applied = false,
+        enabled = self.observerMode,
+        reason = self.testGates.reason or "test_disabled",
+      }
+    end
+    self.observerMode = enabled == true
+    self.observerOptions = self.observerMode and (type(options) == "table" and options or {}) or nil
+    return { ok = true, applied = true, enabled = self.observerMode }
+  end
 
   local function server_now()
     return host_utils.server_now(world)
@@ -670,6 +766,23 @@ function runtime.start(hooks)
     instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
       function(player, payload)
         if not player or retiredPlayers[player] then return end
+        local payloadType = type(payload) == "table" and payload.type or nil
+        local peerHandshake = type(payload) == "table" and payload.releaseHandshake or nil
+        local requireForThisMessage = requireReleaseHandshake and payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST
+        if peerHandshake ~= nil or requireForThisMessage then
+          local verdict = instance:verify_peer_release(peerHandshake)
+          if not verdict.ok then
+            safe_call(instance.hooks.onReleaseRejected, instance, player, verdict, payload)
+            if payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST and type(payload.requestId) == "string"
+              and #payload.requestId > 0 then
+              remote:FireClient(
+                player,
+                protocol.build_sync_rejected(payload.requestId, "release_mismatch", verdict.reason)
+              )
+            end
+            return
+          end
+        end
         local accountKey = tostring(player.UserId)
         local bound = instance.playersByAccount[accountKey]
         if bound ~= player then
@@ -777,6 +890,9 @@ function runtime.start(hooks)
           end
         end
         if result.message then
+          if result.action == "snapshot" and (requireReleaseHandshake or peerHandshake ~= nil) then
+            result.message.releaseHandshake = instance.releaseHandshake
+          end
           remote:FireClient(player, result.message)
           if result.action == "snapshot" and result.session then
             if activeHooks.social then activeHooks.social:enter(instance, player, result.session) end
@@ -941,6 +1057,12 @@ function runtime.start(hooks)
       return {
         action = "rejected",
         reason = "not_studio",
+      }
+    end
+    if self.testGates.localBotEnabled ~= true then
+      return {
+        action = "rejected",
+        reason = self.testGates.reason or "test_disabled",
       }
     end
     local result = session_registry.register_player(self.registry, {

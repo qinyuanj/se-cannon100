@@ -1,6 +1,7 @@
 local signal = require("tests.support.ordered_signal")
 local ship_fixture = require("tests.support.ship_probe_fixture")
 local constants = require("common.core.constants")
+local release_manifest = require("common.domain.release_manifest")
 local vec = ship_fixture.vector
 local clone_tree
 local screen_position
@@ -323,6 +324,8 @@ local function start(width, height)
     entryId = "entry", voyageId = "v1", connectionEpoch = 1, controllable = true, recoveryStatus = "ready",
     shipPosition = { x = 50, y = 0, z = 50 }, shipHeadingDeg = 0,
     combat = { hp = 500, maxHp = 500, ammoId = 1, ownedAmmo = { 1 }, cooldowns = {}, hullTier = 1 },
+    -- 真实服务端快照现携带发布清单，离线场景按同一协议回放以验证握手通过的正常路径。
+    releaseHandshake = release_manifest.build_handshake(constants.SIDES.SERVER),
   }
   function scene:apply()
     runtime.syncState.currentSnapshot = self.snapshot
