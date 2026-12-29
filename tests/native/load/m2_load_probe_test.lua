@@ -1238,4 +1238,95 @@ describe("样板负载 PC 探针", function()
     assert.is_true(fired.autoCannon > 0 and fired.autoTorpedo > 0 and fired.hits > 0)
     assert.equal("true", closed.cleaned)
   end)
+
+  it("五岛四港下满阶压测统计港外舰数不误计他港在港船，且非东港复活船从自身港口出港", function()
+    local sea_map = require("common.domain.sea_map")
+    local multiScene = sea_map.get_scene()
+    local combat_geometry = require("server.rules.combat_geometry")
+    local bus = fixture.start_bus({
+      scope = "m1_contest_loadmulti",
+      scene = multiScene,
+      profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
+    })
+    local player = bus:register_player({ x = 123.5, y = 0, z = 64 })
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bus.profileBridge, true, false)
+    local store = bus.profileBridge.store
+    local acquired = store:acquire_entry({
+      accountKey = player.accountKey, actorKind = player.actorKind, entryId = player.entryId, ownerId = "owner",
+    }, bus.now)
+    assert.is_true(acquired.ok)
+    registry.apply_profile(bus.runtime.registry, player.accountKey, player.entryId, acquired.profile)
+    local main = {
+      runtime = bus.runtime, profileBridge = bus.profileBridge, profileStore = store,
+      shipBody = bus.shipBody, routeTracker = bus.routeTracker,
+      entitlementLedger = ledger.new({ envCatalog = catalog.build_environment_catalog("studio_test"), profileStore = store }),
+    }
+    function bus.shipBody:list_ship_poses() return controls.list_ships(bus.controller) end
+    local original = bus.world.GetDescendants
+    function bus.world:GetDescendants()
+      local units = original(self)
+      for _, ship in ipairs(bus.shipBody:list_ship_poses()) do
+        units[#units + 1] = { Name = "m0_ship_" .. ship.voyageId }
+      end
+      return units
+    end
+    local env = setmetatable({
+      game = bus.gameObject, print = function() end,
+      require = function(name)
+        if name == "server.main" then return main end
+        if name == "server.host.bot_runner" then return bus.modules.bot_runner end
+        return require(name)
+      end,
+    }, { __index = _G })
+    assert(loadfile("tools/e2e/m2_load_probe.lua", "t", env))()
+    local probe = main.loadProbe
+    local function read()
+      local fields = {}
+      for k, v in probe.read():gmatch("([%w_]+)=([^%s]+)") do fields[k] = tonumber(v) or v end
+      return fields
+    end
+    probe.start(8)
+    -- 首批机器人在北/南/西港内刚建船时，outside 只能计港外实连船 1 艘，不得把非东港内船误计为港外。
+    bus:frame(0.1)
+    bus:frame(0.1)
+    local spawning = read()
+    assert.is_true(spawning.ships >= 2)
+    assert.equal(1, spawning.outside)
+    for _ = 1, 500 do
+      bus:frame(0.1)
+      if read().phase == "formed" then break end
+    end
+    local formed = read()
+    assert.equal("formed", formed.phase, probe.read())
+    assert.equal(8, formed.outside)
+    assert.equal(100, formed.capacity)
+    probe.fire(true)
+    for _ = 1, 30 do bus:frame(0.1) end
+    probe.aim(true)
+    -- 强制把北港复活场景演练出来：等待有船沉没并复活出港，核对非东港复活船不会撞港且能重出港外。
+    local northHarbor = multiScene.harborByDir.north
+    local nonEastRespawned = false
+    for _ = 1, 900 do
+      bus:frame(0.1)
+      local state = read()
+      for _, ship in ipairs(bus.shipBody:list_ship_poses()) do
+        if ship.accountKey ~= player.accountKey and combat_geometry.harbor_at(multiScene, ship.position) == northHarbor then
+          nonEastRespawned = true
+        end
+      end
+      if state.redepartures > 0 and nonEastRespawned then break end
+    end
+    local after = read()
+    assert.is_true(nonEastRespawned, "四港测试应真实覆盖非东港船复活过程")
+    assert.is_true(after.redepartures > 0, "四港复活机器人应按各自所在港口出港")
+    probe.stop()
+    bus:flush_tasks()
+    for _ = 1, 60 do
+      if read().cleaned == "true" then break end
+      bus:frame(0.1)
+    end
+    local closed = read()
+    assert.equal("true", closed.cleaned, probe.read())
+    assert.equal(100, closed.capacity)
+  end)
 end)

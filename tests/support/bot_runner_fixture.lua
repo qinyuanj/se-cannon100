@@ -117,7 +117,8 @@ local function start_bus(options)
     throttleWindowSeconds = opts.throttleWindowSeconds or 0,
   })
   local routeTracker = modules.route_tracker.new({ profileBridge = profileBridge })
-  local controller = ship_control.new({ seaBounds = scene.sea })
+  local activeScene = type(opts.scene) == "table" and opts.scene or scene
+  local controller = ship_control.new({ seaBounds = activeScene.sea })
   local shipBody = {
     controller = controller,
     get_ship_pose = function(_, accountKey)
@@ -130,7 +131,7 @@ local function start_bus(options)
   bus.controller = controller
 
   local combatHooks = {
-    scene = scene,
+    scene = activeScene,
     sweep = opts.sweep or function() end,
   }
   if opts.pickups then

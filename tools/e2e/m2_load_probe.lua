@@ -12,7 +12,7 @@ local combat = require("common.protocol.combat_protocol")
 local aim = require("server.rules.auto_aim")
 local selectTarget = aim.select_target
 local battle = require("server.rules.battle")
-local geometry = require("common.domain.harbor_geometry")
+local geometry = require("server.rules.combat_geometry")
 local catalog = require("common.core.catalog")
 local schema = require("server.rules.profile_schema")
 local prefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX
@@ -142,19 +142,22 @@ local function resume_battle(boat, index, at)
   if boat.deathId and position then
     boat.deathId, boat.refresh = nil, at
     stats.respawns = stats.respawns + 1
-    local east = position.x > reg.harbor.center.x
-    local north = position.z > reg.harbor.center.z or position.z == reg.harbor.center.z and index % 2 == 0
-    local gate = reg.harbor.gates[east and (north and 2 or 3) or (north and 1 or 4)]
-    boat.gate = { x = (gate.a.x + gate.b.x) / 2, z = (gate.a.z + gate.b.z) / 2 }
+    local harbor = geometry.harbor_at(reg.scene or reg.harbor, position) or reg.harbor
+    boat.harbor = harbor
+    local east = position.x > harbor.center.x
+    local north = position.z > harbor.center.z or position.z == harbor.center.z and index % 2 == 0
+    local gate = harbor.gates[east and (north and 2 or 3) or (north and 1 or 4)]
+    boat.gate = geometry.gate_center(gate)
   end
   if not boat.gate or at < boat.refresh then return end
-  local center = reg.harbor.center
+  local harbor = boat.harbor or reg.harbor
+  local center = harbor.center
   local dx, dz = boat.gate.x - position.x, boat.gate.z - position.z
-  if not geometry.in_harbor(reg.harbor, position) then
+  if not geometry.in_harbor(harbor, position) then
     dx, dz = position.x - center.x, position.z - center.z
     if dx * dx + dz * dz >= RETURN_DISTANCE ^ 2 then
       assert(batch.runner:submit_stop(boat.key).accepted)
-      boat.gate = nil
+      boat.gate, boat.harbor = nil, nil
       stats.redepartures = stats.redepartures + 1
       return
     end
@@ -425,7 +428,7 @@ function read_sample()
   local at = stopped or now()
   local ships, outside, units = main.shipBody:list_ship_poses(), 0, 0
   for _, ship in ipairs(ships) do
-    if not geometry.in_harbor(reg.harbor, ship.position) then outside = outside + 1 end
+    if not geometry.in_harbor(reg.scene or reg.harbor, ship.position) then outside = outside + 1 end
   end
   for _, unit in ipairs(world:GetDescendants()) do
     if type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix then units = units + 1 end

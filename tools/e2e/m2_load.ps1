@@ -241,7 +241,9 @@ function Invoke-M2Load {
     Move-C3Ship A 123.5 64
     Read-DuelProbe server m2_load_probe | Out-Null
     $serverProbeLoaded = $true
-    Read-M2Load | Out-Null
+    $baseline = Read-M2Load
+    $baselineCapacity = [int]$baseline.capacity
+    $expectedFormedCapacity = [Math]::Max($baselineCapacity, $size)
     Read-DuelProbe client m2_load_client | Out-Null
     $clientProbeLoaded = $true
     if ($FullTier) { Read-M2View startLog | Out-Null }
@@ -254,8 +256,11 @@ function Invoke-M2Load {
       Start-Sleep -Seconds 1
     } "分泊出港未完成" 420
     Save-C3Step formed $formed
-    foreach ($key in "outside","ships","units","capacity","occupied","created") {
+    foreach ($key in "outside","ships","units","occupied","created") {
       if ([int]$formed[$key] -ne $size) { throw "集结时 $key 异常 $($formed[$key])" }
+    }
+    if ([int]$formed.capacity -ne $expectedFormedCapacity) {
+      throw "集结时 capacity 异常 $($formed.capacity)，预期 $expectedFormedCapacity"
     }
     if ($FullTier -and [int]$formed.fullShips -ne $size) { throw "满阶舰数量异常" }
     $report.loadWindows.sailing = Read-M1Metrics $metricsHandle -Split
@@ -275,14 +280,14 @@ function Invoke-M2Load {
     } "首轮弹道未结算" 60 | Out-Null
     $report.loadWindows.volley = Read-M1Metrics $metricsHandle -Split
     Save-M2Checkpoint volleyResolved
-    $aim = Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))"
-    Save-M2Checkpoint aimRequested
     if ($FullTier) {
       Move-C3Ship A 120 67
       Save-M2Checkpoint steeringComplete
-      # 八船局实连船与最近的对手互射，约 12 秒后首批沉船。在拍照前完成同一航次的两次操船。
-      if ($size -eq $smallFleetShips) { Confirm-M2Steering @steering }
     }
+    $aim = Read-M2Load "aim($($FullTier.ToString().ToLowerInvariant()))"
+    Save-M2Checkpoint aimRequested
+    # 八船局实连船与最近的对手互射，约 12 秒后首批沉船。在拍照前完成同一航次的两次操船。
+    if ($FullTier -and $size -eq $smallFleetShips) { Confirm-M2Steering @steering }
     $impact = Wait-Duel {
       $view = Read-M2View -Sample $aim
       if ([int]$view.damageTexts -gt 0 -and $view.sample -ne "none") { return $view }
@@ -408,6 +413,6 @@ function Invoke-M2Load {
     }
   }
   $report.load = $closed
-  $report.c3.passed = $closed.capacity -eq "2" -and $closed.occupied -eq "1" -and $closed.error -eq "none"
+  $report.c3.passed = $closed.capacity -eq "$baselineCapacity" -and $closed.occupied -eq "1" -and $closed.error -eq "none"
   Assert-M2SteadyReadBudget
 }

@@ -43,7 +43,7 @@ try {
       & pwsh -NoProfile -File "$PSScriptRoot/m0_smoke.ps1" @options
       if ($LASTEXITCODE -ne 0) { throw "Load$count 失败，检查 $folder/summary.json" }
     } finally {
-      Install-M1Build $repo | Out-Null
+      Install-M1Build $repo -Restore | Out-Null
     }
   }
 } finally {

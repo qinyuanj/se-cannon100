@@ -44,7 +44,8 @@ local MIN_WARMUP_PROJECTILES = 40
 local PROJECTILE_IDLE_SECONDS = 10
 local EFFECT_IDLE_SECONDS = 2
 local SHIP_IDLE_SECONDS = 30
-local MAX_IDLE_SHIP_MODELS = 16
+-- #97 百舰密集交火可同时有超过半数七阶舰阵亡待复活，复用池上限对齐满员容量，避免复活同步重加载 242 子件预设卡顿。
+local MAX_IDLE_SHIP_MODELS = 100
 local STOP_DESTROY_RETRIES = 2
 local STAGING_Y_METERS = -500
 

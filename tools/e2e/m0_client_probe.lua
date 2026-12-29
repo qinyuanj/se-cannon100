@@ -64,9 +64,9 @@ local function visible_color(color)
   return color and color.a > 255 * MIN_VISIBLE_OPACITY
 end
 
-local function check_control(node, root, screen, kind)
+local function check_control(node, root, screen, kind, allowHiddenRoot)
   if not node then return "shop_control_missing" end
-  if not node.Visible then return "shop_hidden" end
+  if not node.Visible and not (kind == "root" and allowHiddenRoot) then return "shop_hidden" end
   if node.Opacity <= MIN_VISIBLE_OPACITY then return "shop_transparent" end
   if kind == "root" then
     if not fits(node, screen) then return "shop_root_outside" end
@@ -138,9 +138,15 @@ local function run_probe()
     { "diamondBuy", diamond.buyButton, "button" },
   }
   if childCount < #controls - 1 then fail("shop_children_missing") end
+  -- #78 M3 主屏接管商城入口后，同步就绪的旧样品商店根默认收起，此时要求 M3 主屏已构建且可见。
+  local hud = main.combatHud
+  local m3HudReady = type(shop.onShopChanged) == "function"
+    and type(hud) == "table" and hud.uiBuilt == true
+    and hud.rootNode ~= nil and hud.rootNode.Name == "panel_m3HudRoot"
+    and hud.rootNode.Visible == true
   local validControls = 0
   for _, control in ipairs(controls) do
-    local issue = check_control(control[2], root, screen, control[3])
+    local issue = check_control(control[2], root, screen, control[3], m3HudReady)
     if issue then
       fail(issue .. ":" .. control[1])
     else
