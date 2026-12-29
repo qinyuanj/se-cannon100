@@ -5,6 +5,7 @@ local BootContextMethods = {}
 BootContextMethods.__index = BootContextMethods
 
 local fallbackGuidSeq = 0
+local trustedIdentities = setmetatable({}, { __mode = "k" })
 
 local function safe_get_service(gameObject, name)
   if type(gameObject) ~= "table" and type(gameObject) ~= "userdata" then
@@ -79,14 +80,40 @@ function boot_context.probe(gameObject)
     jobId = jobId,
     services = {},
   }
+  trustedIdentities[context] = {
+    isStudio = isStudio,
+    hostIdentity = hostIdentity,
+    hostReason = hostReason,
+  }
   return setmetatable(context, BootContextMethods)
 end
 
+function boot_context.trusted_identity(context)
+  if type(context) ~= "table" then
+    return nil
+  end
+  local identity = trustedIdentities[context]
+  if identity == nil then
+    return nil
+  end
+  return {
+    isStudio = identity.isStudio,
+    hostIdentity = identity.hostIdentity,
+    hostReason = identity.hostReason,
+  }
+end
+
 function boot_context.resolve(context, gameObject)
-  if type(context) == "table" and context._isBootContext == true then
+  if type(context) == "table" and trustedIdentities[context] ~= nil then
     return context
   end
-  return boot_context.probe(gameObject or context)
+  if gameObject ~= nil then
+    return boot_context.probe(gameObject)
+  end
+  if type(context) == "table" then
+    return boot_context.probe(context)
+  end
+  return boot_context.probe(nil)
 end
 
 function BootContextMethods:get_service(name)

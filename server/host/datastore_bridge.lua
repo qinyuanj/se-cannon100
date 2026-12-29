@@ -43,11 +43,17 @@ local function classify_unresolved_reason(reason)
 end
 
 local function requests_production_scope(testScope, context)
-  if profile_schema.is_production_scope({ testScope = testScope }) then
+  -- 缺失或空作用域按生产/默认作用域处理，未确认宿主上必须拒绝。
+  if type(testScope) ~= "string" or #testScope == 0
+    or profile_schema.is_production_scope({ testScope = testScope }) then
     return true
   end
   if type(context) ~= "table" then
     return false
+  end
+  if context.testScope ~= nil
+    and (type(context.testScope) ~= "string" or #context.testScope == 0) then
+    return true
   end
   if profile_schema.is_production_scope({
     production = context.production,
@@ -57,7 +63,12 @@ local function requests_production_scope(testScope, context)
   }) then
     return true
   end
-  return type(context.storageScope) == "table" and profile_schema.is_production_scope(context.storageScope)
+  if type(context.storageScope) == "table" then
+    local scope = context.storageScope
+    return type(scope.testScope) ~= "string" or #scope.testScope == 0
+      or profile_schema.is_production_scope(scope)
+  end
+  return false
 end
 
 local function validate_datastore_open_scope(testScope, context)
@@ -66,9 +77,10 @@ local function validate_datastore_open_scope(testScope, context)
   end
   local hostIdentity = nil
   local isStudio = nil
-  if type(context) == "table" then
-    hostIdentity = context.hostIdentity
-    isStudio = context.isStudio
+  local identity = boot_context.trusted_identity(context)
+  if identity ~= nil then
+    hostIdentity = identity.hostIdentity
+    isStudio = identity.isStudio
   end
   if hostIdentity == "server" and isStudio == false then
     return true, nil
@@ -145,11 +157,17 @@ datastore_bridge.open_se_datastore_handle = open_se_datastore_handle
 function datastore_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
   local context = boot_context.resolve(cfg.bootContext, cfg.game or game)
+  local trusted = boot_context.trusted_identity(context)
+  local contextHostIdentity = trusted and trusted.hostIdentity or "unknown"
+  local contextIsStudio = nil
+  if trusted ~= nil then
+    contextIsStudio = trusted.isStudio
+  end
   local world = context.world
   local taskService = context:get_service("Task")
   local placeId = context:place_id()
   local mapId = cfg.mapId or ((type(placeId) == "string" and #placeId > 0) and placeId or profile_schema.DEFAULT_MAP_ID)
-  local hostConfirmedProduction = context.hostIdentity == "server" and context.isStudio == false
+  local hostConfirmedProduction = contextHostIdentity == "server" and contextIsStudio == false
   local storageScope = cfg.storageScope
   local validScope = type(storageScope) == "table"
     and type(storageScope.production) == "boolean"
@@ -165,7 +183,7 @@ function datastore_bridge.new(config)
         mode = cfg.mode or "explicit",
         production = false,
         environment = explicitEnvironment
-          or (context.isStudio == true and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT),
+          or (contextIsStudio == true and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT),
         testScope = explicitScope or profile_schema.DEFAULT_TEST_SCOPE,
         dataStoreName = cfg.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
         reason = "explicit_isolation",
@@ -173,8 +191,8 @@ function datastore_bridge.new(config)
     else
       storageScope = profile_schema.resolve_storage_scope({
         mode = cfg.mode or cfg.testGateMode,
-        isStudio = context.isStudio,
-        hostIdentity = context.hostIdentity,
+        isStudio = contextIsStudio,
+        hostIdentity = contextHostIdentity,
       })
     end
   end
@@ -192,7 +210,7 @@ function datastore_bridge.new(config)
       storageScope = {
         mode = storageScope.mode or cfg.mode or cfg.testGateMode,
         production = false,
-        environment = context.isStudio == true and profile_schema.DEFAULT_ENVIRONMENT
+        environment = contextIsStudio == true and profile_schema.DEFAULT_ENVIRONMENT
           or profile_schema.SERVER_TEST_ENVIRONMENT,
         testScope = profile_schema.DEFAULT_TEST_SCOPE,
         dataStoreName = storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
@@ -206,8 +224,8 @@ function datastore_bridge.new(config)
   local testAccountAlias = cfg.testAccountAlias or profile_schema.DEFAULT_TEST_ACCOUNT_ALIAS
   local testGates = profile_schema.resolve_test_gates({
     mode = cfg.mode or cfg.testGateMode,
-    isStudio = context.isStudio,
-    hostIdentity = context.hostIdentity,
+    isStudio = contextIsStudio,
+    hostIdentity = contextHostIdentity,
     storageScope = storageScope,
   })
   -- SE 的普通读写配额使用 60 秒固定窗，本地按服务端时间分桶。
@@ -275,6 +293,8 @@ function datastore_bridge.new(config)
     closeGeneration = 0,
     lastCloseReport = nil,
     leaveWriteDeadlines = {},
+    leaveSaveReceipts = {},
+    persistedDeathIds = {},
   }
   setmetatable(bridge, BridgeMethods)
   bridge.store = profile_store.new({
@@ -568,6 +588,101 @@ function BridgeMethods:_notify_save_listeners(taskKey, result)
   end
 end
 
+local function collect_persisted_death_ids(profile, into)
+  if type(profile) ~= "table" then
+    return
+  end
+  local pending = profile.pendingDeath
+  if type(pending) == "table" and type(pending.deathId) == "string" and #pending.deathId > 0 then
+    into[pending.deathId] = true
+  end
+  for _, death in ipairs(profile.deathHistory or {}) do
+    if type(death) == "table" and type(death.deathId) == "string" and #death.deathId > 0 then
+      into[death.deathId] = true
+    end
+  end
+end
+
+local function receipt_profile(result)
+  if type(result) ~= "table" then
+    return nil
+  end
+  if result.ok == true and type(result.profile) == "table" then
+    return result.profile
+  end
+  local releaseOutcome = result.releaseOutcome
+  if type(releaseOutcome) == "table" and releaseOutcome.ok == true
+    and type(releaseOutcome.profile) == "table" then
+    return releaseOutcome.profile
+  end
+  return nil
+end
+
+function BridgeMethods:_record_leave_save_receipt(accountKey, result)
+  if type(accountKey) ~= "string" or type(result) ~= "table" then
+    return
+  end
+  local profile = receipt_profile(result)
+  if profile == nil then
+    return
+  end
+  local deathIds = {}
+  collect_persisted_death_ids(profile, deathIds)
+  if next(deathIds) == nil then
+    return
+  end
+  local persisted = self.persistedDeathIds[accountKey]
+  if persisted == nil then
+    persisted = {}
+    self.persistedDeathIds[accountKey] = persisted
+  end
+  for deathId in pairs(deathIds) do
+    persisted[deathId] = true
+  end
+end
+
+function BridgeMethods:was_death_persisted(accountKey, deathId)
+  if type(accountKey) ~= "string" or type(deathId) ~= "string" then
+    return false
+  end
+  local persisted = self.persistedDeathIds[accountKey]
+  return persisted ~= nil and persisted[deathId] == true
+end
+
+function BridgeMethods:has_persisted_death(accountKey, deathId)
+  return self:was_death_persisted(accountKey, deathId)
+end
+
+function BridgeMethods:_completed_leave_save_outcome(taskKey)
+  local receipt = self.leaveSaveReceipts[taskKey]
+  if type(receipt) == "table" then
+    return receipt
+  end
+  local done = self.store.completedSaveTasks and self.store.completedSaveTasks[taskKey]
+  if type(done) ~= "table" then
+    return nil
+  end
+  if done.ok == true then
+    return {
+      ok = true,
+      status = profile_schema.COMMIT_STATUS.COMMITTED,
+      reason = done.reason,
+    }
+  end
+  if done.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = done.reason or "cancelled",
+    }
+  end
+  return {
+    ok = false,
+    status = done.status or profile_schema.COMMIT_STATUS.UNKNOWN,
+    reason = done.reason,
+  }
+end
+
 function BridgeMethods:on_leave_save_settled(accountKey, entryId, callback)
   if type(callback) ~= "function" then
     return
@@ -787,6 +902,10 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
     self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
       local failure = priorFailure or finish(cleanup, beforeRelease)
       local result = release_with_retry(self, taskInfo, failure)
+      if type(result) == "table" then
+        self.leaveSaveReceipts[taskInfo.taskKey] = result
+        self:_record_leave_save_receipt(cleanup.accountKey, result)
+      end
       self.inFlightSaveTasks[taskInfo.taskKey] = nil
       self:_notify_save_listeners(taskInfo.taskKey, result)
     end)
@@ -889,8 +1008,18 @@ function BridgeMethods:bind_to_close(runtimeInstance)
         if not task then
           return { status = shutdown_orchestrator.TASK_STATUS.CANCELLED, reason = "missing_task" }
         end
+        local completedOutcome = self:_completed_leave_save_outcome(task.taskKey)
+        if completedOutcome ~= nil then
+          self:_record_leave_save_receipt(task.accountKey, completedOutcome)
+          return completedOutcome
+        end
         if task.taskKey ~= self.store:leave_task_key(task.accountKey, task.entryId) then
-          return self.store:run_leave_save_task(task.taskKey, self:_now())
+          local result = self.store:run_leave_save_task(task.taskKey, self:_now())
+          if type(result) == "table" then
+            self.leaveSaveReceipts[task.taskKey] = result
+            self:_record_leave_save_receipt(task.accountKey, result)
+          end
+          return result
         end
         local finishedSync, syncResult = false, nil
         self:schedule_leave_save(task, function(result)

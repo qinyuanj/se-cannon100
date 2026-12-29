@@ -15,6 +15,7 @@ local default_rewards = require("common.domain.rewards")
 local default_activity_catalog = require("common.domain.activity_catalog")
 local default_ballistics = require("common.domain.ballistics")
 local default_scene_config = require("common.domain.scene_config")
+local default_sea_map = require("common.domain.sea_map")
 local default_route_config = require("common.domain.route_config")
 local default_harbor_geometry = require("common.domain.harbor_geometry")
 local default_history_rank_schema = require("common.domain.history_rank_schema")
@@ -71,6 +72,8 @@ local VERSION_KIND_TYPES = {
 local FNV_OFFSET_BASIS = 2166136261
 local FNV_PRIME = 16777619
 local FNV_MASK = 0xFFFFFFFF
+local MULTI_LEVEL_PROBE_QUARTERS = 20000
+local MULTI_LEVEL_FRACTION_NUMERATOR = 10
 
 local function fnv1a(text, seed)
   local hash = seed or FNV_OFFSET_BASIS
@@ -245,6 +248,7 @@ function release_manifest.collect_design_snapshot(sources)
   local activity_catalog = src.activity_catalog or default_activity_catalog
   local ballistics = src.ballistics or default_ballistics
   local scene_config = src.scene_config or default_scene_config
+  local sea_map = src.sea_map or default_sea_map
   local route_config = src.route_config or default_route_config
   local harbor_geometry = src.harbor_geometry or default_harbor_geometry
   local history_rank_schema = src.history_rank_schema or default_history_rank_schema
@@ -262,6 +266,7 @@ function release_manifest.collect_design_snapshot(sources)
     growth_behavior = {},
     ballistics_behavior = {},
     scene = {},
+    sea_map = {},
     route = {},
     harbor_geometry = {},
     history_rank_behavior = {},
@@ -273,6 +278,7 @@ function release_manifest.collect_design_snapshot(sources)
     rewards_public = snapshot_public_module(rewards),
     ballistics_public = snapshot_public_module(ballistics),
     scene_config_public = snapshot_public_module(scene_config),
+    sea_map_public = snapshot_public_module(sea_map),
     route_config_public = snapshot_public_module(route_config),
     harbor_geometry_public = snapshot_public_module(harbor_geometry),
     history_rank_schema = snapshot_public_module(history_rank_schema),
@@ -614,6 +620,25 @@ function release_manifest.collect_design_snapshot(sources)
       grantXpFraction = fraction,
     }
   end
+  for _, level in ipairs({ 2, 5, 10, 20 }) do
+    local value = { level = level, xpQuarters = 0, skills = {}, choices = {} }
+    local replayState, replayDelta = growth_rules.replay_penalty_xp(
+      value, MULTI_LEVEL_PROBE_QUARTERS, nil
+    )
+    snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
+      kind = "multiLevel",
+      level = level,
+      input = copy_value(value),
+      grantXp = growth_rules.grant_xp(value, MULTI_LEVEL_PROBE_QUARTERS, fixed_rng),
+      grantXpFraction = growth_rules.grant_xp_fraction(
+        value, MULTI_LEVEL_FRACTION_NUMERATOR, 1, fixed_rng
+      ),
+      replay = {
+        state = replayState,
+        delta = replayDelta,
+      },
+    }
+  end
   for _, skills in ipairs({ {}, { 1 }, { 1, 10, 23 }, { 1, 10, 23, 19, 20, 27 } }) do
     snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
       kind = "deal",
@@ -654,6 +679,11 @@ function release_manifest.collect_design_snapshot(sources)
 
   local scene = scene_config.get_scene()
   snapshot.scene[#snapshot.scene + 1] = scene
+  local formalScene = sea_map.get_scene()
+  snapshot.sea_map = {
+    scene = formalScene,
+    routes = sea_map.get_routes(formalScene),
+  }
   local defaultRoute = route_config.get_default_route()
   local routeValid, routeReason = route_config.validate_route(defaultRoute)
   snapshot.route = {
@@ -662,7 +692,7 @@ function release_manifest.collect_design_snapshot(sources)
     valid = routeValid,
     reason = routeReason,
   }
-  local harbor = type(scene) == "table" and scene.harbor or nil
+  local harbor = type(formalScene) == "table" and formalScene.harbor or nil
   if type(harbor) == "table" and type(harbor.center) == "table" then
     local center = harbor.center
     local probes = {
