@@ -796,4 +796,24 @@ describe("M3 客户端表现", function()
     assert.are.equal(0, s.input.InputBegan:listener_count())
     assert.are.equal(0, #s.screen:GetChildren())
   end)
+
+  it("同一连接重建主屏后只采纳新订阅的前五，迟到的旧基线不能抢占版本", function()
+    local s = scene.start()
+    local prior = last_request(s, "hud")
+    node(s, "panel_m3HudRoot"):Destroy()
+    s:tick(0.1)
+    local current = last_request(s, "hud")
+    local function baseline(request, version, name)
+      deliver(s, {
+        type = "stats_sync", mode = "hud", requestId = request.requestId, tabId = "bounty",
+        selfPlayerId = "one", version = version, totalCount = 1, rows = { bounty(1, "one", name, 60) },
+      })
+    end
+    baseline(prior, 8, "过期")
+    assert.is_false(node(s, "panel_top5Row_1").Visible)
+    baseline(current, 9, "新榜")
+    assert.are.equal("新榜", node(s, "label_top5Name_1").Text)
+    assert.are_not.equal(prior.requestId, current.requestId)
+    s.runtime:stop()
+  end)
 end)

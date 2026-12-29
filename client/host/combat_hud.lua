@@ -125,6 +125,7 @@ function combat_hud.new(options)
         areaNeedsResync = false,
         lastSnapshot = nil,
         shipActionRequests = 0,
+        seaRequestSerial = 0,
         colors = {
             text = Color.New(245, 248, 255, 255),
             darkText = Color.New(15, 30, 46, 255),

@@ -174,7 +174,7 @@ function sea_hud.Init(hud, root, screen)
     local ok, protocol = pcall(require, "common.protocol.sea_protocol")
     local self = setmetatable({
         ui = ui, top = build_top(ui, root), protocol = ok and protocol or nil,
-        serial = 0, requests = {}, banner = banner.Init(ui, root),
+        requests = {}, banner = banner.Init(ui, root),
     }, Methods)
     build_actions(self, root)
     build_steer(self, root)
@@ -191,10 +191,15 @@ function sea_hud.Init(hud, root, screen)
     return self
 end
 
+-- 同一连接可重建节点，序号跟随战斗 HUD，避免上一棵节点树的回包命中新订阅。
+local function next_request_id(hud, kind)
+    hud.seaRequestSerial = hud.seaRequestSerial + 1
+    return kind .. ":" .. hud.seaRequestSerial
+end
+
 function Methods:request_activity(action)
     if not self.ready or self.claiming then return end
-    self.serial = self.serial + 1
-    self.activityId = "activity:" .. self.serial
+    self.activityId = next_request_id(self.ui.hud, "activity")
     self.claiming = action == "sign_in"
     self.activity:render(self.activityModel, self.claiming)
     self.runtime:send_message(self.protocol.build_activity_request(self.snapshot, self.activityId, action))
@@ -216,8 +221,7 @@ end
 
 function Methods:request(mode, tabId)
     if not self.ready then return end
-    self.serial = self.serial + 1
-    local id = "stats:" .. self.serial
+    local id = next_request_id(self.ui.hud, "stats")
     local message = self.protocol.build_stats_request(self.snapshot, id, mode, tabId)
     if mode ~= "hud" then self.requests.realtime, self.requests.history = nil, nil end
     if mode ~= "close" then self.requests[mode] = { id = id, tabId = tabId or "bounty" } end
