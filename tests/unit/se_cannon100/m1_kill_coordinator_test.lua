@@ -136,6 +136,126 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(120, bus:session("alpha").combat.bountyEarned)
   end)
 
+  it("同服击沉、确认、入账与回执复用本机租约快照，零显式 GetAsync 且重放不重复发奖", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local originalRead = store.read_account_profile
+    local explicitReads = 0
+    function store:read_account_profile(params)
+      explicitReads = explicitReads + 1
+      return originalRead(self, params)
+    end
+    local deathId = shoot_sink(bus, "alpha", "bravo", "zero_explicit_read")
+    bus:drain()
+    assert.are.equal(0, explicitReads, "双档均在本机租约内时击沉四步不应再发显式 GetAsync")
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
+    assert.are.equal(1, #bus:profile("alpha").reconciliation.incomingKills)
+    assert.are.equal(kill_settlement.OUTGOING.CONFIRMED,
+      bus:profile("bravo").reconciliation.outgoingDeaths[1].status)
+    assert.are.same({ deathId = deathId, status = "confirmed", beri = 60, xpQuarters = 200 },
+      bus:session("alpha").combat.killReward)
+
+    bus.service:reconcile_kills(bus.server, bus:session("alpha"))
+    bus.service:reconcile_kills(bus.server, bus:session("bravo"))
+    bus:drain()
+    assert.are.equal(0, explicitReads)
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(200, bus:profile("alpha").growth.xpQuarters)
+  end)
+
+  it("入账写回包丢失且回读受限时，回执核查会改走无缓存权威读", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local deathId = shoot_sink(bus, "alpha", "bravo", "receipt_lost_reply")
+    local credit = bus.service.ledger.credit_kill_reward
+    local injected = false
+    function bus.service.ledger:credit_kill_reward(params, now)
+      if not injected then
+        injected = true
+        bus.backendFixture:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+        bus.backendFixture:queue_get_fault("alpha", { message = "311 NormalReadSpaceThrottle" })
+      end
+      local result = credit(self, params, now)
+      assert.is_false(result.ok)
+      return result
+    end
+    assert.is_true(bus:drain_until(function() return injected end))
+    bus:drop_pending_tasks()
+    bus.service.revival.kills = kill_coordinator.new(bus.service)
+    local coordinator = kill_coordinator.new(bus.service)
+    coordinator:reconcile_session(bus.server, bus:session("bravo"))
+    bus:drain()
+    assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
+    bus:step(10)
+    coordinator:step(bus.server, bus.now)
+    bus:drain()
+    local saved = store:read_account_profile(bus:session("bravo")).record
+    local outgoing = kill_settlement.find_record(saved.reconciliation.outgoingDeaths, deathId)
+    assert.are.equal(kill_settlement.OUTGOING.CONFIRMED, outgoing.status)
+    local reads = 0
+    for _, call in ipairs(bus.backendFixture.calls) do
+      if call.op == "get" and call.storageKey == "alpha" then
+        assert.is_false(call.useCache)
+        reads = reads + 1
+      end
+    end
+    assert.is_true(reads >= 3)
+  end)
+
+  it("多个在途击沉重试按账号、阵亡编号与操作确定性错峰，不落在固定整秒", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local originalApply = store.apply_account_mutation
+    function store:apply_account_mutation(params, now)
+      if params.opType == "kill_clue" then
+        return { ok = false, reason = "retry_busy" }
+      end
+      return originalApply(self, params, now)
+    end
+    local attacker = bus:session("alpha")
+    local seenDelays, uniqueDelays = {}, 0
+    for index = 1, 8 do
+      local accountKey = "victim_" .. ((index * 7919) % 100000)
+      local entryId = "fake-entry-" .. index
+      local voyageId = "fake-voyage-" .. index
+      local deathId = "death_" .. ((index * 104729) % 1000000)
+      local acquired = store:acquire_entry({
+        accountKey = accountKey,
+        entryId = entryId,
+        actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+        ownerId = "owner_" .. accountKey,
+        testAccountAlias = accountKey,
+      }, bus.now)
+      assert.is_true(acquired.ok)
+      bus.service.revival:sunk(bus.server, {
+        victim = {
+          accountKey = accountKey,
+          entryId = entryId,
+          voyageId = voyageId,
+          actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+          combat = { growth = { level = 1 }, streak = 0, death = { id = deathId, reviveAt = bus.now + 15 } },
+        },
+        time = bus.now,
+        cause = "projectile",
+        attacker = attacker.accountKey,
+        attackerEntryId = attacker.entryId,
+        attackerVoyageId = attacker.voyageId,
+        hitOrder = 100 + index,
+      })
+      bus:drain()
+      local flow = assert(bus.service.revival.kills:find_flow(deathId))
+      local delay = flow.retryAt - bus.now
+      assert.is_true(delay >= 0.5 and delay < 1, "重试延迟必须错峰且不超过原固定 1 秒上界")
+      local rounded = string.format("%.6f", delay)
+      if not seenDelays[rounded] then
+        seenDelays[rounded] = true
+        uniqueDelays = uniqueDelays + 1
+      end
+    end
+    assert.is_true(uniqueDelays >= 4, "不同账号与阵亡编号应产生多个确定性退避相位")
+  end)
+
   it("击沉 2 级两连杀目标给 75 经验与 105 赏金，目标赏格随后变化不改写冻结记录", function()
     local bus = start_two()
     local bravo = bus:session("bravo")
@@ -195,6 +315,21 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(200, bravoProfile.growth.xpQuarters)
     assert.are.equal(60, bus:session("alpha").combat.bountyEarned)
     assert.are.equal(90, bus:session("bravo").combat.bountyEarned)
+  end)
+
+  it("击沉线索写遇 311 等共享冷却结束才重试", function()
+    local bus = start_two()
+    local alphaKey = storage_key("alpha", constants.ACTOR_KINDS.PLAYER)
+    bus.backendFixture:queue_update_fault(alphaKey, { kind = "before_transform_error", message = "311" })
+    shoot_sink(bus, "alpha", "bravo", "clue_311")
+    bus:drain()
+    local calls = update_attempts(bus.backendFixture, alphaKey)
+    bus:step(1)
+    bus:drain()
+    assert.are.equal(calls, update_attempts(bus.backendFixture, alphaKey))
+    bus:step(2)
+    bus:drain()
+    assert.are.equal(260, bus:profile("alpha").wallet.beriBalance)
   end)
 
   it("第 1 步写失败按退避重试不每帧重打，等线索期间乙不提前复活，恢复后四步补齐", function()
@@ -292,6 +427,42 @@ describe("#36 击沉四步协调器", function()
     assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
     assert.are.equal(0, bus:session("alpha").combat.streak)
     assert.is_nil(bus:session("alpha").combat.killReward)
+  end)
+
+  it("受害方无法确认时权威回读有上限，保留原线索并停止本局轮询", function()
+    local bus = start_two()
+    local store = bus.bridge.store
+    local deathId = shoot_sink(bus, "alpha", "bravo", "bounded_confirm")
+    assert.is_true(bus:drain_until(function()
+      local lease = store:get_active_lease("alpha")
+      return lease and kill_settlement.find_record(lease.profile.reconciliation.incomingKills, deathId) ~= nil
+    end))
+    bus:drop_pending_tasks()
+    -- 模拟本机已无乙的确认快照：每次都只能走权威回读，且乙档始终没有可核对的确认记录。
+    store.activeLeases["bravo"] = nil
+
+    local reads = 0
+    local read = store.read_account_profile
+    function store:read_account_profile(params)
+      if params.accountKey == "bravo" then reads = reads + 1 end
+      return read(self, params)
+    end
+    local coordinator = kill_coordinator.new(bus.service)
+    bus.service.revival.kills = coordinator
+    coordinator:reconcile_session(bus.server, bus:session("alpha"))
+    bus:drain()
+    for _ = 1, 100 do
+      bus.now = bus.now + 1
+      coordinator:step(bus.server, bus.now)
+      bus:drain()
+    end
+
+    assert.are.equal(6, reads)
+    assert.is_nil(coordinator:find_flow(deathId))
+    assert.are.equal(200, bus:profile("alpha").wallet.beriBalance)
+    local saved = read(store, { accountKey = "alpha" }).record
+    local clue = assert(kill_settlement.find_record(saved.reconciliation.incomingKills, deathId))
+    assert.are.equal(kill_settlement.INCOMING.CLUE_PENDING, clue.status)
   end)
 
   it("第 1 步后中断并丢失协调器内存，凭持久线索经 reconcile_kills 恢复且 reviveAt 不漂移", function()

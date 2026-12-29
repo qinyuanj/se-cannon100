@@ -14,6 +14,7 @@ local selectTarget = aim.select_target
 local battle = require("server.rules.battle")
 local geometry = require("common.domain.harbor_geometry")
 local catalog = require("common.core.catalog")
+local schema = require("server.rules.profile_schema")
 local prefix = require("common.core.constants").SHIP_UNIT_NAME_PREFIX
 local utils = require("server.host.host_utils")
 local world = game:GetService("World")
@@ -34,13 +35,17 @@ local knownReasons = {
   leave_write_timeout = true, release_timeout = true, shutdown_timeout = true,
   killer_lease_changed = true, update_error_unknown = true, conflict_exhausted = true,
 }
-for _, reason in pairs(require("server.rules.profile_schema").CANCEL_REASON) do knownReasons[reason] = true end
+for _, reason in pairs(schema.CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
 local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
-local finalSample, matched, autoMatched, read_sample
+local finalSample, matchedPhase, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
+local IMMEDIATE_AIM_FLEET_LIMIT = 8
+local rampStart
+local aimRetries = {}
 local windows = {}
+local frameBounds = {}
 local stats = {
   respawns = 0, redepartures = 0,
   steadySeconds = 0, idleSeconds = 0, steadyWrites = 0, steadyReturned = 0,
@@ -50,6 +55,20 @@ local stats = {
 local probe = {}
 
 local function now() return world:GetServerTime() end
+
+local logBounds
+local function boundary_time()
+  local at = now()
+  if logBounds then print(string.format("M2_BOUND %.17g", at)) end
+  return at
+end
+
+-- windows 的毫秒舍入会累积漂移，保留双端可直接比较的世界时刻。
+local function record_bounds(phase, first, last)
+  if last > first then
+    frameBounds[#frameBounds + 1] = string.format("%s:%.17g:%.17g", phase, first, last)
+  end
+end
 
 local function p95(samples)
   if #samples == 0 then return 0 end
@@ -91,6 +110,7 @@ local function finish_window(at)
   stats.targetShips, stats.windowShots = targets, shots
   local active = alive >= 2 and targets > 0 and shots > 0
   if active then
+    record_bounds("autoAim", window.start, at)
     stats.steadySeconds = stats.steadySeconds + seconds
     stats.steadyWrites = stats.steadyWrites + writes.writes - window.writes
     stats.steadyReturned = stats.steadyReturned + writes.returned - window.returned
@@ -147,7 +167,7 @@ local function resume_battle(boat, index, at)
 end
 
 local function measured_step(instance, dt)
-  if window and now() - window.start >= WINDOW_SECONDS then finish_window(now()) end
+  if window and now() - window.start >= WINDOW_SECONDS then finish_window(boundary_time()) end
   profile:ProfileBegin("M2.sailing")
   if batch.phase == "sailing" and not failure then
     local ok, reason = pcall(batch.step, batch, now())
@@ -203,7 +223,7 @@ local function in_flight()
   return count
 end
 
-function probe.start(size)
+function probe.start(size, recordBoundaries)
   assert(not batch and not stopped, "负载已启动")
   local bots = runner.new(main, { testEnabled = true, logRosterOnChange = false })
   local reason
@@ -212,12 +232,22 @@ function probe.start(size)
     bots:stop()
     error(reason)
   end
-  started = now()
-  runtime.hooks.onSimulationStep, battle.advance = measured_step, measured_battle
+  logBounds = recordBoundaries
+  started = boundary_time()
+  -- 首批满阶模型冷加载可阻塞心跳超过 1 秒。先让起始帧走完，整段阻塞计入航行窗。
+  runtime.hooks.onSimulationStep = function(instance, dt)
+    runtime.hooks.onSimulationStep = measured_step
+    simulate(instance, dt)
+  end
+  battle.advance = measured_battle
   runtime.submit_weapon_intent = observe_fire
   aim.select_target = observe_target
   print("M2_LOAD BEGIN run=" .. runtime.banner.runId .. " size=" .. size)
   return probe.read()
+end
+
+local function aim_deadline()
+  return aiming + (stats.aimWaitSeconds or 0) + AIM_TIMEOUT
 end
 
 local function enable_aim(session)
@@ -227,20 +257,31 @@ local function enable_aim(session)
     trigger = "M2Load",
   }
   bridge:enqueue_write(runtime, params, function(_, request, at)
+    if stopped or at >= aim_deadline() then return { ok = false, reason = "aim_timeout" } end
     request.nowSeconds = at
     return main.entitlementLedger:reconcile_business_item(request)
   end, function(result, valid)
-    if stopped then return end
-    local data = result.sessionProfileData
+    if stopped or failure then return end
+    local data = result.sessionProfileData or (result.profile and schema.to_session_profile_data(result.profile))
     if not valid or not result.ok or not data or not data.entitlements.autoAimEnabled then
-      failure = result.reason or result.error or "aim_failed"
+      local reason = result.reason or result.error or "aim_failed"
+      if valid and (result.retryable or reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
+        local at = now() + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, result.retryAfterSeconds or 0)
+        if at < aim_deadline() then
+          aimRetries[session.accountKey] = { session = session, at = at }
+          return
+        end
+        reason = "aim_timeout"
+      end
+      failure = reason
       return
     end
     registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
     runtime:send_snapshot(session.accountKey)
     stats.enabled = stats.enabled + 1
     if stats.enabled == batch.size then
-      steady = now()
+      steady = boundary_time()
+      bridge.setLoadReadPhase("steady")
       stats.rampSeconds = steady - aiming
       print("M2_LOAD STEADY enabled=" .. stats.enabled .. " ramp=" .. stats.rampSeconds)
       begin_window(steady)
@@ -249,8 +290,20 @@ local function enable_aim(session)
 end
 
 local function advance_aim(at)
+  local dueRetries = {}
+  for key, retry in pairs(aimRetries) do
+    if retry.at <= at then dueRetries[#dueRetries + 1] = key end
+  end
+  table.sort(dueRetries)
+  for _, key in ipairs(dueRetries) do
+    local retry = aimRetries[key]
+    aimRetries[key] = nil
+    enable_aim(retry.session)
+  end
   if not aimQueue then return end
-  local due = math.min(#aimQueue, 1 + math.floor((at - aiming) * #aimQueue / RAMP_SECONDS))
+  if at < rampStart then return end
+  if stats.requested == 0 then rampStart = at end
+  local due = math.min(#aimQueue, 1 + math.floor((at - rampStart) * #aimQueue / RAMP_SECONDS))
   while stats.requested < due do
     stats.requested = stats.requested + 1
     enable_aim(aimQueue[stats.requested])
@@ -260,14 +313,26 @@ end
 
 function probe.aim(redeploy)
   assert(firing and not aiming and not stopped and not failure)
-  aiming = now()
+  aiming = boundary_time()
+  record_bounds("volley", firing, aiming)
   returnToBattle = redeploy
   stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
   stats.volleyMax = battleMs[#battleMs] or 0
   print("M2_LOAD AIM volleyHits=" .. stats.volleyHits .. " inFlight=" .. in_flight())
   local sessions = registry.list_active_sessions(reg)
-  if redeploy and batch.size > 8 then
+  if batch.size > IMMEDIATE_AIM_FLEET_LIMIT then
     aimQueue, stats.requested = sessions, 0
+    rampStart = aiming
+    -- #94 首艘解锁后就会交火。先为整队选定有足够余额的起始窗，避免击沉结算挤占尾批解锁。
+    local quota = store.governor:snapshot(aiming).quota
+    if quota then
+      local reads = (quota.readLimit or math.huge) - quota.readsUsed
+      local writesLeft = (quota.writeLimit or math.huge) - quota.writesUsed
+      if math.min(reads, writesLeft) - quota.reserved < #sessions then
+        rampStart = (quota.windowId + 1) * quota.windowSeconds
+      end
+      stats.aimWaitSeconds = rampStart - aiming
+    end
     advance_aim(aiming)
   else
     for _, session in ipairs(sessions) do enable_aim(session) end
@@ -276,7 +341,9 @@ function probe.aim(redeploy)
 end
 
 local function with_match(line)
-  return line .. " matched=" .. tostring(matched == true) .. " autoMatched=" .. tostring(autoMatched == true)
+  return line .. " matched=" .. tostring(matchedPhase ~= nil)
+    .. " volleyMatched=" .. tostring(matchedPhase == "volleyHits")
+    .. " autoMatched=" .. tostring(matchedPhase == "autoHits")
 end
 
 function probe.firing()
@@ -298,7 +365,7 @@ local function supervise()
   if failure then reason = "failed"
   elseif completedAt and at - completedAt >= 1 then reason = "complete"
   elseif not aiming and at - firing >= VOLLEY_TIMEOUT then reason = "volley_timeout"
-  elseif aiming and at - aiming >= AIM_TIMEOUT then reason = "aim_timeout"
+  elseif aiming and at >= aim_deadline() then reason = "aim_timeout"
   end
   if reason then
     stats.stopReason = reason
@@ -313,7 +380,8 @@ end
 function probe.fire(deferAim)
   assert(batch and batch.phase == "formed" and not failure)
   batch.runner:log_roster()
-  firing = now()
+  firing = boundary_time()
+  record_bounds("sailing", started, firing)
   profile:ProfileBegin("M2.volley")
   local ok, totals = pcall(batch.fire, batch, firing)
   stats.fireMs = profile:ProfileEnd()
@@ -322,15 +390,16 @@ function probe.fire(deferAim)
   stats.peakInFlight = in_flight()
   print("M2_LOAD VOLLEY cannon=" .. stats.cannon .. " torpedo=" .. stats.torpedo
     .. " inFlight=" .. stats.peakInFlight .. " fireMs=" .. stats.fireMs)
-  if not deferAim then return probe.aim() end
   guard = run.Heartbeat:Connect(supervise)
+  if not deferAim then return probe.aim() end
   return probe.read()
 end
 
 function probe.stop()
   if batch and not stopped then
     stopped, stopWrites = now(), writes.writes
-    aimQueue = nil
+    bridge.setLoadReadPhase("cleanup")
+    aimQueue, aimRetries = nil, {}
     if guard and not firingSample then guard:Disconnect() end
     aim.select_target = selectTarget
     runtime.hooks.onSimulationStep, battle.advance = simulate, advance
@@ -372,9 +441,11 @@ function read_sample()
   for _ in pairs(bridge.saveCompletionListeners) do listeners = listeners + 1 end
   local inFlight = in_flight()
   local unresolved = store:list_unresolved_saves()
+  local pendingAcquires = store:pending_acquire_count()
+  local pendingSaves = #store:list_pending_save_tasks()
   local cleaned = stopped and batch:cleared() and occupied == 1 and #ships <= 1 and units == #ships
     and botLeases == 0 and listeners == 0 and writes.writing == 0 and inFlight == 0
-    and #store:list_pending_save_tasks() == 0
+    and pendingSaves == 0 and pendingAcquires == 0
     and #unresolved == 0 and not next(runtime.areaState.shotsBySalvo)
   local fields = {
     "M2_LOAD", "run=" .. runtime.banner.runId, "phase=" .. (batch and batch.phase or "idle"),
@@ -384,7 +455,7 @@ function read_sample()
     "ships=" .. #ships, "units=" .. units, "outside=" .. outside, "fullShips=" .. fullShips,
     "playerX=" .. (player and player.x or "none"), "playerZ=" .. (player and player.z or "none"),
     "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
-    "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #unresolved,
+    "pending=" .. pendingSaves, "pendingAcquires=" .. pendingAcquires, "unresolved=" .. #unresolved,
     "unresolvedReasons=" .. summarize_reasons(unresolved),
     "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
     "botLeases=" .. (stopped and botLeases or "unsampled"), "listeners=" .. listeners, "inFlight=" .. inFlight,
@@ -392,6 +463,7 @@ function read_sample()
     "firedAt=" .. (firing or 0), "volleySeconds=" .. (firing and (aiming or at) - firing or 0),
     "alive=" .. alive, "aimSeconds=" .. (steady and at - steady or 0),
     "windows=" .. (#windows > 0 and table.concat(windows, ",") or "none"),
+    "frameBounds=" .. (#frameBounds > 0 and table.concat(frameBounds, ",") or "none"),
     "cleanupSeconds=" .. (stopped and now() - stopped or 0),
     "cleanupWrites=" .. (stopped and writes.writes - stopWrites or 0),
   }
@@ -413,10 +485,31 @@ end
 
 function probe.read(clientHit)
   if clientHit then
-    matched = hits[clientHit] ~= nil
-    autoMatched = hits[clientHit] == "autoHits"
+    matchedPhase = hits[clientHit]
   end
   return with_match(finalSample or read_sample())
+end
+
+function probe.readStats()
+  local record = bridge.readLoadStats()
+  local function json_string(value)
+    local escaped = value:gsub('[%z\1-\31\127\\"]', function(char)
+      if char == "\\" or char == '"' then return string.format("%q", char):sub(2, -2) end
+      return string.format("\\u%04x", char:byte())
+    end)
+    return '"' .. escaped .. '"'
+  end
+  local function json_object(value)
+    local fields = {}
+    for key, item in pairs(value) do
+      local kind = type(item)
+      local encoded = kind == "table" and json_object(item) or kind == "string" and json_string(item) or tostring(item)
+      fields[#fields + 1] = json_string(key) .. ":" .. encoded
+    end
+    table.sort(fields)
+    return "{" .. table.concat(fields, ",") .. "}"
+  end
+  return json_object(record)
 end
 
 main.loadProbe = probe

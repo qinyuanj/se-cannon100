@@ -57,6 +57,14 @@ end
 
 local function first_contact(frame, path, a, b, startRatio, endRatio, startTime, endTime, ignoreChests)
   local harbor = frame.scene.harbor
+  local contactCeiling = path.contactCeiling
+  if contactCeiling and a.y > contactCeiling and b.y > contactCeiling then
+    -- 高于全部候选舰且没有边界、门线或宝箱时，只剩可能高出船顶的地形需要扫掠。
+    if not path.nearTerrain then return nil end
+    local t, obstacle = frame.sweep(a, b, SHOT_RADIUS)
+    if t then return t, "terrain", nil, obstacle end
+    return nil
+  end
   local best, kind, target, name
   local function consider(t, what, object, obstacle)
     if t and (not best or t < best) then
@@ -111,21 +119,56 @@ local function frame_ratio(frame, time)
 end
 
 -- 平行弹各层共用基准炮的时刻、抛物线和水平扫掠候选，命中仍按原弹序独立求解。
+local function salvo_layout(salvo)
+  local offsets = {}
+  local minX, maxX, minZ, maxZ = 0, 0, 0, 0
+  local topDeck = 0
+  for _, index in ipairs(salvo.inFlight) do
+    local x, y, z = ballistics.projectile_offset(salvo, index)
+    offsets[index] = { x = x, y = y, z = z }
+    topDeck = math.max(topDeck, y)
+    minX, maxX = math.min(minX, x), math.max(maxX, x)
+    minZ, maxZ = math.min(minZ, z), math.max(maxZ, z)
+  end
+  return {
+    offsets = offsets,
+    minX = minX,
+    maxX = maxX,
+    minZ = minZ,
+    maxZ = maxZ,
+    topDeck = topDeck,
+  }
+end
+
+local function layout_for(frame, shot)
+  local frameLayouts = frame.layouts
+  if frameLayouts then
+    local layout = frameLayouts[shot]
+    if layout then return layout end
+    local stateLayouts = frame.state and frame.state.layouts
+    layout = stateLayouts and stateLayouts[shot]
+    if layout then
+      frameLayouts[shot] = layout
+      return layout
+    end
+  end
+  local layout = salvo_layout(shot.salvo)
+  if frameLayouts then frameLayouts[shot] = layout end
+  return layout
+end
+
 local function salvo_path(frame, shot)
   local salvo = shot.salvo
   local deadline = salvo.firedAt + salvo.duration
   local start = math.max(salvo.firedAt, frame.start)
   local finish = math.min(deadline, frame.now)
-  local path = { offsets = {}, ships = {}, chests = {}, points = {}, activeSteps = {} }
-  local minX, maxX, minZ, maxZ = 0, 0, 0, 0
-  local topDeck = 0
-  for _, index in ipairs(salvo.inFlight) do
-    local x, y, z = ballistics.projectile_offset(salvo, index)
-    path.offsets[index] = { x = x, y = y, z = z }
-    topDeck = math.max(topDeck, y)
-    minX, maxX = math.min(minX, x), math.max(maxX, x)
-    minZ, maxZ = math.min(minZ, z), math.max(maxZ, z)
-  end
+  local layout = layout_for(frame, shot)
+  local path = { offsets = layout.offsets, ships = {}, chests = {}, points = {}, activeSteps = {} }
+  local minX = layout.minX
+  local maxX = layout.maxX
+  local minZ = layout.minZ
+  local maxZ = layout.maxZ
+  local topDeck = layout.topDeck
   local first = ballistics.sample(salvo, 1, start)
   local last = ballistics.sample(salvo, 1, finish)
   first.time, first.ratio = start, frame_ratio(frame, start)
@@ -135,11 +178,11 @@ local function salvo_path(frame, shot)
   maxX = maxX + math.max(first.x, last.x) + HULL_PADDING
   minZ = minZ + math.min(first.z, last.z) - HULL_PADDING
   maxZ = maxZ + math.max(first.z, last.z) + HULL_PADDING
-  local ceiling = -math.huge
+  local shipsCeiling = -math.huge
   for _, ship in ipairs(ship_grid.query(frame.grid, minX, maxX, minZ, maxZ, 0)) do
     if ship.session.voyageId ~= salvo.voyageId then
       path.ships[#path.ships + 1] = ship
-      ceiling = math.max(ceiling, ship.maxY + HULL_PADDING)
+      shipsCeiling = math.max(shipsCeiling, ship.maxY + HULL_PADDING)
     end
   end
   if salvo.weapon == "cannon" then
@@ -162,11 +205,17 @@ local function salvo_path(frame, shot)
   path.nearBoundary = minX <= sea.minX or maxX >= sea.maxX or minZ <= sea.minZ or maxZ >= sea.maxZ
   local nearTerrain = frame.state.nearTerrain
   local arc = salvo.weapon == "cannon" and ballistics.cannon_arc(0.5) or 0
-  local minY = math.min(salvo.origin.y, salvo.target.y) - SHOT_RADIUS
+  -- 高度曲线是凹二次函数或直线，窗口内最小值必在首尾端点取得。
+  local minY = math.min(first.y, last.y) - SHOT_RADIUS
   local maxY = math.max(salvo.origin.y, salvo.target.y) + arc + topDeck + SHOT_RADIUS
   path.nearTerrain = not nearTerrain or nearTerrain(minX, maxX, minZ, maxZ, minY, maxY)
+  local contactCeiling = shipsCeiling
+  if path.nearBoundary or path.nearGate or #path.chests > 0 then contactCeiling = math.huge end
+  path.contactCeiling = contactCeiling
   -- 基准炮在最低层。只有整段高过全部候选舰且没有其他障碍，才能略过该段。
-  if path.nearTerrain or path.nearBoundary or path.nearGate or #path.chests > 0 then ceiling = math.huge end
+  -- 地形高度不由船顶上限决定，存在近岛地形时仍需逐段检查扫球结果。
+  local ceiling = contactCeiling
+  if path.nearTerrain then ceiling = math.huge end
   if math.min(first.y, last.y) > ceiling then return path end
   local distance = (finish - start) * shot.speed
   local steps = math.max(1, math.ceil(distance / MAX_SEGMENT))

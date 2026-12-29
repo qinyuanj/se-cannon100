@@ -1,6 +1,6 @@
-local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local profile_schema = require("server.rules.profile_schema")
+local profile_store = require("server.rules.profile_store")
 
 local pickup_flow = {}
 local Methods = {}
@@ -27,13 +27,20 @@ end
 local function submit(self, runtime, session, award)
   self.pending[award.businessId] = award
   award.retryAt = nil
-  local function retry()
-    award.retryAt = self.progression.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+  local function retry(operation, sharedRetryAfterSeconds)
+    award.retryAttempts = (award.retryAttempts or 0) + 1
+    local key = table.concat({
+      tostring(award.accountKey or ""),
+      tostring(award.businessId or ""),
+      "pickup",
+      tostring(operation or "write"),
+    }, ":")
+    award.retryAt = self.progression.bridge:_settlement_retry_at(key, award.retryAttempts, sharedRetryAfterSeconds)
   end
-  if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry() end
+  if self.progression.revival:awaiting_freeze(session.entryId, award.hitOrder) then return retry("await_freeze") end
   self.progression:write(runtime, session, credit, award, function(result)
     if self.pending[award.businessId] ~= award then return end
-    if not result.ok then return retry() end
+    if not result.ok then return retry("write", result.sharedRetryAfterSeconds) end
     self.pending[award.businessId] = nil
     local current = registry.get_session(runtime.registry, award.accountKey)
     local receipt = current and current.combat.pickup
@@ -103,7 +110,7 @@ function Methods:prepare_leave(session)
       local opId = profile_schema.make_event_op_id(award.eventType, award.businessId)
       if not lease.profile.processedOps[opId] then
         local result = credit(service.ledger, award, now)
-        if not result.ok then return { opId = opId, reason = result.reason } end
+        if not result.ok then return profile_store.failure_receipt(opId, result) end
       end
     end
   end

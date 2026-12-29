@@ -33,6 +33,11 @@ local function start(seed, config)
   local bridge = datastore_bridge.new({
     storage = cfg.storage or backendFixture:open_handle("progression", "test", "world"),
     leaseTtlSeconds = cfg.leaseTtlSeconds or 300,
+    leaseRenewIntervalSeconds = 10,
+    shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
+    scenePlayerQuota = cfg.scenePlayerQuota,
+    -- 旧用例以纯指数退避为基线；固定窗语义由显式设置 throttleWindowSeconds 的用例覆盖。
+    throttleWindowSeconds = cfg.throttleWindowSeconds or 0,
   })
   local service = progression.new(bridge)
   local serverHooks = {
@@ -81,7 +86,6 @@ end
 
 local function throttle_renewal(bus, bridge, storage)
   storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
-  storage:queue_get_fault("alpha", { message = "311" })
   bus.now = bus.now + 10
   bus.run.PreSimulation:emit(10)
   bus:drain()
@@ -92,6 +96,365 @@ local function throttle_renewal(bus, bridge, storage)
 end
 
 describe("主档与战斗的双端入口", function()
+  it("就地安装组合 hooks 时，控制包的恢复判断只调用原 hook 一次", function()
+    local bus, _, _, bridge = start(function(profile)
+      profile.growth.choices = {}
+      profile.growth.skills = { 1 }
+    end)
+    local module = require("server.host.datastore_bridge")
+    local hooks = bus.server.hooks
+    local recoveryCalls, controls = 0, 0
+    hooks.requiresRecovery = function()
+      recoveryCalls = recoveryCalls + 1
+      return true
+    end
+    hooks.onControlInput = function() controls = controls + 1 end
+    for key, hook in pairs(module.create_runtime_hooks(bridge, hooks)) do hooks[key] = hook end
+    local session = bus:session()
+    local protocol = require("common.protocol.protocol")
+    local payload = protocol.build_control_input({
+      entryId = session.entryId, voyageId = session.voyageId, connectionEpoch = session.connectionEpoch,
+      inputSeq = 1, dirX = 1, dirZ = 0, throttle = 1,
+    })
+    debug.sethook(function() error("组合 hook 超出指令上限", 0) end, "", 100000)
+    local ok, err = pcall(bus.remote.FireServer, bus.remote, payload)
+    debug.sethook()
+    assert.is_true(ok, tostring(err))
+    assert.are.equal(1, recoveryCalls)
+    assert.are.equal(1, controls)
+  end)
+
+  local function interrupted_recovery(config)
+    local bus, _, _, bridge, tasks, storage = start(nil, config or { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(key, transform)
+      bridge.store.storage.update = update
+      storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+      storage:queue_get_fault(key, { message = "readback_failed" })
+      return update(key, transform)
+    end
+    bridge.taskService.Wait = function(_, seconds) coroutine.yield(seconds) end
+    local worker = coroutine.create(table.remove(tasks, 1))
+    local ok, wait = coroutine.resume(worker)
+    assert.is_true(ok, tostring(wait))
+    assert.equal("suspended", coroutine.status(worker))
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.equal("bridge-guid-1", storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+    return bus, bridge, storage, worker, tasks
+  end
+
+  it("认领已提交但首次核对失败，恢复等待中离场后异主可立即认领", function()
+    local bus, bridge, storage, worker = interrupted_recovery()
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus.now = 6
+    assert(coroutine.resume(worker))
+    assert.equal("dead", coroutine.status(worker))
+    bus:drain()
+    local nextStore = require("server.rules.profile_store").new({
+      isolation = bridge.isolation, storage = storage:open_handle("progression", "test", "next"),
+    })
+    local nextEntry = nextStore:acquire_entry({ accountKey = "alpha", entryId = "new", ownerId = "other" }, bus.now)
+    assert.is_true(nextEntry.allowSpawn, nextEntry.reason)
+    assert.equal(2, nextEntry.epoch)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
+  it("认领预读期间已离场，迟到的空档结果不能再建档", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local get = bridge.store.storage.get
+    bridge.store.storage.get = function(...)
+      bridge.store.storage.get = get
+      bus.players.PlayerRemoving:emit(bus.player)
+      return get(...)
+    end
+    bus:drain()
+    assert.equal(1, #storage.calls)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha"))
+    assert.equal(0, bridge.store:pending_acquire_count())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+  end)
+
+  it("认领写在途时离场，回包后仅核对释放，不向业务暴露临时写者", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local store = bridge.store
+    local update = store.storage.update
+    local exposed
+    store.storage.update = function(...)
+      local record, info = update(...)
+      if record.lease.ownerId then
+        bus.players.PlayerRemoving:emit(bus.player)
+      else
+        exposed = store:get_active_lease("alpha")
+      end
+      return record, info
+    end
+    bus:drain()
+    assert.is_nil(exposed)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+    assert.equal(0, store:pending_acquire_count())
+    assert.equal(0, #store:list_unresolved_saves())
+    assert.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("恢复写落盘后离场，迟到的 311 在冷却结束后核对并释放原租约", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      bridge.store.storage.update = update
+      update(...)
+      bus.players.PlayerRemoving:emit(bus.player)
+      error({ code = 311, message = "rejected", retryAfterSeconds = 2 }, 0)
+    end
+    local waits = {}
+    bridge.taskService.Wait = function(_, seconds)
+      assert.equal(1, #bridge.store:list_pending_save_tasks())
+      waits[#waits + 1] = seconds
+      bus.now = bus.now + seconds
+    end
+    bus:drain()
+    assert.same({ 2 }, waits)
+    assert.equal(0, #tasks)
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    local remote = storage:peek_raw("progression", "test", "alpha")
+    assert.is_nil(remote.lease.ownerId)
+    assert.equal("bridge-guid-1", remote.lease.releaseReceipt.ownerId)
+  end)
+
+  it("恢复写变换前已离场，迟到的 311 无需再等冷却、读档或释放", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bridge.store.storage.update = function()
+      bus.players.PlayerRemoving:emit(bus.player)
+      error({ code = 311, message = "rejected", retryAfterSeconds = 2 }, 0)
+    end
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus:drain()
+    assert.equal(5, bus.now)
+    assert.equal(1, #storage.calls)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha"))
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+  end)
+
+  it("关服接管恢复中未确认的认领，核对遇 311 后按原持有者释放", function()
+    local bus, bridge, storage, worker, tasks = interrupted_recovery()
+    storage:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 2 })
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      if coroutine.status(worker) == "suspended" then
+        assert(coroutine.resume(worker))
+      elseif tasks[1] then
+        table.remove(tasks, 1)()
+      end
+    end
+    bus.shutdown("test")
+    local remote = storage:peek_raw("progression", "test", "alpha")
+    assert.is_nil(remote.lease.ownerId)
+    assert.equal("bridge-guid-1", remote.lease.releaseReceipt.ownerId)
+    assert.equal(1, remote.lease.epoch)
+    assert.is_true(bus.now >= 7 and bus.now < 35)
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
+  it("恢复重试终止后清理已放弃的认领，核对仍失败时只留一笔未决", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(key, transform)
+      bridge.store.storage.update = update
+      storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+      storage:queue_get_fault(key, { message = "readback_failed" })
+      storage:queue_get_fault(key, { message = "still_unavailable" })
+      return update(key, transform)
+    end
+    bus:drain()
+    assert.equal(constants.RECOVERY_STATUS.FAILED, bus:session().recoveryStatus)
+    local unresolved = bridge.store:list_unresolved_saves()
+    assert.equal(1, #unresolved)
+    assert.equal(bus:session().entryId, unresolved[1].entryId)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.equal(1, #bridge.store:list_unresolved_saves())
+    assert.equal(4, #storage.calls)
+  end)
+
+  it("认领已落盘时关服耗尽预算，未决只登记一次，迟到回包不能激活旧写者", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.25, leaseTtlSeconds = 45,
+    })
+    local entryId = bus:session().entryId
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      local record, info = update(...)
+      coroutine.yield("committed")
+      return record, info
+    end
+    local worker = coroutine.create(table.remove(tasks, 1))
+    assert.equal("committed", select(2, coroutine.resume(worker)))
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus.shutdown("test")
+    assert.near(5.25, bus.now, 0.000001)
+    local unresolved = bridge.store:list_unresolved_saves()
+    assert.equal(1, #unresolved)
+    assert.equal("shutdown_timeout", unresolved[1].reason)
+    assert.equal(entryId, unresolved[1].entryId)
+    local calls = #storage.calls
+    assert(coroutine.resume(worker))
+    assert.equal("dead", coroutine.status(worker))
+    assert.equal(calls, #storage.calls)
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(1, #bridge.store:list_unresolved_saves())
+  end)
+
+  it("关服时钟停滞且写槽任务未恢复时，等待次数仍受截止约束", function()
+    local bus, _, _, bridge, _, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.3,
+    })
+    bus:drain()
+    local calls, waits = #storage.calls, 0
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function()
+      waits = waits + 1
+      assert.is_true(waits <= 3, "关服等待超过 0.3 秒的预算")
+    end
+    bus.shutdown("test")
+    assert.are.equal(3, waits)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    assert.are.equal("shutdown_timeout", bridge.store:list_unresolved_saves()[1].reason)
+  end)
+
+  it("关服逻辑时钟到期后，在途普通写收到 504 不再派发", function()
+    local bus, _, _, bridge = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.25,
+    })
+    bus:drain()
+    bus.now = 100
+    local calls = 0
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      calls = calls + 1
+      assert.is_true(calls <= 2, "普通写冲突重试次数失控")
+      if calls == 1 then
+        coroutine.yield()
+        error("504 VersionConflict", 0)
+      end
+      return update(...)
+    end
+    local session = bus:session()
+    local result
+    local worker = coroutine.create(function()
+      result = bridge.store:record_test_progress({
+        accountKey = "alpha", entryId = session.entryId, opId = "late-conflict",
+      }, bus.now)
+    end)
+    assert(coroutine.resume(worker))
+    bridge:bind_to_close(bus.server)
+    local waits = 0
+    bridge.taskService.Wait = function()
+      waits = waits + 1
+      assert.is_true(waits <= 3)
+    end
+    bus.shutdown("test")
+    assert.are.equal(100, bus.now)
+    assert.are.equal(3, waits)
+    assert(coroutine.resume(worker))
+    assert.are.equal("dead", coroutine.status(worker))
+    assert.are.equal(1, calls)
+    assert.are.equal("write_deadline_exceeded", result.reason)
+  end)
+
+  it("关服硬截止时恢复队列即使有空写槽仍不派发释放", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 90,
+    })
+    bus:drain()
+    local calls, startAt = #storage.calls, bus.now
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function()
+      bus.now = startAt + 30
+      while tasks[1] do table.remove(tasks, 1)() end
+    end
+    bus.shutdown("test")
+    assert.are.equal(calls, #storage.calls)
+    assert.are.equal(startAt + 30, bus.now)
+    assert.are.equal("shutdown_timeout", bridge.store:list_unresolved_saves()[1].reason)
+    assert.is_not_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+  end)
+
+  it("恢复期间另一账号触发共享读冷却后继续原入场", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local originalEntry = bus:session().entryId
+    storage:queue_get_fault("other", { message = "311 NormalReadSpaceThrottle" })
+    local failed = bridge.store:read_account_profile({ accountKey = "other", nowSeconds = bus.now })
+    assert.is_true(failed.throttled)
+    local firstAttemptAt
+    bridge.taskService.Wait = function(_, seconds)
+      assert.are.equal(1, #storage.calls)
+      bus.now = bus.now + seconds
+      firstAttemptAt = bus.now
+    end
+    bus:drain()
+    assert.is_not_nil(firstAttemptAt)
+    assert.are.equal(originalEntry, bus:session().entryId)
+    assert.are.equal(constants.RECOVERY_STATUS.READY, bus:session().recoveryStatus)
+    assert.are.equal("bridge-guid-1", bridge.store:get_active_lease("alpha").ownerId)
+  end)
+
+  it("关服释放按现成编排器分批错峰启动，全部租约在硬上限内回收且未决归零", function()
+    local bus, _, _, bridge, tasks = start(nil, { deferredRecovery = true })
+    bus:drain()
+    assert.is_not_nil(bridge.store:get_active_lease("alpha"))
+    for index = 1, 24 do
+      local acquired = bridge.store:acquire_entry({
+        accountKey = string.format("bot_%02d", index),
+        actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+        entryId = "entry-" .. index,
+        ownerId = "owner-" .. index,
+      }, bus.now)
+      assert.is_true(acquired.ok)
+    end
+    local originalSchedule = bridge.schedule_leave_save
+    local dispatchLog = {}
+    function bridge:schedule_leave_save(cleanup, onComplete)
+      dispatchLog[#dispatchLog + 1] = { accountKey = cleanup.accountKey, at = self:_now() }
+      return originalSchedule(self, cleanup, onComplete)
+    end
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      if tasks[1] then table.remove(tasks, 1)() end
+    end
+    local started = bus.now
+    bus.shutdown("test")
+
+    assert.equal(25, #dispatchLog)
+    local batches = {}
+    for _, item in ipairs(dispatchLog) do
+      local bucket = string.format("%.1f", item.at)
+      batches[bucket] = (batches[bucket] or 0) + 1
+    end
+    assert.equal(10, batches[string.format("%.1f", started)])
+    assert.equal(10, batches[string.format("%.1f", started + 0.5)])
+    assert.equal(5, batches[string.format("%.1f", started + 1.0)])
+    assert.is_true(bus.now <= started + bridge.store.shutdownWaitTimeoutSeconds + 0.001)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    for index = 1, 24 do
+      assert.is_nil(bridge.store:get_active_lease(string.format("bot_%02d", index)))
+    end
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
   it("计划重启与直接关服均停收新入场和购买，已排队选卡先落盘再释放", function()
     for _, scheduled in ipairs({ true, false }) do
       local bus, _, _, bridge, tasks = start(function(profile) profile.wallet.beriBalance = 150 end)
@@ -175,25 +538,88 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(16, saved.lease.renewedAtSeconds)
   end)
 
-  it("在线续租连续限流时减少读请求，并在租约到期前留一次恢复机会", function()
+  it("在线续租连续限流时只按共享退避探测，不在冷却内追加读写且不误延长租约", function()
     local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true, leaseTtlSeconds = 30 })
     bus:drain()
     local before = #storage.calls
     for _ = 1, 3 do
       storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
-      storage:queue_get_fault("alpha", { message = "311" })
     end
     for now = 26, 34 do
       bus.now = now
       bus.run.PreSimulation:emit(1)
       bus:drain()
     end
-    assert.are.equal(7, #storage.calls - before)
-    assert.are.equal(64, bus:record().lease.expiresAtSeconds)
+    -- 变换前 311 不再触发任何回读；共享退避 2s/4s/8s 决定只在 26、28、32 秒各探测一次。
+    assert.are.equal(3, #storage.calls - before)
+    assert.are.equal(35, bridge.store:get_active_lease("alpha").expiresAtSeconds)
     bus.now = 44
     bus.run.PreSimulation:emit(10)
     bus:drain()
-    assert.are.equal(74, bridge.store:read_account_profile(bus:session()).record.lease.expiresAtSeconds)
+    -- 第三次探测后的共享截止点已越过租约到期：冷却内零派发，过期后不误续期。
+    assert.are.equal(3, #storage.calls - before)
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.are.equal(35, bridge.store:read_account_profile({ accountKey = "alpha" }).record.lease.expiresAtSeconds)
+  end)
+
+  it("写后丢回包的续租在本地到期遇读冷却时保留会话，冷却结束回读恢复后再续期", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true, leaseTtlSeconds = 30 })
+    bus:drain()
+    bus.now = 15
+    storage:queue_update_fault("alpha", { kind = "unknown_after_commit", message = "renew_reply_lost" })
+    storage:queue_get_fault("alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    bus.run.PreSimulation:emit(10)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.is_not_nil(bridge.store:get_active_lease("alpha").ownerId)
+
+    bus.now = 35
+    storage:queue_get_fault("alpha", { message = "DataStore.GetAsync 311 NormalReadSpaceThrottle" })
+    assert.is_false(bridge.store:read_account_profile({
+      accountKey = "alpha", nowSeconds = bus.now,
+    }).ok)
+    bus.run.PreSimulation:emit(1)
+    bus:drain()
+    assert.is_not_nil(bus:session(), "未确认续租在冷却期不得按本地旧到期回收会话")
+    assert.are.equal(35, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+
+    bus.now = 44
+    bus.run.PreSimulation:emit(9)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(74, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+    bus.now = 45
+    bus.run.PreSimulation:emit(1)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(74, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+    bus.now = 55
+    bus.run.PreSimulation:emit(10)
+    bus:drain()
+    assert.is_not_nil(bus:session())
+    assert.are.equal(85, bridge.store:get_active_lease("alpha").expiresAtSeconds)
+  end)
+
+  it("回收已出船的入场后跨窗仍计实连，直到平台移除玩家", function()
+    local bus, _, _, bridge = start(nil, { deferredRecovery = true, scenePlayerQuota = true, throttleWindowSeconds = 60 })
+    bus:drain()
+    local store = bridge.store
+    local session = bus:session()
+    assert.is_not_nil(session.voyageId)
+    assert.equal(1, store.governor:snapshot(bus.now).quota.liveScenePlayers)
+
+    bus.server:retire_entry("alpha", session.entryId)
+    bus:drain()
+    assert.is_nil(bus:session())
+    assert.equal(1, #bus.players:GetPlayers())
+    bus.now = 60
+    assert.is_true(store:read_account_profile({ accountKey = "alpha", nowSeconds = bus.now }).ok)
+    local quota = store.governor:snapshot(bus.now).quota
+    assert.equal(1, quota.liveScenePlayers)
+    assert.equal(1, quota.peakScenePlayers)
+
+    bus.players.PlayerRemoving:emit(bus.player)
+    assert.equal(0, store.governor:snapshot(bus.now).quota.liveScenePlayers)
   end)
 
   it("业务排队期间被接管，旧写被拒后回收原船，不再接受旧连接", function()
@@ -267,7 +693,7 @@ describe("主档与战斗的双端入口", function()
   it("集中离场的 32 艘中 26 次拒写，退避后全部释放且无未决", function()
     local storage = backend.new()
     local handle = storage:open_handle("progression", "test", "fleet")
-    local bus, _, _, bridge, tasks = start(nil, { storage = handle })
+    local bus, _, _, bridge, tasks = start(nil, { storage = handle, scenePlayerQuota = false })
     local accounts = {}
     bridge.taskService.Wait = function(_, seconds) coroutine.yield(seconds) end
     for index = 1, 32 do
@@ -630,6 +1056,51 @@ describe("拾取回执与个人主档", function()
     })
   end
 
+  it("拾取写遇 311 等共享冷却结束才入账", function()
+    local bus, _, service, _, _, storage = start()
+    local flow = require("server.host.pickup_flow").new(service)
+    storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local calls = #storage.calls
+    bus:step(1)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    bus:step(2)
+    flow:retry(bus.server, bus.now)
+    bus:drain()
+    assert.are.equal(50, bus:record().wallet.beriBalance)
+  end)
+
+  it("拾取失败按账号与业务编号确定性错峰重试，不固定对齐整秒", function()
+    local bus, _, service, bridge = start()
+    local flow = require("server.host.pickup_flow").new(service)
+    local store = bridge.store
+    local originalApply = store.apply_account_mutation
+    function store:apply_account_mutation(params, now)
+      if params.opType == "pickup" then
+        return { ok = false, reason = "retry_busy" }
+      end
+      return originalApply(self, params, now)
+    end
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local first = assert(flow.pending["bottle:1"])
+    local firstDelay = first.retryAt - bus.now
+    assert.is_true(firstDelay >= 0.5 and firstDelay < 1)
+    flow.pending["bottle:1"] = nil
+    collect(flow, bus, "bottle", 1, 1)
+    bus:drain()
+    local replay = assert(flow.pending["bottle:1"])
+    assert.are.equal(firstDelay, replay.retryAt - bus.now, "同一操作重试相位必须确定一致")
+    flow.pending["bottle:1"] = nil
+    collect(flow, bus, "bottle", 2, 1)
+    bus:drain()
+    local other = assert(flow.pending["bottle:2"])
+    assert.are_not.equal(firstDelay, other.retryAt - bus.now, "不同业务编号不得齐射到同一时刻")
+  end)
+
   it("满级争宝后从第十八手补到三十二手，拒绝隐藏项并逐阶核对双端炮雷", function()
     local growth = require("common.domain.growth")
     local skill_view = require("client.rules.skill_view")
@@ -749,6 +1220,7 @@ describe("拾取回执与个人主档", function()
     fail_write()
     bus:step(0.1)
     assert.are.equal("pending", bus:session().combat.pickup.status)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
     function bus:close()
       function bridge.taskService.Wait(_, seconds)
         bus.now = bus.now + seconds
@@ -767,7 +1239,7 @@ describe("拾取回执与个人主档", function()
     return bus, store, bridge, storage, fail_write
   end
 
-  it("续租连续限流时离场退避，恢复后拾瓶写后丢回包仍按原批次只入账一次", function()
+  it("续租限流后离场终写不等续租闸门，恢复后拾瓶写后丢回包仍按原批次只入账一次", function()
     local bus, store, _, storage, fail_write = pending_after_throttle()
     local started = bus.now
     fail_write("before_transform_error")
@@ -775,7 +1247,7 @@ describe("拾取回执与个人主档", function()
     for _ = 1, 2 do storage:queue_update_fault("alpha", { kind = "unknown_after_commit" }) end
     bus.players.PlayerRemoving:emit(bus.player)
     bus:drain()
-    assert.is_true(bus.now - started >= 7 and bus.now - started < 20)
+    assert.is_true(bus.now - started >= constants.SYNC_RETRY_INTERVAL_SECONDS and bus.now - started < 20)
     local saved = store:read_account_profile({ accountKey = "alpha" }).record
     assert.are.equal(50, saved.wallet.beriBalance)
     assert.is_not_nil(saved.processedOps["pickup:leave:bottle:1"])
@@ -785,11 +1257,10 @@ describe("拾取回执与个人主档", function()
     assert.are.equal(0, #store:list_unresolved_saves())
   end)
 
-  it("续租持续限流到租约过期，离场停写并保留原拾取编号", function()
+  it("续租限流到租约过期后离场仍尝试到截止，失败保留原拾取编号并记为离场写超时", function()
     local bus, store, fail_write, bridge, storage = collect_on_exit()
     bus:drain()
     local expires = bus:record().lease.expiresAtSeconds
-    local before = #storage.calls
     throttle_renewal(bus, bridge, storage)
     for _ = 1, 30 do fail_write("before_transform_error") end
     bus.players.PlayerRemoving:emit(bus.player)
@@ -797,12 +1268,45 @@ describe("拾取回执与个人主档", function()
     local unresolved = store:list_unresolved_saves()
     assert.are.equal(1, #unresolved)
     assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
-    assert.are.equal("lease_expired", unresolved[1].reason)
-    assert.are.equal(expires, bus.now)
-    assert.is_true(#storage.calls - before <= 14)
+    assert.are.equal("leave_write_timeout", unresolved[1].reason)
+    assert.is_true(bus.now > expires)
+    assert.is_true(bus.now < expires + store.shutdownWaitTimeoutSeconds + 1)
     assert.are.equal(0, storage:peek_raw("progression", "test", "alpha").wallet.beriBalance)
     assert.is_nil(store:get_active_lease("alpha"))
     assert.are.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("续租退避中租约已过期但未被接管，离场终写与释放仍落盘且原拾取编号只入账一次", function()
+    local bus, store, _, bridge, storage = collect_on_exit()
+    bus:drain()
+    local expires = bus:record().lease.expiresAtSeconds
+    throttle_renewal(bus, bridge, storage)
+    assert.is_not_nil(store.activeLeases["alpha"].renewRetry)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus.now = expires + 1
+    local blocked = store:apply_account_mutation({
+      accountKey = "alpha",
+      entryId = bus:session().entryId,
+      opId = "ordinary-after-expiry",
+      opType = "test_progress",
+      mutator = function(draft)
+        draft.testProgress = draft.testProgress + 1
+        return true
+      end,
+    }, bus.now)
+    assert.is_false(blocked.ok)
+    assert.are.equal("lease_renew_failed", blocked.reason)
+
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    local saved = store:read_account_profile({ accountKey = "alpha" }).record
+    assert.are.equal(50, saved.wallet.beriBalance)
+    assert.is_not_nil(saved.processedOps["pickup:leave:bottle:1"])
+    assert.is_nil(saved.processedOps["ordinary-after-expiry"])
+    assert.is_nil(saved.lease.ownerId)
+    assert.is_nil(store:get_active_lease("alpha"))
+    assert.are.equal(0, #store:list_pending_save_tasks())
+    assert.are.equal(0, #store:list_unresolved_saves())
   end)
 
   it("续租退避期间新服接管，旧服立即停止补账和释放", function()
@@ -816,7 +1320,7 @@ describe("拾取回执与个人主档", function()
     assert.is_true(acquired.ok)
     local started = bus.now
     bus:drain()
-    assert.are.equal(started + 1, bus.now)
+    assert.are.equal(started + 2, bus.now)
     assert.are.same(acquired.profile, nextStore:read_account_profile({ accountKey = "alpha" }).record)
     assert.is_nil(store:get_active_lease("alpha"))
     local unresolved = store:list_unresolved_saves()
@@ -836,6 +1340,7 @@ describe("拾取回执与个人主档", function()
       end
       bus:drain()
       assert.are.equal(before, #storage.calls)
+      assert.is_not_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
       local unresolved = store:list_unresolved_saves()
       assert.are.equal(1, #unresolved)
       assert.are.equal("pickup:leave:bottle:1", unresolved[1].opId)
@@ -1542,6 +2047,64 @@ describe("阵亡后的同一入场", function()
 end)
 
 describe("宿主恢复、重连与离线暂停", function()
+  it("同一次阵亡多次断线的暂停写独立核对，丢回包后只回读已提交的暂停", function()
+    local bus, _, _, _, _, storage = start()
+    sink(bus)
+    for _ = 1, 2 do
+      local before = #storage.calls
+      storage:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+      bus.player.LoseClient:emit()
+      bus:drain()
+      assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+      assert.equal(before + 2, #storage.calls)
+      assert.equal("get", storage.calls[#storage.calls].op)
+      assert.is_false(storage.calls[#storage.calls].useCache)
+      bus.player.OnRelay:emit()
+      bus:drain()
+      assert.is_nil(bus:record().pendingDeath.pauseReasons.offline)
+    end
+  end)
+
+  it("解除暂停已提交却丢回包，立即离场后跨局冷读仍保持离线暂停", function()
+    local bus, _, service, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local entry = bus:session()
+    local params = { accountKey = "alpha", entryId = entry.entryId, ownerId = "seed" }
+    assert.is_true(bridge.store:acquire_entry(params, bus.now).ok)
+    assert.is_true(service.ledger:record_pending_death({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "saved-death",
+      voyageId = "old-voyage", frozenBounty = 10, reviveAtSeconds = bus.now + 5,
+    }, bus.now).ok)
+    assert.is_true(service.ledger:set_revival_pause({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "saved-death", offline = true, shopOpen = true,
+    }, bus.now).ok)
+    assert.is_true(bridge.store:release_entry(params, bus.now).ok)
+    local handle = bridge.store.storage
+    local update = handle.update
+    handle.update = function(...)
+      local record, info = update(...)
+      handle.update = update
+      storage:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+      storage:queue_get_fault("alpha", { message = "resume_readback_failed" })
+      return record, info
+    end
+    bus:drain()
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+    local resumed = bridge.store:read_account_profile(entry).record
+    assert.is_nil(resumed.pendingDeath.pausedAtSeconds)
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    local _, _, _, nextBridge = start(nil, {
+      deferredRecovery = true, storage = storage:open_handle("progression", "test", "next"),
+    })
+    local saved = nextBridge.store:read_account_profile(entry).record
+    assert.is_nil(saved.lease.ownerId)
+    assert.same({ offline = true }, saved.pendingDeath.pauseReasons)
+    assert.equal(bus.now, saved.pendingDeath.pausedAtSeconds)
+    assert.equal(5, saved.pendingDeath.remainingSeconds)
+  end)
+
   it("恢复任务返回前掉线保持恢复态，真实重连后再完成并只出一次船", function()
     local bus, _, service, bridge = start(nil, { deferredRecovery = true })
     local entry = bus:session()
@@ -1656,5 +2219,45 @@ describe("宿主恢复、重连与离线暂停", function()
     assert.are.equal(1, #bus:record().deathHistory)
     assert.are.equal(2, registry.get_occupied_capacity(bus.server.registry))
     assert.is_true(bus:record().revivalSpawn.spawnedConfirmed)
+  end)
+
+  it("复活离线暂停写遇 311 等共享冷却结束才重试", function()
+    local bus, _, _, _, _, storage = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    sink(bus)
+    storage:queue_update_fault("alpha", { kind = "before_transform_error", message = "311" })
+    bus.player.LoseClient:emit()
+    bus:drain()
+    local calls = #storage.calls
+    bus:step(0.99)
+    bus:drain()
+    assert.are.equal(calls, #storage.calls)
+    bus:step(2.01)
+    bus:drain()
+    assert.are.equal(calls + 1, #storage.calls)
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+  end)
+
+  it("离线暂停写失败按账号与阵亡编号确定性错峰重试，不固定对齐整秒", function()
+    local bus, _, _, _, _, backendFixture = start(function(profile)
+      profile.growth = { level = 1, xpQuarters = 0, skills = { 10 }, choices = {} }
+    end)
+    sink(bus)
+    backendFixture:queue_update_fault("alpha", {
+      kind = "before_transform_error",
+      message = "service_unavailable",
+    })
+    bus.player.LoseClient:emit()
+    bus:drain()
+    local calls = #backendFixture.calls
+    assert.is_nil(bus:record().pendingDeath.pauseReasons.offline)
+    bus:step(0.49)
+    bus:drain()
+    assert.are.equal(calls, #backendFixture.calls)
+    bus:step(0.51)
+    bus:drain()
+    assert.are.equal(calls + 1, #backendFixture.calls)
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
   end)
 end)

@@ -1,12 +1,16 @@
-local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
 local settlement = require("server.rules.kill_settlement")
+local profile_store = require("server.rules.profile_store")
 
 local kill_coordinator = {}
 local Methods = {}
 Methods.__index = Methods
+
+-- 受害方不可写且回读迟迟没有结论时的轮询上限：先按逐次翻倍的退避等待，达到次数后停止本局核对，线索保留待下次恢复。
+local MAX_VICTIM_CONFIRM_STALLS = 6
+local VICTIM_CONFIRM_STALL_MAX_RETRY_SECONDS = 32
 
 function kill_coordinator.new(progression)
   return setmetatable({ progression = progression, bridge = progression.bridge, flows = {} }, Methods)
@@ -52,17 +56,52 @@ local function cancel(self, runtime, flow)
   publish(runtime, flow, fields)
 end
 
-local function retry(self, flow)
-  flow.retryAt = self.bridge:_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+local function retry(self, flow, operation, sharedRetryAfterSeconds, maxDelaySeconds)
+  flow.retryAttempts = (flow.retryAttempts or 0) + 1
+  local key = table.concat({
+    tostring(flow.killerAccountKey or ""),
+    tostring(flow.victimAccountKey or ""),
+    tostring(flow.deathId or ""),
+    "kill",
+    tostring(operation or "retry"),
+  }, ":")
+  flow.retryAt = self.bridge:_settlement_retry_at(key, flow.retryAttempts, sharedRetryAfterSeconds, maxDelaySeconds)
+end
+
+-- 确认步骤遇到无法推进的权威回读时保留线索，只停本局的轮询；连续停滞达到上限后交给下次 reconcile_kills 重新核对。
+local function stall(self, flow, operation)
+  flow.confirmStalls = (flow.confirmStalls or 0) + 1
+  if flow.confirmStalls >= MAX_VICTIM_CONFIRM_STALLS then
+    self.flows[flow.deathId] = nil
+    return
+  end
+  retry(self, flow, operation, nil, VICTIM_CONFIRM_STALL_MAX_RETRY_SECONDS)
 end
 
 local function read(self, flow, accountKey, actorKind, complete)
   flow.busy = true
   self.bridge:_spawn(function()
-    local result = self.bridge.store:read_account_profile({ accountKey = accountKey, actorKind = actorKind })
+    local result = self.bridge.store:read_account_profile({
+      accountKey = accountKey, actorKind = actorKind, stage = "settlement", requestId = flow.deathId,
+    })
     flow.busy = false
-    if not result.ok then return retry(self, flow) end
+    if not result.ok then return retry(self, flow, "read:" .. tostring(accountKey), result.sharedRetryAfterSeconds) end
     complete(result)
+  end)
+end
+
+local function verify_profile(self, flow, accountKey, actorKind, entryId, epoch, forceRemote, complete)
+  local function snapshot()
+    local lease = self.bridge.store:get_confirmed_lease(accountKey, self.bridge:_now())
+    if lease and lease.entryId == entryId and lease.epoch == epoch then return lease.profile end
+  end
+  if forceRemote or not snapshot() then return read(self, flow, accountKey, actorKind, complete) end
+  flow.busy = true
+  self.bridge:_spawn(function()
+    flow.busy = false
+    local record = snapshot()
+    if not record then return read(self, flow, accountKey, actorKind, complete) end
+    complete({ ok = true, found = true, record = record })
   end)
 end
 
@@ -83,16 +122,20 @@ local function write(self, runtime, flow, lease, method, complete)
     flow.busy = false
     local profile = result.sessionProfileData
     if not result.ok then
-      local latest = self.bridge.store:get_active_lease(lease.accountKey)
-      if not latest or latest.entryId ~= lease.entryId then return retry(self, flow) end
+      local operation = "write:" .. tostring(method)
+      local latest = self.bridge.store:get_confirmed_lease(lease.accountKey, self.bridge:_now())
+      if not latest or latest.entryId ~= lease.entryId then
+        return retry(self, flow, operation, result.sharedRetryAfterSeconds)
+      end
       local record = latest.profile
       local saved = method == "credit_kill_reward" and settlement.verify_killer_credit(
         record, flow.deathId, flow.killerAccountKey
       ) or method == "confirm_kill_death" and settlement.verify_victim_confirmation(record, flow)
-      if not saved then return retry(self, flow) end
+      if not saved then return retry(self, flow, operation, result.sharedRetryAfterSeconds) end
       profile = schema.to_session_profile_data(record)
     end
     flow.retryAt = nil
+    flow.retryAttempts = nil
     if valid and profile then runtime:apply_profile(lease, profile) end
     complete()
   end)
@@ -104,20 +147,28 @@ local function finish_receipt(self, runtime, flow)
     self.flows[flow.deathId] = nil
     return
   end
-  local outgoing = settlement.find_record(victim.profile.reconciliation.outgoingDeaths, flow.deathId)
-  if not outgoing or outgoing.status == settlement.OUTGOING.CONFIRMED then
-    self.flows[flow.deathId] = nil
-    return
-  end
-  read(self, flow, flow.killerAccountKey, flow.killerActorKind, function(result)
-    local ok, incoming = settlement.verify_killer_credit(result.record, flow.deathId, flow.killerAccountKey)
-    if not ok or not settlement.verify_victim_confirmation(victim.profile, incoming) then
-      return retry(self, flow)
-    end
-    write(self, runtime, flow, victim, "confirm_kill_receipt", function()
+  local function verify_victim(result)
+    local record = result.record
+    local outgoing = record and settlement.find_record(record.reconciliation.outgoingDeaths, flow.deathId)
+    if not outgoing or outgoing.status == settlement.OUTGOING.CONFIRMED then
       self.flows[flow.deathId] = nil
-    end)
-  end)
+      return
+    end
+    verify_profile(self, flow, flow.killerAccountKey, flow.killerActorKind, flow.killerEntryId, flow.killerEpoch,
+      flow.receiptRemote, function(killer)
+        local ok, incoming = settlement.verify_killer_credit(killer.record, flow.deathId, flow.killerAccountKey)
+        if not ok or not settlement.verify_victim_confirmation(record, incoming) then
+          flow.receiptRemote = true
+          return retry(self, flow, "receipt_verify")
+        end
+        write(self, runtime, flow, victim, "confirm_kill_receipt", function()
+          self.flows[flow.deathId] = nil
+        end)
+      end)
+  end
+  local confirmed = self.bridge.store:get_confirmed_lease(victim.accountKey, self.bridge:_now())
+  if confirmed and not flow.receiptRemote then return verify_victim({ record = confirmed.profile }) end
+  read(self, flow, flow.victimAccountKey, flow.victimActorKind, verify_victim)
 end
 
 local function pay(self, runtime, flow)
@@ -128,7 +179,7 @@ local function pay(self, runtime, flow)
     return
   end
   if not killer.profile.pendingDeath and self.progression.revival:awaiting_freeze(killer.entryId, flow.hitOrder) then
-    return retry(self, flow)
+    return retry(self, flow, "await_freeze")
   end
   write(self, runtime, flow, killer, "credit_kill_reward", function()
     self:advance(runtime, flow)
@@ -136,7 +187,7 @@ local function pay(self, runtime, flow)
 end
 
 local function confirm(self, runtime, flow)
-  read(self, flow, flow.victimAccountKey, flow.victimActorKind, function(result)
+  local function handle(result)
     if settlement.verify_victim_confirmation(result.record, flow) then
       return pay(self, runtime, flow)
     end
@@ -152,21 +203,24 @@ local function confirm(self, runtime, flow)
     end
     local victim = self.bridge.store:get_active_lease(flow.victimAccountKey)
     if not victim or victim.entryId ~= flow.victimEntryId or victim.epoch ~= flow.victimEpoch then
-      return retry(self, flow)
+      return stall(self, flow, "victim_changed")
     end
     if settlement.find_record(victim.profile.reconciliation.outgoingDeaths, flow.deathId) then
-      return retry(self, flow)
+      return stall(self, flow, "victim_confirmation_wait")
     end
     write(self, runtime, flow, victim, "confirm_kill_death", function()
       confirm(self, runtime, flow)
     end)
-  end)
+  end
+  verify_profile(self, flow, flow.victimAccountKey, flow.victimActorKind, flow.victimEntryId, flow.victimEpoch,
+    false, handle)
 end
 
 function Methods:advance(runtime, flow)
   if flow.busy or (flow.retryAt and self.bridge:_now() < flow.retryAt) then return end
   local killer = self.bridge.store:get_active_lease(flow.killerAccountKey)
-  local clue = killer and settlement.find_record(killer.profile.reconciliation.incomingKills, flow.deathId)
+  local confirmed = self.bridge.store:get_confirmed_lease(flow.killerAccountKey, self.bridge:_now())
+  local clue = confirmed and settlement.find_record(confirmed.profile.reconciliation.incomingKills, flow.deathId)
   if clue then
     if clue.status == settlement.INCOMING.CANCELLED then return cancel(self, runtime, flow) end
     if clue.status == settlement.INCOMING.CREDITED then
@@ -250,7 +304,7 @@ local function ensure_clue(self, flow, now)
   if not clue then
     local ledger = self.progression.ledger
     local result = ledger:register_kill_clue(write_params(flow, lease), now)
-    if not result.ok then return { opId = flow.deathId, reason = result.reason } end
+    if not result.ok then return profile_store.failure_receipt(flow.deathId, result) end
   elseif clue.status == settlement.INCOMING.CANCELLED or not settlement.same_incident(clue, flow) then
     return { opId = flow.deathId, reason = "kill_clue_mismatch" }
   end
@@ -281,7 +335,7 @@ function Methods:prepare_leave(session, death)
     if not death or death.cancelled or settlement.verify_victim_confirmation(lease.profile, death) then return end
     local ledger = self.progression.ledger
     local result = ledger:confirm_kill_death(write_params(death, lease), now)
-    if not result.ok then return { opId = death.deathId, reason = result.reason } end
+    if not result.ok then return profile_store.failure_receipt(death.deathId, result) end
   end, prerequisite
 end
 

@@ -8,6 +8,7 @@ local combat = require("common.protocol.combat_protocol")
 local battle = require("server.rules.battle")
 local auto_aim_rule = require("server.rules.auto_aim")
 local pickup_flow = require("server.host.pickup_flow")
+local schema = require("server.rules.profile_schema")
 
 local runtime = {}
 local safe_call = host_utils.safe_call
@@ -117,6 +118,13 @@ function runtime.start(hooks)
 
   local function server_now()
     return host_utils.server_now(world)
+  end
+
+  function instance:allows_session_actions(accountKey, entryId, now)
+    local guard = self.hooks.allowsSessionActions
+    local session = registry.sessionsByAccount[accountKey]
+    return not guard or (session and not session.requiresRecovery)
+      or safe_call(guard, accountKey, entryId, now) == true
   end
 
   local function admit_request(accountKey, payload)
@@ -264,8 +272,8 @@ function runtime.start(hooks)
     end
   end
 
-  local function complete_intent(sender, payload, decision)
-    local result = session_registry.finish_intent(registry, sender, payload, decision)
+  local function complete_intent(sender, payload, decision, options)
+    local result = session_registry.finish_intent(registry, sender, payload, decision, options)
     if result.message then queue_personal(sender.accountKey, result.message) end
     return result
   end
@@ -283,7 +291,10 @@ function runtime.start(hooks)
     end
   end
 
-  local function begin_repair(requests, sender, payload)
+  local function begin_repair(requests, sender, payload, now)
+    if not instance:allows_session_actions(sender.accountKey, payload.entryId, now) then
+      return { action = "rejected", reason = "lease_unavailable" }
+    end
     local known, session = session_registry.begin_intent(registry, sender, payload)
     if known then return known end
     if combat.needs_first_choice(session.combat) then
@@ -356,10 +367,12 @@ function runtime.start(hooks)
     if #log > AUTO_AIM_LOG_LIMIT then table.remove(log, 1) end
   end
 
-  local function try_auto_fire(session, weapon, candidates, now, damageable)
+  local function try_auto_fire(session, weapon, now, candidateIndex, damageable)
     local retries = retryBySession[session]
     if retries and retries[weapon] and now < retries[weapon] then return false end
-    local target = auto_aim_rule.select_target(fighting, session, weapon, now, candidates, damageable)
+    local target = auto_aim_rule.select_target(
+      fighting, session, weapon, now, candidateIndex, damageable
+    )
     if not target then return false end
 
     autoOperationSeq = autoOperationSeq + 1
@@ -391,7 +404,8 @@ function runtime.start(hooks)
     for _, session in pairs(registry.sessionsByAccount) do
       local entitlements = session.entitlements
       if entitlements and entitlements.autoAimOwned and entitlements.autoAimEnabled
-        and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition then
+        and session.state == constants.SESSION_STATE.ACTIVE and session.shipPosition
+        and instance:allows_session_actions(session.accountKey, session.entryId, now) then
         -- 同帧推杆与点炮可能分两步到达。仅在跨出门线时给手动首发留一步。
         local movement = fighting.previous[session.voyageId]
         if manualWeapons[session.accountKey] or not (movement and movement.leftHarbor) then
@@ -405,13 +419,15 @@ function runtime.start(hooks)
     for _, session in pairs(registry.sessionsByAccount) do
       candidates[#candidates + 1] = session
     end
+    local candidateIndex = auto_aim_rule.build_index(candidates)
     local queued = false
     local damageable = {}
     for _, session in ipairs(shooters) do
       local manual = manualWeapons[session.accountKey]
       local fired = false
       for _, weapon in ipairs(auto_aim_rule.WEAPONS) do
-        if not (manual and manual[weapon]) and try_auto_fire(session, weapon, candidates, now, damageable) then
+        if not (manual and manual[weapon])
+          and try_auto_fire(session, weapon, now, candidateIndex, damageable) then
           fired = true
         end
       end
@@ -428,25 +444,36 @@ function runtime.start(hooks)
   end
 
   local function submit_intent(self, sender, payload, now, options)
+    now = now or server_now()
+    if type(payload) == "table" and not self:allows_session_actions(sender.accountKey, payload.entryId, now) then
+      return { action = "rejected", reason = "lease_unavailable" }
+    end
     if fighting and type(payload) == "table" and payload.action == "repair" then
       local repairs = {}
-      local known = begin_repair(repairs, sender, payload)
+      local known = begin_repair(repairs, sender, payload, now)
       if known then return known end
-      resolve_battle(now or server_now(), repairs)
+      resolve_battle(now, repairs)
       return repairs[1].result
     end
     if progression and type(payload) == "table" and progression.handles(payload.action) then
-      local known, session = session_registry.begin_intent(registry, sender, payload)
+      local known, session = session_registry.begin_intent(registry, sender, payload, now)
       if known then return known end
       local result
       progression:submit(self, session, payload, function(decision)
-        result = complete_intent(sender, payload, decision)
+        local retry
+        if not decision.accepted and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
+          and payload.action == "choose_skill" and payload.operationId == session_registry.bot_first_choice_id(session)
+          and (decision.retryable or decision.reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
+          retry = { retryAtSeconds = server_now()
+            + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, decision.retryAfterSeconds or 0) }
+        end
+        result = complete_intent(sender, payload, decision, retry)
       end)
       return result or { action = "pending" }
     end
     local rule = self.hooks.onWeaponIntent
     local result = session_registry.handle_weapon_intent(
-      registry, sender, payload, now or server_now(), rule and function(session, intent, nowSeconds)
+      registry, sender, payload, now, rule and function(session, intent, nowSeconds)
         return rule(self, session, intent, nowSeconds)
       end, options
     )
@@ -588,7 +615,7 @@ function runtime.start(hooks)
     return cleanup
   end
 
-  local function handle_player_removing(player)
+  local function unbind_player(player)
     if not player then
       return
     end
@@ -601,6 +628,11 @@ function runtime.start(hooks)
     cleanup_session(accountKey, player)
   end
 
+  local function handle_player_removing(player)
+    safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    unbind_player(player)
+  end
+
   function instance:retire_entry(accountKey, entryId)
     local session = session_registry.get_session(registry, accountKey)
     if not session or session.entryId ~= entryId or session.recoveryStatus ~= constants.RECOVERY_STATUS.READY then
@@ -609,7 +641,7 @@ function runtime.start(hooks)
     local player = self.playersByAccount[accountKey]
     if player then
       retiredPlayers[player] = true
-      handle_player_removing(player)
+      unbind_player(player)
     else
       cleanup_session(accountKey)
     end
@@ -675,7 +707,8 @@ function runtime.start(hooks)
             return
           end
           local session = session_registry.get_session(registry, accountKey)
-          if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat) then
+          if not combat.is_sunk(session.combat) and not combat.needs_first_choice(session.combat)
+            and instance:allows_session_actions(accountKey, session.entryId, server_now()) then
             safe_call(instance.hooks.onControlInput, instance, sender, payload, session)
           end
           return
@@ -751,7 +784,7 @@ function runtime.start(hooks)
     if fighting then
       local repairs = {}
       for _, item in ipairs(batch) do
-        if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload) end
+        if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload, simulatedThrough) end
       end
       if loot then loot:retry(instance, simulatedThrough) end
       resolve_battle(simulatedThrough, repairs)
@@ -815,8 +848,7 @@ function runtime.start(hooks)
       if progression and result.action == "spawned" then progression:reconcile_kills(self, session) end
       if progression and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
         and result.action == "spawned" and combat.needs_first_choice(session.combat) then
-        local first = combat.build_ship_action(session.entryId, session.voyageId, session.voyageId .. ":first",
-          { action = "choose_skill", choiceNumber = 1, skillId = 10 }, session.connectionEpoch)
+        local first = session_registry.build_bot_first_choice(session)
         self:submit_weapon_intent(session, first)
       end
     end

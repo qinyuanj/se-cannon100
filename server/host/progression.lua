@@ -78,7 +78,8 @@ function Methods:submit(runtime, session, intent, complete)
     itemId = intent.itemId or intent.ammoId, ammoId = intent.ammoId,
   }, function(result)
     if not result.ok then
-      complete({ accepted = false, reason = result.reason or "write_failed" })
+      complete({ accepted = false, reason = result.reason or "write_failed",
+        retryable = result.retryable or result.throttled, retryAfterSeconds = result.retryAfterSeconds })
       return
     end
     complete({ accepted = true, ammoId = intent.ammoId })

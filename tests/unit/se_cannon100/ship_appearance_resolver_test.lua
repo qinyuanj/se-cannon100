@@ -182,6 +182,14 @@ describe("client.rules.ship_appearance_resolver", function()
         yawRad = yawRad or 0,
       }
       cf.Position = { x = cf.x, y = cf.y, z = cf.z }
+      cf.FuzzyEq = function(self, other, epsilon)
+        if type(other) ~= "table" then return false end
+        local limit = tonumber(epsilon) or 0
+        return math.abs(self.x - (other.x or 0)) <= limit
+          and math.abs(self.y - (other.y or 0)) <= limit
+          and math.abs(self.z - (other.z or 0)) <= limit
+          and math.abs(self.yawRad - (other.yawRad or 0)) <= limit
+      end
       return setmetatable(cf, {
         __mul = function(lhs, rhs)
           local c = math.cos(lhs.yawRad)
@@ -651,6 +659,107 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.are.equal(cannon.ModelColor1, visual.ModelColor1)
       assert.are.equal(pivot, visual.CFrame)
       assert.are.same(_G.Vector3.New(0.08 * k, 0.10 * k, -0.12 * k), visual.Scale)
+    end)
+
+    it("无 IsDescendantOf 的实体移入另一棵树后换绑当前世界船体", function()
+      local presentation = require("client.host.ship_presentation")
+      local name = require("common.core.constants").SHIP_UNIT_NAME_PREFIX .. "v1"
+      local world, other = {}, {}
+      local folder = { Parent = world }
+      local bound = { Name = name, Parent = folder }
+      local replacement = { Name = name, Parent = world }
+      local lookups = 0
+      function world:FindFirstChild()
+        lookups = lookups + 1
+        return replacement
+      end
+      assert.are.equal(bound, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(0, lookups)
+      folder.Parent = other
+      assert.are.equal(replacement, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(1, lookups)
+    end)
+
+    it("权威船体查找复用仍挂在世界内的已绑定实体，名称或层级失效才重查", function()
+      local presentation = require("client.host.ship_presentation")
+      local constants = require("common.core.constants")
+      local lookups, found = 0, nil
+      local world = {
+        FindFirstChild = function()
+          lookups = lookups + 1
+          return found
+        end,
+      }
+      local function unit(name, parent)
+        return {
+          Name = name,
+          Parent = parent,
+          IsDescendantOf = function(self, ancestor)
+            return self.Parent ~= nil and self.Parent == ancestor
+          end,
+        }
+      end
+      local bound = unit(constants.SHIP_UNIT_NAME_PREFIX .. "v1", world)
+      assert.are.equal(bound, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(0, lookups)
+
+      bound.Parent = nil
+      found = unit(constants.SHIP_UNIT_NAME_PREFIX .. "v1", world)
+      assert.are.equal(found, presentation.find_authoritative_ship(world, "v1", bound))
+      assert.are.equal(1, lookups)
+
+      local replacement = unit(constants.SHIP_UNIT_NAME_PREFIX .. "v1", world)
+      found = replacement
+      assert.are.equal(replacement, presentation.find_authoritative_ship(world, "v1", replacement))
+      assert.are.equal(1, lookups)
+
+      local renamed = unit(constants.SHIP_UNIT_NAME_PREFIX .. "v2", world)
+      found = replacement
+      assert.are.equal(replacement, presentation.find_authoritative_ship(world, "v1", renamed))
+      assert.are.equal(2, lookups)
+    end)
+
+    it("预设模型跟随在枢轴引用或数值相等时跳过重复 PivotTo，且兼容无 FuzzyEq 的替身", function()
+      local ship_presentation = require("client.host.ship_presentation")
+      local uri = "map://preset/follow"
+      local pivotCalls = 0
+      local root = {
+        PivotTo = function()
+          pivotCalls = pivotCalls + 1
+        end,
+        GetDescendants = function() return {} end,
+      }
+      install_host_stub({ loadedUnits = { [uri] = { root } } })
+      local shipUnit = { ModelVisible = true, GetPivot = function() return make_cframe(1, 0, 2, 0) end }
+      local adapter = ship_presentation.create_preset_appearance_adapter(uri, {})
+      local handle = adapter.attach(shipUnit, { voyageId = "v1" })
+      assert.is_not_nil(handle)
+      assert.are.equal(1, pivotCalls)
+
+      local first = make_cframe(3, 0, 4, 0)
+      adapter.follow(handle, first)
+      assert.are.equal(2, pivotCalls)
+      adapter.follow(handle, first)
+      assert.are.equal(2, pivotCalls)
+      adapter.follow(handle, make_cframe(3, 0, 4, 0))
+      assert.are.equal(2, pivotCalls)
+      adapter.follow(handle, make_cframe(3.5, 0, 4, 0))
+      assert.are.equal(3, pivotCalls)
+
+      local plainCalls = 0
+      local plainHandle = {
+        rootUnit = {
+          PivotTo = function()
+            plainCalls = plainCalls + 1
+          end,
+        },
+        localPivot = make_cframe(0, 0, 0, 0),
+      }
+      local plain = { x = 5, y = 0, z = 6, yawRad = 0 }
+      adapter.follow(plainHandle, plain)
+      assert.are.equal(1, plainCalls)
+      adapter.follow(plainHandle, { x = 5, y = 0, z = 6, yawRad = 0 })
+      assert.are.equal(2, plainCalls)
     end)
   end)
 end)

@@ -10,10 +10,59 @@ local continuous_effects = require("server.rules.continuous_effects")
 local auto_aim = {
   WEAPONS = { "cannon", "torpedo" },
 }
+local CANDIDATE_CELL_METERS = 32
 
 local function horizontal_distance_squared(first, second)
   local dx, dz = first.x - second.x, first.z - second.z
   return dx * dx + dz * dz
+end
+
+local function finite_number(value)
+  return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
+
+-- 索引只在当前仿真步内有效，船位变化后必须重建。
+function auto_aim.build_index(sessions)
+  local cells = {}
+  for _, candidate in ipairs(sessions or {}) do
+    local position = type(candidate) == "table" and candidate.shipPosition or nil
+    local x = type(position) == "table" and position.x or nil
+    local z = type(position) == "table" and position.z or nil
+    if finite_number(x) and finite_number(z) then
+      local cx, cz = math.floor(x / CANDIDATE_CELL_METERS), math.floor(z / CANDIDATE_CELL_METERS)
+      local column = cells[cx]
+      if not column then
+        column = {}
+        cells[cx] = column
+      end
+      local bucket = column[cz]
+      if not bucket then
+        bucket = {}
+        column[cz] = bucket
+      end
+      bucket[#bucket + 1] = candidate
+    end
+  end
+  return { cells = cells }
+end
+
+local function nearby_sessions(index, position, radius)
+  local size = CANDIDATE_CELL_METERS
+  local minX, maxX = math.floor((position.x - radius) / size), math.floor((position.x + radius) / size)
+  local minZ, maxZ = math.floor((position.z - radius) / size), math.floor((position.z + radius) / size)
+  local result = {}
+  for cx = minX, maxX do
+    local column = index.cells[cx]
+    if column then
+      for cz = minZ, maxZ do
+        local bucket = column[cz]
+        if bucket then
+          for _, candidate in ipairs(bucket) do result[#result + 1] = candidate end
+        end
+      end
+    end
+  end
+  return result
 end
 
 local function is_ship_damageable_target(state, candidate, now)
@@ -33,7 +82,7 @@ local function is_ship_damageable_target(state, candidate, now)
 end
 
 -- 可伤害性只在同一步结算完毕后的索敌阶段共用，射程仍由各武器的炮口复核。
-function auto_aim.select_target(state, session, weapon, now, sessions, damageable)
+function auto_aim.select_target(state, session, weapon, now, candidatesOrIndex, damageable)
   if type(state) ~= "table" or not state.scene or type(session) ~= "table"
     or not session.shipPosition or not session.combat then
     return nil, "invalid_session"
@@ -74,7 +123,9 @@ function auto_aim.select_target(state, session, weapon, now, sessions, damageabl
 
   local candidates = {}
   damageable = damageable or {}
-  for _, candidate in ipairs(sessions or {}) do
+  local pool = candidatesOrIndex or {}
+  if pool.cells then pool = nearby_sessions(pool, session.shipPosition, coarseLimit) end
+  for _, candidate in ipairs(pool) do
     if damageable[candidate] == nil then
       damageable[candidate] = is_ship_damageable_target(state, candidate, now)
     end

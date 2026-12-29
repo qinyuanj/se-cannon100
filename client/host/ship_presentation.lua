@@ -103,11 +103,31 @@ local function destroy_unit_safely(unit)
   end
 end
 
-function ship_presentation.find_authoritative_ship(world, voyageId)
+-- 已绑定船体仍在同一世界层级内时直接复用，避免每个心跳递归查找全部后代。
+local function still_in_world(unit, world, targetName)
+  if not unit or unit.Name ~= targetName then
+    return false
+  end
+  if type(unit.IsDescendantOf) == "function" then
+    local ok, inside = pcall(unit.IsDescendantOf, unit, world)
+    return ok and inside == true
+  end
+  local parent = unit.Parent
+  while parent do
+    if parent == world then return true end
+    parent = parent.Parent
+  end
+  return false
+end
+
+function ship_presentation.find_authoritative_ship(world, voyageId, boundUnit)
   if not world or type(voyageId) ~= "string" or #voyageId == 0 then
     return nil
   end
   local targetName = constants.SHIP_UNIT_NAME_PREFIX .. voyageId
+  if still_in_world(boundUnit, world, targetName) then
+    return boundUnit
+  end
   if world.FindFirstChild then
     return world:FindFirstChild(targetName, true)
   end
@@ -174,23 +194,19 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       if not shipRootUnit or not shipRootUnit.GetPivot or type(presetUri) ~= "string" or #presetUri == 0 then
         return nil
       end
-      local assetService = game:GetService("AssetService")
-      if not assetService or not assetService.LoadUnitAssetByData then
-        return nil
+      local root = context and context.preparedRoot
+      if not root then
+        local assetService = game:GetService("AssetService")
+        if not assetService or not assetService.LoadUnitAssetByData then return nil end
+        -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
+        local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
+        root = type(units) == "table" and units[1] or nil
+        if not root or not root.PivotTo then
+          destroy_unit_safely(root)
+          return nil
+        end
+        prepare_visual(root, uniformScale)
       end
-
-      -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
-      local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
-      if type(units) ~= "table" or #units == 0 then
-        return nil
-      end
-
-      local root = units[1]
-      if not root or not root.PivotTo then
-        destroy_unit_safely(root)
-        return nil
-      end
-      prepare_visual(root, uniformScale)
 
       root.Parent = shipRootUnit
       local localPivot = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
@@ -212,19 +228,34 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
     end,
     -- ModelUnit 无 ModelBindParent。父子层级管理销毁，移动时单独更新模型枢轴。
     follow = function(handle, shipPivot)
-      if handle.shipPivot ~= shipPivot then
-        handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
-        handle.shipPivot = shipPivot
+      local previous = handle.shipPivot
+      if previous == shipPivot then
+        return
       end
+      if previous and type(shipPivot.FuzzyEq) == "function" and shipPivot:FuzzyEq(previous, 0) then
+        handle.shipPivot = shipPivot
+        return
+      end
+      handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
+      handle.shipPivot = shipPivot
     end,
-    detach = function(handle, shipRootUnit)
+    detach = function(handle, shipRootUnit, staging)
       if not handle then
         return
       end
-      destroy_unit_safely(handle.rootUnit)
+      local root = handle.rootUnit
       if shipRootUnit then
         shipRootUnit.ModelVisible = handle.hullVisible
       end
+      if staging and root.Parent == shipRootUnit then
+        -- #93 七阶 242 个后代脱离世界再挂入耗时约 50 ms，同一世界内换父与挪位约 1 ms。
+        root.Parent = staging.parent
+        root:PivotTo(staging.pivot)
+      else
+        destroy_unit_safely(root)
+        root = nil
+      end
+      return root
     end,
   }
 end

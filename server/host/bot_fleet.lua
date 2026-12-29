@@ -4,6 +4,7 @@ local weapons = require("common.domain.weapons")
 local geometry = require("common.domain.harbor_geometry")
 local registry = require("server.rules.session_registry")
 local local_bot = require("server.rules.local_bot")
+local datastore_governor = require("server.rules.datastore_governor")
 
 local fleet = {}
 fleet.__index = fleet
@@ -13,6 +14,7 @@ local OUTER_METERS, SPACING_METERS = 64, 8
 local INNER_METERS = OUTER_METERS - (GRID_SIDE - 1) * SPACING_METERS
 local ARRIVAL_METERS = 0.35
 local BRAKING_METERS = constants.SHIP_BASE_SPEED * constants.SHIP_MAX_STEP_SECONDS
+local FIRST_CHOICE_TIMEOUT_SECONDS = 30
 
 -- 每道门外从远到近逐排停船，最内侧的转弯航道最后才占用。
 local function course(batch, position)
@@ -93,8 +95,26 @@ function fleet:step(now)
       if not session.shipPosition or geometry.in_harbor(reg.harbor, session.shipPosition) then
         canSpawn = false
       end
-      if session.shipPosition and not combat.needs_first_choice(session.combat) then
-        steer(self, boat, session.shipPosition, now)
+      if session.shipPosition then
+        if not combat.needs_first_choice(session.combat) then
+          steer(self, boat, session.shipPosition, now)
+        else
+          if not boat.firstChoiceDeadline then
+            boat.firstChoiceDeadline = now + FIRST_CHOICE_TIMEOUT_SECONDS
+            local window = self.runner.profileBridge.store.governor.throttleWindowSeconds
+            boat.firstChoiceLimit = boat.firstChoiceDeadline + (window or datastore_governor.DEFAULT_THROTTLE_WINDOW_SECONDS)
+          end
+          assert(now < boat.firstChoiceDeadline, "first_choice_timeout")
+          if now >= (boat.firstChoicePollAt or now) then
+            local result = self.runner:choose_first_skill(boat.key, now)
+            assert(result.pending or result.accepted or result.retryAtSeconds, result.reason)
+            boat.firstChoicePollAt = result.retryAtSeconds or now + constants.SYNC_RETRY_INTERVAL_SECONDS
+            if result.retryAtSeconds then
+              local afterRetry = result.retryAtSeconds + FIRST_CHOICE_TIMEOUT_SECONDS
+              boat.firstChoiceDeadline = math.max(boat.firstChoiceDeadline, math.min(boat.firstChoiceLimit, afterRetry))
+            end
+          end
+        end
       end
       formed = formed and boat.arrived
     end
@@ -160,10 +180,14 @@ end
 
 function fleet:cleared()
   if self.phase ~= "stopped" then return false end
+  local bridge = self.runner.profileBridge
+  local unresolved = {}
+  for _, save in ipairs(bridge.store:list_unresolved_saves()) do unresolved[save.accountKey] = true end
   for _, boat in ipairs(self.boats) do
     local status = self.runner:get_bot_status(boat.key)
     if status.bot.phase ~= local_bot.PHASES.DESTROYED or not status.residual.isClean
-      or self.runner.profileBridge.inFlightRecoveryEntries[boat.entryId] then return false end
+      or bridge.inFlightRecoveryEntries[boat.entryId] or unresolved[boat.key]
+      or bridge.store:pending_acquire_count(boat.key) > 0 then return false end
   end
   return true
 end

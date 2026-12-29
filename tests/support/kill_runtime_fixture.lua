@@ -7,7 +7,8 @@ local backend = require("tests.support.datastore_fixture")
 
 local scopeSeq = 0
 
-local function start_two(seedProfile, previous, now)
+local function start_two(seedProfile, previous, now, options)
+  local opts = options or {}
   scopeSeq = scopeSeq + 1
   local dataStoreName = "se_cannon100_m1_kill_it"
   local testScope = previous and previous.bridge.isolation.testScope or "m1_kill_it_scope_" .. scopeSeq
@@ -18,7 +19,10 @@ local function start_two(seedProfile, previous, now)
   local guidSeq = 0
   local services = {
     World = { GetServerTime = function() return bus.now end },
-    Task = { Spawn = function(_, fn) tasks[#tasks + 1] = fn end },
+    Task = {
+      Spawn = function(_, fn) tasks[#tasks + 1] = fn end,
+      Wait = function(_, seconds) bus.now = bus.now + seconds end,
+    },
     RunService = { IsStudio = function() return true end },
   }
   local env = setmetatable({
@@ -40,7 +44,10 @@ local function start_two(seedProfile, previous, now)
     dataStoreName = dataStoreName,
     testScope = testScope,
     testAccountAlias = "kill_it_alpha",
-    leaseTtlSeconds = 300,
+    leaseTtlSeconds = opts.leaseTtlSeconds or 300,
+    shutdownWaitTimeoutSeconds = opts.shutdownWaitTimeoutSeconds,
+    -- 默认夹具只验证指数退避与租约语义；固定窗对齐由显式传入 throttleWindowSeconds 的用例覆盖。
+    throttleWindowSeconds = opts.throttleWindowSeconds or 0,
   })
   local service = progression.new(bridge)
   local hooks = {
@@ -48,6 +55,7 @@ local function start_two(seedProfile, previous, now)
     progression = service,
     requiresRecovery = function() return true end,
   }
+  hooks.onControlInput = opts.onControlInput
   if previous then hooks = datastore_bridge.create_runtime_hooks(bridge, hooks) end
   bus = fixture.start(hooks, {}, nil, run)
   bus.now = now or bus.now
@@ -132,6 +140,10 @@ local function start_two(seedProfile, previous, now)
   recover("bravo", bus:session("bravo").entryId, constants.ACTOR_KINDS.LOCAL_BOT)
   bus:drain()
 
+  local composed = datastore_bridge.create_runtime_hooks(bridge, hooks)
+  if opts.composeHooks then
+    bus.server.hooks.allowsSessionActions = composed.allowsSessionActions
+  end
   bus.saveOnCleanup = datastore_bridge.create_runtime_hooks(bridge).onSessionCleanup
   return bus
 end

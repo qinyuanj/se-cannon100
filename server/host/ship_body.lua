@@ -292,7 +292,15 @@ function ship_body.create(options)
     end
     local sessions = runtimeInstance and runtimeInstance.registry.sessionsByAccount
     local effects = runtimeInstance and runtimeInstance.effectsByAccount
-    local stepResult = ship_control.step(self.controller, dt, read_server_time(), resolve_world_shore, sessions, effects)
+    local now = read_server_time()
+    if sessions and runtimeInstance.allows_session_actions then
+      for accountKey, ship in pairs(self.controller.shipsByAccount) do
+        if not runtimeInstance:allows_session_actions(accountKey, ship.entryId, now) then
+          ship_control.stop_ship(self.controller, accountKey, "lease_unavailable")
+        end
+      end
+    end
+    local stepResult = ship_control.step(self.controller, dt, now, resolve_world_shore, sessions, effects)
     for index = 1, #stepResult.ships do
       local shipSnap = stepResult.ships[index]
       local prevHeading = self.lastAppliedHeading[shipSnap.accountKey]

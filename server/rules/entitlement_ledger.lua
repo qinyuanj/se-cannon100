@@ -162,6 +162,9 @@ local function default_auto_aim_handler(ctx)
       grantOutcome = "mutation_failed",
       deliveryBasis = "has_commodity_permanent",
       error = commitRes.reason or commitRes.error,
+      reason = commitRes.reason,
+      retryable = commitRes.retryable or commitRes.throttled,
+      retryAfterSeconds = commitRes.retryAfterSeconds,
       profileRevision = profile.revision,
       profile = profile,
     }
