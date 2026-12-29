@@ -597,3 +597,142 @@ it("M3 有序库回执排队时主档新增击沉，只清旧修订并在下个�
   assert.are.equal(1, stores.total_bounty.updateCalls)
   assert.are.same({}, bus:profile().historyRank.dirtyBoards)
 end)
+
+local signal = require("tests.support.ordered_signal")
+local function social_engine()
+  local state = { ready = false, count = 5, level = 4, reads = 0 }
+  local player
+  local function equip(_, who)
+    player = who
+    player.MapLikeChanged, player.MapFavoriteChanged = signal(), signal()
+    player.AuthorSubscribeChanged, player.InFanClubChanged = signal(), signal()
+    function player:IsMapLiked() return state.liked == true end
+    function player:IsMapFavorited() return state.favorite == true end
+    function player:IsInFanClub() return state.level > 0 end
+  end
+  local social = { ShareMap = signal() }
+  function social:IsShareStatsReady(who)
+    assert.are.equal(player, who)
+    return state.ready
+  end
+  function social:GetMapShareEnterCount(who)
+    state.reads = state.reads + 1
+    assert.are.equal(player, who)
+    return state.count
+  end
+  local commodity = { FanClubStatusChanged = signal() }
+  function commodity:GetFanClubLevel(who)
+    assert.are.equal(player, who)
+    return state.level
+  end
+  function commodity:IsAuthorFans(who)
+    assert.are.equal(player, who)
+    return true
+  end
+  local services = { SocialService = social, CommodityService = commodity }
+  local env = setmetatable({ game = { PlaceId = "map", GetService = function(_, name)
+    return services[name]
+  end } }, { __index = _G })
+  local function configure(profiles, hooks)
+    local bridge = assert(loadfile("server/host/social_bridge.lua", "t", env))()
+    hooks.onPlayerJoined = equip
+    hooks.social = bridge.new(profiles)
+  end
+  state.social, state.commodity = social, commodity
+  state.options = { configureHooks = configure }
+  return state
+end
+
+local function activity_request(bus, id, action)
+  local snapshot = bus.client.syncState.currentSnapshot
+  local msg = sea.build_activity_request(snapshot, id, action)
+  assert.is_true(sea.valid_request(msg, snapshot))
+  bus.client:send_message(msg)
+  bus:drain()
+  local reply = assert(last_message(bus, "activity_sync"))
+  assert.is_true(sea.valid_message(reply, snapshot))
+  assert.are.equal(id, reply.requestId)
+  return reply
+end
+
+it("M3 入场未就绪不读邀新，订阅待核实，四级粉丝团只领三级，刷新与签到拒绝伪造", function()
+  local state = social_engine()
+  local bus = start_two(nil, nil, nil, state.options)
+  local msg = assert(last_message(bus, "activity_sync"))
+  assert.is_false(msg.runtimeCtx.shareStatsReady)
+  assert.are.equal(0, state.reads)
+  assert.is_table(msg.state.permanentTasks.pendingVerification.subscribe)
+  assert.are.equal(3, msg.state.fanClub.claimedHighestLevel)
+  assert.are.equal(4, msg.state.fanClub.pendingVerification.observedLevel)
+  assert.are.same({ diamonds = 0, beri = 500 }, msg.state.wallet)
+  local forged = sea.build_activity_request(bus.client.syncState.currentSnapshot, "forged", "sign_in")
+  forged.grantedDiamonds = 999
+  bus.client:send_message(forged)
+  bus:drain()
+  assert.are.equal(msg, last_message(bus, "activity_sync"))
+  local signed = activity_request(bus, "first", "sign_in")
+  assert.are.equal(100, signed.state.wallet.diamonds)
+  assert.is_true(signed.state.signIn.claimedToday)
+  local revision = bus:profile().revision
+  local repeated = activity_request(bus, "again", "sign_in")
+  assert.are.equal(100, repeated.state.wallet.diamonds)
+  assert.are.equal(revision, bus:profile().revision)
+  state.ready = true
+  local updated = activity_request(bus, "invite", "refresh")
+  assert.are.equal(2440, updated.state.wallet.diamonds)
+  assert.is_true(updated.state.invite.claimedThresholds[5])
+  assert.is_true(updated.version > signed.version)
+  assert.are.equal(2440, bus:profile().wallet.diamondBalance)
+end)
+
+it("M3 有效分享按北京自然日去重，永久事件各发一次，离场退订后重进沿用主档", function()
+  local state = social_engine()
+  state.level, state.ready, state.count = 0, true, 1
+  local bus = start_two(nil, nil, 16 * 3600 - 5, state.options)
+  local player = bus.player
+  local share = state.social.ShareMap
+  local function balance()
+    bus:drain()
+    return bus:profile().wallet.diamondBalance
+  end
+  assert.are.equal(380, balance())
+  share:emit(player, "other", 1)
+  share:emit(transport.player("alpha"), "map", 1)
+  player.AuthorSubscribeChanged:emit(1, 0)
+  assert.are.equal(380, balance())
+  share:emit(player, "map", 1)
+  player.MapLikeChanged:emit(0, 1)
+  player.MapFavoriteChanged:emit(0, 1)
+  player.AuthorSubscribeChanged:emit(0, 1)
+  assert.are.equal(930, balance())
+  local writes = #bus.backendFixture.calls
+  share:emit(player, "map", 1)
+  player.AuthorSubscribeChanged:emit(0, 1)
+  assert.are.equal(930, balance())
+  assert.are.equal(writes, #bus.backendFixture.calls)
+  bus:step(6)
+  share:emit(player, "map", 1)
+  assert.are.equal(1030, balance())
+  local msg = last_message(bus, "activity_sync")
+  assert.are.equal(2, msg.state.dailyShare.claimedCount)
+  assert.is_true(msg.state.dailyShare.claimedToday)
+  assert.is_nil(msg.state.permanentTasks.pendingVerification.subscribe)
+  state.level = 2
+  state.commodity.FanClubStatusChanged:emit(player, 0, 2)
+  bus:drain()
+  assert.are.equal(400, bus:profile().wallet.beriBalance)
+  bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
+  bus.players.PlayerRemoving:emit(player)
+  bus:drain()
+  assert.are.equal(0, player.MapLikeChanged:listener_count())
+  local saved = #bus.backendFixture.calls
+  share:emit(player, "map", 1)
+  bus:drain()
+  assert.are.equal(saved, #bus.backendFixture.calls)
+  local again = social_engine()
+  again.level, again.ready, again.count = 2, true, 1
+  local nextBus = start_two(nil, bus, bus.now + 1, again.options)
+  local updated = activity_request(nextBus, "reenter", "refresh")
+  assert.are.same({ diamonds = 1030, beri = 400 }, updated.state.wallet)
+  assert.is_true(updated.state.permanentTasks.claimed.subscribe)
+end)

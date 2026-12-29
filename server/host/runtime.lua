@@ -620,6 +620,7 @@ function runtime.start(hooks)
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
       rankings:leave(accountKey)
+      if activeHooks.social then activeHooks.social:leave(accountKey) end
       area.leave(field, cleanup.entryId, cleanup.voyageId)
       cleanup.beforeRelease, cleanup.prerequisite = beforeRelease, prerequisite
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
@@ -729,14 +730,18 @@ function runtime.start(hooks)
           return
         end
 
-        if type(payload) == "table" and payload.type == constants.MESSAGE_TYPES.STATS_REQUEST then
+        if type(payload) == "table" and (payload.type == constants.MESSAGE_TYPES.STATS_REQUEST
+          or payload.type == constants.MESSAGE_TYPES.ACTIVITY_REQUEST) then
           local session = registry.sessionsByAccount[accountKey]
-          if sea.valid_request(payload, session) and session.state == constants.SESSION_STATE.ACTIVE
-            and admit_request(accountKey, payload) then
-            rankings:request(instance, session, payload)
-            if payload.mode == "history" and activeHooks.history then
-              activeHooks.history:request(instance, session, payload)
-            end
+          if not sea.valid_request(payload, session) or session.state ~= constants.SESSION_STATE.ACTIVE
+            or not admit_request(accountKey, payload) then return end
+          if payload.type == constants.MESSAGE_TYPES.ACTIVITY_REQUEST then
+            if activeHooks.social then activeHooks.social:request(instance, session, payload) end
+            return
+          end
+          rankings:request(instance, session, payload)
+          if payload.mode == "history" and activeHooks.history then
+            activeHooks.history:request(instance, session, payload)
           end
           return
         end
@@ -790,6 +795,7 @@ function runtime.start(hooks)
 
   -- 2) 预留平台商品回调注册位置（在 RemoteEvent 之后、PlayerAdded 之前）
   safe_call(instance.hooks.onRegisterPlatformCallbacks, instance)
+  if activeHooks.social then activeHooks.social:listen(instance) end
 
   -- 3) 注册玩家加入与离开事件
   if playersService then
@@ -882,11 +888,12 @@ function runtime.start(hooks)
         self:submit_weapon_intent(session, first)
       end
     end
-    if activeHooks.history and (result.action == "spawned" or result.action == "pending_death") then
-      activeHooks.history:enter(result.session)
-    end
     if result.message then
       fire_to_account(accountKey, result.message)
+    end
+    if result.action == "spawned" or result.action == "pending_death" then
+      if activeHooks.history then activeHooks.history:enter(result.session) end
+      if activeHooks.social then activeHooks.social:enter(self, player, result.session) end
     end
     return result
   end
@@ -949,6 +956,7 @@ function runtime.start(hooks)
   end
 
   function instance:stop()
+    if activeHooks.social then activeHooks.social:stop() end
     disconnect_list(self.serviceConnections)
     for accountKey, conns in pairs(self.playerConnections) do
       disconnect_list(conns)
