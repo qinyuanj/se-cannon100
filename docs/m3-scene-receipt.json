@@ -139,5 +139,150 @@
     "additionalViews": ["center-clear", "east-wide", "overview"],
     "count": 56
   },
-  "followUp": "由 #79 实测 20 条航路、16 门双船交会、斜入、贴礁掉头、实弹与中央岛原大地板显示。"
+  "followUp": "由 #79 实测 20 条航路、16 门双船交会、斜入、贴礁掉头、实弹与中央岛原大地板显示。",
+  "livePlaytest": {
+    "issue": 111,
+    "date": "2026-12-29",
+    "testedCommit": "42e6692",
+    "scope": "绑定草稿的已保存场景，SE Studio 正常入口单人 PC 试玩",
+    "playSession": "cc8716b",
+    "rawDirectory": "tmp/spec106/live/clean/",
+    "drop": {
+      "westOfCenterStart": [-22, 2, 0],
+      "openSeaStart": [-80, 2, 0],
+      "elapsedMs": 1291,
+      "westOfCenterEndY": -17.933,
+      "openSeaEndY": -17.933,
+      "touchCount": 0,
+      "destroyed": 2,
+      "evidence": ["drop-start.json", "drop-read.json"]
+    },
+    "gateSweep": {
+      "method": "沿门法线两向各扫 24 米，双船需求按球扫实测净宽比较",
+      "gateCount": 16,
+      "shipTier": 7,
+      "streak": 10,
+      "radius": 2.861786,
+      "waterlineProbeRadius": 0.05,
+      "height": 0,
+      "twoSweepWidthRequired": 12.647142,
+      "gatesMeetingWidthRequirement": 16,
+      "groups": [
+        {
+          "gates": ["g1", "g3"],
+          "waterlineWidth": 22.8,
+          "leftCenterLimit": 7.169,
+          "rightCenterLimit": 7.051,
+          "centerSpan": 14.22,
+          "effectiveSweepWidth": 19.944,
+          "widthAboveRequirement": 7.297
+        },
+        {
+          "gates": ["g2", "g4"],
+          "waterlineWidthRange": [20.123, 20.410],
+          "leftCenterLimit": 4.655,
+          "rightCenterLimit": 7.424,
+          "centerSpan": 12.079,
+          "effectiveSweepWidth": 17.803,
+          "widthAboveRequirement": 5.156
+        }
+      ],
+      "twoShipMeetingTested": false,
+      "evidence": "sweep16.json"
+    },
+    "projectiles": {
+      "cannon": {
+        "islands": 5,
+        "arcs": 15,
+        "clear": 10,
+        "terrainHits": 5,
+        "blockedArcProgress": 0.69431
+      },
+      "torpedo": {
+        "outerReefTerrainHits": 4,
+        "northSouthHitCenterAbsZ": 224.008,
+        "eastWestHitCenterAbsX": 223.773
+      },
+      "obstacle": "static_terrain",
+      "evidence": "projectile-probe.json"
+    },
+    "crownPaths": {
+      "trees": 40,
+      "radius": 0.1,
+      "fromY": 15,
+      "toY": -5,
+      "hits": 40,
+      "hitCenterYRange": [0.053, 8.809],
+      "namedTrunkHits": 3,
+      "staticTerrainHits": 37,
+      "evidence": "crown-probe.json"
+    },
+    "dragAim": {
+      "input": "SimulateSwipe",
+      "targetY": [0, 1.053, 1.639, 1.637],
+      "leftFrames": 271,
+      "rightFrames": 56,
+      "dragIntents": 1,
+      "projectilesLaunched": 3,
+      "projectilesRemoved": 3,
+      "evidence": ["hud-preview-samples.txt", "weapon-after-drag.json", "drag-aiming-rock-raw.png"]
+    },
+    "spawn": {
+      "spawnPoints": 2,
+      "capacities": [50, 50],
+      "configuredHeadingsDeg": [315, 315],
+      "harborsSampled": 4,
+      "initialHeadingDeg": 315,
+      "playersSampled": 1,
+      "botsSampled": 8,
+      "botsRemoved": 8,
+      "evidence": ["startup-spawn-log.txt", "spawn-heading-probe.json"]
+    },
+    "visualReview": {
+      "capture": "screenshot game --raw",
+      "size": [1345, 1009],
+      "scope": "中央岛和北港浅滩、北港 g1/g2 电墙与 reef_1/reef_3 接缝",
+      "visibleSeamGap": false,
+      "evidence": [
+        "game-center-top-raw.png",
+        "game-center-oblique-raw.png",
+        "game-north-harbor-top-raw.png",
+        "game-north-reef1-seam-oblique-raw.png",
+        "game-north-reef3-seam-oblique-raw.png",
+        "game-gate-north-g1-outside-headon-raw.png",
+        "game-gate-north-g2-outside-headon-raw.png"
+      ]
+    },
+    "exit": {
+      "freshness": "FRESH_COMPLETE",
+      "errorCount": 0,
+      "warningCount": 0,
+      "editorState": "idle",
+      "dirty": false,
+      "codeDiff": { "differs": 0, "only-local": 0, "only-on-map": 0, "unchanged": 152 },
+      "temporaryObjectsRemaining": 0,
+      "shotsInFlight": 0,
+      "weaponProbeStopped": true,
+      "cameraMode": "FOLLOW",
+      "evidence": [
+        "final-client-cleanup.json",
+        "final-server-cleanup.json",
+        "status-after-stop.json",
+        "map-dirty-after-stop.json",
+        "code-diff-after-stop.json",
+        "trace-closed.json"
+      ]
+    },
+    "gaps": [
+      "七阶十杀双船实船交会",
+      "抽查范围以外港门的逐门目视",
+      "无实例命中的逐株归因",
+      "后续 HUD 射线修订部署后的 PC 拖瞄复验"
+    ],
+    "followUpRegression": {
+      "commit": "9271c8c",
+      "status": "not_run",
+      "scope": "部署客户端拖瞄射线起点与初始化修复后的正常入口单人 PC 回归"
+    }
+  }
 }
