@@ -93,12 +93,10 @@ composedHooks.onSimulationStep = function(rt, dt)
   registry.register_player, registry.handle_sync_request = register, sync
   composedHooks.onSimulationStep = simulate
   rt:relay_client(player)
-  rt:admit_verified_connection(player)
-  local reply = sync(rt.registry, sender, request, game:GetService("World"):GetServerTime())
-  if reply.message then
-    reply.message.releaseHandshake = rt.releaseHandshake
-  end
-  rt:send_message(sender.accountKey, reply.message)
+  local releaseManifest = require("common.domain.release_manifest")
+  local constants = require("common.core.constants")
+  request.releaseHandshake = releaseManifest.build_handshake(constants.SIDES.CLIENT)
+  rt:handle_client_message(player, request)
 end
 '@
     $main = $main.Replace($start, $beforeJoin + [Environment]::NewLine + $start)

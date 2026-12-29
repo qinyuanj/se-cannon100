@@ -5,6 +5,14 @@ local schema_compat = require("common.domain.schema_compat")
 local protocol = require("common.protocol.protocol")
 local release_manifest = require("common.domain.release_manifest")
 local profile_schema = require("server.rules.profile_schema")
+local growth_rules = require("common.domain.growth")
+local equipment_rules = require("common.domain.equipment")
+local ship_stats_rules = require("common.domain.ship_stats")
+local weapons_rules = require("common.domain.weapons")
+local bounty_rules = require("common.domain.bounty_rules")
+local commerce_catalog_rules = require("common.domain.commerce_catalog")
+local commerce_bindings_rules = require("common.domain.commerce_bindings")
+local rewards_rules = require("common.domain.rewards")
 
 local function kinds_of(versions)
   local kinds = {}
@@ -79,6 +87,12 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert(type(calibrated) == "table", "迁移清单至少包含一个带标定的条目")
     calibrated.calibration.forwardYawDeg = (tonumber(calibrated.calibration.forwardYawDeg) or 0) + 7
     assert.are_not.equal(originalVersion, release_manifest.compute_preset_version(changedCalibration))
+
+    local changedAnyField = deep_copy(original)
+    local last = changedAnyField.entries[#changedAnyField.entries]
+    assert(type(last) == "table")
+    last.contentFingerprintProbe = "changed"
+    assert.are_not.equal(originalVersion, release_manifest.compute_preset_version(changedAnyField))
   end)
 
   it("design 版本由真实规则与 24 项商品目录内容指纹计算，内容变化即变化", function()
@@ -95,6 +109,161 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     local changedRules = deep_copy(snapshot)
     changedRules.growth[1].info.baseBounty = changedRules.growth[1].info.baseBounty + 1
     assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedRules))
+  end)
+
+  it("design 指纹完整覆盖规则源表：修改源副本的弹药伤害/范围、连杀、奖励等级与发放绑定即变化，且与官方资产目录版本口径分离", function()
+    local function copy_module(module)
+      local copy = {}
+      for key, value in pairs(module) do
+        copy[key] = value
+      end
+      return copy
+    end
+    local baseSnapshot = release_manifest.collect_design_snapshot()
+    local baseVersion = release_manifest.compute_design_version(baseSnapshot)
+    local versions = release_manifest.get_versions()
+    assert.are.equal(baseVersion, versions.design)
+    assert.are.equal(official_catalog.CATALOG_VERSION, versions.catalog)
+    assert.are_not.equal(versions.catalog, versions.design)
+
+    -- 旧实现只采样 cannon 19/ammo 5，弹药 4 的伤害变化曾漏采。
+    local damageWeapons = copy_module(weapons_rules)
+    damageWeapons.direct_damage = function(cannonId, ammoId, skinKey)
+      local value = weapons_rules.direct_damage(cannonId, ammoId, skinKey)
+      if ammoId == 4 and cannonId == 16 and skinKey == 5 and type(value) == "number" then
+        return value + 1
+      end
+      return value
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot({ weapons = damageWeapons }))
+    )
+
+    local radiusWeapons = copy_module(weapons_rules)
+    radiusWeapons.snapshot = function(ship, weapon, firedAt)
+      local shot, reason = weapons_rules.snapshot(ship, weapon, firedAt)
+      if shot and weapon == "cannon" and ship and ship.ammoId == 3 and ship.cannonId == 15 then
+        shot.radius = shot.radius + 0.5
+      end
+      return shot, reason
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot({ weapons = radiusWeapons }))
+    )
+    local arcWeapons = copy_module(weapons_rules)
+    arcWeapons.CANNON_ARC_HEIGHT = (weapons_rules.CANNON_ARC_HEIGHT or 0) + 1
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot({ weapons = arcWeapons }))
+    )
+
+    -- 旧实现只采样 streak=0/10，阈值以上的连杀尺寸与倍率变化曾漏采。
+    local streakShipStats = copy_module(ship_stats_rules)
+    streakShipStats.hull = function(tier, streak)
+      local value = ship_stats_rules.hull(tier, streak)
+      if streak == 15 then
+        local changed = deep_copy(value)
+        changed.reach = (changed.reach or 0) + 0.25
+        return changed
+      end
+      return value
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ ship_stats = streakShipStats })
+      )
+    )
+    local streakBounty = copy_module(bounty_rules)
+    streakBounty.bounty_multiplier = function(streak)
+      local value = bounty_rules.bounty_multiplier(streak)
+      if streak == 15 then
+        return value + 1
+      end
+      return value
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ bounty_rules = streakBounty })
+      )
+    )
+
+    -- 旧实现奖励只采样 1 级与满级，中间等级变化曾漏采。
+    local levelRewards = copy_module(rewards_rules)
+    levelRewards.resolve = function(pool, roll, level)
+      local value, reason = rewards_rules.resolve(pool, roll, level)
+      if type(value) == "table" and pool == "chest" and roll == 1 and level == 2 then
+        local changed = deep_copy(value)
+        changed.beri = (changed.beri or 0) + 1
+        return changed, reason
+      end
+      return value, reason
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot({ rewards = levelRewards }))
+    )
+
+    local skillGrowth = copy_module(growth_rules)
+    skillGrowth.skill_info = function(id)
+      local value = growth_rules.skill_info(id)
+      if id == 20 then
+        local changed = deep_copy(value)
+        changed.name = tostring(changed.name or "skill") .. "-changed"
+        return changed
+      end
+      return value
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot({ growth = skillGrowth }))
+    )
+
+    local gearEquipment = copy_module(equipment_rules)
+    gearEquipment.item_info = function(id)
+      local value = equipment_rules.item_info(id)
+      if id == 28 then
+        local changed = deep_copy(value)
+        changed.price = (changed.price or 0) + 1
+        return changed
+      end
+      return value
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ equipment = gearEquipment })
+      )
+    )
+
+    local catalogCopy = copy_module(commerce_catalog_rules)
+    catalogCopy.get_default_item = function(businessId)
+      local item = commerce_catalog_rules.get_default_item(businessId)
+      if businessId == catalogCopy.ORDERED_BUSINESS_IDS[1] then
+        local changed = deep_copy(item)
+        changed.price = (changed.price or 0) + 1
+        return changed
+      end
+      return item
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ commerce_catalog = catalogCopy })
+      )
+    )
+
+    -- 发放绑定独立于官方美术目录版本；改一条绑定只改变 design 口径，不动 catalog 版本号。
+    local changedBindings = deep_copy(commerce_bindings_rules)
+    local firstBinding = changedBindings.studio_test.berry_50
+    assert.is_table(firstBinding)
+    firstBinding.commodityInfos[1].commodityNum = firstBinding.commodityInfos[1].commodityNum + 1
+    local changedSnapshot = release_manifest.collect_design_snapshot({ commerce_bindings = changedBindings })
+    assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedSnapshot))
+    assert.are.equal(official_catalog.CATALOG_VERSION, release_manifest.get_versions().catalog)
   end)
 
   it("清单指纹确定可复现，任一版本类变化都会改变指纹", function()
@@ -341,8 +510,9 @@ describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用�
         })
         assert.is_false(gates.testEntriesEnabled, case.label)
         assert.is_false(gates.localBotEnabled, case.label)
-        assert.is_false(gates.faultInjectionEnabled, case.label)
-        assert.is_false(gates.observerModeEnabled, case.label)
+        assert.is_nil(gates.faultInjectionEnabled, case.label)
+        assert.is_nil(gates.observerModeEnabled, case.label)
+        assert.is_nil(gates.legacyTestGatesOptIn, case.label)
         assert.are.equal(case.reason, gates.reason, case.label)
       end
     end
@@ -357,8 +527,9 @@ describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用�
     })
     assert.is_true(open.testEntriesEnabled)
     assert.is_true(open.localBotEnabled)
-    assert.is_false(open.faultInjectionEnabled)
-    assert.is_false(open.observerModeEnabled)
+    assert.is_nil(open.faultInjectionEnabled)
+    assert.is_nil(open.observerModeEnabled)
+    assert.is_nil(open.legacyTestGatesOptIn)
     assert.is_false(open.productionScope)
     assert.is_nil(open.reason)
 
@@ -400,13 +571,23 @@ describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用�
         reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
       },
       {
+        label = "production 标记与测试域字符串冲突",
+        isStudio = true,
+        storageScope = {
+          production = true,
+          environment = "studio_test",
+          testScope = "m0_test",
+        },
+        reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
+      },
+      {
         label = "全局 token 作用域",
         isStudio = true,
         storageScope = { production = false, environment = "studio_test", testScope = "global" },
         reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE,
       },
     }
-    assert.are.equal(7, #blockedCases)
+    assert.are.equal(8, #blockedCases)
     for _, case in ipairs(blockedCases) do
       local blocked = profile_schema.resolve_test_gates({
         mode = "test",
@@ -415,8 +596,9 @@ describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用�
       })
       assert.is_false(blocked.testEntriesEnabled, case.label)
       assert.is_false(blocked.localBotEnabled, case.label)
-      assert.is_false(blocked.faultInjectionEnabled, case.label)
-      assert.is_false(blocked.observerModeEnabled, case.label)
+      assert.is_nil(blocked.faultInjectionEnabled, case.label)
+      assert.is_nil(blocked.observerModeEnabled, case.label)
+      assert.is_nil(blocked.legacyTestGatesOptIn, case.label)
       assert.are.equal(case.reason, blocked.reason, case.label)
     end
   end)

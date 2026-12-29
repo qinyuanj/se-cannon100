@@ -51,6 +51,7 @@ function config_bridge.new(config)
     testGates = testGates,
     testEntriesEnabled = testEntriesEnabled,
     schema = cfg.schema,
+    disposed = false,
     loadCount = 0,
     refreshCount = 0,
     lastLoad = nil,
@@ -96,6 +97,38 @@ end
 
 function BridgeMethods:get_stats()
   return self.guard:get_stats()
+end
+
+function BridgeMethods:lock_salvo(salvoId, context, nowSeconds)
+  return self.guard:lock_salvo(salvoId, context, nowSeconds)
+end
+
+function BridgeMethods:release_salvo(salvoId)
+  return self.guard:release_salvo(salvoId)
+end
+
+function BridgeMethods:get_salvo_snapshot(salvoId)
+  return self.guard:get_salvo_snapshot(salvoId)
+end
+
+function BridgeMethods:get_salvo_value(salvoId, key)
+  return self.guard:get_salvo_value(salvoId, key)
+end
+
+function BridgeMethods:lock_death(deathId, context, nowSeconds)
+  return self.guard:lock_death(deathId, context, nowSeconds)
+end
+
+function BridgeMethods:release_death(deathId)
+  return self.guard:release_death(deathId)
+end
+
+function BridgeMethods:get_death_snapshot(deathId)
+  return self.guard:get_death_snapshot(deathId)
+end
+
+function BridgeMethods:get_death_value(deathId, key)
+  return self.guard:get_death_value(deathId, key)
 end
 
 local function gate_blocked_reason(state)

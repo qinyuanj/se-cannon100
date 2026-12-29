@@ -101,13 +101,15 @@ end
 function bot_runner.new(deps, config)
   assert(type(deps) == "table", "deps table required")
   local cfg = type(config) == "table" and config or {}
-  local world = game:GetService("World")
-  local playersService = game:GetService("Players")
-  local runService = game:GetService("RunService")
-
-  local isStudio = runService ~= nil
-    and type(runService.IsStudio) == "function"
-    and runService:IsStudio() == true
+  local context = deps.bootContext or cfg.bootContext or deps.runtime and deps.runtime.bootContext or nil
+  local world = cfg.world or (context and context.world) or nil
+  local playersService = cfg.playersService or (context and context:get_service("Players")) or nil
+  local isStudio
+  if cfg.isStudio ~= nil then
+    isStudio = cfg.isStudio == true
+  else
+    isStudio = context ~= nil and context.isStudio == true
+  end
   local testEnabled = cfg.testEnabled == true
   local banner = deps.runtime and deps.runtime.banner or nil
   local playSessionId = banner and banner.playSessionId or "unknown"

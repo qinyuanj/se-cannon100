@@ -43,6 +43,14 @@ local function classify_unresolved_reason(reason)
 end
 
 local function open_se_datastore_handle(dataStoreName, testScope, context)
+  local getOptionsCtor = DataStoreGetOptions
+  local setOptionsCtor = DataStoreSetOptions
+  if type(getOptionsCtor) ~= "table" or type(getOptionsCtor.New) ~= "function" then
+    return nil, "DataStoreGetOptions constructor unavailable"
+  end
+  if type(setOptionsCtor) ~= "table" or type(setOptionsCtor.New) ~= "function" then
+    return nil, "DataStoreSetOptions constructor unavailable"
+  end
   local okSvc, dsService
   if context ~= nil and type(context.get_service) == "function" then
     okSvc = true
@@ -64,8 +72,10 @@ local function open_se_datastore_handle(dataStoreName, testScope, context)
   return {
     capabilities = { persistent = true },
     get = function(storageKey, getOptions)
-      local opts = DataStoreGetOptions ~= nil and type(DataStoreGetOptions.New) == "function"
-        and DataStoreGetOptions.New() or {}
+      local opts = getOptionsCtor.New()
+      if type(opts) ~= "table" then
+        error("DataStoreGetOptions.New returned invalid options")
+      end
       local cfg = type(getOptions) == "table" and getOptions or {}
       opts.UseCache = cfg.UseCache == true
       opts.WithKeyInfo = cfg.WithKeyInfo ~= false
@@ -77,8 +87,10 @@ local function open_se_datastore_handle(dataStoreName, testScope, context)
         if nextValue == nil then
           return nil
         end
-        local setOpts = DataStoreSetOptions ~= nil and type(DataStoreSetOptions.New) == "function"
-          and DataStoreSetOptions.New() or {}
+        local setOpts = setOptionsCtor.New()
+        if type(setOpts) ~= "table" then
+          error("DataStoreSetOptions.New returned invalid options")
+        end
         setOpts.WithKeyInfo = true
         return nextValue, setOpts
       end)
@@ -94,8 +106,13 @@ function datastore_bridge.new(config)
   local taskService = context:get_service("Task")
   local placeId = context:place_id()
   local mapId = cfg.mapId or ((type(placeId) == "string" and #placeId > 0) and placeId or profile_schema.DEFAULT_MAP_ID)
+  local hostConfirmedProduction = context.hostIdentity == "server" and context.isStudio == false
   local storageScope = cfg.storageScope
-  if type(storageScope) ~= "table" then
+  local validScope = type(storageScope) == "table"
+    and type(storageScope.production) == "boolean"
+    and type(storageScope.environment) == "string" and #storageScope.environment > 0
+    and type(storageScope.testScope) == "string" and #storageScope.testScope > 0
+  if not validScope then
     local explicitEnvironment = cfg.environment
     local explicitScope = cfg.testScope
     local explicitIsolation = (explicitEnvironment ~= nil or explicitScope ~= nil)
@@ -116,6 +133,28 @@ function datastore_bridge.new(config)
         isStudio = context.isStudio,
         hostIdentity = context.hostIdentity,
       })
+    end
+  end
+  if profile_schema.is_production_scope(storageScope) then
+    if hostConfirmedProduction then
+      storageScope = {
+        mode = storageScope.mode or cfg.mode or cfg.testGateMode,
+        production = true,
+        environment = profile_schema.PRODUCTION_ENVIRONMENT,
+        testScope = profile_schema.PRODUCTION_DATASTORE_SCOPE,
+        dataStoreName = storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
+        reason = nil,
+      }
+    else
+      storageScope = {
+        mode = storageScope.mode or cfg.mode or cfg.testGateMode,
+        production = false,
+        environment = context.isStudio == true and profile_schema.DEFAULT_ENVIRONMENT
+          or profile_schema.SERVER_TEST_ENVIRONMENT,
+        testScope = profile_schema.DEFAULT_TEST_SCOPE,
+        dataStoreName = storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
+        reason = "host_identity_not_confirmed",
+      }
     end
   end
   local environment = storageScope.environment
@@ -190,6 +229,7 @@ function datastore_bridge.new(config)
     closeBound = false,
     closeConnections = {},
     closeRunner = nil,
+    closeGeneration = 0,
     lastCloseReport = nil,
     leaveWriteDeadlines = {},
   }
@@ -727,7 +767,7 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       ok = true,
       owner = "datastore_bridge",
       bound = true,
-      restartBound = true,
+      restartBound = false,
     }
     return {
       ok = previous.ok,
@@ -738,6 +778,8 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     }
   end
   self.closeBound = true
+  self.closeGeneration = (self.closeGeneration or 0) + 1
+  local generation = self.closeGeneration
 
   local started, completed
   local lastReport
@@ -770,10 +812,11 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     self.closing = true
     started = self:_now()
     self.closeDeadline = started + maxWait
+    -- 关服名单必须在任何排空之前建立，确保首轮 drain 才完成的离场保存也进入报告分类。
+    local tracker = self.store:begin_shutdown_tracking(started)
     runtimeInstance:begin_shutdown()
     -- 对账回读还可能向另一账号投递写入，先等整个任务链空闲，再冻结离场清单。
     drain()
-    local tracker = self.store:begin_shutdown_tracking(started)
     local orchestratorReport = nil
     if self:_write_now() < self.closeDeadline then
       local orchestrator = shutdown_orchestrator.new({ maxCloseWaitSeconds = maxWait })
@@ -906,37 +949,43 @@ function BridgeMethods:bind_to_close(runtimeInstance)
 
   self.closeRunner = shutdown
   local gameObject = self.gameObject
+  local bridgeState = self
+  local function is_stale_generation()
+    return bridgeState.closeGeneration ~= generation
+  end
   local bindOk = false
   if gameObject ~= nil and type(gameObject.BindToClose) == "function" then
-    local okBind, connection = pcall(function()
+    local okBind = pcall(function()
       return gameObject:BindToClose(function(closeReason)
-        shutdown(closeReason)
+        if is_stale_generation() then
+          return nil
+        end
+        return shutdown(closeReason)
       end)
     end)
     bindOk = okBind
-    if bindOk and connection ~= nil then
-      self.closeConnections[#self.closeConnections + 1] = connection
-    end
   end
-  local restartBound = true
+  local restartBound = false
   if gameObject ~= nil and gameObject.ServerRestartScheduled ~= nil
     and type(gameObject.ServerRestartScheduled.Connect) == "function" then
     local okRestart, connection = pcall(function()
       return gameObject.ServerRestartScheduled:Connect(function(restartTime, reason, attributes)
+        if is_stale_generation() then
+          return nil
+        end
         if type(self.closeRestartListener) == "function" then
           pcall(self.closeRestartListener, restartTime, reason, attributes)
         end
-        shutdown(reason)
+        return shutdown(reason)
       end)
     end)
     if okRestart and connection ~= nil then
       self.closeConnections[#self.closeConnections + 1] = connection
-    else
-      restartBound = false
+      restartBound = true
     end
   end
   self.closeBindResult = {
-    ok = bindOk and restartBound,
+    ok = bindOk,
     owner = "datastore_bridge",
     bound = bindOk,
     restartBound = restartBound,
@@ -952,6 +1001,7 @@ function BridgeMethods:trigger_close(closeReason)
 end
 
 function BridgeMethods:dispose_close()
+  self.closeGeneration = (self.closeGeneration or 0) + 1
   for index = #self.closeConnections, 1, -1 do
     local connection = self.closeConnections[index]
     if connection ~= nil and type(connection.Disconnect) == "function" then

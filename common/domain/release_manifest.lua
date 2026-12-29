@@ -4,14 +4,15 @@ local constants = require("common.core.constants")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local official_catalog = require("common.assets.official_catalog")
 local schema_compat = require("common.domain.schema_compat")
-local growth_rules = require("common.domain.growth")
-local equipment_rules = require("common.domain.equipment")
-local ship_stats = require("common.domain.ship_stats")
-local weapons = require("common.domain.weapons")
-local bounty_rules = require("common.domain.bounty_rules")
-local commerce_catalog = require("common.domain.commerce_catalog")
-local rewards = require("common.domain.rewards")
-local activity_catalog = require("common.domain.activity_catalog")
+local default_growth_rules = require("common.domain.growth")
+local default_equipment_rules = require("common.domain.equipment")
+local default_ship_stats = require("common.domain.ship_stats")
+local default_weapons = require("common.domain.weapons")
+local default_bounty_rules = require("common.domain.bounty_rules")
+local default_commerce_catalog = require("common.domain.commerce_catalog")
+local default_commerce_bindings = require("common.domain.commerce_bindings")
+local default_rewards = require("common.domain.rewards")
+local default_activity_catalog = require("common.domain.activity_catalog")
 
 local release_manifest = {}
 
@@ -167,6 +168,7 @@ end
 
 -- 运行时迁移清单条目（common/assets/migrated_manifest.lua）与 docs/m3-handoff.md 的编辑器场景预设口径
 -- （92 预设/16 根/2126 对象）不同；本指纹只覆盖运行时实际使用的迁移条目完整内容，不冒称覆盖编辑器场景。
+-- 三份策划表文档无法在 Lua 运行时直接读取，不伪造文档摘要；规则内容指纹作为版本依据并保留基线引用。
 function release_manifest.compute_preset_version(manifest)
   local source = type(manifest) == "table" and manifest or migrated_manifest.get_manifest()
   local entries = type(source.entries) == "table" and source.entries or {}
@@ -187,9 +189,9 @@ function release_manifest.compute_preset_version(manifest)
   return tostring(schemaVersion) .. ":" .. string.format("%08x", fnv1a(canonical))
 end
 
-local function snapshot_activity_catalog()
+local function snapshot_public_module(module)
   local snapshot = {}
-  for key, value in pairs(activity_catalog) do
+  for key, value in pairs(module) do
     if type(value) ~= "function" then
       snapshot[key] = copy_value(value)
     end
@@ -197,7 +199,17 @@ local function snapshot_activity_catalog()
   return snapshot
 end
 
-function release_manifest.collect_design_snapshot()
+function release_manifest.collect_design_snapshot(sources)
+  local src = type(sources) == "table" and sources or {}
+  local growth_rules = src.growth or default_growth_rules
+  local equipment_rules = src.equipment or default_equipment_rules
+  local ship_stats = src.ship_stats or default_ship_stats
+  local weapons = src.weapons or default_weapons
+  local bounty_rules = src.bounty_rules or default_bounty_rules
+  local commerce_catalog = src.commerce_catalog or default_commerce_catalog
+  local commerce_bindings = src.commerce_bindings or default_commerce_bindings
+  local rewards = src.rewards or default_rewards
+  local activity_catalog = src.activity_catalog or default_activity_catalog
   local snapshot = {
     growth = {},
     equipment = {},
@@ -205,8 +217,14 @@ function release_manifest.collect_design_snapshot()
     weapons = {},
     bounty_rules = { public = {}, streaks = {} },
     commerce_catalog = { items = {} },
+    commerce_bindings = copy_value(commerce_bindings),
     rewards = {},
-    activity_catalog = snapshot_activity_catalog(),
+    activity_catalog = snapshot_public_module(activity_catalog),
+    growth_public = snapshot_public_module(growth_rules),
+    equipment_public = snapshot_public_module(equipment_rules),
+    ship_stats_public = snapshot_public_module(ship_stats),
+    weapons_public = snapshot_public_module(weapons),
+    rewards_public = snapshot_public_module(rewards),
   }
 
   for level = 1, growth_rules.MAX_LEVEL do
@@ -248,7 +266,7 @@ function release_manifest.collect_design_snapshot()
   end
 
   for tier = 1, 7 do
-    for _, streak in ipairs({ 0, 10 }) do
+    for streak = 0, 20 do
       snapshot.ship_stats[#snapshot.ship_stats + 1] = {
         kind = "hull",
         tier = tier,
@@ -296,13 +314,65 @@ function release_manifest.collect_design_snapshot()
         streak = 10,
       }),
     }
+    for ammoId = 1, 5 do
+      for skin = 1, 10 do
+        snapshot.ship_stats[#snapshot.ship_stats + 1] = {
+          kind = "resolveAmmoSkin",
+          level = level,
+          ammoId = ammoId,
+          skin = skin,
+          value = ship_stats.resolve({
+            level = level,
+            skills = allSkills,
+            equipment = { owned = allOwned, ammoId = ammoId },
+            skinKey = skin,
+            streak = 10,
+          }),
+        }
+      end
+    end
   end
 
   for ammoId = 1, 5 do
+    local directDamage = {}
+    for cannonId = 14, 19 do
+      for skin = 1, 10 do
+        directDamage[#directDamage + 1] = {
+          cannonId = cannonId,
+          skin = skin,
+          value = weapons.direct_damage(cannonId, ammoId, skin),
+        }
+      end
+    end
+    local cannonSamples = {}
+    for cannonId = 14, 19 do
+      for _, tier in ipairs({ 1, 7 }) do
+        for _, skin in ipairs({ 1, 10 }) do
+          cannonSamples[#cannonSamples + 1] = {
+            cannonId = cannonId,
+            tier = tier,
+            skin = skin,
+            value = weapons.snapshot({
+              cannonId = cannonId,
+              ammoId = ammoId,
+              torpedoId = 24,
+              cannonCount = ship_stats.cannon_count(tier),
+              torpedoCount = ship_stats.torpedo_count(tier),
+              level = 32,
+              learned = allSkills,
+              hullTier = tier,
+              skinKey = skin,
+            }, "cannon", 0),
+          }
+        end
+      end
+    end
     snapshot.weapons[#snapshot.weapons + 1] = {
       kind = "ammo",
       ammoId = ammoId,
       known = weapons.is_cannon_ammo(ammoId),
+      directDamage = directDamage,
+      snapshots = cannonSamples,
     }
   end
   for _, weapon in ipairs({ "cannon", "torpedo" }) do
@@ -366,6 +436,32 @@ function release_manifest.collect_design_snapshot()
       }, "torpedo", 0),
     }
   end
+  for torpedoId = 20, 24 do
+    for _, tier in ipairs({ 1, 7 }) do
+      for _, skin in ipairs({ 1, 10 }) do
+        for _, level in ipairs({ 1, 32 }) do
+          snapshot.weapons[#snapshot.weapons + 1] = {
+            kind = "torpedoCoverage",
+            torpedoId = torpedoId,
+            tier = tier,
+            skin = skin,
+            level = level,
+            value = weapons.snapshot({
+              cannonId = 19,
+              ammoId = 5,
+              torpedoId = torpedoId,
+              cannonCount = ship_stats.cannon_count(tier),
+              torpedoCount = ship_stats.torpedo_count(tier),
+              level = level,
+              learned = allSkills,
+              hullTier = tier,
+              skinKey = skin,
+            }, "torpedo", 0),
+          }
+        end
+      end
+    end
+  end
   for skin = 1, 10 do
     snapshot.weapons[#snapshot.weapons + 1] = {
       kind = "ignite",
@@ -379,7 +475,7 @@ function release_manifest.collect_design_snapshot()
       snapshot.bounty_rules.public[key] = copy_value(value)
     end
   end
-  for streak = 0, 12 do
+  for streak = 0, 20 do
     snapshot.bounty_rules.streaks[#snapshot.bounty_rules.streaks + 1] = {
       kind = "streak",
       streak = streak,
@@ -388,7 +484,7 @@ function release_manifest.collect_design_snapshot()
     }
   end
   for level = 1, growth_rules.MAX_LEVEL do
-    for streak = 0, 12 do
+    for streak = 0, 20 do
       snapshot.bounty_rules.streaks[#snapshot.bounty_rules.streaks + 1] = {
         kind = "currentBounty",
         level = level,
@@ -400,6 +496,7 @@ function release_manifest.collect_design_snapshot()
 
   snapshot.commerce_catalog.orderedBusinessIds = copy_value(commerce_catalog.ORDERED_BUSINESS_IDS)
   snapshot.commerce_catalog.environmentBindings = copy_value(commerce_catalog.ENVIRONMENT_BINDINGS)
+  snapshot.commerce_catalog.public = snapshot_public_module(commerce_catalog)
   for _, businessId in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
     snapshot.commerce_catalog.items[#snapshot.commerce_catalog.items + 1] = {
       businessId = businessId,
@@ -408,9 +505,20 @@ function release_manifest.collect_design_snapshot()
   end
   snapshot.commerce_catalog.studioCatalog = commerce_catalog.build_environment_catalog("studio_test")
   snapshot.commerce_catalog.productionCatalog = commerce_catalog.build_environment_catalog("production")
+  snapshot.commerce_catalog.serverCatalog = commerce_catalog.build_environment_catalog("server_test")
+  snapshot.commerce_catalog.environmentCatalogs = {}
+  local environments = {}
+  for environment in pairs(commerce_catalog.ENVIRONMENT_BINDINGS) do
+    environments[#environments + 1] = tostring(environment)
+  end
+  table.sort(environments)
+  for _, environment in ipairs(environments) do
+    snapshot.commerce_catalog.environmentCatalogs[environment] =
+      commerce_catalog.build_environment_catalog(environment)
+  end
 
   for _, pool in ipairs({ "chest", "bottle" }) do
-    for _, level in ipairs({ 1, growth_rules.MAX_LEVEL }) do
+    for level = 1, growth_rules.MAX_LEVEL do
       for roll = 1, 100 do
         snapshot.rewards[#snapshot.rewards + 1] = {
           pool = pool,
@@ -425,6 +533,8 @@ function release_manifest.collect_design_snapshot()
   return snapshot
 end
 
+-- design 指纹覆盖运行时规则与商品发放目录/绑定内容；catalog 版本仍独立取 official_catalog.CATALOG_VERSION，
+-- 两者口径不同，不混用官方目录版本号冒称商品发放规则指纹。
 function release_manifest.compute_design_version(snapshot)
   local data = snapshot ~= nil and snapshot or release_manifest.collect_design_snapshot()
   return "content:" .. string.format("%08x", fnv1a(canonical_value(data)))

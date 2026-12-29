@@ -115,7 +115,15 @@ function runtime.start(hooks)
     currentCharacter = nil,
     elapsedSeconds = 0,
     connections = {},
+    stopped = false,
   }
+
+  function instance:stop()
+    if self.stopped then return end
+    self.stopped = true
+    disconnect_list(self.connections)
+    safe_call(self.hooks.onStop, self)
+  end
 
   -- 首个快照可在 FireServer 内同步回送，订阅入口必须先于首包就绪。
   function instance:send_message(message)
@@ -288,6 +296,7 @@ function runtime.start(hooks)
     local started = sync_client.start_sync(syncState, instance.elapsedSeconds)
     if started.action == "send_sync_request" then
       instance:send_message(started.message)
+      if instance.stopped then return instance end
       safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, started)
     end
   end
@@ -328,6 +337,7 @@ function runtime.start(hooks)
   -- 5) 心跳驱动首包补发与超时判定
   if runService and runService.Heartbeat then
     instance.connections[#instance.connections + 1] = runService.Heartbeat:Connect(function(deltaTime)
+      if instance.stopped then return end
       instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
       local step = sync_client.tick(syncState, instance.elapsedSeconds)
       if step.message then
@@ -375,13 +385,6 @@ function runtime.start(hooks)
     local msg = protocol.build_control_input(inputFields)
     if not msg.isStop and msg.throttle > 0 then safe_call(self.hooks.onPlayInput, self) end
     return self:send_message(msg)
-  end
-
-  function instance:stop()
-    if self.stopped then return end
-    self.stopped = true
-    disconnect_list(self.connections)
-    safe_call(self.hooks.onStop, self)
   end
 
   return instance

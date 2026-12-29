@@ -21,6 +21,8 @@ foreach ($case in @(
   } else {
     Set-M1Stage -Stage $stageDir -Scope $case.stage -Join $case.join
   }
+  & luac -p (Join-Path $stageDir "server/main.lua")
+  if ($LASTEXITCODE -ne 0) { throw "生成的 server/main.lua 语法检查失败" }
 }
 $badRepo = Join-Path $Work "bad-repo"
 New-Item -ItemType Directory -Path (Join-Path $badRepo "server") -Force | Out-Null
@@ -55,8 +57,10 @@ Write-Output "OK"
     local joined = assert(fs.slurp(dir .. "/join/server/main.lua"))
     assert.matches('local TEST_GATE_MODE = "test"', joined)
     assert.matches('assert%(game:GetService%("RunService"%)%:IsStudio%(%) and TEST_GATE_MODE == "test"%)', joined)
-    assert.matches("rt:admit_verified_connection%(player%)", joined)
-    assert.matches("reply%.message%.releaseHandshake = rt%.releaseHandshake", joined)
+    assert.is_nil(joined:find("admit_verified_connection", 1, true))
+    assert.matches("rt:relay_client%(player%)", joined)
+    assert.matches("releaseManifest%.build_handshake%(constants%.SIDES%.CLIENT%)", joined)
+    assert.matches("rt:handle_client_message%(player, request%)", joined)
 
     local loaded = assert(fs.slurp(dir .. "/load/server/main.lua"))
     assert.matches("local prepareLoad = %(function%(%)", loaded)
