@@ -215,7 +215,7 @@ function probe.read(bounds)
   local cleaned = view.activeProjectileCount == 0 and view.activeEffectCount == 0
     and view.pendingDestroy == 0 and view.activeRemoteShips == 0
     and view.idleCannon == 0 and view.idleTorpedo == 0 and view.idleShips == 0 and view.idleEffects == 0
-    and view.activeFloatCount == 0 and view.nearbyHpBars == 0 and view.wakeEffectCount == 0
+    and view.activeFloatCount == 0 and view.idleFloats == 0 and view.nearbyHpBars == 0 and view.wakeEffectCount == 0
     and view.shieldEffectCount == 0 and stats.spawnedProjectiles == stats.removedProjectiles
   local line = table.concat({
     "M2_VIEW", "run=" .. main.runtime.banner.runId, "packets=" .. packets,
@@ -225,6 +225,7 @@ function probe.read(bounds)
     "spawned=" .. stats.spawnedProjectiles, "removed=" .. stats.removedProjectiles,
     "idleCannon=" .. view.idleCannon, "idleTorpedo=" .. view.idleTorpedo, "idleShips=" .. view.idleShips,
     "idleEffects=" .. view.idleEffects, "activeRemoteShips=" .. tostring(view.activeRemoteShips),
+    "idleFloats=" .. view.idleFloats,
     "pendingDestroy=" .. view.pendingDestroy,
     "loggedFrames=" .. (loggedFrames or 0),
     "projectiles=" .. view.activeProjectileCount, "effects=" .. view.activeEffectCount,
