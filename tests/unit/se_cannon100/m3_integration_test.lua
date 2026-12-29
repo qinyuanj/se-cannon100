@@ -816,3 +816,84 @@ it("M3 签到写失败立即回原余额与原因，订阅在途写失败可在�
   assert.are.equal(300, msg.state.wallet.diamonds)
   assert.is_true(msg.state.permanentTasks.claimed.subscribe)
 end)
+
+it("M3 正式海图恢复后从北、南分流，击沉复活选下一空港并保留本次活动进度", function()
+  local state = social_engine()
+  local configure = state.options.configureHooks
+  local scene = seaMap.get_scene()
+  state.options.configureHooks = function(profiles, hooks)
+    configure(profiles, hooks)
+    hooks.combat.scene = scene
+  end
+  local bus = start_two(nil, nil, nil, state.options)
+  assert.are.same({ 1, 1, 0, 0 }, count_harbors(bus.server))
+  local first = bus:session().voyageId
+  sink(bus, "bravo", "alpha")
+  bus:drain()
+  local signed = activity_request(bus, "in-death", "sign_in")
+  assert.are.equal(100, signed.state.wallet.diamonds)
+  for _ = 1, 20 do
+    bus:step(1)
+    bus:drain()
+    if not bus:session().combat.death then break end
+  end
+  assert.are_not.equal(first, bus:session().voyageId)
+  assert.are.same({ 0, 0, 1, 0 }, count_harbors(bus.server))
+  local after = activity_request(bus, "after-revive", "refresh")
+  assert.is_true(after.state.signIn.claimedToday)
+  assert.are.equal(100, after.state.wallet.diamonds)
+  assert.are.equal(1, bus.player.AuthorSubscribeChanged:listener_count())
+end)
+
+it("M3 七次跨日重进只领七轮活动，按首次人数从三人补至五人", function()
+  local bus, state
+  for day = 1, 7 do
+    state = social_engine()
+    state.liked, state.favorite, state.level = true, true, 0
+    bus = start_two(nil, bus, day * 86400, state.options)
+    if day == 1 then bus.player.AuthorSubscribeChanged:emit(0, 1) end
+    state.social.ShareMap:emit(bus.player, "map", day)
+    local signed = activity_request(bus, "sign", "sign_in")
+    assert.are.equal(day, signed.state.signIn.claimedDays)
+    assert.are.equal(day, signed.state.dailyShare.claimedCount)
+    if day < 7 then
+      if day == 1 then bus.server.hooks.onSessionCleanup = bus.saveOnCleanup end
+      bus.players.PlayerRemoving:emit(bus.player)
+      bus:drain()
+    end
+  end
+  assert.are.equal(5450, bus:profile().wallet.diamondBalance)
+  state.ready, state.count = true, 3
+  assert.are.equal(6510, activity_request(bus, "three", "refresh").state.wallet.diamonds)
+  state.count = 5
+  assert.are.equal(7790, activity_request(bus, "five", "refresh").state.wallet.diamonds)
+end)
+
+it("M3 存档回读浮点整数和字符串档位后，签到与分享连续、邀新与粉丝团不重复入账", function()
+  local state = social_engine()
+  state.ready = true
+  local bus = start_two(nil, nil, nil, state.options)
+  state.social.ShareMap:emit(bus.player, "map", 1)
+  activity_request(bus, "first", "sign_in")
+  bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
+  bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  local env = bus.bridge.isolation
+  local key = schema.build_storage_key("alpha")
+  local profile = bus.backendFixture:peek_raw(env.dataStoreName, env.testScope, key)
+  local data = profile.activity
+  data.signIn.claimedDays, data.dailyShare.claimedCount = 1.0, 1.0
+  data.signIn.claimedHistory.__count = 1
+  data.invite.highestObservedCount = 5.0
+  data.invite.claimedThresholds = { ["1"] = true, ["3"] = true, ["5"] = true }
+  data.fanClub.claimedHighestLevel, data.fanClub.highestObservedLevel = 3.0, 4.0
+  bus.backendFixture:seed_raw(env.dataStoreName, env.testScope, key, profile)
+  local again = social_engine()
+  again.ready = true
+  local nextBus = start_two(nil, bus, bus.now + 86400, again.options)
+  local msg = activity_request(nextBus, "second", "sign_in")
+  assert.are.equal(2, msg.state.signIn.claimedDays)
+  assert.are.equal(1, msg.state.dailyShare.claimedCount)
+  assert.is_true(msg.state.invite.claimedThresholds[5])
+  assert.are.same({ diamonds = 2740, beri = 500 }, msg.state.wallet)
+end)

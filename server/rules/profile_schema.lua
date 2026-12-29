@@ -186,6 +186,7 @@ local function normalize_stored_sequences(draft)
     return
   end
   normalize_sequence_field(draft, "deathHistory")
+  if type(draft.activity) == "table" then normalize_sequence_field(draft.activity.signIn, "claimedHistory") end
   normalize_sequence_field(draft.growth, "skills")
   normalize_sequence_field(draft.growth, "choices")
   normalize_sequence_field(draft.equipment, "owned")
@@ -589,21 +590,35 @@ local function valid_rank(rank)
   return true
 end
 
-local function valid_activity(state)
-  if type(state) ~= "table" or state.schemaVersion ~= 1 then return false end
-  local sign, share, tasks = state.signIn, state.dailyShare, state.permanentTasks
-  local invite, fan = state.invite, state.fanClub
+local function valid_sign_in(sign)
   return type(sign) == "table" and is_non_negative_integer(sign.claimedDays)
     and sign.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS and type(sign.claimedByDayKey) == "table"
-    and type(sign.claimedHistory) == "table" and #sign.claimedHistory == sign.claimedDays
-    and type(share) == "table" and is_non_negative_integer(share.claimedCount)
-    and type(share.claimedByDayKey) == "table" and type(tasks) == "table"
-    and type(tasks.claimed) == "table" and type(tasks.claimed.like) == "boolean"
-    and type(tasks.claimed.favorite) == "boolean" and type(tasks.claimed.subscribe) == "boolean"
-    and type(tasks.pendingVerification) == "table"
-    and type(invite) == "table" and is_non_negative_integer(invite.highestObservedCount)
+    and is_dense_sequence(sign.claimedHistory) and #sign.claimedHistory == sign.claimedDays
+end
+
+local function valid_tasks(tasks)
+  if type(tasks) ~= "table" or type(tasks.claimed) ~= "table"
+    or type(tasks.pendingVerification) ~= "table" then return false end
+  for _, id in ipairs(activity_catalog.PERMANENT_TASK_ORDER) do
+    if type(tasks.claimed[id]) ~= "boolean" then return false end
+  end
+  local pending = tasks.pendingVerification.subscribe
+  return pending == nil or type(pending) == "table"
+end
+
+local function valid_social_progress(invite, fan)
+  return type(invite) == "table" and is_non_negative_integer(invite.highestObservedCount)
     and type(invite.claimedThresholds) == "table" and type(fan) == "table"
     and is_non_negative_integer(fan.claimedHighestLevel) and is_non_negative_integer(fan.highestObservedLevel)
+    and (fan.pendingVerification == nil or type(fan.pendingVerification) == "table")
+end
+
+local function valid_activity(state)
+  if type(state) ~= "table" or state.schemaVersion ~= 1 then return false end
+  local share = state.dailyShare
+  return type(share) == "table" and is_non_negative_integer(share.claimedCount)
+    and type(share.claimedByDayKey) == "table" and valid_sign_in(state.signIn)
+    and valid_tasks(state.permanentTasks) and valid_social_progress(state.invite, state.fanClub)
 end
 
 function profile_schema.validate_profile(record)
@@ -758,6 +773,21 @@ local function normalize_growth(value)
   normalize_indices(value.choices)
 end
 
+-- SE 可把整数回读为浮点数，并将非连续档位键读成字符串。进入只接受整数的活动规则前恢复表示。
+local function normalize_activity(state)
+  local sign, share, invite, fan = state.signIn, state.dailyShare, state.invite, state.fanClub
+  sign.claimedDays = math.floor(sign.claimedDays)
+  share.claimedCount = math.floor(share.claimedCount)
+  invite.highestObservedCount = math.floor(invite.highestObservedCount)
+  fan.claimedHighestLevel = math.floor(fan.claimedHighestLevel)
+  fan.highestObservedLevel = math.floor(fan.highestObservedLevel)
+  local claimed = invite.claimedThresholds
+  for _, tier in ipairs(activity_catalog.list_invite_tiers()) do
+    local key = tostring(tier.threshold)
+    if claimed[key] == true then claimed[tier.threshold], claimed[key] = true, nil end
+  end
+end
+
 function profile_schema.upgrade_profile(record)
   local draft = profile_schema.deep_copy(record, true)
   normalize_stored_sequences(draft)
@@ -839,6 +869,8 @@ function profile_schema.upgrade_profile(record)
     draft.activity = new_activity()
     draft.historyRank = new_rank()
     profile_schema.update_history(draft)
+  else
+    normalize_activity(draft.activity)
   end
   local finalValid, finalReason = profile_schema.validate_profile(draft)
   if not finalValid then return nil, finalReason end
