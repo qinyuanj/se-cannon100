@@ -1,0 +1,210 @@
+local constants = require("common.core.constants")
+local layout = require("client.rules.hud_layout")
+local currency = require("common.core.currency_format")
+local widgets = require("client.host.hud_widgets")
+local stats_panel = require("client.host.stats_panel")
+local banner = require("client.host.broadcast_banner")
+local activity_panel = require("client.host.activity_panel")
+local activity_view = require("client.rules.activity_panel_view")
+local stats_view = require("client.rules.stats_panel_view")
+
+local sea_hud = {}
+local Methods = {}
+Methods.__index = Methods
+
+local function build_top(ui, root)
+    local rect = ui.geometry.topLevel.top5Bounty
+    local top = ui:rect(root, "EUIImage", rect, nil, {
+        Color = ui.colors.BG_PANEL, Opacity = layout.STYLE.BG_PANEL_ALPHA / 255,
+    })
+    local width, height = rect.width / ui.scale, rect.height / ui.scale
+    local barHeight = layout.TOP5_COLLAPSED_HEIGHT
+    local list = ui:list(top, "list_top5Rows", 0, barHeight, width, height - barHeight, false)
+    local title
+    local toggle = ui:button(top, "btn_toggleTop5", 0, 0, width, barHeight, "", function()
+        list.Visible = not list.Visible
+        local h = list.Visible and rect.height or math.floor(barHeight * ui.scale + 0.5)
+        top.Size = Vector2.New(rect.width, h)
+        title.Text = list.Visible and "赏格前五    收起" or "赏格前五    展开"
+    end)
+    title = ui:label(toggle, "label_top5Title", 0, 0, width, barHeight, "赏格前五    收起", 22, ui.colors.ACCENT_GOLD)
+    local rows = {}
+    local rowHeight = (height - barHeight) / 5
+    for i = 1, 5 do
+        local row = ui:node(list, "EUILayout", "panel_top5Row_" .. i, 0, 0, width, rowHeight, { Visible = false })
+        ui:label(row, "label_top5Rank_" .. i, 0, 0, 32, rowHeight, tostring(i), 20, ui.colors.ACCENT_GOLD)
+        rows[i] = {
+            root = row,
+            name = ui:label(row, "label_top5Name_" .. i, 32, 0, 118, rowHeight, "", 18),
+            bounty = ui:label(row, "label_top5Bounty_" .. i, 150, 0, width - 150, rowHeight, "", 17),
+        }
+    end
+    return rows
+end
+
+function Methods:close()
+    if self.stats.root.Visible then
+        self.stats.root.Visible = false
+        self:request("close")
+    end
+    self.activity.root.Visible = false
+    self.mask.Visible = false
+end
+
+function Methods:enter(id)
+    local shop = self.ui.hud.shop
+    if not shop then return end
+    self:close()
+    if id == "stats" then
+        self.mask.Visible, self.stats.root.Visible = true, true
+        self.stats:select("realtime")
+    elseif id == "activity" then
+        self.mask.Visible, self.activity.root.Visible = true, true
+        self:request_activity("refresh")
+    elseif id == "accessory_shop" then
+        shop:open_ammo_shop()
+    elseif id == "gold_shop" or id == "skin_shop" then
+        shop:open_market(id == "gold_shop" and "gold" or "ships")
+    end
+end
+
+local function build_entries(self, root)
+    local ui = self.ui
+    local top = ui.geometry.topLevel
+    local rect = top.topEntries
+    local entries = ui:rect(root, "EUILayout", rect)
+    for _, entry in ipairs(ui.geometry.entries) do
+        local button = ui:button(entries, entry.name, (entry.x - rect.x) / ui.scale, (entry.y - rect.y) / ui.scale,
+            entry.width / ui.scale, entry.height / ui.scale, entry.label, function() self:enter(entry.id) end)
+        if entry.id == "activity" then
+            self.badge = ui:label(button, "label_activityBadge", 110, 0, 32, 28, "", 20, ui.colors.ACCENT_RED)
+        end
+    end
+    local wallet = ui:rect(root, "EUIImage", top.currencyBar, nil, { Color = ui.colors.BG_PANEL })
+    self.beri = ui:label(wallet, "label_beriBalance", 0, 0, 230, 56, "", 19, ui.colors.ACCENT_GOLD)
+    self.diamonds = ui:label(wallet, "label_diamondBalance", 230, 0, 150, 56, "", 19, ui.colors.ACCENT_BLUE)
+end
+
+function Methods:show_wallet()
+    local shop = self.ui.hud.shop
+    if not shop then return end
+    self.beri.Text = currency.format_compact(shop.ammoShopState.balance) or "核对中"
+    self.diamonds.Text = currency.format_diamond(shop.viewState.diamondBalance) or "核对中"
+end
+
+function sea_hud.Init(hud, root, screen)
+    local ui = widgets.Init(hud, screen)
+    local ok, protocol = pcall(require, "common.protocol.sea_protocol")
+    local self = setmetatable({
+        ui = ui, top = build_top(ui, root), protocol = ok and protocol or nil,
+        serial = 0, requests = {}, banner = banner.Init(ui, root),
+    }, Methods)
+    self.mask = ui:node(root, "EUIImage", "mask_modalBackdrop", 0, 0, screen.x / ui.scale, screen.y / ui.scale, {
+        Color = ui.colors.BG_SEA_DEEP, Opacity = 0.7, Visible = false, LocalZOrder = 100,
+        TouchEnabled = true, SwallowTouchEnabled = true,
+    })
+    self.stats = stats_panel.Init(ui, root, function(mode, tab) self:request(mode, tab) end,
+        function() self:close() end)
+    build_entries(self, root)
+    self.activity = activity_panel.Init(ui, root, self.badge, function(action) self:request_activity(action) end,
+        function() self:close() end)
+    self:show_wallet()
+    return self
+end
+
+function Methods:request_activity(action)
+    if not self.ready or self.claiming then return end
+    self.serial = self.serial + 1
+    self.activityId = "activity:" .. self.serial
+    self.claiming = action == "sign_in"
+    self.activity:render(self.activityModel, self.claiming)
+    self.runtime:send_message(self.protocol.build_activity_request(self.snapshot, self.activityId, action))
+end
+
+function Methods:receive_activity(msg)
+    if msg.requestId and msg.requestId ~= self.activityId then return end
+    if msg.requestId then self.claiming, self.activityId = false, nil end
+    if not self.activityVersion or msg.version > self.activityVersion then
+        self.activityVersion = msg.version
+        self.activityModel = activity_view.build(msg.state, msg.runtimeCtx)
+    end
+    self.activity:render(self.activityModel, self.claiming, msg.reason)
+end
+
+function Methods:request(mode, tabId)
+    if not self.ready then return end
+    self.serial = self.serial + 1
+    local id = "stats:" .. self.serial
+    local message = self.protocol.build_stats_request(self.snapshot, id, mode, tabId)
+    if mode ~= "hud" then self.requests.realtime, self.requests.history = nil, nil end
+    if mode ~= "close" then self.requests[mode] = { id = id, tabId = tabId or "bounty" } end
+    self.runtime:send_message(message)
+end
+
+function Methods:show_top(rows, playerId)
+    local model = layout.build_top5_bounty(rows, { selfPlayerId = playerId })
+    for i, item in ipairs(self.top) do
+        local row = model.rows[i]
+        item.root.Visible = row ~= nil
+        item.name.Text = row and row.displayName or ""
+        item.name.TextColor = row and row.isSelf and self.ui.colors.ACCENT_GREEN or self.ui.colors.TXT_PRIMARY
+        item.bounty.Text = row and row.bountyText or ""
+    end
+end
+
+function Methods:sync(runtime, snapshot)
+    if not snapshot then return end
+    self.runtime, self.snapshot = runtime, snapshot
+    if self.entryId ~= snapshot.entryId or self.epoch ~= snapshot.connectionEpoch then
+        self.entryId, self.epoch = snapshot.entryId, snapshot.connectionEpoch
+        self.requests = {}
+        self.banner:reset()
+        self.claiming, self.activityId, self.activityModel, self.activityVersion = false, nil, nil, nil
+        self.activity:render()
+        self:show_top({})
+    end
+    self.ready = self.protocol and self.entryId and self.epoch
+        and snapshot.recoveryStatus == constants.RECOVERY_STATUS.READY
+    if self.ready and not self.requests.hud then self:request("hud") end
+end
+
+function Methods:receive(msg)
+    if not self.ready or not self.protocol.valid_message(msg, self.snapshot) then return false end
+    if msg.type == "kill_broadcast" then
+        self.banner:receive(msg.events)
+        return true
+    end
+    if msg.type == "activity_sync" then
+        self:receive_activity(msg)
+        return true
+    end
+    if msg.type ~= "stats_sync" then return false end
+    local current = self.requests[msg.mode]
+    if not current or current.id ~= msg.requestId or current.tabId ~= (msg.requestedTabId or msg.tabId) then
+        return true
+    end
+    if msg.mode == "history" then
+        self.requests.history = nil
+        self.stats:render(stats_view.build_history(msg), msg.reason and "历史榜暂不可用，请重试" or nil)
+        return true
+    end
+    if current.version and current.version >= msg.version then return true end
+    local rows = {}
+    if msg.baseVersion then
+        if msg.baseVersion ~= current.version then
+            self:request(msg.mode, msg.mode == "realtime" and msg.tabId or nil)
+            return true
+        end
+        for i = 1, msg.totalCount do rows[i] = current.rows[i] end
+    end
+    for _, row in ipairs(msg.rows) do rows[row.rank] = row end
+    current.version, current.rows = msg.version, rows
+    if msg.mode == "hud" then
+        self:show_top(rows, msg.selfPlayerId)
+    else
+        self.stats:render(stats_view.build_realtime({ tabId = msg.tabId, rows = rows, selfPlayerId = msg.selfPlayerId }))
+    end
+    return true
+end
+
+return sea_hud

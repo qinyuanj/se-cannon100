@@ -4,6 +4,8 @@ local ship_stats = require("common.domain.ship_stats")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local salvo_replay = require("client.rules.salvo_replay")
+local banner_view = require("client.rules.broadcast_banner_view")
+local widgets = require("client.host.hud_widgets")
 
 local combat_vfx = {}
 
@@ -12,6 +14,8 @@ local HP_BG_IMAGE = "official://image/30008"
 local SCENE_NODE_WIDTH = 128
 local SCENE_NODE_HEIGHT = 54
 local HP_BAR_OFFSET_Y = 3.1
+local OVERHEAD_OFFSET_Y = 4.5
+local OVERHEAD_WIDTH, OVERHEAD_HEIGHT = 780, 64
 local MAX_HP_DISTANCE = 105
 local WAKE_MIN_SPEED_METERS_PER_SECOND = 0.9
 -- #93 两次 30 Hz 位姿复制之间可到达多个心跳和区域包，给尾迹保留两个仿真步。
@@ -499,6 +503,64 @@ function combat_vfx.new(deps)
         visual.barShieldSeconds = nil
     end
 
+    local function remove_overhead(visual)
+        if visual.overhead then
+            destroy_scene_node(instance, visual.overhead.root)
+            visual.overhead = nil
+        end
+    end
+
+    local function create_overhead(visual, position)
+        local id = visual.voyageId
+        local root = create_scene_node(position, "panel_overhead_" .. id, OVERHEAD_WIDTH, OVERHEAD_HEIGHT)
+        if not root then return end
+        local function line(prefix, y)
+            return create_eui(instance.world, "EUITextLabel", {
+                Parent = root, Name = prefix .. id, Text = "", TouchEnabled = false,
+                Position = Vector2.New(OVERHEAD_WIDTH / 2, y), Size = Vector2.New(OVERHEAD_WIDTH, 30),
+                TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
+                OutlineEnabled = true, OutlineColor = Color.New(8, 16, 28, 255), OutlineWidth = 2,
+            })
+        end
+        local name, titles = line("label_name_", 15), line("label_titles_", 47)
+        if not name or not titles then
+            destroy_scene_node(instance, root)
+            return
+        end
+        return { root = root, name = name, titles = titles }
+    end
+
+    local function update_overhead(visual, position, state)
+        if not state or not state.alive then
+            remove_overhead(visual)
+            return
+        end
+        local tag = visual.overhead or create_overhead(visual, position)
+        if not tag then return end
+        visual.overhead = tag
+        if tag.state ~= state then
+            local model = banner_view.build_ship_overhead(state)
+            local style = model.titleStyle
+            local labels = {}
+            for i, title in ipairs(model.titles) do labels[i] = title.label end
+            tag.name.Text = string.format("%s  ·  %d 连杀", model.displayName, model.streak)
+            tag.name.FontSize = model.nameFontSize
+            tag.name.TextColor = widgets.color(model.nameColor)
+            tag.titles.Text = table.concat(labels, "  ")
+            tag.titles.FontSize = style.fontSize
+            tag.titles.TextColor = widgets.color(style.textColor)
+            tag.titles.OutlineColor = widgets.color(style.strokeColor)
+            tag.titles.OutlineWidth = style.strokeWidth
+            tag.titles.Visible = #labels > 0
+            tag.state, tag.scale = state, model.axisScale
+        end
+        local y = position.y + OVERHEAD_OFFSET_Y * tag.scale
+        if tag.x ~= position.x or tag.y ~= y or tag.z ~= position.z then
+            tag.root.Position = Vector3.New(position.x, y, position.z)
+            tag.x, tag.y, tag.z = position.x, y, position.z
+        end
+    end
+
     local function ensure_ship_fx(visual, shieldActive, wakeActive)
         if shieldActive and not visual.shieldFx then
             local position = visual.lastPos or { x = 0, y = 0, z = 0 }
@@ -522,6 +584,7 @@ function combat_vfx.new(deps)
         end
         detach_ship(instance, visual)
         remove_ship_bar(visual)
+        remove_overhead(visual)
         remove_effect(visual.shieldFx)
         remove_effect(visual.wakeFx)
         instance.shipVisuals[key] = nil
@@ -808,12 +871,12 @@ function combat_vfx.new(deps)
         self.stats.damageTexts = self.stats.damageTexts + 1
     end
 
-    function instance:observe_salvo(salvo, serverNow)
+    function instance:observe_salvo(salvo, serverNow, skin)
         if self.destroyed then
             return {}
         end
         self.currentNow = serverNow
-        local actions = self.replay:observe_salvo(salvo, serverNow, false)
+        local actions = self.replay:observe_salvo(salvo, serverNow, false, skin)
         apply_actions(actions)
         return actions
     end
@@ -1027,12 +1090,14 @@ function combat_vfx.new(deps)
                     if hp and not self.pendingTargets[voyageId] then
                         self.lastHp[voyageId] = hp
                     end
+                    update_overhead(visual, position, object and object.overhead)
                     update_one_ship(
                         visual, position, hp, maxHp, shieldUntil,
                         serverNow, object ~= nil and not isSelf
                     )
                 else
                     remove_ship_bar(visual)
+                    remove_overhead(visual)
                     ensure_ship_fx(visual, false, false)
                 end
             end
