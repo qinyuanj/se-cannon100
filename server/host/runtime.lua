@@ -604,10 +604,12 @@ function runtime.start(hooks)
     local finishDeath, prerequisite
     if revival then finishDeath, prerequisite = revival:prepare_leave(session) end
     local finishLoot = loot and loot:prepare_leave(session)
-    if not finishDeath then return finishLoot end
-    if not finishLoot then return finishDeath, prerequisite end
+    local finishHistory = activeHooks.history and activeHooks.history:prepare_leave(session)
+    if not finishDeath and not finishLoot then return finishHistory, prerequisite end
     return function(now)
-      return finishDeath(now) or finishLoot(now)
+      local failed = (finishDeath and finishDeath(now)) or (finishLoot and finishLoot(now))
+      if failed then return failed end
+      if finishHistory then finishHistory(now) end
     end, prerequisite
   end
 
@@ -732,6 +734,9 @@ function runtime.start(hooks)
           if sea.valid_request(payload, session) and session.state == constants.SESSION_STATE.ACTIVE
             and admit_request(accountKey, payload) then
             rankings:request(instance, session, payload)
+            if payload.mode == "history" and activeHooks.history then
+              activeHooks.history:request(instance, session, payload)
+            end
           end
           return
         end
@@ -847,6 +852,7 @@ function runtime.start(hooks)
       if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
       flush_personal()
       rankings:flush(instance)
+      if activeHooks.history then activeHooks.history:step(instance, now) end
       flush_area(now, due)
     end)
   end
@@ -875,6 +881,9 @@ function runtime.start(hooks)
         local first = session_registry.build_bot_first_choice(session)
         self:submit_weapon_intent(session, first)
       end
+    end
+    if activeHooks.history and (result.action == "spawned" or result.action == "pending_death") then
+      activeHooks.history:enter(result.session)
     end
     if result.message then
       fire_to_account(accountKey, result.message)

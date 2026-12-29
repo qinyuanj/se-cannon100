@@ -10,6 +10,8 @@ it("M3 统计请求仅接受当前入场、代次与对应类别的页签", func
     entryId = "entry", connectionEpoch = 2, requestId = "request", mode = "realtime", tabId = "reward",
   }, request)
   assert.is_true(sea.valid_request(request, snapshot))
+  local zero = { entryId = "entry", connectionEpoch = 0 }
+  assert.is_false(sea.valid_request(sea.build_stats_request(zero, "zero", "hud"), zero))
   assert.is_false(sea.valid_request(request, { entryId = "entry", connectionEpoch = 3 }))
   request.tabId = "total_bounty"
   assert.is_false(sea.valid_request(request, snapshot))
@@ -439,4 +441,111 @@ it("M3 正式击沉只推进有变动的战绩修订，重读保留待补标记�
   }, bus.now)
   assert.is_true(written.ok)
   assert.are.same(stats, schema.history_stats(bus:profile()))
+end)
+
+local history = require("common.domain.history_rank_schema")
+
+local function ordered_engine()
+  local stores = require("tests.support.m3_test_helpers").make_three_ordered_stores()
+  local service = {}
+  function service:GetOrderedDataStore(name, scope)
+    assert.is_truthy(scope:match("^m1_kill_it_scope_"))
+    for id, store in pairs(stores) do
+      if name == history.BOARD_SPECS[id].storeName then
+        return {
+          UpdateAsync = function(_, key, transform) return store.update(key, transform) end,
+          GetSortedAsync = function(_, ascending, pageSize)
+            assert.is_false(ascending)
+            assert.is_true(pageSize > 0)
+            if store.unavailable then error("读榜错误") end
+            local rows = {}
+            for key, record in pairs(store.records) do
+              rows[#rows + 1] = { Key = key, Value = record.value }
+            end
+            table.sort(rows, function(a, b) return a.Value > b.Value end)
+            return { GetCurrentPage = function() return rows end }
+          end,
+        }
+      end
+    end
+    error("未知榜")
+  end
+  local env = setmetatable({
+    game = { GetService = function(_, name)
+      assert.are.equal("DataStoreService", name)
+      return service
+    end },
+    DataStoreSetOptions = { New = function()
+      return { SetMetaDatas = function(self, values) self.Metas = values end }
+    end },
+  }, { __index = _G })
+  local bridge = assert(loadfile("server/host/history_rank_bridge.lua", "t", env))()
+  return stores, function(profiles, hooks) hooks.history = bridge.new(profiles) end
+end
+
+it("M3 只向有序库投递玩家已落盘的变化项，同键合并且远端高修订拒绝净击杀旧写", function()
+  local stores, configure = ordered_engine()
+  stores.net_kills.update("alpha", function() return -7, { Metas = { revision = "1000" } } end)
+  local bus = start_two(nil, nil, nil, { configureHooks = configure })
+  sink(bus, "alpha", "bravo")
+  assert.is_nil(stores.total_bounty:peek("alpha"))
+  bus:drain()
+  bus:step(61)
+  bus:drain()
+  local value, meta = stores.total_bounty:peek("alpha")
+  assert.are.equal(60, value)
+  assert.are.equal("total_bounty", meta.boardId)
+  assert.are.equal(tostring(bus:profile().historyRank.boardRevisions.total_bounty), meta.revision)
+  assert.are.equal(-7, stores.net_kills:peek("alpha"))
+  assert.is_nil(stores.net_kills:peek("bravo"))
+  assert.are.same({}, bus:profile().historyRank.dirtyBoards)
+  bus:step(61)
+  bus:drain()
+  assert.are.equal(1, stores.total_bounty.updateCalls)
+  assert.are.equal(2, stores.net_kills.updateCalls)
+end)
+
+it("M3 历史面板经正式消息查询，贡献榜回落最大赏格，读失败与空榜有别", function()
+  local stores, configure = ordered_engine()
+  local bus = start_two(nil, nil, nil, { configureHooks = configure })
+  local snapshot = bus.client.syncState.currentSnapshot
+  local function query(tab)
+    bus.client:send_message(sea.build_stats_request(snapshot, "query-" .. tab, "history", tab))
+    bus:drain()
+    local msg = assert(last_message(bus, "stats_sync", "history"))
+    assert.is_true(sea.valid_message(msg, snapshot))
+    assert.are.equal(tab, msg.requestedTabId)
+    assert.are.equal("alpha", msg.selfPlayerId)
+    return msg
+  end
+  local result = query("contribution")
+  assert.is_false(result.contributionVerified)
+  assert.are.same({ max_bounty = { { rank = 1, playerId = "alpha", value = 60 } } }, result.entriesByBoard)
+  local empty = query("total_bounty")
+  assert.are.same({ total_bounty = {} }, empty.entriesByBoard)
+  assert.is_nil(empty.reason)
+  stores.net_kills.unavailable = true
+  assert.are.equal("history_unavailable", query("net_kills").reason)
+end)
+
+it("M3 退局取最后落盘战绩，失败留脏，重新入场后补齐且已同步的榜不重复写", function()
+  local stores, configure = ordered_engine()
+  local opts = { configureHooks = configure }
+  local bus = start_two(nil, nil, nil, opts)
+  sink(bus, "alpha", "bravo")
+  bus:drain()
+  stores.total_bounty:queue_fault("alpha")
+  bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
+  bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  assert.are.equal(1, stores.net_kills:peek("alpha"))
+  assert.are.equal(1, stores.total_bounty.updateCalls)
+  assert.is_nil(stores.total_bounty:peek("alpha"))
+  local nextBus = start_two(nil, bus, bus.now + 1, opts)
+  nextBus:drain()
+  assert.are.equal(60, stores.total_bounty:peek("alpha"))
+  assert.are.equal(2, stores.total_bounty.updateCalls)
+  assert.are.equal(1, stores.net_kills.updateCalls)
+  assert.are.equal(1, stores.max_bounty.updateCalls)
+  assert.are.same({}, nextBus:profile().historyRank.dirtyBoards)
 end)

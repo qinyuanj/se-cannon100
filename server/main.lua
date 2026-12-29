@@ -5,6 +5,7 @@ local ship_body = require("server.host.ship_body")
 local projectile_cast = require("server.host.projectile_cast")
 local datastore_bridge = require("server.host.datastore_bridge")
 local progression = require("server.host.progression")
+local history_rank_bridge = require("server.host.history_rank_bridge")
 local route_tracker = require("server.host.route_tracker")
 local commodity_bridge = require("server.host.commodity_bridge")
 local bot_runner = require("server.host.bot_runner")
@@ -31,6 +32,7 @@ composedHooks.combat = {
   pickups = { idPrefix = game:GenerateGUID() },
 }
 composedHooks.progression = progression.new(profileBridge)
+composedHooks.history = history_rank_bridge.new(profileBridge)
 local origOnSimulationStep = composedHooks.onSimulationStep
 composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
   if type(origOnSimulationStep) == "function" then
