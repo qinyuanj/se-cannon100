@@ -17,17 +17,41 @@ function Confirm-M1Editor([switch]$AllowDirty) {
 function Set-M1Stage([string]$Stage, [string]$Scope, [bool]$Join, [switch]$FullTier, [switch]$Persistent) {
   if ($Scope -cnotmatch '^m1_contest_[a-z0-9]+$') { throw "隔离域无效 $Scope" }
   $main = [IO.File]::ReadAllText((Join-Path $repo "server/main.lua"))
-  $bridge = 'local profileBridge = datastore_bridge.new()'
-  $flag = 'local LOCAL_BOT_TEST_ENABLED = false'
-  $start = 'local instance = runtime.start(composedHooks)'
-  foreach ($anchor in $bridge, $flag, $start) {
+  $bridge = @'
+local profileBridge = datastore_bridge.new({
+  bootContext = bootContext,
+  storageScope = storageScope,
+})
+'@
+  $mode = 'local TEST_GATE_MODE = runtime.DEFAULT_TEST_GATE_MODE'
+  $scopeAnchor = @'
+local storageScope = runtime.resolve_storage_scope({
+  mode = TEST_GATE_MODE,
+  isStudio = bootContext.isStudio,
+  hostIdentity = bootContext.hostIdentity,
+})
+'@
+  $start = 'local instance = runtime.start(composedHooks, bootContext)'
+  foreach ($anchor in $bridge, $mode, $scopeAnchor, $start) {
     if (-not $main.Contains($anchor)) { throw "请核对默认入口 $anchor" }
   }
+  $isolatedScope = @"
+assert(game:GetService("RunService"):IsStudio())
+local storageScope = {
+  mode = TEST_GATE_MODE,
+  production = false,
+  environment = "studio_test",
+  testScope = "$Scope",
+  dataStoreName = "se_cannon100_m0_profiles",
+  reason = "m1_stage_isolation",
+}
+"@
+  $main = $main.Replace($scopeAnchor, $isolatedScope)
   if ($Scope -cmatch '^m1_contest_load[a-z0-9]+$') {
     $prepare = [IO.File]::ReadAllText((Join-Path $repo "tools/e2e/m2_load_stage.lua"))
     $main = $main.Replace($bridge, @"
-assert(game:GetService("RunService"):IsStudio())
-local profileBridge = datastore_bridge.new({ testScope = "$Scope" })
+assert(storageScope.testScope:match("^m1_contest_load%w+$"))
+$bridge
 local prepareLoad = (function()
 $prepare
 end)()
@@ -35,15 +59,14 @@ prepareLoad(game, profileBridge, $($FullTier.ToString().ToLowerInvariant()), $($
 "@)
   } else {
     $main = $main.Replace($bridge, @"
-local profileBridge = datastore_bridge.new({
-  testScope = game:GetService("RunService"):IsStudio() and "$Scope" or nil,
-})
+assert(storageScope.testScope:match("^m1_contest_%w+$"))
+$bridge
 "@)
   }
   if ($Join) {
-    $main = $main.Replace($flag, 'local LOCAL_BOT_TEST_ENABLED = true')
+    $main = $main.Replace($mode, 'local TEST_GATE_MODE = "test"')
     $beforeJoin = @'
-assert(game:GetService("RunService"):IsStudio() and LOCAL_BOT_TEST_ENABLED)
+assert(game:GetService("RunService"):IsStudio() and TEST_GATE_MODE == "test")
 assert((profileBridge.isolation.testScope or ""):match("^m1_contest_%w+$"))
 local registry = require("server.rules.session_registry")
 local register, sync = registry.register_player, registry.handle_sync_request
@@ -70,8 +93,10 @@ composedHooks.onSimulationStep = function(rt, dt)
   registry.register_player, registry.handle_sync_request = register, sync
   composedHooks.onSimulationStep = simulate
   rt:relay_client(player)
-  local reply = sync(rt.registry, sender, request, game:GetService("World"):GetServerTime())
-  rt:send_message(sender.accountKey, reply.message)
+  local releaseManifest = require("common.domain.release_manifest")
+  local constants = require("common.core.constants")
+  request.releaseHandshake = releaseManifest.build_handshake(constants.SIDES.CLIENT)
+  rt:handle_client_message(player, request)
 end
 '@
     $main = $main.Replace($start, $beforeJoin + [Environment]::NewLine + $start)

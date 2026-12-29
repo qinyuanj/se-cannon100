@@ -17,9 +17,13 @@ local function load_map_modules(gameObject)
     print = function() end,
   }, { __index = _G })
   local utils = assert(loadfile("server/host/host_utils.lua", "t", env))()
+  local boot_context = assert(loadfile("server/host/boot_context.lua", "t", env))()
   env.require = function(name)
     if name == "server.host.host_utils" then
       return utils
+    end
+    if name == "server.host.boot_context" then
+      return boot_context
     end
     return require(name)
   end
@@ -174,6 +178,14 @@ local function start_bus(options)
     end,
   }
   local composed = modules.datastore_bridge.create_runtime_hooks(profileBridge, baseHooks)
+  local isStudio = opts.studio ~= false
+  composed.testGateMode = "test"
+  composed.storageScope = {
+    mode = "test",
+    production = false,
+    environment = isStudio and "studio_test" or "server_test",
+    testScope = "m0_test",
+  }
   local runtime = modules.runtime.start(composed)
   bus.runtime = runtime
 

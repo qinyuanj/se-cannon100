@@ -47,13 +47,21 @@ end
 function commodity_bridge.new(profileBridge, config)
   assert(type(profileBridge) == "table" and type(profileBridge.store) == "table", "profileBridge with store required")
   local cfg = type(config) == "table" and config or {}
-  local world = game:GetService("World")
-  local runService = game:GetService("RunService")
+  local context = cfg.bootContext or profileBridge.bootContext
+  local world = cfg.world or (context and context.world) or nil
   local okSvc, commodityService = pcall(function()
+    if context and type(context.get_service) == "function" then
+      return context:get_service("CommodityService")
+    end
     return game:GetService("CommodityService")
   end)
 
-  local isStudio = runService and runService.IsStudio and runService:IsStudio() == true
+  local isStudio
+  if cfg.isStudio ~= nil then
+    isStudio = cfg.isStudio == true
+  else
+    isStudio = context ~= nil and context.isStudio == true
+  end
   local environment = cfg.environment
     or (profileBridge.isolation and profileBridge.isolation.environment)
     or (isStudio and "studio_test" or "server_test")
@@ -476,6 +484,16 @@ function BridgeMethods:handle_client_message(runtimeInstance, sender, payload, p
       if not current or current.entryId ~= entryId or lease.expiresAtSeconds <= self:_now() then return end
       if res.ok and res.sessionProfileData then
         publish_profile(runtimeInstance, current, profile_schema.to_session_profile_data(lease.profile))
+      end
+      if res.ok then
+        safe_call(
+          runtimeInstance.hooks and runtimeInstance.hooks.onConfirmedEconomy,
+          runtimeInstance,
+          player,
+          current,
+          params,
+          res
+        )
       end
       self:push_shop_state(runtimeInstance, accountKey, entryId, current.recoveryStatus, false)
     end)

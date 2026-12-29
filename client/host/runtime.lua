@@ -1,6 +1,7 @@
 -- 客户端引擎薄装配层：先注册 RemoteEvent 监听再请求本人快照，场景/角色/网络独立就绪。
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
+local release_manifest = require("common.domain.release_manifest")
 local sync_client = require("client.rules.sync_client")
 
 local runtime = {}
@@ -70,12 +71,43 @@ function runtime.start(hooks)
     playSessionId = playSessionId,
     runId = runId,
   })
+  local releaseHandshake = type(activeHooks.releaseHandshake) == "table" and activeHooks.releaseHandshake or nil
+  local strictRelease = releaseHandshake ~= nil or activeHooks.requireReleaseHandshake == true
+  if strictRelease and releaseHandshake == nil then
+    releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+  end
+  local releaseGate
+  if releaseHandshake ~= nil then
+    banner.releaseManifest = release_manifest.get_versions()
+    for key, value in pairs(releaseHandshake.versions or {}) do
+      banner.releaseManifest[key] = value
+    end
+    banner.releaseFingerprint = releaseHandshake.fingerprint
+    banner.releaseHandshake = releaseHandshake
+    releaseGate = {
+      ok = not strictRelease,
+      verified = false,
+      reason = strictRelease and "awaiting_server_handshake" or nil,
+      mismatches = {},
+      mode = strictRelease and "strict" or "compat",
+    }
+  else
+    releaseGate = {
+      ok = true,
+      verified = false,
+      reason = nil,
+      mismatches = {},
+      mode = "compat",
+    }
+  end
   print(protocol.format_runtime_banner(banner))
 
   local syncState = sync_client.new({ runId = runId })
   local instance = {
     side = constants.SIDES.CLIENT,
     banner = banner,
+    releaseHandshake = releaseHandshake,
+    releaseGate = releaseGate,
     syncState = syncState,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     hooks = activeHooks,
@@ -83,14 +115,85 @@ function runtime.start(hooks)
     currentCharacter = nil,
     elapsedSeconds = 0,
     connections = {},
+    stopped = false,
   }
+
+  function instance:stop()
+    if self.stopped then return end
+    self.stopped = true
+    disconnect_list(self.connections)
+    safe_call(self.hooks.onStop, self)
+  end
 
   -- 首个快照可在 FireServer 内同步回送，订阅入口必须先于首包就绪。
   function instance:send_message(message)
+    if self.releaseHandshake ~= nil and type(message) == "table"
+      and message.type == constants.MESSAGE_TYPES.SYNC_REQUEST then
+      message.releaseHandshake = self.releaseHandshake
+    end
     if self.remoteEvent and message then
       self.remoteEvent:FireServer(message)
     end
     return message
+  end
+
+  function instance:verify_peer_release(peer, payload, options)
+    if self.releaseHandshake == nil then
+      return { ok = true, reason = nil, mismatches = {} }
+    end
+    local verdict = release_manifest.verify(self.releaseHandshake, peer)
+    local mismatches = {}
+    for index = 1, #(verdict.mismatches or {}) do
+      mismatches[index] = verdict.mismatches[index]
+    end
+    if type(payload) == "table" then
+      if payload.protocolVersion ~= constants.PROTOCOL_VERSION then
+        mismatches[#mismatches + 1] = {
+          kind = "protocol",
+          localValue = constants.PROTOCOL_VERSION,
+          peerValue = payload.protocolVersion,
+        }
+      end
+      if payload.buildTag ~= constants.BUILD_TAG then
+        mismatches[#mismatches + 1] = {
+          kind = "build",
+          localValue = constants.BUILD_TAG,
+          peerValue = payload.buildTag,
+        }
+      end
+    end
+    if #mismatches > 0 then
+      verdict.ok = false
+      verdict.reason = verdict.reason or release_manifest.REASONS.RELEASE_MISMATCH
+      verdict.mismatches = mismatches
+    end
+    self.releaseGate.ok = verdict.ok == true
+    self.releaseGate.verified = verdict.ok == true
+    self.releaseGate.reason = verdict.reason
+    self.releaseGate.mismatches = verdict.mismatches or {}
+    self.releaseGate.peerFingerprint = verdict.peerFingerprint
+    local stopOnFailure = not (type(options) == "table" and options.stopOnFailure == false)
+    if not verdict.ok and stopOnFailure then
+      self:stop()
+    end
+    return verdict
+  end
+
+  function instance:_fail_release(verdict)
+    local gate = self.releaseGate
+    if type(verdict) == "table" then
+      gate.ok = verdict.ok == true
+      gate.verified = verdict.ok == true
+      gate.reason = verdict.reason
+      gate.mismatches = verdict.mismatches or {}
+      gate.peerFingerprint = verdict.peerFingerprint
+    end
+    print(string.format(
+      "[%s] client release_rejected reason=%s",
+      banner.repository,
+      tostring(gate.reason)
+    ))
+    self:stop()
   end
 
   local function dispatch_presentation_if_needed(bindInfo)
@@ -113,7 +216,23 @@ function runtime.start(hooks)
         stats.areas = stats.areas + 1
         stats.requestId = payload.requestId
       end
-      local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds)
+      local messageOptions = nil
+      if instance.releaseHandshake ~= nil then
+        messageOptions = {
+          verify_snapshot = function(snapshotPayload)
+            return instance:verify_peer_release(
+              snapshotPayload.releaseHandshake,
+              snapshotPayload,
+              { stopOnFailure = false }
+            )
+          end,
+        }
+      end
+      local res = sync_client.handle_server_message(syncState, payload, instance.elapsedSeconds, messageOptions)
+      if res.action == "release_rejected" then
+        instance:_fail_release(res.verdict)
+        return
+      end
       if res.action == "unhandled" then
         safe_call(instance.hooks.onCustomMessage, instance, payload)
         return
@@ -152,6 +271,16 @@ function runtime.start(hooks)
       elseif res.message then
         instance:send_message(res.message)
       elseif res.action == "rejected" then
+        if res.reason == release_manifest.REASONS.RELEASE_MISMATCH
+          or res.reason == release_manifest.REASONS.INVALID_HANDSHAKE
+          or res.reason == release_manifest.REASONS.MISSING_RELEASE_HANDSHAKE then
+          instance.releaseGate.ok = false
+          instance.releaseGate.verified = false
+          instance.releaseGate.reason = res.reason
+          instance.releaseGate.mismatches = {}
+          instance:_fail_release(nil)
+          return
+        end
         print(string.format(
           "[%s] client sync_rejected reason=%s",
           banner.repository,
@@ -167,6 +296,7 @@ function runtime.start(hooks)
     local started = sync_client.start_sync(syncState, instance.elapsedSeconds)
     if started.action == "send_sync_request" then
       instance:send_message(started.message)
+      if instance.stopped then return instance end
       safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, started)
     end
   end
@@ -207,6 +337,7 @@ function runtime.start(hooks)
   -- 5) 心跳驱动首包补发与超时判定
   if runService and runService.Heartbeat then
     instance.connections[#instance.connections + 1] = runService.Heartbeat:Connect(function(deltaTime)
+      if instance.stopped then return end
       instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
       local step = sync_client.tick(syncState, instance.elapsedSeconds)
       if step.message then
@@ -254,13 +385,6 @@ function runtime.start(hooks)
     local msg = protocol.build_control_input(inputFields)
     if not msg.isStop and msg.throttle > 0 then safe_call(self.hooks.onPlayInput, self) end
     return self:send_message(msg)
-  end
-
-  function instance:stop()
-    if self.stopped then return end
-    self.stopped = true
-    disconnect_list(self.connections)
-    safe_call(self.hooks.onStop, self)
   end
 
   return instance

@@ -326,7 +326,8 @@ function GuardMethods:_disconnect_signals()
 end
 
 function GuardMethods:_on_external_value_changed(key)
-  if self._suppressValueChangedSignal or self._refreshing or self._rawSnapshot == nil then
+  if self._suppressValueChangedSignal or self._refreshing or self._rawSnapshot == nil
+    or not self:_is_in_studio() then
     return
   end
   self._valueChangedNotificationCount = self._valueChangedNotificationCount + 1

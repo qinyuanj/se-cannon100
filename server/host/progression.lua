@@ -39,6 +39,11 @@ function Methods:write(runtime, session, method, params, callback)
     if result.ok and result.sessionProfileData then
       runtime:apply_profile(session, result.sessionProfileData)
     end
+    if result.ok and runtime and type(runtime.hooks) == "table"
+      and type(runtime.hooks.onConfirmedEconomy) == "function" then
+      local player = runtime.playersByAccount and runtime.playersByAccount[session.accountKey] or nil
+      pcall(runtime.hooks.onConfirmedEconomy, runtime, player, session, params, result)
+    end
     if callback then callback(result) end
   end)
 end

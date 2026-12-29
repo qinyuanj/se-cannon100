@@ -1,4 +1,5 @@
 local constants = require("common.core.constants")
+local release_manifest = require("common.domain.release_manifest")
 local runtime = require("client.host.runtime")
 local ship_presentation = require("client.host.ship_presentation")
 local shop_panel = require("client.host.shop_panel")
@@ -17,12 +18,18 @@ local skillPanel = skill_panel.create()
 local skillHooks = skill_panel.compose_runtime_hooks(skillPanel, combatHooks)
 local hooks = shop_panel.compose_runtime_hooks(shopPanel, skillHooks)
 local revivalPanel = revival_panel.attach(shopPanel, hooks)
+
+local releaseHandshake = release_manifest.build_handshake(constants.SIDES.CLIENT)
+hooks.releaseHandshake = releaseHandshake
+hooks.requireReleaseHandshake = true
 local instance = runtime.start(hooks)
 
 return {
   side = constants.SIDES.CLIENT,
   banner = instance.banner,
   runtime = instance,
+  releaseHandshake = instance.releaseHandshake,
+  releaseGate = instance.releaseGate,
   shipPresentation = shipPresentation,
   shopPanel = shopPanel,
   combatHud = combatHud,

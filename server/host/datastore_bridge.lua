@@ -1,6 +1,7 @@
 -- 服务端 DataStore 薄装配层：桥接 SE DataStoreService、BindToClose 30 秒汇合与本地快照降级标注。
 local constants = require("common.core.constants")
 local host_utils = require("server.host.host_utils")
+local boot_context = require("server.host.boot_context")
 local datastore_governor = require("server.rules.datastore_governor")
 local profile_schema = require("server.rules.profile_schema")
 local profile_store = require("server.rules.profile_store")
@@ -23,10 +24,97 @@ local RENEWAL_TICK_INTERVAL_SECONDS = 1
 local safe_call = host_utils.safe_call
 local server_now = host_utils.server_now
 
-local function open_se_datastore_handle(dataStoreName, testScope)
-  local okSvc, dsService = pcall(function()
-    return game:GetService("DataStoreService")
-  end)
+local CANCEL_REASON_SET = {
+  cancelled = true,
+}
+for _, reason in pairs(profile_schema.CANCEL_REASON) do
+  CANCEL_REASON_SET[reason] = true
+end
+
+local function classify_unresolved_reason(reason)
+  local text = tostring(reason or "")
+  if CANCEL_REASON_SET[text] then
+    return "cancelled"
+  end
+  if text:find("timeout", 1, true) ~= nil then
+    return "timedOut"
+  end
+  return "pendingReview"
+end
+
+local function requests_production_scope(testScope, context)
+  -- 缺失或空作用域按生产/默认作用域处理，未确认宿主上必须拒绝。
+  if type(testScope) ~= "string" or #testScope == 0
+    or profile_schema.is_production_scope({ testScope = testScope }) then
+    return true
+  end
+  if type(context) ~= "table" then
+    return false
+  end
+  if context.testScope ~= nil
+    and (type(context.testScope) ~= "string" or #context.testScope == 0) then
+    return true
+  end
+  if profile_schema.is_production_scope({
+    production = context.production,
+    productionScope = context.productionScope,
+    environment = context.environment,
+    testScope = context.testScope,
+  }) then
+    return true
+  end
+  if type(context.storageScope) == "table" then
+    local scope = context.storageScope
+    return type(scope.testScope) ~= "string" or #scope.testScope == 0
+      or profile_schema.is_production_scope(scope)
+  end
+  return false
+end
+
+local function validate_datastore_open_scope(testScope, context)
+  if not requests_production_scope(testScope, context) then
+    return true, nil
+  end
+  local hostIdentity = nil
+  local isStudio = nil
+  local identity = boot_context.trusted_identity(context)
+  if identity ~= nil then
+    hostIdentity = identity.hostIdentity
+    isStudio = identity.isStudio
+  end
+  if hostIdentity == "server" and isStudio == false then
+    return true, nil
+  end
+  return false, string.format(
+    "production datastore access denied: host identity not confirmed hostIdentity=%s isStudio=%s scope=%s",
+    tostring(hostIdentity),
+    tostring(isStudio),
+    tostring(testScope)
+  )
+end
+
+local function open_se_datastore_handle(dataStoreName, testScope, context)
+  local scopeAllowed, scopeErr = validate_datastore_open_scope(testScope, context)
+  if not scopeAllowed then
+    return nil, scopeErr
+  end
+  local getOptionsCtor = DataStoreGetOptions
+  local setOptionsCtor = DataStoreSetOptions
+  if type(getOptionsCtor) ~= "table" or type(getOptionsCtor.New) ~= "function" then
+    return nil, "DataStoreGetOptions constructor unavailable"
+  end
+  if type(setOptionsCtor) ~= "table" or type(setOptionsCtor.New) ~= "function" then
+    return nil, "DataStoreSetOptions constructor unavailable"
+  end
+  local okSvc, dsService
+  if context ~= nil and type(context.get_service) == "function" then
+    okSvc = true
+    dsService = context:get_service("DataStoreService")
+  else
+    okSvc, dsService = pcall(function()
+      return game:GetService("DataStoreService")
+    end)
+  end
   if not okSvc or not dsService or type(dsService.GetDataStore) ~= "function" then
     return nil, "DataStoreService unavailable"
   end
@@ -39,7 +127,10 @@ local function open_se_datastore_handle(dataStoreName, testScope)
   return {
     capabilities = { persistent = true },
     get = function(storageKey, getOptions)
-      local opts = DataStoreGetOptions.New()
+      local opts = getOptionsCtor.New()
+      if type(opts) ~= "table" then
+        error("DataStoreGetOptions.New returned invalid options")
+      end
       local cfg = type(getOptions) == "table" and getOptions or {}
       opts.UseCache = cfg.UseCache == true
       opts.WithKeyInfo = cfg.WithKeyInfo ~= false
@@ -51,7 +142,10 @@ local function open_se_datastore_handle(dataStoreName, testScope)
         if nextValue == nil then
           return nil
         end
-        local setOpts = DataStoreSetOptions.New()
+        local setOpts = setOptionsCtor.New()
+        if type(setOpts) ~= "table" then
+          error("DataStoreSetOptions.New returned invalid options")
+        end
         setOpts.WithKeyInfo = true
         return nextValue, setOpts
       end)
@@ -62,17 +156,78 @@ datastore_bridge.open_se_datastore_handle = open_se_datastore_handle
 
 function datastore_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
-  local world = game:GetService("World")
-  local runService = game:GetService("RunService")
-  local taskService = game:GetService("Task")
-
-  local isStudio = runService and runService.IsStudio and runService:IsStudio() == true
-  local placeId = game.PlaceId
+  local context = boot_context.resolve(cfg.bootContext, cfg.game)
+  local trusted = boot_context.trusted_identity(context)
+  local contextHostIdentity = trusted and trusted.hostIdentity or "unknown"
+  local contextIsStudio = nil
+  if trusted ~= nil then
+    contextIsStudio = trusted.isStudio
+  end
+  local world = context.world
+  local taskService = context:get_service("Task")
+  local placeId = context:place_id()
   local mapId = cfg.mapId or ((type(placeId) == "string" and #placeId > 0) and placeId or profile_schema.DEFAULT_MAP_ID)
-  local environment = cfg.environment or (isStudio and "studio_test" or "server_test")
-  local dataStoreName = cfg.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME
-  local testScope = cfg.testScope or profile_schema.DEFAULT_TEST_SCOPE
+  local hostConfirmedProduction = contextHostIdentity == "server" and contextIsStudio == false
+  local storageScope = cfg.storageScope
+  local validScope = type(storageScope) == "table"
+    and type(storageScope.production) == "boolean"
+    and type(storageScope.environment) == "string" and #storageScope.environment > 0
+    and type(storageScope.testScope) == "string" and #storageScope.testScope > 0
+  if not validScope then
+    local explicitEnvironment = cfg.environment
+    local explicitScope = cfg.testScope
+    local explicitIsolation = (explicitEnvironment ~= nil or explicitScope ~= nil)
+      and not profile_schema.is_production_scope({ environment = explicitEnvironment, testScope = explicitScope })
+    if explicitIsolation then
+      storageScope = {
+        mode = cfg.mode or "explicit",
+        production = false,
+        environment = explicitEnvironment
+          or (contextIsStudio == true and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT),
+        testScope = explicitScope or profile_schema.DEFAULT_TEST_SCOPE,
+        dataStoreName = cfg.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
+        reason = "explicit_isolation",
+      }
+    else
+      storageScope = profile_schema.resolve_storage_scope({
+        mode = cfg.mode or cfg.testGateMode,
+        isStudio = contextIsStudio,
+        hostIdentity = contextHostIdentity,
+      })
+    end
+  end
+  if profile_schema.is_production_scope(storageScope) then
+    if hostConfirmedProduction then
+      storageScope = {
+        mode = storageScope.mode or cfg.mode or cfg.testGateMode,
+        production = true,
+        environment = profile_schema.PRODUCTION_ENVIRONMENT,
+        testScope = profile_schema.PRODUCTION_DATASTORE_SCOPE,
+        dataStoreName = storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
+        reason = nil,
+      }
+    else
+      storageScope = {
+        mode = storageScope.mode or cfg.mode or cfg.testGateMode,
+        production = false,
+        environment = contextIsStudio == true and profile_schema.DEFAULT_ENVIRONMENT
+          or profile_schema.SERVER_TEST_ENVIRONMENT,
+        testScope = profile_schema.DEFAULT_TEST_SCOPE,
+        dataStoreName = storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME,
+        reason = "host_identity_not_confirmed",
+      }
+    end
+  end
+  local environment = storageScope.environment
+  local dataStoreName = cfg.dataStoreName or storageScope.dataStoreName or profile_schema.DEFAULT_DATASTORE_NAME
+  local testScope = storageScope.testScope or profile_schema.DEFAULT_TEST_SCOPE
   local testAccountAlias = cfg.testAccountAlias or profile_schema.DEFAULT_TEST_ACCOUNT_ALIAS
+  local testGates = profile_schema.resolve_test_gates({
+    mode = cfg.mode or cfg.testGateMode,
+    isStudio = contextIsStudio,
+    hostIdentity = contextHostIdentity,
+    storageScope = storageScope,
+  })
   -- SE 的普通读写配额使用 60 秒固定窗，本地按服务端时间分桶。
   local throttleWindowSeconds = cfg.throttleWindowSeconds
   if throttleWindowSeconds == nil then
@@ -97,7 +252,7 @@ function datastore_bridge.new(config)
       openErr = "injected storage handle must provide get and update"
     end
   else
-    storageHandle, openErr = open_se_datastore_handle(isolation.dataStoreName, isolation.testScope)
+    storageHandle, openErr = open_se_datastore_handle(isolation.dataStoreName, isolation.testScope, context)
   end
   if not storageHandle then
     print(string.format(
@@ -117,6 +272,11 @@ function datastore_bridge.new(config)
   end
 
   local bridge = {
+    gameObject = context.gameObject,
+    bootContext = context,
+    hostContext = context,
+    storageScope = storageScope,
+    testGates = testGates,
     world = world,
     taskService = taskService,
     isolation = isolation,
@@ -128,14 +288,20 @@ function datastore_bridge.new(config)
     accountQueuePumping = {},
     renewalAccumulatorSeconds = 0,
     closeBound = false,
+    closeConnections = {},
+    closeRunner = nil,
+    closeGeneration = 0,
+    lastCloseReport = nil,
     leaveWriteDeadlines = {},
+    leaveSaveReceipts = {},
+    persistedDeathIds = {},
   }
   setmetatable(bridge, BridgeMethods)
   bridge.store = profile_store.new({
     storage = storageHandle,
     isolation = isolation,
     nowClock = function()
-      return server_now(world)
+      return context:now_seconds()
     end,
     leaseTtlSeconds = cfg.leaseTtlSeconds,
     leaseRenewIntervalSeconds = cfg.leaseRenewIntervalSeconds,
@@ -158,6 +324,9 @@ function datastore_bridge.new(config)
 end
 
 function BridgeMethods:_now()
+  if self.bootContext ~= nil then
+    return self.bootContext:now_seconds()
+  end
   return server_now(self.world)
 end
 
@@ -228,7 +397,9 @@ function BridgeMethods:notify_holder(accountKey, notice)
 end
 
 local function subscribe(bridge, runtime)
-  local ok, messages = pcall(game.GetService, game, "MessageService")
+  local ok, messages = pcall(function()
+    return bridge.gameObject and bridge.gameObject:GetService("MessageService") or nil
+  end)
   if not ok or not messages or not messages.SubscribeAsync then return end
   bridge.messages = messages
   local function receive(message)
@@ -259,7 +430,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
   if self.inFlightRecoveryEntries[entryId] then
     return
   end
-  local ownerId = game:GenerateGUID()
+  local ownerId = self.bootContext and self.bootContext:generate_guid() or game:GenerateGUID()
   self.inFlightRecoveryEntries[entryId] = ownerId
   local actorKind = session.actorKind or constants.ACTOR_KINDS.PLAYER
   local alias = (player and player.GetName and player:GetName()) or session.displayName or self.isolation.testAccountAlias
@@ -415,6 +586,107 @@ function BridgeMethods:_notify_save_listeners(taskKey, result)
       safe_call(listeners[index], result)
     end
   end
+end
+
+local function collect_persisted_death_ids(profile, into)
+  if type(profile) ~= "table" then
+    return
+  end
+  local pending = profile.pendingDeath
+  if type(pending) == "table" and type(pending.deathId) == "string" and #pending.deathId > 0 then
+    into[pending.deathId] = true
+  end
+  for _, death in ipairs(profile.deathHistory or {}) do
+    if type(death) == "table" and type(death.deathId) == "string" and #death.deathId > 0 then
+      into[death.deathId] = true
+    end
+  end
+end
+
+local function receipt_profile(result)
+  if type(result) ~= "table" then
+    return nil
+  end
+  if result.ok == true and type(result.profile) == "table" then
+    return result.profile
+  end
+  local releaseOutcome = result.releaseOutcome
+  if type(releaseOutcome) == "table" and releaseOutcome.ok == true
+    and type(releaseOutcome.profile) == "table" then
+    return releaseOutcome.profile
+  end
+  return nil
+end
+
+function BridgeMethods:_record_leave_save_receipt(accountKey, result)
+  if self.store == nil or self.store.persistent ~= true then
+    return
+  end
+  if type(accountKey) ~= "string" or type(result) ~= "table" then
+    return
+  end
+  local profile = receipt_profile(result)
+  if profile == nil then
+    return
+  end
+  local deathIds = {}
+  collect_persisted_death_ids(profile, deathIds)
+  if next(deathIds) == nil then
+    return
+  end
+  local persisted = self.persistedDeathIds[accountKey]
+  if persisted == nil then
+    persisted = {}
+    self.persistedDeathIds[accountKey] = persisted
+  end
+  for deathId in pairs(deathIds) do
+    persisted[deathId] = true
+  end
+end
+
+function BridgeMethods:was_death_persisted(accountKey, deathId)
+  if self.store == nil or self.store.persistent ~= true then
+    return false
+  end
+  if type(accountKey) ~= "string" or type(deathId) ~= "string" then
+    return false
+  end
+  local persisted = self.persistedDeathIds[accountKey]
+  return persisted ~= nil and persisted[deathId] == true
+end
+
+function BridgeMethods:has_persisted_death(accountKey, deathId)
+  return self:was_death_persisted(accountKey, deathId)
+end
+
+function BridgeMethods:_completed_leave_save_outcome(taskKey)
+  local receipt = self.leaveSaveReceipts[taskKey]
+  if type(receipt) == "table" then
+    return receipt
+  end
+  local done = self.store.completedSaveTasks and self.store.completedSaveTasks[taskKey]
+  if type(done) ~= "table" then
+    return nil
+  end
+  if done.ok == true then
+    return {
+      ok = true,
+      status = profile_schema.COMMIT_STATUS.COMMITTED,
+      reason = done.reason,
+    }
+  end
+  if done.status == profile_schema.COMMIT_STATUS.CANCELLED then
+    return {
+      ok = false,
+      status = profile_schema.COMMIT_STATUS.CANCELLED,
+      reason = done.reason or "cancelled",
+    }
+  end
+  return {
+    ok = false,
+    status = done.status or profile_schema.COMMIT_STATUS.UNKNOWN,
+    reason = done.reason,
+  }
 end
 
 function BridgeMethods:on_leave_save_settled(accountKey, entryId, callback)
@@ -636,6 +908,12 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
     self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
       local failure = priorFailure or finish(cleanup, beforeRelease)
       local result = release_with_retry(self, taskInfo, failure)
+      if type(result) == "table" then
+        if self.store ~= nil and self.store.persistent == true then
+          self.leaveSaveReceipts[taskInfo.taskKey] = result
+        end
+        self:_record_leave_save_receipt(cleanup.accountKey, result)
+      end
       self.inFlightSaveTasks[taskInfo.taskKey] = nil
       self:_notify_save_listeners(taskInfo.taskKey, result)
     end)
@@ -655,11 +933,26 @@ end
 
 function BridgeMethods:bind_to_close(runtimeInstance)
   if self.closeBound then
-    return
+    local previous = self.closeBindResult or {
+      ok = true,
+      owner = "datastore_bridge",
+      bound = true,
+      restartBound = false,
+    }
+    return {
+      ok = previous.ok,
+      owner = "datastore_bridge",
+      bound = previous.bound,
+      restartBound = previous.restartBound,
+      alreadyBound = true,
+    }
   end
   self.closeBound = true
+  self.closeGeneration = (self.closeGeneration or 0) + 1
+  local generation = self.closeGeneration
 
   local started, completed
+  local lastReport
   local maxWait = self.store.shutdownWaitTimeoutSeconds
   local waited = 0
   local function wait_until_next_poll()
@@ -681,14 +974,20 @@ function BridgeMethods:bind_to_close(runtimeInstance)
   end
 
   local function shutdown(closeReason)
-    if self.closing then return drain(true) end
+    if self.closing then
+      if completed then return lastReport end
+      drain(true)
+      return lastReport
+    end
     self.closing = true
     started = self:_now()
     self.closeDeadline = started + maxWait
-    runtimeInstance:begin_shutdown()
+    -- 关服名单必须在任何排空之前建立，确保首轮 drain 才完成的离场保存也进入报告分类。
+    local tracker = self.store:begin_shutdown_tracking(started)
+    local runtimeLedger = runtimeInstance:begin_shutdown()
     -- 对账回读还可能向另一账号投递写入，先等整个任务链空闲，再冻结离场清单。
     drain()
-    local tracker = self.store:begin_shutdown_tracking(started)
+    local orchestratorReport = nil
     if self:_write_now() < self.closeDeadline then
       local orchestrator = shutdown_orchestrator.new({ maxCloseWaitSeconds = maxWait })
       orchestrator:begin_bind_to_close(closeReason, started)
@@ -711,14 +1010,26 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       end
       local function dispatch(taskView)
         if self:_write_now() >= self.closeDeadline then
-          return { status = orchestrator.TASK_STATUS.TIMED_OUT, reason = "shutdown_timeout" }
+          return { status = shutdown_orchestrator.TASK_STATUS.TIMED_OUT, reason = "shutdown_timeout" }
         end
         local task = pendingByTaskId[taskView.taskId]
         if not task then
-          return { status = orchestrator.TASK_STATUS.CANCELLED, reason = "missing_task" }
+          return { status = shutdown_orchestrator.TASK_STATUS.CANCELLED, reason = "missing_task" }
+        end
+        local completedOutcome = self:_completed_leave_save_outcome(task.taskKey)
+        if completedOutcome ~= nil then
+          self:_record_leave_save_receipt(task.accountKey, completedOutcome)
+          return completedOutcome
         end
         if task.taskKey ~= self.store:leave_task_key(task.accountKey, task.entryId) then
-          return self.store:run_leave_save_task(task.taskKey, self:_now())
+          local result = self.store:run_leave_save_task(task.taskKey, self:_now())
+          if type(result) == "table" then
+            if self.store ~= nil and self.store.persistent == true then
+              self.leaveSaveReceipts[task.taskKey] = result
+            end
+            self:_record_leave_save_receipt(task.accountKey, result)
+          end
+          return result
         end
         local finishedSync, syncResult = false, nil
         self:schedule_leave_save(task, function(result)
@@ -727,32 +1038,216 @@ function BridgeMethods:bind_to_close(runtimeInstance)
           finishedSync = true
         end)
         if finishedSync then return syncResult end
-        return { status = orchestrator.TASK_STATUS.IN_FLIGHT }
+        return { status = shutdown_orchestrator.TASK_STATUS.IN_FLIGHT }
       end
       while self:_write_now() < self.closeDeadline do
         local step = orchestrator:step_drain(self:_write_now(), dispatch)
         if step.allFinished and self.outstandingTasks == 0 then break end
         if not wait_until_next_poll() then break end
       end
-      orchestrator:finalize_bind_to_close(
+      orchestratorReport = orchestrator:finalize_bind_to_close(
         math.min(self:_write_now(), self.closeDeadline)
       )
     end
     local now = self:_write_now()
-    local report = self.store:finalize_shutdown_tracking(tracker, {
+    local trackerReport = self.store:finalize_shutdown_tracking(tracker, {
       nowSeconds = now, elapsedSeconds = math.min(maxWait, now - started),
     })
+    local succeeded, cancelled, timedOut, pendingReview = 0, 0, 0, 0
+    local countedTasks = {}
+    local reportTasks = {}
+    local function add_task_view(task)
+      countedTasks[task.taskId] = true
+      reportTasks[#reportTasks + 1] = task
+    end
+    local orchestratorTasks = orchestratorReport and orchestratorReport.tasks or {}
+    for _, task in ipairs(orchestratorTasks) do
+      if type(task) == "table" and task.taskId ~= nil then
+        add_task_view(task)
+        if task.status == "succeeded" then
+          succeeded = succeeded + 1
+        elseif task.status == "cancelled" then
+          cancelled = cancelled + 1
+        elseif task.status == "timed_out" then
+          timedOut = timedOut + 1
+        else
+          pendingReview = pendingReview + 1
+        end
+      end
+    end
+    for _, item in ipairs(trackerReport.unresolved or {}) do
+      if not countedTasks[item.taskKey] then
+        local category = classify_unresolved_reason(item.reason)
+        local status = "pending_review"
+        if category == "cancelled" then
+          status = "cancelled"
+          cancelled = cancelled + 1
+        elseif category == "timedOut" then
+          status = "timed_out"
+          timedOut = timedOut + 1
+        else
+          pendingReview = pendingReview + 1
+        end
+        add_task_view({
+          taskId = item.taskKey,
+          kind = "account_save",
+          accountKey = item.accountKey,
+          entryId = item.entryId,
+          storageKey = item.storageKey,
+          status = status,
+          reason = item.reason,
+        })
+      end
+    end
+    for _, taskKey in ipairs(tracker.taskKeys or {}) do
+      if not countedTasks[taskKey] then
+        local done = self.store.completedSaveTasks and self.store.completedSaveTasks[taskKey]
+        if type(done) == "table" then
+          local status = "pending_review"
+          if done.ok == true then
+            status = "succeeded"
+            succeeded = succeeded + 1
+          elseif done.status == profile_schema.COMMIT_STATUS.CANCELLED then
+            status = "cancelled"
+            cancelled = cancelled + 1
+          else
+            pendingReview = pendingReview + 1
+          end
+          add_task_view({
+            taskId = taskKey,
+            kind = "account_save",
+            status = status,
+            reason = done.reason,
+          })
+        end
+      end
+    end
+    local releaseOutcomes = {}
+    for _, task in ipairs(orchestratorTasks) do
+      if type(task) == "table" and task.kind == shutdown_orchestrator.TASK_KINDS.ACCOUNT_RELEASE then
+        local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
+        releaseOutcomes[key] = { status = task.status, reason = task.reason }
+      end
+    end
+    if type(runtimeInstance.finalize_shutdown_ledger) == "function" then
+      runtimeInstance:finalize_shutdown_ledger(releaseOutcomes, now)
+    end
+    local runtimeTasks = type(runtimeLedger) == "table" and type(runtimeLedger.tasks) == "table"
+      and runtimeLedger.tasks or {}
+    for _, task in ipairs(runtimeTasks) do
+      if type(task) == "table" and task.taskId ~= nil and not countedTasks[task.taskId] then
+        add_task_view(task)
+        if task.status == "succeeded" then
+          succeeded = succeeded + 1
+        elseif task.status == "cancelled" then
+          cancelled = cancelled + 1
+        elseif task.status == "timed_out" or task.status == "timedOut" then
+          timedOut = timedOut + 1
+        else
+          pendingReview = pendingReview + 1
+        end
+      end
+    end
+    local report = {
+      phase = orchestratorReport and orchestratorReport.phase or "closed",
+      closeReason = closeReason,
+      maxWaitSeconds = maxWait,
+      elapsedSeconds = trackerReport.elapsedSeconds,
+      timedOutReached = (orchestratorReport and orchestratorReport.timedOutReached == true)
+        or timedOut > 0,
+      totalTasks = #reportTasks,
+      succeeded = succeeded,
+      cancelled = cancelled,
+      timedOut = timedOut,
+      pendingReview = pendingReview,
+      completedCount = trackerReport.completedCount,
+      unresolved = trackerReport.unresolved,
+      remainingPendingCount = trackerReport.remainingPendingCount,
+      orchestrator = orchestratorReport,
+      tasks = reportTasks,
+    }
     completed = true
+    lastReport = report
+    self.lastCloseReport = report
+    if type(self.closeReportListener) == "function" then
+      pcall(self.closeReportListener, report)
+    end
     print(string.format(
       "[se-cannon100] bind_to_close reason=%s waited=%.1fs max=%gs completed=%d unresolved=%d",
-      tostring(closeReason), report.elapsedSeconds, report.maxWaitSeconds, report.completedCount, #report.unresolved
+      tostring(closeReason), report.elapsedSeconds, report.maxWaitSeconds, report.completedCount, #trackerReport.unresolved
     ))
+    return report
   end
 
-  if game.ServerRestartScheduled then
-    game.ServerRestartScheduled:Connect(function(_, reason) shutdown(reason) end)
+  self.closeRunner = shutdown
+  local gameObject = self.gameObject
+  local bridgeState = self
+  local function is_stale_generation()
+    return bridgeState.closeGeneration ~= generation
   end
-  game:BindToClose(shutdown)
+  local bindOk = false
+  if gameObject ~= nil and type(gameObject.BindToClose) == "function" then
+    local okBind = pcall(function()
+      return gameObject:BindToClose(function(closeReason)
+        if is_stale_generation() then
+          return nil
+        end
+        return shutdown(closeReason)
+      end)
+    end)
+    bindOk = okBind
+  end
+  local restartBound = false
+  if gameObject ~= nil and gameObject.ServerRestartScheduled ~= nil
+    and type(gameObject.ServerRestartScheduled.Connect) == "function" then
+    local okRestart, connection = pcall(function()
+      return gameObject.ServerRestartScheduled:Connect(function(restartTime, reason, attributes)
+        if is_stale_generation() then
+          return nil
+        end
+        if type(self.closeRestartListener) == "function" then
+          pcall(self.closeRestartListener, restartTime, reason, attributes)
+        end
+        return shutdown(reason)
+      end)
+    end)
+    if okRestart and connection ~= nil then
+      self.closeConnections[#self.closeConnections + 1] = connection
+      restartBound = true
+    end
+  end
+  self.closeBindResult = {
+    ok = bindOk,
+    owner = "datastore_bridge",
+    bound = bindOk,
+    restartBound = restartBound,
+  }
+  return self.closeBindResult
+end
+
+function BridgeMethods:trigger_close(closeReason)
+  if type(self.closeRunner) == "function" then
+    return self.closeRunner(closeReason)
+  end
+  return self.lastCloseReport
+end
+
+function BridgeMethods:dispose_close()
+  self.closeGeneration = (self.closeGeneration or 0) + 1
+  for index = #self.closeConnections, 1, -1 do
+    local connection = self.closeConnections[index]
+    if connection ~= nil and type(connection.Disconnect) == "function" then
+      pcall(function() connection:Disconnect() end)
+    end
+    self.closeConnections[index] = nil
+  end
+  self.closeBound = false
+  self.closeRunner = nil
+  self.closeBindResult = nil
+  self.closing = false
+  self.closeDeadline = nil
+  self.closeClockFloor = nil
+  self.lastCloseReport = nil
 end
 
 function datastore_bridge.create_runtime_hooks(bridge, extraHooks)

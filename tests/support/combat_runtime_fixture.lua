@@ -66,8 +66,10 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
     return assert(loadfile(path, "t", env))()
   end
   local utils = load_map("server/host/host_utils.lua")
+  local boot_context = load_map("server/host/boot_context.lua")
   env.require = function(name)
     if name == "server.host.host_utils" then return utils end
+    if name == "server.host.boot_context" then return boot_context end
     return require(name)
   end
   function remote:FireServer(payload)
@@ -96,7 +98,20 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
   end
   bus.run = services.RunService
   bus.remote, bus.players = remote, players
-  bus.server = load_map("server/host/runtime.lua").start(serverHooks)
+  local effectiveServerHooks = {}
+  for key, value in pairs(serverHooks or {}) do
+    effectiveServerHooks[key] = value
+  end
+  if effectiveServerHooks.testGates == nil and effectiveServerHooks.storageScope == nil then
+    effectiveServerHooks.testGateMode = effectiveServerHooks.testGateMode or "test"
+    effectiveServerHooks.storageScope = {
+      mode = "test",
+      production = false,
+      environment = "studio_test",
+      testScope = "m0_test",
+    }
+  end
+  bus.server = load_map("server/host/runtime.lua").start(effectiveServerHooks)
   bus.client = load_map("client/host/runtime.lua").start(clientHooks)
   return bus
 end

@@ -4,6 +4,7 @@ local combat_protocol = require("common.protocol.combat_protocol")
 local growth_rules = require("common.domain.growth")
 local equipment_rules = require("common.domain.equipment")
 local ship_stats = require("common.domain.ship_stats")
+local schema_compat = require("common.domain.schema_compat")
 
 local activity_ledger = require("server.rules.activity_ledger")
 local activity_catalog = require("common.domain.activity_catalog")
@@ -12,7 +13,7 @@ local settlement = require("server.rules.kill_settlement")
 
 local profile_schema = {
   LEGACY_SCHEMA_VERSION = 1,
-  SCHEMA_VERSION = 3,
+  SCHEMA_VERSION = schema_compat.CURRENT_SCHEMA_VERSION,
 
   -- SE DataStore 集合名与作用域长度与字符约束（见 EggyAPI Enums.DataStoreErrorCode）。
   MAX_DATASTORE_IDENTIFIER_LENGTH = 50,
@@ -20,8 +21,27 @@ local profile_schema = {
   DEFAULT_DATASTORE_NAME = "se_cannon100_m0_profiles",
   DEFAULT_TEST_SCOPE = "m0_test",
   DEFAULT_ENVIRONMENT = "studio_test",
+  SERVER_TEST_ENVIRONMENT = "server_test",
+  PRODUCTION_ENVIRONMENT = "production",
+  PRODUCTION_DATASTORE_SCOPE = "production",
   DEFAULT_MAP_ID = "m0_map",
   DEFAULT_TEST_ACCOUNT_ALIAS = "test_default",
+
+  DEFAULT_TEST_GATE_MODE = "production",
+  TEST_GATE_MODES = {
+    PRODUCTION = "production",
+    RELEASE = "release",
+    TEST = "test",
+  },
+  TEST_GATE_REASONS = {
+    TEST_MODE_DISABLED = "test_mode_disabled",
+    NOT_STUDIO = "not_studio",
+    PRODUCTION_SCOPE = "production_scope",
+    HOST_IDENTITY_UNKNOWN = "host_identity_unknown",
+    UNKNOWN_MODE = "unknown_mode",
+    SCOPE_MISSING = "scope_missing",
+    SCOPE_INVALID = "scope_invalid",
+  },
 
   DEFAULT_LEASE_TTL_SECONDS = 45,
   DEFAULT_LEASE_RENEW_INTERVAL_SECONDS = 32,
@@ -294,6 +314,158 @@ function profile_schema.format_isolation_metadata(meta)
     tostring(meta.testScope),
     tostring(meta.testAccountAlias)
   )
+end
+
+local UNKNOWN_TEST_GATE_MODE = "unknown"
+
+local function normalize_test_gate_mode(mode)
+  if mode == nil then
+    return profile_schema.TEST_GATE_MODES.PRODUCTION, nil
+  end
+  if mode == profile_schema.TEST_GATE_MODES.PRODUCTION
+    or mode == profile_schema.TEST_GATE_MODES.RELEASE
+    or mode == profile_schema.TEST_GATE_MODES.TEST then
+    return mode, nil
+  end
+  return UNKNOWN_TEST_GATE_MODE, profile_schema.TEST_GATE_REASONS.UNKNOWN_MODE
+end
+
+local function resolve_host_identity(cfg)
+  local hostIdentity = cfg.hostIdentity
+  if hostIdentity ~= nil then
+    if hostIdentity == "studio" then
+      return "studio", true
+    end
+    if hostIdentity == "server" then
+      return "server", false
+    end
+    return "unknown", nil
+  end
+  if cfg.isStudio == true then
+    return "studio", true
+  end
+  if cfg.isStudio == false then
+    return "server", false
+  end
+  return "unknown", nil
+end
+
+function profile_schema.is_production_scope(params)
+  if type(params) ~= "table" then
+    return false
+  end
+  if params.production == true or params.productionScope == true then
+    return true
+  end
+  return params.environment == profile_schema.PRODUCTION_ENVIRONMENT
+    or params.testScope == profile_schema.PRODUCTION_DATASTORE_SCOPE
+end
+
+-- 单一关测开关：仅显式 test 模式、Studio 运行且非正式存档作用域时，机器人与测试入口才可达。
+function profile_schema.resolve_test_gates(params)
+  local cfg = type(params) == "table" and params or {}
+  local mode, modeReason = normalize_test_gate_mode(cfg.mode)
+  local scope = cfg.storageScope
+  local scopeValid = type(scope) == "table"
+    and type(scope.production) == "boolean"
+    and is_non_empty_string(scope.environment)
+    and is_non_empty_string(scope.testScope)
+  -- 单一 storageScope 结果才可作为关测依据；production 标记与正式域字符串任一命中即按正式作用域处理。
+  local productionScope = scopeValid and profile_schema.is_production_scope(scope) or false
+  local isolatedScope = scopeValid
+    and scope.testScope ~= "global"
+    and scope.environment ~= "global"
+  local result = {
+    mode = mode,
+    productionScope = productionScope,
+    testEntriesEnabled = false,
+    localBotEnabled = false,
+    reason = nil,
+  }
+  if mode == UNKNOWN_TEST_GATE_MODE then
+    result.reason = modeReason
+    return result
+  end
+  if mode ~= profile_schema.TEST_GATE_MODES.TEST then
+    result.reason = profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED
+    return result
+  end
+  local hostIdentity = resolve_host_identity(cfg)
+  if hostIdentity == "unknown" then
+    result.reason = profile_schema.TEST_GATE_REASONS.HOST_IDENTITY_UNKNOWN
+    return result
+  end
+  if hostIdentity ~= "studio" then
+    result.reason = profile_schema.TEST_GATE_REASONS.NOT_STUDIO
+    return result
+  end
+  if scope == nil then
+    result.reason = profile_schema.TEST_GATE_REASONS.SCOPE_MISSING
+    return result
+  end
+  if not scopeValid then
+    result.reason = profile_schema.TEST_GATE_REASONS.SCOPE_INVALID
+    return result
+  end
+  if productionScope then
+    result.reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE
+    return result
+  end
+  if not isolatedScope then
+    result.reason = profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE
+    return result
+  end
+  result.testEntriesEnabled = true
+  result.localBotEnabled = true
+  return result
+end
+
+-- 正式服务器写入 production 正式作用域；Studio 试玩永不复用正式档，始终隔离在测试作用域。
+function profile_schema.resolve_storage_scope(params)
+  local cfg = type(params) == "table" and params or {}
+  local mode, modeReason = normalize_test_gate_mode(cfg.mode)
+  local hostIdentity = resolve_host_identity(cfg)
+  if modeReason ~= nil then
+    return {
+      mode = mode,
+      production = false,
+      environment = hostIdentity == "studio"
+        and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT,
+      testScope = profile_schema.DEFAULT_TEST_SCOPE,
+      dataStoreName = profile_schema.DEFAULT_DATASTORE_NAME,
+      reason = modeReason,
+    }
+  end
+  if hostIdentity == "unknown" then
+    return {
+      mode = mode,
+      production = false,
+      environment = profile_schema.SERVER_TEST_ENVIRONMENT,
+      testScope = profile_schema.DEFAULT_TEST_SCOPE,
+      dataStoreName = profile_schema.DEFAULT_DATASTORE_NAME,
+      reason = profile_schema.TEST_GATE_REASONS.HOST_IDENTITY_UNKNOWN,
+    }
+  end
+  if hostIdentity == "server" and mode ~= profile_schema.TEST_GATE_MODES.TEST then
+    -- 正式服务器沿用 se_cannon100_m0_profiles 集合名与 production 作用域；旧 m0_test 测试档不迁移。
+    return {
+      mode = mode,
+      production = true,
+      environment = profile_schema.PRODUCTION_ENVIRONMENT,
+      testScope = profile_schema.PRODUCTION_DATASTORE_SCOPE,
+      dataStoreName = profile_schema.DEFAULT_DATASTORE_NAME,
+      reason = nil,
+    }
+  end
+  return {
+    mode = mode,
+    production = false,
+    environment = hostIdentity == "studio"
+      and profile_schema.DEFAULT_ENVIRONMENT or profile_schema.SERVER_TEST_ENVIRONMENT,
+    testScope = profile_schema.DEFAULT_TEST_SCOPE,
+    dataStoreName = profile_schema.DEFAULT_DATASTORE_NAME,
+    reason = hostIdentity == "studio" and mode ~= profile_schema.TEST_GATE_MODES.TEST and "studio_isolated" or nil,
+  }
 end
 
 function profile_schema.build_storage_key(accountKey, actorKind)
@@ -808,11 +980,22 @@ local function normalize_activity(state)
 end
 
 function profile_schema.upgrade_profile(record)
+  if type(record) ~= "table" then
+    return nil, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
   local draft = profile_schema.deep_copy(record, true)
   normalize_stored_sequences(draft)
   local valid, reason = profile_schema.validate_profile(draft)
   if not valid then
-    return nil, reason
+    local compatible = schema_compat.migrate_profile(record)
+    if not compatible.ok or type(compatible.profile) ~= "table" then
+      if compatible.reason == schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION then
+        return nil, profile_schema.CANCEL_REASON.UNSUPPORTED_SCHEMA_VERSION
+      end
+      return nil, reason or compatible.reason
+    end
+    draft = profile_schema.deep_copy(compatible.profile, true)
+    normalize_stored_sequences(draft)
   end
 
   if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then

@@ -72,6 +72,11 @@ local function new_bridge(backend, clock, options)
     game = { GetService = function(_, name) return services[name] end },
     print = function() end,
   }, { __index = _G })
+  local boot_context = assert(loadfile("server/host/boot_context.lua", "t", env))()
+  env.require = function(name)
+    if name == "server.host.boot_context" then return boot_context end
+    return require(name)
+  end
   local module = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
   local bridge = module.new({
     storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "bridge"),
@@ -3390,6 +3395,11 @@ describe("DataStore 共享准入回归", function()
       },
       print = function() end,
     }, { __index = _G })
+    local boot_context = assert(loadfile("server/host/boot_context.lua", "t", env))()
+    env.require = function(name)
+      if name == "server.host.boot_context" then return boot_context end
+      return require(name)
+    end
     local bridgeModule = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
     local cfg = {
       storage = backend:open_handle(

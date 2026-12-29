@@ -305,7 +305,7 @@ local function check_versions(state, msg, nowSeconds)
   return { action = "noop" }
 end
 
-function sync_client.handle_server_message(state, payload, nowSeconds)
+function sync_client.handle_server_message(state, payload, nowSeconds, options)
   if type(payload) ~= "table" then
     return { action = "ignored_invalid" }
   end
@@ -339,28 +339,24 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
   end
 
   if payload.type ~= constants.MESSAGE_TYPES.SYNC_SNAPSHOT then return { action = "unhandled" } end
-  local ok = protocol.validate_sync_snapshot(payload)
-  if not ok then
+  if type(payload.requestId) ~= "string" or #payload.requestId == 0
+    or type(payload.entryId) ~= "string" or #payload.entryId == 0
+    or type(payload.connectionEpoch) ~= "number"
+    or type(payload.snapshotVersion) ~= "number" then
     return { action = "ignored_invalid" }
   end
 
+  -- 先按协议筛掉过期请求、旧入场与旧连接代次/版本，再触发验版拒绝，避免迟到快照误停当前连接。
   local matchesPending = state.awaitingSnapshot and payload.requestId == state.pendingRequestId
   if state.awaitingSnapshot and not matchesPending then
     return { action = "ignored_request" }
   end
-
   if state.closedEntryIds[payload.entryId] then
     return { action = "ignored_entry" }
   end
-
-  if state.activeEntryId ~= nil and payload.entryId ~= state.activeEntryId then
-    if not matchesPending then
-      return { action = "ignored_entry" }
-    end
-    state.closedEntryIds[state.activeEntryId] = true
-    state.lastSnapshotVersion = 0
+  if state.activeEntryId ~= nil and payload.entryId ~= state.activeEntryId and not matchesPending then
+    return { action = "ignored_entry" }
   end
-
   local sameEntry = state.activeEntryId == payload.entryId
   if sameEntry then
     if state.currentSnapshot and payload.connectionEpoch < state.currentSnapshot.connectionEpoch then
@@ -370,17 +366,34 @@ function sync_client.handle_server_message(state, payload, nowSeconds)
       or (payload.snapshotVersion == state.lastSnapshotVersion and not matchesPending) then
       return { action = "ignored_stale_version" }
     end
-    if not matchesPending and state.lastSnapshotVersion > 0
-      and payload.snapshotVersion > state.lastSnapshotVersion + 1 then
-      local resync = begin_new_request(state, nowSeconds)
-      return {
-        action = "version_gap_resync",
-        expectedVersion = state.lastSnapshotVersion + 1,
-        receivedVersion = payload.snapshotVersion,
-        requestId = resync.requestId,
-        message = resync.message,
-      }
+  end
+
+  if type(options) == "table" and type(options.verify_snapshot) == "function" then
+    local verdict = options.verify_snapshot(payload)
+    if type(verdict) ~= "table" or verdict.ok ~= true then
+      return { action = "release_rejected", verdict = verdict }
     end
+  end
+  local ok = protocol.validate_sync_snapshot(payload)
+  if not ok then
+    return { action = "ignored_invalid" }
+  end
+
+  if state.activeEntryId ~= nil and payload.entryId ~= state.activeEntryId then
+    state.closedEntryIds[state.activeEntryId] = true
+    state.lastSnapshotVersion = 0
+  end
+
+  if sameEntry and not matchesPending and state.lastSnapshotVersion > 0
+    and payload.snapshotVersion > state.lastSnapshotVersion + 1 then
+    local resync = begin_new_request(state, nowSeconds)
+    return {
+      action = "version_gap_resync",
+      expectedVersion = state.lastSnapshotVersion + 1,
+      receivedVersion = payload.snapshotVersion,
+      requestId = resync.requestId,
+      message = resync.message,
+    }
   end
 
   local newVoyage = not sameEntry or not state.currentSnapshot or payload.voyageId ~= state.currentSnapshot.voyageId

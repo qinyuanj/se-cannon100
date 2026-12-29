@@ -1,6 +1,8 @@
 -- 服务端引擎薄装配层：严格按「建 RemoteEvent 并绑定接收 → 平台回调 → 玩家加入/离开 → GetPlayers 补齐」启动。
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
+local release_manifest = require("common.domain.release_manifest")
+local boot_context = require("server.host.boot_context")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
 local area = require("server.rules.area_sync")
@@ -13,6 +15,18 @@ local sea = require("common.protocol.sea_protocol")
 local sea_rankings = require("server.host.sea_rankings")
 
 local runtime = {}
+
+runtime.DEFAULT_TEST_GATE_MODE = schema.DEFAULT_TEST_GATE_MODE
+runtime.TEST_GATE_MODES = schema.TEST_GATE_MODES
+
+function runtime.resolve_storage_scope(params)
+  return schema.resolve_storage_scope(params)
+end
+
+function runtime.resolve_test_gates(params)
+  return schema.resolve_test_gates(params)
+end
+
 local safe_call = host_utils.safe_call
 local disconnect_list = host_utils.disconnect_list
 
@@ -54,23 +68,61 @@ local function read_spawn_points(world)
   return list
 end
 
-function runtime.start(hooks)
+function runtime.start(hooks, bootContextInput)
   local activeHooks = type(hooks) == "table" and hooks or {}
-  local world = game:GetService("World")
-  local playersService = game:GetService("Players")
-  local runService = game:GetService("RunService")
-  local isStudio = runService ~= nil
-    and type(runService.IsStudio) == "function"
-    and runService:IsStudio() == true
+  local context = boot_context.resolve(bootContextInput or activeHooks.bootContext, activeHooks.game)
+  local trustedIdentity = boot_context.trusted_identity(context)
+  local world = context.world
+  local playersService = context:get_service("Players")
+  local runService = context.runService
+  local isStudio = trustedIdentity ~= nil and trustedIdentity.isStudio == true
+  local hostIdentity = trustedIdentity ~= nil and trustedIdentity.hostIdentity or "unknown"
 
-  local jobId = game.JobId
-  local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or game:GenerateGUID()
-  local runId = "srv-" .. game:GenerateGUID()
+  local jobId = context:job_id()
+  local playSessionId = (type(jobId) == "string" and #jobId > 0) and jobId or context:generate_guid()
+  local runId = "srv-" .. context:generate_guid()
   local banner = protocol.build_runtime_banner({
     side = constants.SIDES.SERVER,
     playSessionId = playSessionId,
     runId = runId,
   })
+  local releaseHandshake = release_manifest.attach_to_banner(banner, constants.SIDES.SERVER)
+  local requireReleaseHandshake = activeHooks.requireReleaseHandshake == true
+  local configuredGates = type(activeHooks.testGates) == "table" and activeHooks.testGates or nil
+  local storageScope = type(activeHooks.storageScope) == "table" and activeHooks.storageScope or nil
+  local testGates
+  if configuredGates ~= nil then
+    local expectedGates = schema.resolve_test_gates({
+      mode = configuredGates.mode,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
+      storageScope = storageScope,
+    })
+    local gateFields = {
+      "mode", "productionScope", "testEntriesEnabled", "localBotEnabled",
+      "reason",
+    }
+    for _, field in ipairs(gateFields) do
+      if configuredGates[field] ~= expectedGates[field] then
+        error("inconsistent test gates field: " .. field)
+      end
+    end
+    testGates = expectedGates
+  elseif storageScope ~= nil then
+    testGates = schema.resolve_test_gates({
+      mode = activeHooks.testGateMode,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
+      storageScope = storageScope,
+    })
+  else
+    testGates = schema.resolve_test_gates({
+      mode = activeHooks.testGateMode,
+      isStudio = isStudio,
+      hostIdentity = hostIdentity,
+      storageScope = nil,
+    })
+  end
   print(protocol.format_runtime_banner(banner))
 
   local spawnPoints = read_spawn_points(world)
@@ -83,6 +135,37 @@ function runtime.start(hooks)
   local revival = progression and progression.revival
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   local loot = progression and fighting and fighting.pickups and pickup_flow.new(progression)
+  local function pending_death_persistence(record, deathId)
+    local bridge = progression and progression.bridge
+    local store = bridge and bridge.store
+    local persistentStore = store ~= nil and store.persistent == true
+    if persistentStore and bridge ~= nil and type(bridge.was_death_persisted) == "function"
+      and record.accountKey and bridge:was_death_persisted(record.accountKey, deathId) then
+      return true, "leave_receipt", "persistent"
+    end
+    if persistentStore and record.accountKey then
+      local leavePending = type(store.has_pending_leave_task) == "function"
+        and store:has_pending_leave_task(record.accountKey, record.entryId)
+      if not leavePending and type(store.get_active_lease) == "function" then
+        local lease = store:get_active_lease(record.accountKey)
+        local profile = lease and lease.profile
+        if type(profile) == "table" then
+          if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
+            return true, "active_lease", "persistent"
+          end
+          for _, death in ipairs(profile.deathHistory or {}) do
+            if type(death) == "table" and death.deathId == deathId then
+              return true, "active_lease", "persistent"
+            end
+          end
+        end
+      end
+    end
+    if store ~= nil and store.persistent ~= true then
+      return false, "local_snapshot_not_persistent", "local_snapshot"
+    end
+    return false, "death_persistence_unconfirmed", persistentStore and "persistent" or "unknown"
+  end
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
       if intent.action then return battle.ship_action(session, intent, now) end
@@ -105,23 +188,199 @@ function runtime.start(hooks)
   local instance = {
     side = constants.SIDES.SERVER,
     banner = banner,
+    releaseHandshake = releaseHandshake,
+    requireReleaseHandshake = requireReleaseHandshake,
+    releaseGate = {
+      ok = true,
+      verified = false,
+      reason = nil,
+      mismatches = {},
+      mode = requireReleaseHandshake and "strict" or "compat",
+    },
+    testGates = testGates,
+    bootContext = context,
+    storageScope = storageScope,
     registry = registry,
     areaState = field,
     effectsByAccount = fighting and fighting.effects.byAccount,
     pickups = fighting and fighting.pickups,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     autoAimLog = {},
-    autoAimLogEnabled = runService and runService.IsStudio and runService:IsStudio() == true or false,
+    autoAimLogEnabled = false,
     hooks = activeHooks,
     playersByAccount = {},
+    pendingConnections = {},
+    verifiedConnections = setmetatable({}, { __mode = "k" }),
     playerConnections = {},
     serviceConnections = {},
     remoteEvent = nil,
     connectionSeq = 0,
+    salvoConfigLocks = {},
+    deathConfigLocks = {},
+    pendingDeathTasks = {},
+    shutdownLedger = nil,
   }
+  local pendingDeathTasks = instance.pendingDeathTasks
+
+  local function track_pending_death(accountKey, entryId, voyageId, deathId, now)
+    if type(deathId) ~= "string" or pendingDeathTasks[deathId] then
+      return
+    end
+    pendingDeathTasks[deathId] = {
+      taskId = "pending_death:" .. deathId,
+      kind = "pending_death",
+      deathId = deathId,
+      accountKey = accountKey,
+      entryId = entryId,
+      voyageId = voyageId,
+      acceptedAtSeconds = now,
+    }
+  end
+
+  function instance:verify_peer_release(peer)
+    local verdict = release_manifest.verify(self.releaseHandshake, peer)
+    self.releaseGate.ok = verdict.ok
+    self.releaseGate.verified = verdict.ok == true
+    self.releaseGate.reason = verdict.reason
+    self.releaseGate.mismatches = verdict.mismatches or {}
+    self.releaseGate.peerFingerprint = verdict.peerFingerprint
+    return verdict
+  end
 
   local function server_now()
     return host_utils.server_now(world)
+  end
+
+  local function resolve_sync_retry_interval(hooksTable)
+    local configured = safe_call(
+      hooksTable and hooksTable.getConfigValue,
+      "syncRetryIntervalSeconds",
+      constants.SYNC_RETRY_INTERVAL_SECONDS
+    )
+    if type(configured) == "number" and configured == configured
+      and configured > 0 and configured ~= math.huge then
+      return configured
+    end
+    return constants.SYNC_RETRY_INTERVAL_SECONDS
+  end
+
+  local function sync_retry_interval()
+    return resolve_sync_retry_interval(activeHooks)
+  end
+
+  function instance:sync_retry_interval()
+    return resolve_sync_retry_interval(self.hooks)
+  end
+
+  local function config_guard()
+    local guard = activeHooks.configGuard
+    if guard == nil then
+      return nil
+    end
+    return guard
+  end
+
+  local function lock_salvo_config(salvoId, lockContext, now)
+    if type(salvoId) ~= "string" or instance.salvoConfigLocks[salvoId] then
+      return false
+    end
+    local guard = config_guard()
+    if guard == nil or type(guard.lock_salvo) ~= "function" then
+      return false
+    end
+    local ok, result = pcall(guard.lock_salvo, guard, salvoId, lockContext, now)
+    if ok and type(result) == "table" and result.ok == true then
+      instance.salvoConfigLocks[salvoId] = true
+      return true
+    end
+    return false
+  end
+
+  local function release_salvo_config(salvoId)
+    if not instance.salvoConfigLocks[salvoId] then
+      return false
+    end
+    local guard = config_guard()
+    if guard ~= nil and type(guard.release_salvo) == "function" then
+      pcall(guard.release_salvo, guard, salvoId)
+    end
+    instance.salvoConfigLocks[salvoId] = nil
+    return true
+  end
+
+  local function lock_death_config(deathId, lockContext, now)
+    if type(deathId) ~= "string" or instance.deathConfigLocks[deathId] then
+      return false
+    end
+    local guard = config_guard()
+    if guard == nil or type(guard.lock_death) ~= "function" then
+      return false
+    end
+    local ok, result = pcall(guard.lock_death, guard, deathId, lockContext, now)
+    if ok and type(result) == "table" and result.ok == true then
+      instance.deathConfigLocks[deathId] = {
+        accountKey = lockContext and lockContext.accountKey or nil,
+      }
+      return true
+    end
+    return false
+  end
+
+  local function release_death_config(deathId)
+    if not instance.deathConfigLocks[deathId] then
+      return false
+    end
+    local guard = config_guard()
+    if guard ~= nil and type(guard.release_death) == "function" then
+      pcall(guard.release_death, guard, deathId)
+    end
+    instance.deathConfigLocks[deathId] = nil
+    return true
+  end
+
+  local function sweep_config_locks()
+    for salvoId in pairs(instance.salvoConfigLocks) do
+      if field.objects[salvoId] == nil then
+        release_salvo_config(salvoId)
+      end
+    end
+    for deathId, lockInfo in pairs(instance.deathConfigLocks) do
+      local session = lockInfo.accountKey and registry.sessionsByAccount[lockInfo.accountKey] or nil
+      local currentDeath = session and session.combat and session.combat.death or nil
+      if currentDeath == nil or currentDeath.id ~= deathId then
+        release_death_config(deathId)
+      end
+    end
+  end
+
+  function instance:config_value_for_salvo(salvoId, key, fallback)
+    local guard = self ~= nil and self.hooks ~= nil and self.hooks.configGuard or nil
+    if guard ~= nil and type(guard.get_salvo_value) == "function" then
+      local ok, value = pcall(guard.get_salvo_value, guard, salvoId, key)
+      if ok and value ~= nil then
+        return value
+      end
+    end
+    local configured = safe_call(activeHooks.getConfigValue, key, fallback)
+    if configured ~= nil then
+      return configured
+    end
+    return fallback
+  end
+
+  function instance:config_value_for_death(deathId, key, fallback)
+    local guard = self ~= nil and self.hooks ~= nil and self.hooks.configGuard or nil
+    if guard ~= nil and type(guard.get_death_value) == "function" then
+      local ok, value = pcall(guard.get_death_value, guard, deathId, key)
+      if ok and value ~= nil then
+        return value
+      end
+    end
+    local configured = safe_call(activeHooks.getConfigValue, key, fallback)
+    if configured ~= nil then
+      return configured
+    end
+    return fallback
   end
 
   function instance:allows_session_actions(accountKey, entryId, now)
@@ -147,10 +406,26 @@ function runtime.start(hooks)
     return true
   end
 
+  -- 所有服务端快照统一在这一出口附加同一份发布清单，避免读档/复活/个人状态推送绕过握手校验。
+  local function decorate_snapshot_message(message)
+    if type(message) == "table" and message.type == constants.MESSAGE_TYPES.SYNC_SNAPSHOT
+      and message.releaseHandshake == nil then
+      message.releaseHandshake = instance.releaseHandshake
+    end
+    return message
+  end
+
+  local function send_to_player(player, message)
+    if player and instance.remoteEvent and message then
+      instance.remoteEvent:FireClient(player, decorate_snapshot_message(message))
+    end
+    return message
+  end
+
   local function fire_to_account(accountKey, message)
     local player = instance.playersByAccount[accountKey]
     if player and instance.remoteEvent and message then
-      instance.remoteEvent:FireClient(player, message)
+      instance.remoteEvent:FireClient(player, decorate_snapshot_message(message))
     end
   end
 
@@ -197,6 +472,9 @@ function runtime.start(hooks)
 
   function instance:finish_shot(id, index, impact)
     local finished, hit = area.finish_shot(self.areaState, id, index, impact)
+    if finished and self.areaState.objects[id] == nil then
+      release_salvo_config(id)
+    end
     if hit then
       pendingHits[#pendingHits + 1] = hit
       for i = 2, #(impact.victims or {}) do
@@ -227,10 +505,15 @@ function runtime.start(hooks)
   end
 
   function instance:respawn(session, spawn, now)
+    local previousDeath = session and session.combat and session.combat.death or nil
     local result = session_registry.respawn(registry, session.accountKey, session.entryId, spawn, now, function(nextSession)
       return safe_call(activeHooks.onSessionSpawned, self, nextSession, self.playersByAccount[session.accountKey])
     end)
     if result.action == "spawned" then
+      if previousDeath and previousDeath.id then
+        pendingDeathTasks[previousDeath.id] = nil
+        release_death_config(previousDeath.id)
+      end
       if result.previousVoyageId then area.remove(field, result.previousVoyageId) end
       local ship = result.session
       rankings:revive(ship, now)
@@ -355,6 +638,16 @@ function runtime.start(hooks)
       end
       rankings:sunk(instance, death)
       safe_call(activeHooks.onShipSunk, instance, death)
+      local victim = death.victim
+      local deathId = victim and victim.combat and victim.combat.death and victim.combat.death.id or nil
+      if deathId and victim then
+        track_pending_death(victim.accountKey, victim.entryId, victim.voyageId, deathId, now)
+        lock_death_config(deathId, {
+          accountKey = victim.accountKey,
+          entryId = victim.entryId,
+          voyageId = victim.voyageId,
+        }, now)
+      end
       if revival then revival:sunk(instance, death) end
     end
     for i = index, #claims do claim_pickup(claims[i]) end
@@ -473,8 +766,17 @@ function runtime.start(hooks)
         if not decision.accepted and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
           and payload.action == "choose_skill" and payload.operationId == session_registry.bot_first_choice_id(session)
           and (decision.retryable or decision.reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
+          local retryBase = sync_retry_interval()
+          local currentDeath = session.combat and session.combat.death or nil
+          if currentDeath and currentDeath.id then
+            retryBase = instance:config_value_for_death(
+              currentDeath.id,
+              "syncRetryIntervalSeconds",
+              retryBase
+            )
+          end
           retry = { retryAtSeconds = server_now()
-            + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, decision.retryAfterSeconds or 0) }
+            + math.max(retryBase, decision.retryAfterSeconds or 0) }
         end
         result = complete_intent(sender, payload, decision, retry)
       end)
@@ -488,6 +790,17 @@ function runtime.start(hooks)
     )
     if result.action == "receipt" and result.message.salvo then
       area.publish(field, result.message.salvo, result.shot)
+      lock_salvo_config(result.message.salvo.id, {
+        accountKey = sender.accountKey,
+        entryId = sender.entryId,
+        voyageId = result.message.salvo.voyageId,
+        weapon = result.message.salvo.weapon,
+      }, now)
+    end
+    if result.action == "receipt" and payload.type == constants.MESSAGE_TYPES.WEAPON_INTENT
+      and result.message and result.message.accepted == true then
+      local session = session_registry.get_session(registry, sender.accountKey) or sender
+      safe_call(self.hooks.onWeaponAccepted, self, session, sender, result.message, now)
     end
     if result.action == "receipt" and self.playersByAccount[sender.accountKey]
       and not (options and options.skipReceiptMessage == true) then
@@ -543,20 +856,21 @@ function runtime.start(hooks)
     return disc
   end
 
-  local function connect_player(player, relay)
+  local function connect_player_admitted(player, relay, generation)
     if instance.closing then return { action = "rejected", reason = "server_closing" } end
     if retiredPlayers[player] then return { action = "ignored", reason = "stale_player" } end
     if not player then return { action = "ignored", reason = "missing_player" } end
     local accountKey = tostring(player.UserId)
     local previous = instance.playersByAccount[accountKey]
-    if relay and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if requireReleaseHandshake and previous ~= nil and previous ~= player then
+      retiredPlayers[previous] = true
+      instance.verifiedConnections[previous] = nil
+    end
     local existing = session_registry.get_session(registry, accountKey)
     local same = not relay and previous == player and existing and existing.state ~= constants.SESSION_STATE.DISCONNECTED
     local connectionId = same and existing.connectionId
-    if not connectionId then
-      instance.connectionSeq = instance.connectionSeq + 1
-      connectionId = string.format("%s:conn:%d", runId, instance.connectionSeq)
-    end
+      or string.format("%s:conn:%d", runId, generation or instance.connectionSeq)
     instance.playersByAccount[accountKey] = player
     if not same or not instance.playerConnections[accountKey] then
       bind_player_signals(accountKey, player)
@@ -593,6 +907,63 @@ function runtime.start(hooks)
     return result
   end
 
+  local function connect_player(player, relay)
+    if instance.closing then return { action = "rejected", reason = "server_closing" } end
+    if retiredPlayers[player] then return { action = "ignored", reason = "stale_player" } end
+    if not player then return { action = "ignored", reason = "missing_player" } end
+    local accountKey = tostring(player.UserId)
+    local previous = instance.playersByAccount[accountKey]
+    if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if requireReleaseHandshake and previous ~= nil and previous ~= player then
+      return { action = "ignored", reason = "bound_to_other_player" }
+    end
+    if not requireReleaseHandshake then
+      instance.connectionSeq = instance.connectionSeq + 1
+      return connect_player_admitted(player, relay, instance.connectionSeq)
+    end
+    local existingPending = instance.pendingConnections[accountKey]
+    if not relay and existingPending and existingPending.player == player and existingPending.verified == true
+      and instance.verifiedConnections[player] == existingPending.generation then
+      return { action = "already_verified", accountKey = accountKey, generation = existingPending.generation }
+    end
+    if existingPending and existingPending.player == player and existingPending.verified ~= true and not relay then
+      return { action = "pending_release_verification", accountKey = accountKey }
+    end
+    instance.connectionSeq = instance.connectionSeq + 1
+    local generation = instance.connectionSeq
+    instance.verifiedConnections[player] = nil
+    instance.pendingConnections[accountKey] = {
+      accountKey = accountKey,
+      player = player,
+      relay = relay,
+      generation = generation,
+      verified = false,
+    }
+    return { action = "pending_release_verification", accountKey = accountKey }
+  end
+
+  local function admit_verified_player(player, owner)
+    local target = owner or instance
+    local accountKey = tostring(player.UserId)
+    local pending = target.pendingConnections[accountKey]
+    if not pending or pending.player ~= player or pending.verified == true then
+      return nil
+    end
+    local result = connect_player_admitted(player, pending.relay == true, pending.generation)
+    pending.verified = true
+    target.verifiedConnections[player] = pending.generation
+    return result
+  end
+
+  local function is_verified_connection(player)
+    if not requireReleaseHandshake then return true end
+    local accountKey = tostring(player.UserId)
+    local pending = instance.pendingConnections[accountKey]
+    local generation = instance.verifiedConnections[player]
+    return pending ~= nil and pending.player == player and pending.verified == true
+      and generation == pending.generation and instance.playersByAccount[accountKey] == player
+  end
+
   function instance.relay_client(_, player)
     return connect_player(player, true)
   end
@@ -627,6 +998,7 @@ function runtime.start(hooks)
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
       cleanup.beforeRelease, cleanup.prerequisite = nil, nil
     end
+    sweep_config_locks()
     return cleanup
   end
 
@@ -635,16 +1007,27 @@ function runtime.start(hooks)
       return
     end
     local accountKey = tostring(player.UserId)
+    local boundSession = session_registry.get_session(registry, accountKey)
+    local boundEntryId = boundSession and boundSession.entryId or nil
+    local pending = instance.pendingConnections[accountKey]
+    if pending and pending.player == player then
+      instance.pendingConnections[accountKey] = nil
+    end
+    instance.verifiedConnections[player] = nil
     if instance.playersByAccount[accountKey] ~= player then return end
     disconnect_list(instance.playerConnections[accountKey])
     instance.playerConnections[accountKey] = nil
     instance.playersByAccount[accountKey] = nil
     budgets[accountKey] = nil
     cleanup_session(accountKey, player)
+    safe_call(activeHooks.onPlayerUnbound, instance, accountKey, boundEntryId, player)
   end
 
   local function handle_player_removing(player)
-    safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    if player then
+      -- 平台移除事件按玩家归属通知清理；即使已离场解绑或仍处挂起状态也要释放配额与宿主资源。
+      safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    end
     unbind_player(player)
   end
 
@@ -662,21 +1045,87 @@ function runtime.start(hooks)
     end
   end
 
-  -- 1) 先在 ReplicatedStorage 创建或复用同名 RemoteEvent 并绑定接收
-  local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
-  instance.remoteEvent = remote
-  if remote then
+  local function reject_sync_request(player, payload, reason, detail)
+    local requestId = type(payload) == "table" and type(payload.requestId) == "string"
+      and payload.requestId or ""
+    if player and instance.remoteEvent then
+      instance.remoteEvent:FireClient(player, protocol.build_sync_rejected(requestId, reason, detail))
+    end
+  end
+
+  local function dispatch_client_message(player, payload)
     local stats = instance.syncStats
-    instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
-      function(player, payload)
-        if not player or retiredPlayers[player] then return end
-        local accountKey = tostring(player.UserId)
-        local bound = instance.playersByAccount[accountKey]
-        if bound ~= player then
-          -- 首包可以比 PlayerAdded 早，旧连接和已正式离场的玩家不能靠发包重新绑定。
-          if bound or type(payload) ~= "table" or payload.type ~= constants.MESSAGE_TYPES.SYNC_REQUEST
-            or playersService:GetPlayerByUserId(accountKey) ~= player then return end
+    if not player or retiredPlayers[player] then return end
+    local payloadType = type(payload) == "table" and payload.type or nil
+    local peerHandshake = type(payload) == "table" and payload.releaseHandshake or nil
+    local isSyncRequest = payloadType == constants.MESSAGE_TYPES.SYNC_REQUEST
+    local accountKey = tostring(player.UserId)
+
+    -- 严格模式先做完整外层协议校验，坏头/缺请求号/身份不符不得产生入场或恢复副作用。
+    if isSyncRequest then
+      local validRequest, protocolReason = protocol.validate_sync_request(
+        payload, accountKey, constants.ACTOR_KINDS.PLAYER
+      )
+      if not validRequest then
+        reject_sync_request(player, payload, protocolReason)
+        return
+      end
+    end
+
+    if requireReleaseHandshake and not isSyncRequest and not is_verified_connection(player) then
+      return
+    end
+
+    local bound = instance.playersByAccount[accountKey]
+    if bound ~= player then
+      -- 首包可以比 PlayerAdded 早；同账号新 Player 只有携带合法握手且平台当前归属它时才能原子顶替旧绑定。
+      if not isSyncRequest or not playersService
+        or playersService:GetPlayerByUserId(accountKey) ~= player then return end
+    end
+
+    if peerHandshake ~= nil or (requireReleaseHandshake and isSyncRequest) then
+      local verdict = instance:verify_peer_release(peerHandshake)
+      if not verdict.ok then
+        if isSyncRequest then
+          local rejectedPending = instance.pendingConnections[accountKey]
+          if rejectedPending and rejectedPending.player == player then
+            rejectedPending.verified = false
+          end
+          instance.verifiedConnections[player] = nil
         end
+        safe_call(instance.hooks.onReleaseRejected, instance, player, verdict, payload)
+        if isSyncRequest and type(payload.requestId) == "string"
+          and #payload.requestId > 0 then
+          send_to_player(
+            player,
+            protocol.build_sync_rejected(payload.requestId, "release_mismatch", verdict.reason)
+          )
+        end
+        return
+      end
+    end
+
+    if requireReleaseHandshake and isSyncRequest then
+      local pending = instance.pendingConnections[accountKey]
+      if not pending or pending.player ~= player then
+        instance.connectionSeq = instance.connectionSeq + 1
+        pending = {
+          accountKey = accountKey,
+          player = player,
+          relay = false,
+          generation = instance.connectionSeq,
+          verified = false,
+        }
+        instance.pendingConnections[accountKey] = pending
+      end
+      if not is_verified_connection(player) then
+        admit_verified_player(player)
+      end
+    end
+    if requireReleaseHandshake and not is_verified_connection(player) then
+      return
+    end
+
         payload = protocol.normalize_request(payload)
         local sender = {
           accountKey = accountKey,
@@ -757,7 +1206,8 @@ function runtime.start(hooks)
         local previous = session_registry.get_session(registry, accountKey)
         local result = session_registry.handle_sync_request(registry, sender, payload, server_now())
         if result.action == "snapshot" and result.session then
-          if not bound or (previous and previous.state == constants.SESSION_STATE.DISCONNECTED) then
+          if not bound or bound ~= player
+            or (previous and previous.state == constants.SESSION_STATE.DISCONNECTED) then
             instance.playersByAccount[accountKey] = player
             bind_player_signals(accountKey, player)
           end
@@ -777,7 +1227,7 @@ function runtime.start(hooks)
           end
         end
         if result.message then
-          remote:FireClient(player, result.message)
+          send_to_player(player, result.message)
           if result.action == "snapshot" and result.session then
             if activeHooks.social then activeHooks.social:enter(instance, player, result.session) end
             safe_call(
@@ -790,9 +1240,24 @@ function runtime.start(hooks)
             )
           end
         end
+    safe_call(activeHooks.onSafePoint, instance, server_now())
+  end
+
+  function instance:handle_client_message(player, payload)
+    if self ~= instance then return nil end
+    return dispatch_client_message(player, payload)
+  end
+
+  -- 1) 先在 ReplicatedStorage 创建或复用同名 RemoteEvent 并绑定接收
+  local remote = host_utils.resolve_server_remote_event(constants.REMOTE_EVENT_NAME)
+  instance.remoteEvent = remote
+  if remote then
+    instance.serviceConnections[#instance.serviceConnections + 1] = remote.OnServerEvent:Connect(
+      function(player, payload)
+        dispatch_client_message(player, payload)
       end
     )
-    stats.listeners = stats.listeners + 1
+    instance.syncStats.listeners = instance.syncStats.listeners + 1
   end
 
   -- 2) 预留平台商品回调注册位置（在 RemoteEvent 之后、PlayerAdded 之前）
@@ -838,14 +1303,149 @@ function runtime.start(hooks)
     end
     if not instance.closing then run_auto_aim(simulatedThrough, manualWeapons) end
     if revival then revival:step(instance, simulatedThrough) end
+    sweep_config_locks()
+    safe_call(activeHooks.onSafePoint, instance, simulatedThrough)
   end
 
   function instance:begin_shutdown()
-    if self.closing then return end
+    if self.closing then return self.shutdownLedger end
     self.closing = true
     safe_call(self.hooks.onShutdown, self)
     self:stop()
     if #weaponQueue > 0 then process_batch() end
+    local now = server_now()
+    local tasks, seen = {}, {}
+    local function add_task(task)
+      if task.taskId and not seen[task.taskId] then
+        seen[task.taskId] = true
+        tasks[#tasks + 1] = task
+      end
+    end
+    local function session_for_voyage(voyageId)
+      for _, session in pairs(registry.sessionsByAccount) do
+        if session.voyageId == voyageId then
+          return session.accountKey, session.entryId
+        end
+      end
+      return nil, nil
+    end
+    local salvoIds = {}
+    for id, object in pairs(field.objects) do
+      if type(object) == "table" and object.kind == "salvo" then
+        salvoIds[#salvoIds + 1] = id
+      end
+    end
+    table.sort(salvoIds)
+    for _, salvoId in ipairs(salvoIds) do
+      local object = field.objects[salvoId]
+      local accountKey, entryId = session_for_voyage(object.voyageId)
+      area.remove(field, salvoId)
+      release_salvo_config(salvoId)
+      add_task({
+        taskId = "salvo:" .. salvoId,
+        kind = "salvo",
+        salvoId = salvoId,
+        voyageId = object.voyageId,
+        accountKey = accountKey,
+        entryId = entryId,
+        status = "cancelled",
+        reason = "shutdown_cancelled",
+        acceptedAtSeconds = object.firedAt,
+        finishedAtSeconds = now,
+      })
+    end
+    local deathIds = {}
+    for deathId in pairs(pendingDeathTasks) do
+      deathIds[#deathIds + 1] = deathId
+    end
+    table.sort(deathIds)
+    for _, deathId in ipairs(deathIds) do
+      local record = pendingDeathTasks[deathId]
+      local persisted, evidence, persistence = pending_death_persistence(record, deathId)
+      local task = {
+        taskId = record.taskId,
+        kind = "pending_death",
+        deathId = deathId,
+        accountKey = record.accountKey,
+        entryId = record.entryId,
+        voyageId = record.voyageId,
+        acceptedAtSeconds = record.acceptedAtSeconds,
+        persistence = persistence,
+        evidence = evidence,
+      }
+      if persisted then
+        task.status = "succeeded"
+        task.reason = "persisted"
+        task.finishedAtSeconds = now
+      elseif persistence == "local_snapshot" then
+        task.status = "pending_review"
+        task.reason = "local_snapshot_not_persistent"
+        task.finishedAtSeconds = now
+      else
+        task.status = "in_flight"
+        task.reason = "persistence_pending"
+      end
+      add_task(task)
+    end
+    local cancelled = 0
+    for _, task in ipairs(tasks) do
+      if task.status == "cancelled" then cancelled = cancelled + 1 end
+    end
+    self.shutdownLedger = {
+      tasks = tasks,
+      totalTasks = #tasks,
+      cancelled = cancelled,
+      reason = "shutdown_cancelled",
+    }
+    return self.shutdownLedger
+  end
+
+  function instance:finalize_shutdown_ledger(outcomes, nowSeconds)
+    local ledger = self.shutdownLedger
+    if not ledger then return nil end
+    local now = type(nowSeconds) == "number" and nowSeconds or server_now()
+    for _, task in ipairs(ledger.tasks) do
+      if task.kind == "pending_death" and task.persistence == "local_snapshot" then
+        task.status = "pending_review"
+        task.reason = "local_snapshot_not_persistent"
+        task.evidence = "local_snapshot_not_persistent"
+        if task.finishedAtSeconds == nil then
+          task.finishedAtSeconds = now
+        end
+      elseif task.kind == "pending_death" and task.status == "in_flight" then
+        local persisted, evidence, persistence = pending_death_persistence(task, task.deathId)
+        task.persistence = persistence
+        task.evidence = evidence
+        if persistence == "local_snapshot" then
+          task.status = "pending_review"
+          task.reason = "local_snapshot_not_persistent"
+          task.evidence = "local_snapshot_not_persistent"
+        elseif persisted then
+          task.status = "succeeded"
+          task.reason = "persisted"
+        else
+          local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
+          local outcome = type(outcomes) == "table" and outcomes[key] or nil
+          local status = outcome and outcome.status or "timed_out"
+          local reason = outcome and outcome.reason or nil
+          if status == "cancelled" then
+            task.status = "cancelled"
+            task.reason = reason or "shutdown_cancelled"
+          elseif status == "pending_review" or status == "pendingReview" then
+            task.status = "pending_review"
+            task.reason = reason or "pending_review"
+          elseif status == "timed_out" or status == "timedOut" then
+            task.status = "timed_out"
+            task.reason = reason or "shutdown_timeout"
+          else
+            task.status = "pending_review"
+            task.reason = "death_persistence_unconfirmed"
+          end
+        end
+        task.finishedAtSeconds = now
+      end
+    end
+    return ledger
   end
 
   if runService and runService.PostSimulation then
@@ -853,12 +1453,12 @@ function runtime.start(hooks)
   end
 
   if runService and runService.Heartbeat then
-    local nextCheck = server_now() + constants.SYNC_RETRY_INTERVAL_SECONDS
+    local nextCheck = server_now() + sync_retry_interval()
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
       local now = server_now()
       local due = now >= nextCheck
       if due then
-        nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+        nextCheck = now + sync_retry_interval()
         local waiting = session_registry.waiting_recovery(registry)
         if waiting then instance:complete_recovery(waiting) end
       end
@@ -867,6 +1467,7 @@ function runtime.start(hooks)
       if activeHooks.history then activeHooks.history:step(instance, now) end
       if due and activeHooks.social then activeHooks.social:step(instance, now) end
       flush_area(now, due)
+      safe_call(activeHooks.onSafePoint, instance, now)
     end)
   end
 
@@ -883,6 +1484,21 @@ function runtime.start(hooks)
     local player = self.playersByAccount[accountKey]
     if result.action == "pending_death" then rankings:enter(result.session, server_now()) end
     if revival and result.action == "pending_death" then
+      local pendingDeath = result.session and result.session.combat and result.session.combat.death or nil
+      if pendingDeath and pendingDeath.id then
+        track_pending_death(
+          result.session.accountKey,
+          result.session.entryId,
+          result.session.voyageId,
+          pendingDeath.id,
+          server_now()
+        )
+        lock_death_config(pendingDeath.id, {
+          accountKey = result.session.accountKey,
+          entryId = result.session.entryId,
+          voyageId = result.session.voyageId,
+        }, server_now())
+      end
       revival:recover(self, result.session, profileData)
     end
     if result.action == "spawned" then
@@ -902,6 +1518,8 @@ function runtime.start(hooks)
       if activeHooks.history then activeHooks.history:enter(result.session) end
       if activeHooks.social then activeHooks.social:enter(self, player, result.session) end
     end
+    sweep_config_locks()
+    safe_call(activeHooks.onSafePoint, self, server_now())
     return result
   end
 
@@ -924,7 +1542,7 @@ function runtime.start(hooks)
   function instance:send_message(accountKey, message)
     local player = self.playersByAccount[accountKey]
     if player and self.remoteEvent and message then
-      self.remoteEvent:FireClient(player, message)
+      self.remoteEvent:FireClient(player, decorate_snapshot_message(message))
     end
     return message
   end
@@ -937,10 +1555,16 @@ function runtime.start(hooks)
 
   function instance:register_bot(botParams)
     if self.closing then return { action = "rejected", reason = "server_closing" } end
-    if not isStudio then
+    if self.testGates.localBotEnabled ~= true then
+      local reason = self.testGates.reason or "test_disabled"
+      if hostIdentity == "unknown" then
+        reason = "host_identity_unknown"
+      elseif hostIdentity ~= "studio" then
+        reason = "not_studio"
+      end
       return {
         action = "rejected",
-        reason = "not_studio",
+        reason = reason,
       }
     end
     local result = session_registry.register_player(self.registry, {
@@ -963,12 +1587,21 @@ function runtime.start(hooks)
   end
 
   function instance:stop()
+    if self.stopped then return end
+    self.stopped = true
     if activeHooks.social then activeHooks.social:stop() end
+    for salvoId in pairs(self.salvoConfigLocks) do
+      release_salvo_config(salvoId)
+    end
+    for deathId in pairs(self.deathConfigLocks) do
+      release_death_config(deathId)
+    end
     disconnect_list(self.serviceConnections)
     for accountKey, conns in pairs(self.playerConnections) do
       disconnect_list(conns)
       self.playerConnections[accountKey] = nil
     end
+    safe_call(activeHooks.onStop, self)
   end
 
   return instance

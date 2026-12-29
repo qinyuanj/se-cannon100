@@ -248,6 +248,13 @@ local function confirm_spawn(self, runtime, session, entry, _now)
     if result.ok then
       self.entries[entry.entryId] = nil
       entry.retryCounts.confirm_spawn = nil
+      local player = runtime.playersByAccount and runtime.playersByAccount[session.accountKey] or nil
+      local okHook, hook = pcall(function()
+        return runtime.hooks and runtime.hooks.onReviveConfirmed
+      end)
+      if okHook and type(hook) == "function" then
+        pcall(hook, runtime, player, session, result)
+      end
     else
       entry.retryAt = next_retry_at(
         self.progression.bridge, entry, "confirm_spawn", entry.spawn and entry.spawn.voyageId, result.sharedRetryAfterSeconds
