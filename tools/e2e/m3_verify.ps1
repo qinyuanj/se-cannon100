@@ -6,11 +6,21 @@ param(
   [Parameter(ParameterSetName="Prepare")][switch]$Prepare,
   [Parameter(ParameterSetName="Check")][switch]$VerifyOnly,
   [Parameter(ParameterSetName="Prepare")][string]$TestScope,
-  [string]$OutDir
+  [string]$OutDir,
+  [Parameter(ParameterSetName="Prepare")][Parameter(ParameterSetName="Check")][int]$HullFrom = 1,
+  [Parameter(ParameterSetName="Prepare")][Parameter(ParameterSetName="Check")][Nullable[int]]$HullTo
 )
 $ErrorActionPreference = "Stop"
 $plan = & lua -e 'print(require("dkjson").encode(require("tools.e2e.m3_verify_probe").plan()))'
 if ($LASTEXITCODE -ne 0) { throw "生成 M3 预检清单失败" }
+if (-not $Prepare -and -not $VerifyOnly) { return $plan }
+
+$matrix = $plan | ConvertFrom-Json
+$HullTo ??= $matrix.hulls.Count
+if ($HullFrom -lt 1 -or $HullFrom -gt $HullTo -or $HullTo -gt $matrix.hulls.Count) {
+  throw "外观范围须满足 1 <= HullFrom <= HullTo <= $($matrix.hulls.Count)"
+}
+
 function Read-M3Messages([string]$Side, [string]$Tag) {
   # Studio 原始日志把 print 的字符串放在成对的引号内。只去掉完整外层，保留截断检测。
   foreach ($line in $log) {
@@ -59,10 +69,10 @@ function Read-M3Evidence([string]$Side, [string[]]$Expected) {
 if ($VerifyOnly) {
   $parent = Get-Content -LiteralPath (Join-Path $OutDir "parent.txt") -Raw
   if ($parent -cnotmatch '^[a-f0-9]{32}\z') { throw "无效预检编号" }
-  $matrix = $plan | ConvertFrom-Json
   $log = Get-Content -LiteralPath (Join-Path $OutDir "play.log") -Encoding utf8
   $server = Read-M3Evidence server ($matrix.gates + $matrix.routes.id)
-  $client = Read-M3Evidence client (@("first_screen") + $matrix.images + $matrix.hulls.id)
+  $hulls = $matrix.hulls[($HullFrom - 1)..($HullTo - 1)]
+  $client = Read-M3Evidence client (@("first_screen") + $matrix.images + $hulls.id)
   if ($server.run -ceq $client.run -or $server.version -cne $client.version -or $server.voyage -cne $client.voyage) {
     throw "双端版本、运行号或航次不匹配"
   }
@@ -74,9 +84,12 @@ if ($VerifyOnly) {
       $passed.Count -ne 16 -or $ui -cnotcontains '[TEST:SCREENSHOT_REQUEST] m3_hud') {
     throw "本局 M3 主屏自测缺项或失败"
   }
-  return (@{ preflight_passed = $true; all_passed = $false; side_hits = $server.sideHits } | ConvertTo-Json -Compress)
+  return (@{
+    hull_from = $HullFrom; hull_to = $HullTo; hull_count = $hulls.Count; batch_passed = $true
+    preflight_passed = $hulls.Count -eq $matrix.hulls.Count
+    all_passed = $false; side_hits = $server.sideHits
+  } | ConvertTo-Json -Compress)
 }
-if (-not $Prepare) { return $plan }
 if ($TestScope -cnotmatch '^m1_contest_m3[a-z0-9]+\z' -or $TestScope.Length -gt 50 -or
     [string]::IsNullOrWhiteSpace($OutDir)) { throw "准备注入需要独立的 -TestScope 和 -OutDir" }
 
@@ -106,7 +119,7 @@ $common
 local function hull(targetTier, skinKey, tenKillScaled, direction, fromKey, expectedPresetUri, expectedCannon, expectedTorpedo, runTag)
 $hull
 end
-return verify.start("client", "$TestScope", "$parent", hull)
+return verify.start("client", "$TestScope", "$parent", hull, $HullFrom, $HullTo)
 "@
 $server = @"
 $common

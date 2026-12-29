@@ -298,6 +298,22 @@ describe("M3 仅离线准备的注入文件", function()
     assert.equal(0, heartbeat:listener_count())
   end)
 
+  it("指定第 145 至 146 项时只装配七阶十杀皮肤 01 和 02，仍加载全部 32 张图", function()
+    local batch = dir .. "/batch"
+    local code, output = verify("-Prepare", "-TestScope", scope, "-OutDir", batch, "-HullFrom", "145", "-HullTo", "146")
+    assert.equal(0, code, output)
+    local batchTicket = assert(loadfile(batch .. "/server.lua", "t", server()))()
+    local env, lines, heartbeat, mock, main = client(batchTicket)
+    assert(loadfile(batch .. "/client.lua", "t", env))()
+    heartbeat:emit(3)
+    heartbeat:emit(3)
+    assert.equal("PASS", main.m3Verify.status)
+    assert.equal(2, #mock.hulls)
+    assert.matches("id=t7_skin_01_tenkill$", lines[#lines - 2])
+    assert.matches("id=t7_skin_02_tenkill$", lines[#lines - 1])
+    assert.equal(32, #mock.game:GetService("AssetService").requested)
+  end)
+
   it("双船侧道保守球扫受阻时逐门记风险，保留中线和后续实船交会复核", function()
     local env, lines, casts, _, physics = server()
     physics.sideBlocked = true
@@ -308,12 +324,15 @@ describe("M3 仅离线准备的注入文件", function()
   end)
 
   it("客户端缺一张图时超时失败，迟到回执不再写入，监听和船体归零", function()
-    local env, lines, heartbeat, mock = client(ticket)
+    local env, lines, heartbeat, mock, main = client(ticket)
     local assets = mock.game:GetService("AssetService")
     assets.missing = 1
     assert(loadfile(dir .. "/client.lua", "t", env))()
     heartbeat:emit(0.25)
     assert.equal(1, #mock.hulls)
+    for _ = 2, 154 do heartbeat:emit(0.25) end
+    assert.equal(154, #mock.hulls)
+    assert.equal("RUNNING", main.m3Verify.status)
     assert.has_error(function() heartbeat:emit(121) end)
     assert.matches("RESULT .*status=FAIL", lines[#lines])
     local before = #lines
