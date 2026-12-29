@@ -22,16 +22,18 @@ local LAYOUT_BASE = {
   MIN_SCREEN_WIDTH = 640,
   MIN_SCREEN_HEIGHT = 360,
   MIN_SAFE_INSET = 8,
+  SYSTEM_SIDE_INSET = 152,
+  TOP5_Y = 208,
   TOP5_WIDTH = 340,
   ENTRY_PAD_X = 12,
   ENTRY_PAD_Y = 8,
   ENTRY_GAP = 12,
   ENTRY_BTN_W = 148,
   ENTRY_BTN_H = 52,
+  CURRENCY_Y = 80,
   CURRENCY_W = 380,
   CURRENCY_H = 56,
   MARQUEE_GAP_Y = 14,
-  MARQUEE_W = 960,
   MARQUEE_H = 46,
   STEER_SIZE = 248,
   BOTTOM_PAD_X = 16,
@@ -252,12 +254,14 @@ function hud_layout.compute_layout(screenWidth, screenHeight, opts)
   local safeInset = math.max(LAYOUT_BASE.MIN_SAFE_INSET, round_px(hud_layout.SAFE_INSET_BASE * scale))
   local collapsed = opts.top5Collapsed == true
 
-  -- 1. 左上可收起赏格前五
+  -- #79 左侧给默认商城留位，右侧避开系统警告图标。
+  local sideInset = round_px(LAYOUT_BASE.SYSTEM_SIDE_INSET * scale)
+  local top5Y = round_px(LAYOUT_BASE.TOP5_Y * scale)
   local top5Width = round_px(LAYOUT_BASE.TOP5_WIDTH * scale)
   local top5Height = round_px(
     (collapsed and hud_layout.TOP5_COLLAPSED_HEIGHT or hud_layout.TOP5_EXPANDED_HEIGHT) * scale
   )
-  local top5Rect = make_rect("panel_top5Bounty", safeInset, safeInset, top5Width, top5Height, {
+  local top5Rect = make_rect("panel_top5Bounty", sideInset, top5Y, top5Width, top5Height, {
     collapsed = collapsed,
   })
 
@@ -286,20 +290,18 @@ function hud_layout.compute_layout(screenWidth, screenHeight, opts)
     })
   end
 
-  -- 3. 右上货币余额条（与顶部入口垂直居中）
+  -- 3. 右上货币余额条位于性能浮层下方、奖励区上方
   local currencyW = round_px(LAYOUT_BASE.CURRENCY_W * scale)
   local currencyH = round_px(LAYOUT_BASE.CURRENCY_H * scale)
-  local currencyX = w - safeInset - currencyW
-  local currencyY = topEntriesRect.y + round_px((topEntriesRect.height - currencyH) * 0.5)
+  local currencyX = w - sideInset - currencyW
+  local currencyY = round_px(LAYOUT_BASE.CURRENCY_Y * scale)
   local currencyRect = make_rect("panel_currencyBar", currencyX, currencyY, currencyW, currencyH)
 
   -- 4. 顶部独立走马灯行（在顶部入口正下方，且左右避开赏格前五与货币条）
   local marqueeGapY = round_px(LAYOUT_BASE.MARQUEE_GAP_Y * scale)
-  local marqueeW = round_px(LAYOUT_BASE.MARQUEE_W * scale)
   local marqueeH = round_px(LAYOUT_BASE.MARQUEE_H * scale)
-  local marqueeX = round_px((w - marqueeW) * 0.5)
   local marqueeY = topEntriesRect.bottom + marqueeGapY
-  local marqueeRect = make_rect("panel_marqueeBar", marqueeX, marqueeY, marqueeW, marqueeH)
+  local marqueeRect = make_rect("panel_marqueeBar", topEntriesX, marqueeY, topEntriesW, marqueeH)
 
   -- 5. 左下航行摇杆 / WASD 舵控区
   local steerSize = round_px(LAYOUT_BASE.STEER_SIZE * scale)

@@ -34,8 +34,7 @@ local function tab_label(tab)
 end
 
 local function render_tabs(self, model)
-    local colors = self.ui.colors
-    local active, other = colors.ACCENT_BLUE, colors.BORDER_STEEL
+    local active, other = self.ui.colors.ACCENT_GOLD, self.ui.hud.colors.cyan
     local history = model.mode == "history"
     self.live.ButtonNormalColor = history and other or active
     self.history.ButtonNormalColor = history and active or other
@@ -114,10 +113,10 @@ end
 function stats_panel.Init(ui, parent, request, close)
     local root = ui:modal(parent, "panel_statsModal", WIDTH, HEIGHT)
     local self = setmetatable({ ui = ui, root = root, request = request, tabs = {}, rows = {} }, Methods)
-    self.live = ui:button(root, "btn_statsModeRealtime", 40, 24, 180, 48, "同服实时榜", function()
+    self.live = ui:button(root, "btn_statsModeRealtime", 120, 24, 180, 48, "同服实时榜", function()
         self:select("realtime")
     end)
-    self.history = ui:button(root, "btn_statsModeHistory", 240, 24, 180, 48, "历史榜", function()
+    self.history = ui:button(root, "btn_statsModeHistory", 320, 24, 180, 48, "历史榜", function()
         self:select("history")
     end)
     ui:button(root, "btn_statsClose", 1190, 24, 130, 48, "关闭", close)

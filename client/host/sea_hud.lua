@@ -32,7 +32,8 @@ local function build_top(ui, root)
         toggle.Position = Vector2.New(toggle.Position.x, h - toggle.Size.y / 2)
         title.Text = list.Visible and "赏格前五    收起" or "赏格前五    展开"
     end)
-    title = ui:label(toggle, "label_top5Title", 0, 0, width, barHeight, "赏格前五    收起", 22, ui.colors.ACCENT_GOLD)
+    toggle.ButtonNormalColor = ui.colors.ACCENT_GOLD
+    title = ui:label(toggle, "label_top5Title", 0, 0, width, barHeight, "赏格前五    收起", 22, ui.colors.BG_SEA_DEEP)
     local rows = {}
     local rowHeight = (height - barHeight) / 5
     for i = 1, 5 do
@@ -124,7 +125,7 @@ local function build_actions(self, root)
         local current = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
         shop:request_toggle_auto_aim(not current.autoAimEnabled)
     end)
-    self.aimState = ui:label(self.aim, "label_autoAimState", 0, 0, 104, 56, "自瞄未解锁", 18)
+    self.aimState = ui:label(self.aim, "label_autoAimState", 0, 0, 104, 56, "自瞄未解锁", 18, ui.colors.BG_SEA_DEEP)
     self.sprint = ui:button_rect(cluster, actions.sprint, frame, "", function()
         ui.hud:_interrupt_input()
         ui.hud:_request_sprint()
@@ -165,7 +166,7 @@ function Methods:show_wallet()
     if not shop then return end
     local aim = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
     self.aimState.Text = aim_text(aim)
-    self.aim.ButtonNormalColor = aim.autoAimEnabled and self.ui.colors.ACCENT_BLUE or self.ui.colors.BORDER_STEEL
+    self.aim.ButtonNormalColor = aim.autoAimEnabled and self.ui.colors.ACCENT_BLUE or self.ui.hud.colors.cyan
     set_enabled(self.aim, aim.canToggleAutoAim)
     self.beri.Text = currency.format_compact(shop.ammoShopState.balance) or "核对中"
     self.diamonds.Text = currency.format_diamond(shop.viewState.diamondBalance) or "核对中"

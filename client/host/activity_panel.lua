@@ -23,10 +23,8 @@ local function render_days(self, signIn, ready, pending)
     self.claimDay = ready and not pending and signIn.nextDay or nil
     for i, day in ipairs(signIn.days) do
         local button = self.days[i]
-        local available = i == self.claimDay
         button.ButtonText = day_text(day, ready, pending)
-        button.ButtonNormalColor = available and self.ui.colors.ACCENT_BLUE or self.ui.colors.BORDER_STEEL
-        set_enabled(button, available)
+        set_enabled(button, i == self.claimDay)
     end
 end
 

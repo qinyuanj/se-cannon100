@@ -59,11 +59,12 @@ function Methods:label(parent, name, x, y, width, height, text, size, color)
 end
 
 function Methods:button(parent, name, x, y, width, height, text, click)
+    local image = "official://image/11018"
     local button = self:node(parent, "EUIButton", name, x, y, width, height, {
-        NormalImage = "official://image/11018", PressImage = "official://image/11018",
+        NormalImage = image, PressImage = image, DisableImage = image,
         ButtonText = text, ButtonTextFontSize = math.floor(21 * self.scale + 0.5),
-        ButtonTextColor = self.colors.TXT_PRIMARY,
-        ButtonNormalColor = self.colors.BORDER_STEEL, ButtonPressColor = self.colors.ACCENT_BLUE,
+        ButtonTextColor = self.colors.BG_SEA_DEEP, ButtonDisableColor = self.colors.TXT_SECONDARY,
+        ButtonNormalColor = self.hud.colors.cyan, ButtonPressColor = self.colors.ACCENT_BLUE,
         TouchEnabled = true, SwallowTouchEnabled = true, Disabled = false,
     })
     button.Anchor = Vector2.New(0.5, 0.5)
