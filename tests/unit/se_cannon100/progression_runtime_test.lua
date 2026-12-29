@@ -600,6 +600,28 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(85, bridge.store:get_active_lease("alpha").expiresAtSeconds)
   end)
 
+  it("回收已出船的入场后跨窗仍计实连，直到平台移除玩家", function()
+    local bus, _, _, bridge = start(nil, { deferredRecovery = true, scenePlayerQuota = true, throttleWindowSeconds = 60 })
+    bus:drain()
+    local store = bridge.store
+    local session = bus:session()
+    assert.is_not_nil(session.voyageId)
+    assert.equal(1, store.governor:snapshot(bus.now).quota.liveScenePlayers)
+
+    bus.server:retire_entry("alpha", session.entryId)
+    bus:drain()
+    assert.is_nil(bus:session())
+    assert.equal(1, #bus.players:GetPlayers())
+    bus.now = 60
+    assert.is_true(store:read_account_profile({ accountKey = "alpha", nowSeconds = bus.now }).ok)
+    local quota = store.governor:snapshot(bus.now).quota
+    assert.equal(1, quota.liveScenePlayers)
+    assert.equal(1, quota.peakScenePlayers)
+
+    bus.players.PlayerRemoving:emit(bus.player)
+    assert.equal(0, store.governor:snapshot(bus.now).quota.liveScenePlayers)
+  end)
+
   it("业务排队期间被接管，旧写被拒后回收原船，不再接受旧连接", function()
     local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
     bus:drain()

@@ -705,11 +705,13 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   local extra = host_utils.shallow_copy_hooks(extraHooks)
   local composed = host_utils.shallow_copy_hooks(extra)
 
-  local function sync_scene_player_quota(runtimeInstance)
+  -- 回收失权入场会解除玩法绑定，实连资格持续到平台的 PlayerRemoving。
+  local scenePlayers = {}
+  local function sync_scene_player_quota()
     local governor = bridge.store and bridge.store.governor
     if not governor or type(governor.set_scene_player_count) ~= "function" then return end
     local count = 0
-    for _ in pairs(runtimeInstance and runtimeInstance.playersByAccount or {}) do count = count + 1 end
+    for _ in pairs(scenePlayers) do count = count + 1 end
     governor:set_scene_player_count(count)
   end
 
@@ -731,15 +733,23 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   end
 
   composed.onPlayerJoined = function(runtimeInstance, player, session)
-    sync_scene_player_quota(runtimeInstance)
+    scenePlayers[player.UserId] = player
+    sync_scene_player_quota()
     if session and session.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING then
       bridge:start_recovery(runtimeInstance, player, session)
     end
     safe_call(extra.onPlayerJoined, runtimeInstance, player, session)
   end
 
+  composed.onPlayerRemoving = function(runtimeInstance, player)
+    if player and scenePlayers[player.UserId] == player then
+      scenePlayers[player.UserId] = nil
+      sync_scene_player_quota()
+    end
+    safe_call(extra.onPlayerRemoving, runtimeInstance, player)
+  end
+
   composed.onSessionCleanup = function(runtimeInstance, cleanup, player)
-    sync_scene_player_quota(runtimeInstance)
     bridge:schedule_leave_save(cleanup)
     safe_call(extra.onSessionCleanup, runtimeInstance, cleanup, player)
   end

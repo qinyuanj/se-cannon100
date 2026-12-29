@@ -3334,7 +3334,7 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(calls + 3, #backend.calls)
   end)
 
-  it("H 宿主桥在真实请求时采样在线人数，会话清理后本窗不追溯降额", function()
+  it("H 宿主桥在真实请求时采样在线人数，玩家离场后本窗不追溯降额", function()
     local bridge, module = new_bridge(datastore_fixture.new(), { now = 100 }, {
       throttleWindowSeconds = 60,
       scenePlayerQuota = true,
@@ -3344,8 +3344,9 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(60, snapshot.quota.readLimit)
     assert.are.equal(60, snapshot.quota.writeLimit)
     local hooks = module.create_runtime_hooks(bridge, {})
-    local runtimeInstance = { registry = {}, playersByAccount = { player = {} } }
-    hooks.onPlayerJoined(runtimeInstance, { GetName = function() return "player" end }, nil)
+    local runtimeInstance = { registry = {} }
+    local player = { UserId = "player" }
+    hooks.onPlayerJoined(runtimeInstance, player, nil)
     snapshot = bridge.store.governor:snapshot(101)
     assert.equal(60, snapshot.quota.readLimit)
     assert.equal(1, snapshot.quota.liveScenePlayers)
@@ -3353,8 +3354,9 @@ describe("DataStore 共享准入回归", function()
     snapshot = bridge.store.governor:snapshot(101)
     assert.are.equal(100, snapshot.quota.readLimit)
     assert.are.equal(1, snapshot.quota.peakScenePlayers)
-    runtimeInstance.playersByAccount = {}
     hooks.onSessionCleanup(runtimeInstance, nil, nil)
+    assert.equal(1, bridge.store.governor:snapshot(102).quota.liveScenePlayers)
+    hooks.onPlayerRemoving(runtimeInstance, player)
     snapshot = bridge.store.governor:snapshot(102)
     assert.are.equal(100, snapshot.quota.readLimit)
     assert.are.equal(0, snapshot.quota.liveScenePlayers)
