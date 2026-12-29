@@ -24,7 +24,7 @@
   },
   "workspace": {
     "ignoreDir": [
-      ".git", ".dsh", ".claude", ".agents", ".teamai",
+      ".git", ".claude", ".agents", ".teamai",
       "tmp", "target", ".toolcache", "evidence", "data", "docs", "tools",
       "tests", "client/packages", "common/packages", "server/packages", "server/_trigger"
     ],
