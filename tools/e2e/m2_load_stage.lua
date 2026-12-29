@@ -108,6 +108,7 @@ return function(engine, bridge, full, persistent)
       notDispatched = admission.notDispatched or 0,
       queued = admission.queued or 0,
       deniedCooldown = admission.deniedCooldown or 0,
+      deniedDeadline = admission.deniedDeadline or 0,
       deniedConcurrency = admission.deniedConcurrency or 0,
       deniedProbeInProgress = admission.deniedProbeInProgress or 0,
       deniedRenewInFlight = admission.deniedRenewInFlight or 0,
@@ -121,8 +122,10 @@ return function(engine, bridge, full, persistent)
     stats.notDispatched = admissionStats.notDispatched
     stats.queued = admissionStats.queued
     stats.deniedCooldown = admissionStats.deniedCooldown
+    stats.deniedDeadline = admissionStats.deniedDeadline
     stats.deniedConcurrency = admissionStats.deniedConcurrency
     stats.deniedProbeInProgress = admissionStats.deniedProbeInProgress
+    stats.deniedRenewInFlight = admissionStats.deniedRenewInFlight
     stats.deniedReadQuota = admissionStats.deniedReadQuota
     stats.deniedWriteQuota = admissionStats.deniedWriteQuota
     local unknown = {
