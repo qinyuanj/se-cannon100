@@ -24,13 +24,17 @@ function bridge.new(profiles)
   }, bridge)
 end
 
+local function invite_count(self, player)
+  if query(self.social, "IsShareStatsReady", player) ~= true then return end
+  local count = query(self.social, "GetMapShareEnterCount", player)
+  if math.type(count) == "integer" and count >= 0 then return count end
+end
+
 local function observe(self, player)
-  local ready = query(self.social, "IsShareStatsReady", player) == true
-  local count
-  if ready then count = query(self.social, "GetMapShareEnterCount", player) end
+  local count = invite_count(self, player)
   return {
     serverTimeSeconds = self.profiles:_now(),
-    shareStatsReady = ready and math.type(count) == "integer" and count >= 0,
+    shareStatsReady = count ~= nil,
     mapShareEnterCount = count,
     liked = query(player, "IsMapLiked"), favorite = query(player, "IsMapFavorited"),
     isInFanClub = query(player, "IsInFanClub") == true,
@@ -47,12 +51,39 @@ local function commit(store, params, now)
   return store:apply_account_mutation(params, now)
 end
 
-local function publish(runtime, session, state, input, result)
-  if result.sessionProfileData then runtime:apply_profile(session, result.sessionProfileData) end
+local function publish(self, runtime, session, state, requestId, result)
   state.version = state.version + 1
-  local message = sea.build_activity_sync(session, input.requestId, state.version, settlement.view(result.profile),
-    input, catalog.utc8_day_key(input.serverTimeSeconds), result.opResult)
+  local message = sea.build_activity_sync(session, requestId, state.version, settlement.view(result.profile),
+    state.context, catalog.utc8_day_key(self.profiles:_now()), result.opResult)
   runtime:send_message(session.accountKey, message)
+end
+
+local function track_retry(self, state, params, result)
+  if result.ok or not result.retryable or (params.requestId and not result.readbackRequired) then
+    state.pending[params.opId] = nil
+    return
+  end
+  params.attempt = (params.attempt or 0) + 1
+  params.retryAt = self.profiles:_settlement_retry_at(params.opId, params.attempt, result.sharedRetryAfterSeconds)
+  state.pending[params.opId] = params
+end
+
+local function enqueue(self, runtime, state, params)
+  local requestId = params.requestId
+  params.retryAt = nil
+  self.profiles:enqueue_write(runtime, params, commit, function(result, valid)
+    track_retry(self, state, params, result)
+    local current = runtime.registry.sessionsByAccount[params.accountKey]
+    if not valid or not current then return end
+    if result.sessionProfileData then runtime:apply_profile(current, result.sessionProfileData) end
+    if current.state ~= constants.SESSION_STATE.ACTIVE or current.connectionEpoch ~= params.epoch then return end
+    if result.ok then
+      publish(self, runtime, current, state, requestId, result)
+    elseif requestId then
+      local lease = self.profiles.store:get_active_lease(params.accountKey)
+      publish(self, runtime, current, state, requestId, { profile = lease.profile, opResult = "save_failed" })
+    end
+  end)
 end
 
 function bridge:request(runtime, session, request, event)
@@ -64,19 +95,14 @@ function bridge:request(runtime, session, request, event)
     input.task, input.mapId, input.sessionId = event.task, event.mapId, event.sessionId
     if event.level then input.fanClubLevel, input.isInFanClub = event.level, event.level > 0 end
   end
-  if request then input.requestId, input.action = request.requestId, request.action end
+  if request then input.action = request.action end
+  state.context, state.day = input, catalog.utc8_day_index(input.serverTimeSeconds)
   state.serial = state.serial + 1
-  local params = {
+  enqueue(self, runtime, state, {
     accountKey = key, entryId = session.entryId, opId = session.entryId .. ":activity:" .. state.serial,
+    epoch = state.epoch, requestId = request and request.requestId,
     mutator = function(draft) return settlement.apply(draft, input) end,
-  }
-  self.profiles:enqueue_write(runtime, params, commit, function(result, valid)
-    local current = runtime.registry.sessionsByAccount[key]
-    if valid and result.ok and current and current.state == constants.SESSION_STATE.ACTIVE
-      and current.connectionEpoch == state.epoch and self.players[key] == state then
-      publish(runtime, current, state, input, result)
-    end
-  end)
+  })
 end
 
 local function connect(connections, signal, callback)
@@ -109,15 +135,57 @@ function bridge:leave(key)
 end
 
 function bridge:stop()
-  for key in pairs(self.players) do self:leave(key) end
+  for _, state in pairs(self.players) do disconnect(state.connections) end
+end
+
+function bridge:prepare_leave(session)
+  local state = self.players[session.accountKey]
+  if not state then return end
+  -- 前序队列可能在退局后才报告写失败。释放前仍用原入场、原日期、原回执号重试。
+  return function(now)
+    for id, params in pairs(state.pending) do
+      local result = commit(self.profiles.store, params, now)
+      if not result.ok then return result end
+      state.pending[id] = nil
+    end
+  end
+end
+
+local POLL_SECONDS = 5
+
+local function resume(self, runtime, session, state, now)
+  for _, params in pairs(state.pending) do
+    if params.retryAt and now >= params.retryAt then
+      params.requestId, params.epoch = nil, state.epoch
+      enqueue(self, runtime, state, params)
+    end
+  end
+  -- 平台没有邀新统计就绪回调。定期只读去重人数，变化或跨日才重投活动快照。
+  if now < state.nextPoll then return end
+  state.nextPoll = now + POLL_SECONDS
+  if catalog.utc8_day_index(now) ~= state.day or invite_count(self, state.player) ~= state.context.mapShareEnterCount then
+    self:request(runtime, session)
+  end
+end
+
+function bridge:step(runtime, now)
+  for key, state in pairs(self.players) do
+    local session = runtime.registry.sessionsByAccount[key]
+    if session and session.state == constants.SESSION_STATE.ACTIVE then resume(self, runtime, session, state, now) end
+  end
 end
 
 function bridge:enter(runtime, player, session)
-  if not player or session.actorKind ~= constants.ACTOR_KINDS.PLAYER then return end
+  if not player or session.state ~= constants.SESSION_STATE.ACTIVE then return end
   local key = session.accountKey
+  local prior = self.players[key]
+  if prior and prior.epoch == session.connectionEpoch and prior.player == player then return end
+  self:leave(key)
   local connections = {}
   self.players[key] = {
-    player = player, epoch = session.connectionEpoch, version = 0, serial = 0, connections = connections,
+    player = player, epoch = session.connectionEpoch, connections = connections,
+    version = 0, serial = prior and prior.serial or 0, pending = prior and prior.pending or {},
+    nextPoll = self.profiles:_now() + POLL_SECONDS,
   }
   local function permanent(signal, id)
     connect(connections, signal, function(_, value)

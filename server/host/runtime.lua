@@ -582,6 +582,7 @@ function runtime.start(hooks)
     end
     if result.session and result.action ~= "deduplicated" and result.action ~= "spawn_failed" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
+      if activeHooks.social then activeHooks.social:enter(instance, player, result.session) end
     end
     if player.Character and not relay then
       local rebind = session_registry.handle_character_rebind(registry, accountKey, tostring(player.Character))
@@ -604,12 +605,12 @@ function runtime.start(hooks)
     local finishDeath, prerequisite
     if revival then finishDeath, prerequisite = revival:prepare_leave(session) end
     local finishLoot = loot and loot:prepare_leave(session)
+    local finishActivity = activeHooks.social and activeHooks.social:prepare_leave(session)
     local finishHistory = activeHooks.history and activeHooks.history:prepare_leave(session)
-    if not finishDeath and not finishLoot then return finishHistory, prerequisite end
+    if not finishDeath and not finishLoot and not finishActivity then return finishHistory, prerequisite end
     return function(now)
-      local failed = (finishDeath and finishDeath(now)) or (finishLoot and finishLoot(now))
-      if failed then return failed end
-      if finishHistory then finishHistory(now) end
+      return (finishDeath and finishDeath(now)) or (finishLoot and finishLoot(now))
+        or (finishActivity and finishActivity(now)) or (finishHistory and finishHistory(now))
     end, prerequisite
   end
 
@@ -778,6 +779,7 @@ function runtime.start(hooks)
         if result.message then
           remote:FireClient(player, result.message)
           if result.action == "snapshot" and result.session then
+            if activeHooks.social then activeHooks.social:enter(instance, player, result.session) end
             safe_call(
               instance.hooks.onSyncSnapshotSent,
               instance,
@@ -859,6 +861,7 @@ function runtime.start(hooks)
       flush_personal()
       rankings:flush(instance)
       if activeHooks.history then activeHooks.history:step(instance, now) end
+      if due and activeHooks.social then activeHooks.social:step(instance, now) end
       flush_area(now, due)
     end)
   end
