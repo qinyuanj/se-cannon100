@@ -1,5 +1,6 @@
 -- 本人操作与战场消息共用 M0 通道。只在通过字段校验之后复制载荷。
 local constants = require("common.core.constants")
+local sea = require("common.protocol.sea_protocol")
 local ship_stats = require("common.domain.ship_stats")
 local equipment = require("common.domain.equipment")
 local weapons = require("common.domain.weapons")
@@ -346,8 +347,9 @@ function combat.valid_object(obj)
   if obj.kind == "ship" then
     return only_fields(obj, {
       kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
-      tenKillScaled = true,
+      tenKillScaled = true, overhead = true,
     })
+      and (obj.overhead == nil or sea.valid_overhead(obj.overhead))
       and (obj.tenKillScaled == nil or type(obj.tenKillScaled) == "boolean")
       and position(obj.position) and public_ship_fields(obj)
   end

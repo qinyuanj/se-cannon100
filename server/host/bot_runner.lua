@@ -480,7 +480,7 @@ function RunnerMethods:start_autonomous(botId, options)
     accountKey = accountKey,
     botId = targetId,
     state = state,
-    scene = scene_config.get_scene(),
+    scene = self.runtime.registry.scene or scene_config.get_scene(),
     stopped = false,
     error = nil,
     lastPlan = nil,

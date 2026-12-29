@@ -6,7 +6,8 @@ local combat = require("common.protocol.combat_protocol")
 local ship_stats = require("common.domain.ship_stats")
 local revival = require("server.rules.revival")
 local berth_allocator = require("server.rules.berth_allocator")
-local harbor_geometry = require("common.domain.harbor_geometry")
+local geometry = require("server.rules.combat_geometry")
+local harbor_router = require("server.rules.harbor_router")
 local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
@@ -33,6 +34,7 @@ local function clone_session_view(session)
   end
   return {
     accountKey = session.accountKey,
+    playerId = session.playerId,
     displayName = session.displayName,
     actorKind = session.actorKind,
     connectionId = session.connectionId,
@@ -56,12 +58,17 @@ local function clone_session_view(session)
   }
 end
 
-local function allocate_berth(state, actorKind)
+local function allocate_berth(state, session)
   for _, spawn in ipairs(state.spawnPoints) do
-    local extra = actorKind == constants.ACTOR_KINDS.LOCAL_BOT and spawn.botSlots or 0
+    local extra = session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT and spawn.botSlots or 0
     for slotIndex = 1, spawn.capacity + extra do
       if not spawn.occupants[slotIndex] then
-        local position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
+        local position
+        if state.router then
+          position = berth_allocator.choose_port(state.router, session, spawn.headingDeg, state.sessionsByAccount)
+        else
+          position = berth_allocator.choose(state.harbor, spawn.position, state.sessionsByAccount)
+        end
         if position then return spawn, slotIndex, position end
         break
       end
@@ -184,7 +191,7 @@ function session_registry.update_kill_state(state, accountKey, entryId, fields, 
 end
 
 local function spawn_ship_for_session(state, session, nowSeconds, voyageId)
-  local spawn, slotIndex, position = allocate_berth(state, session.actorKind)
+  local spawn, slotIndex, position = allocate_berth(state, session)
   if not spawn then
     return false, constants.REJECT_REASON.SPAWN_CAPACITY_FULL
   end
@@ -265,6 +272,9 @@ function session_registry.new(config)
     totalCapacity = totalCapacity,
     occupiedCapacity = 0,
     harbor = config.harbor,
+    scene = config.scene,
+    router = config.scene and config.scene.harbors and #config.scene.harbors > 1
+      and harbor_router.new(config.scene) or nil,
     entrySeq = 0,
     voyageSeq = 0,
     sessionsByAccount = {},
@@ -352,7 +362,8 @@ function session_registry.register_player(state, params, nowSeconds)
   local entryId, entrySeq = next_entry_id(state)
   local session = {
     accountKey = accountKey,
-    displayName = params.displayName or accountKey,
+    playerId = params.playerId,
+    displayName = params.displayName or params.playerId or accountKey,
     actorKind = params.actorKind or constants.ACTOR_KINDS.PLAYER,
     connectionId = params.connectionId,
     connectionEpoch = 1,
@@ -526,6 +537,7 @@ function session_registry.handle_sync_request(state, sender, payload, nowSeconds
   if not session then
     local joined = session_registry.register_player(state, {
       accountKey = accountKey,
+      playerId = sender.playerId,
       displayName = sender.displayName or accountKey,
       actorKind = actorKind,
       connectionId = sender.connectionId,
@@ -786,7 +798,7 @@ function session_registry.update_ship_pose(state, accountKey, position, headingD
   end
   session.shipPosition = copy_position(position)
   if session.berthPosition and state.harbor and state.harbor.boundary
-    and not harbor_geometry.in_harbor(state.harbor, position) then
+    and not geometry.in_harbor(state.scene or state.harbor, position) then
     session.berthPosition = nil
   end
   session.shipHeadingDeg = headingDeg
