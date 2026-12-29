@@ -452,6 +452,57 @@ local function shared_wait(outcome)
   return 0
 end
 
+local function wait_for_retry(bridge, writer, interval, time_left)
+  local taskKey = bridge.store:leave_task_key(writer.accountKey, writer.entryId)
+  if bridge.store.pendingSaveTasks[taskKey] ~= nil then
+    return bridge:_wait(interval)
+  end
+  -- 借用在线击杀方队列跨窗等待时，分段推进并在到期点替其续租，避免把已预留配额的续租堵死在队尾。
+  local startedAt = bridge:_now()
+  local waited = 0
+  while true do
+    local elapsed = math.max(waited, bridge:_now() - startedAt)
+    local leftInInterval = interval - elapsed
+    if leftInInterval <= DEADLINE_EPSILON_SECONDS then return true end
+    if bridge.store.pendingSaveTasks[taskKey] ~= nil then
+      local step = math.min(leftInInterval, time_left())
+      return step > 0 and bridge:_wait(step)
+    end
+    local active = bridge.store:get_active_lease(writer.accountKey)
+    if not active or active.entryId ~= writer.entryId then return true end
+    local now = bridge:_now()
+    local dueAt = bridge.store:next_renewal_due_at(writer.accountKey)
+    if dueAt and now + leftInInterval >= dueAt then
+      local sleepBeforeRenew = math.max(0, dueAt - now)
+      if sleepBeforeRenew > 0 then
+        local budget = math.min(sleepBeforeRenew, leftInInterval, time_left())
+        if budget <= 0 or not bridge:_wait(budget) then return false end
+        waited = waited + budget
+      end
+      if bridge.store.pendingSaveTasks[taskKey] == nil then
+        local renewed = bridge.store:renew_lease(writer.accountKey, writer.entryId, bridge:_now())
+        if renewed.status == profile_schema.COMMIT_STATUS.CANCELLED
+          and profile_store.is_lease_lost_reason(renewed.reason) then
+          return true
+        end
+        if not renewed.ok then
+          local elapsedAfter = math.max(waited, bridge:_now() - startedAt)
+          local backoff = renewed.notDispatched and not renewed.throttled
+            and constants.SYNC_RETRY_INTERVAL_SECONDS
+            or math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, shared_wait(renewed))
+          local step = math.min(backoff, interval - elapsedAfter, time_left())
+          if step <= 0 or not bridge:_wait(step) then return false end
+          waited = waited + step
+        end
+      end
+    else
+      local step = math.min(leftInInterval, time_left())
+      if step <= 0 or not bridge:_wait(step) then return false end
+      waited = waited + step
+    end
+  end
+end
+
 local function finish_writes(bridge, taskInfo, writer, beforeRelease)
   if not beforeRelease then return end
   local function time_left()
@@ -495,7 +546,7 @@ local function finish_writes(bridge, taskInfo, writer, beforeRelease)
     remaining = math.min(remaining, time_left())
     if remaining + DEADLINE_EPSILON_SECONDS < interval then return failure end
     if interval > 0 then
-      if not bridge:_wait(interval) then return failure end
+      if not wait_for_retry(bridge, writer, interval, time_left) then return failure end
       remaining = math.min(remaining - interval, time_left())
     end
   end

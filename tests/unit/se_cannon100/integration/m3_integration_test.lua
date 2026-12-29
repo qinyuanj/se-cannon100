@@ -489,6 +489,54 @@ it("M3 压测船队按实际出生港选门，港内玩家不能提前启动", f
   end
 end)
 
+it("M3 四港 8 舰小船队各自从出生港出港后，同港双船停位落在火炮交火射程内", function()
+  local bus = start_sea()
+  local fleet = require("server.host.bot_fleet")
+  local player = sailing_ship(bus)
+  bus.server:update_ship_pose("alpha", { x = 123.5, y = 0, z = 64 }, 0)
+  local runner = { runtime = bus.server, enabled = true,
+    profileBridge = { isolation = { testScope = "m1_contest_loadEight" } } }
+  function runner:spawn_bot(id)
+    local result = self.runtime:register_bot({ accountKey = id })
+    self.runtime.registry.sessionsByAccount[id].combat.growth = player.combat.growth
+    return { ok = true, identity = { accountKey = id }, session = result.session }
+  end
+  function runner:submit_turn(key, dx, dz, throttle)
+    local session = registry.get_session(self.runtime.registry, key)
+    local pos = session.shipPosition
+    local step = 2.0 * (throttle or 1)
+    self.runtime:update_ship_pose(key, { x = pos.x + dx * step, y = 0, z = pos.z + dz * step }, 0)
+    return { accepted = true }
+  end
+  function runner:submit_stop() return { accepted = true } end
+  local batch = assert(fleet.start(runner, 8))
+  for step = 1, 600 do
+    if batch:step(step * 0.2) == "formed" then break end
+  end
+  assert.are.equal("formed", batch.phase)
+  local byHarbor = {}
+  for _, boat in ipairs(batch.boats) do
+    local pos = registry.get_session(bus.server.registry, boat.key).shipPosition
+    local nearest, best = nil, math.huge
+    for _, port in ipairs(seaMap.get_scene().harbors) do
+      local d = (pos.x - port.center.x) ^ 2 + (pos.z - port.center.z) ^ 2
+      if d < best then best, nearest = d, port.id end
+    end
+    byHarbor[nearest] = byHarbor[nearest] or {}
+    byHarbor[nearest][#byHarbor[nearest] + 1] = pos
+  end
+  local pairedHarbors = 0
+  for _, positions in pairs(byHarbor) do
+    if #positions >= 2 then
+      pairedHarbors = pairedHarbors + 1
+      local a, b = positions[1], positions[2]
+      local dist = math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+      assert.is_true(dist <= 40, "expected <= 40m, got " .. tostring(dist))
+    end
+  end
+  assert.is_true(pairedHarbors >= 3)
+end)
+
 local schema = require("server.rules.profile_schema")
 
 it("M3 二版主档保留原统计和余额，仅把历史三榜标为待补，领取记录重读幂等且拒绝未来版本", function()

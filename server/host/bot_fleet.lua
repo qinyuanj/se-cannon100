@@ -20,13 +20,35 @@ local FIRST_CHOICE_TIMEOUT_SECONDS = 30
 local function course(batch, position)
   local reg = batch.runner.runtime.registry
   local harbor = geometry.harbor_at(reg.scene or reg.harbor, position) or reg.harbor
+  local center = harbor.center
+  local east = position.x > center.x
+  local multiHarbor = reg.scene and type(reg.scene.harbors) == "table" and #reg.scene.harbors > 1
+  if multiHarbor and batch.size == 8 then
+    local paired = batch.lanes[harbor] or 0
+    batch.lanes[harbor] = paired + 1
+    local gate = harbor.gates[east and 2 or 1]
+    local sideX = east and INNER_METERS or -INNER_METERS
+    local nearZ = INNER_METERS + 4
+    if harbor == reg.harbor then
+      local column = OUTER_METERS - paired * SPACING_METERS
+      return {
+        geometry.gate_center(gate),
+        { x = center.x + sideX, z = center.z + INNER_METERS },
+        { x = center.x - column, z = center.z + nearZ },
+      }
+    end
+    local targetZ = paired % 2 == 0 and (OUTER_METERS - 20) or OUTER_METERS
+    return {
+      geometry.gate_center(gate),
+      { x = center.x + sideX, z = center.z + INNER_METERS },
+      { x = center.x - 12, z = center.z + targetZ },
+    }
+  end
   local directions = batch.lanes[harbor]
   if not directions then
     directions = { west = { north = 1, south = 0 }, east = { north = 0, south = 0 } }
     batch.lanes[harbor] = directions
   end
-  local center = harbor.center
-  local east = position.x > center.x
   local lanes = east and directions.east or directions.west
   local north = lanes.north <= lanes.south
   local lane = north and "north" or "south"

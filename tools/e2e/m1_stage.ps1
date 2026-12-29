@@ -1,4 +1,4 @@
-function Confirm-M1Editor {
+function Confirm-M1Editor([switch]$AllowDirty) {
   function Read-Editor([string[]]$Arguments) {
     $result = & $CliPath --editor-instance $EditorInstance --timeout 60 --json @Arguments | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "编辑器调用失败 $Arguments" }
@@ -6,7 +6,7 @@ function Confirm-M1Editor {
   }
   $state = Read-Editor @("status")
   if (-not $state.edit_mode -or $state.in_game_runtime -or $state.editor_state -ne "idle" -or
-      (Read-Editor @("map", "dirty")).dirty -ne $false) {
+      (-not $AllowDirty -and (Read-Editor @("map", "dirty")).dirty -ne $false)) {
     throw "部署前需要编辑器空闲且地图已保存"
   }
   $binding = [ordered]@{}
@@ -82,8 +82,8 @@ end
   if ($LASTEXITCODE -ne 0) { throw "验收入口语法错误" }
 }
 
-function Install-M1Build([string]$Source) {
-  $map = Confirm-M1Editor
+function Install-M1Build([string]$Source, [switch]$Restore) {
+  $map = Confirm-M1Editor -AllowDirty:$Restore
   if ($map -cne $suite.map) { throw "地图切换为 $map" }
   Push-Location -LiteralPath $Source
   try {
@@ -101,6 +101,6 @@ function Install-M1Build([string]$Source) {
   } finally {
     Pop-Location
   }
-  if ((Confirm-M1Editor) -cne $map) { throw "部署后地图编号变化" }
+  if ((Confirm-M1Editor -AllowDirty:(-not $Restore)) -cne $map) { throw "部署后地图编号变化" }
   return [ordered]@{ map = $map; plan = $changes; editor_verified = $true }
 }
