@@ -70,15 +70,18 @@ flowchart TD
 
 ### 编辑态只读对账（#76）
 
-在 #75 交还宿主锁并获准回读后，核对绑定宿主、目标实例及空闲编辑态。用 `editor-cli --editor-instance <目标实例> --json exec --platform editor --expect-edit-mode --file tools/e2e/m3_commodity_audit.lua` 采集两份列表，保留完整同步回执为 `reply.json`。列表可能排除已下架项，空表、接口异常、异步或截断回执都无法确认绑定。
+持有宿主锁时，先核对工程绑定、目标草稿与空闲编辑态。用 `editor-cli --editor-instance <目标实例> --json exec --platform editor --expect-edit-mode --file tools/e2e/m3_commodity_audit.lua` 采集两份列表，保留完整同步回执为 `reply.json`。列表可能排除已下架项。空表、接口异常、异步或截断回执都无法确认绑定。
 
-离线登记凭据 `proof.json` 来自逐项配置记录，包含以下三个字段。两份 JSON 只保存在本次验收的私有证据目录。
+离线登记凭据 `proof.json` 取自逐项配置记录，与原始回执一同保存在私有证据目录。
 
-- `bindings` 按[业务编号](../common/domain/commerce_catalog.lua)逐项登记商品 `rawId` 和独立道具 `commodityId`。二者分别来自 `GoodsInfo.RawId` 和 `Commodity.Eid`，并与 `CommodityInfos` 中唯一的道具编号和每份 1 个交叉核对。禁止按名称、售价或列表顺序补配。
-- `coinIds` 按 `GOLD`、`GALLERY` 登记独立确认的 `BuyCoinId`。编辑态按实付价直接定价，`BuyCoinNum` 与道具 `Price` 均等于目录价，`Discount=1`。3,000 钻石直接填 88 金豆。运行时折后 `Price` 表仍待实测。
-- `permanentLimitType` 填经确认的永久限购周期整数。两种复活的总限购为 0，所有商品单次限购 1，独立道具关闭主动使用。十款皮肤的商品 `Icon` 逐键核对[图片清单](../common/assets/custom_image_manifest.lua)的 `icon_goods_skin_01` 至 `icon_goods_skin_10`。
+- `bindings` 按[业务编号](../common/domain/commerce_catalog.lua)登记创建时的商品 `rawId` 和独立道具 `commodityId`。分别以 `GoodsInfo.RawId` 和 `Commodity.Eid` 回查，核对 `CommodityInfos` 中唯一的道具编号和每份 1 个。禁止按名称、售价或列表顺序补配。
+- `commodityCurrencies` 按 `GOLD`、`GALLERY` 登记编辑态道具 `CurrencyType` 的实测货币 ID。首件在地图商城切换两种币种后按同一 Eid 复读。游戏态价格表另用 `Enums.CurrencyType` 作键。
+- 本图草稿选择 `priceSource = "commodity"`，省略 `coinIds`。24 项均须为货币购买，`BuyCoinId` 与 `BuyCoinNum` 同时为 0，`Discount=1`，再按唯一关联道具逐项核对币种与 `Price`。首件商品卡片显示 5 金豆，与道具实付价相符。3,000 钻石的道具实付价为 88 金豆。使用商品独立定价的凭据须另核 `coinIds` 和 `BuyCoinNum`。
+- `permanentLimitType` 由首件在「更多 → 商店管理」选择「永久」后按原 RawId 复读，单局为 1，永久为 0。两种复活总限购为 0。所有条目单次限购 1，道具关闭主动使用。皮肤商品 `Icon` 逐键核对[图片清单](../common/assets/custom_image_manifest.lua)中的十张商店预览图。
 
-在仓库根运行 `lua tools/e2e/m3_commodity_audit.lua <reply.json> <proof.json>`。仅全量匹配才输出 `bindings` 候选表，`visibility` 另记 `Visible`、`ShowInMall` 和 `Status`。人工复核后按实际环境登记至 `common/domain/commerce_bindings.lua`，用该环境的业务编号表注入 `cfg.catalogBindings`。编辑态公开结构未列 `ProductId`，未确认时保留 `nil`。当前待绑定宿主回读，商城显隐和平台交付待另验。
+在仓库根运行 `lua tools/e2e/m3_commodity_audit.lua <reply.json> <proof.json>`。仅全量匹配才输出 `bindings` 候选表，`visibility` 另记 `Visible`、`ShowInMall` 和 `Status`。商品桥优先取显式传入的 `cfg.catalogBindings`，否则取[同环境登记表](../common/domain/commerce_bindings.lua)。本次只登记 `studio_test`，正式 `ProductId` 待分配，`server_test` 与 `production` 分别留空。
+
+本图草稿保存后，24 条商品、24 件独立道具及默认分类的 24 条 `ShopItem` 引用一一对应。以 `CommodityKey` 核对 RawId，并复查每个商品的 `TabId`。本次保存后列表与单项均为 0。24 项 `Visible` 和 `ShowInMall` 均为真，编辑态 `Status=1`，面板显示待发布。运行时折后 `GoodsInfo.Price`、可售状态、默认商城显隐和平台交付仍待实测。
 
 ## 永久权益、双渠道竞态与礼包弹窗
 

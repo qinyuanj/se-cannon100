@@ -4,6 +4,7 @@
 local catalog = require("common.core.catalog")
 local constants = require("common.core.constants")
 local commerce_catalog = require("common.domain.commerce_catalog")
+local commerce_bindings = require("common.domain.commerce_bindings")
 local protocol = require("common.protocol.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
@@ -57,7 +58,8 @@ function commodity_bridge.new(profileBridge, config)
     or (profileBridge.isolation and profileBridge.isolation.environment)
     or (isStudio and "studio_test" or "server_test")
 
-  local envCatalog = build_runtime_catalog(environment, cfg.catalogBindings)
+  local bindings = cfg.catalogBindings or commerce_bindings[environment]
+  local envCatalog = build_runtime_catalog(environment, bindings)
   local ledger = entitlement_ledger.new({
     envCatalog = envCatalog,
     profileStore = profileBridge.store,

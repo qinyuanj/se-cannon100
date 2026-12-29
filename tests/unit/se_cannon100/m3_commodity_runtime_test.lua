@@ -8,6 +8,7 @@ local signal = require("tests.support.ordered_signal")
 
 local ENVIRONMENT = "offline_commodity"
 local originalBindings = catalog.ENVIRONMENT_BINDINGS[ENVIRONMENT]
+local defaults = require("common.domain.commerce_bindings")
 
 local function start_shop(goods, ...)
   local tasks = {}
@@ -64,6 +65,42 @@ end
 describe("M3 商品桥", function()
   after_each(function()
     catalog.ENVIRONMENT_BINDINGS[ENVIRONMENT] = originalBindings
+  end)
+
+  it("编辑器草稿的 24 组双编号仅在同环境缺省生效，保留真实的单件关联", function()
+    local _, bridge = start_shop({}, { environment = "studio_test" })
+    assert.is_true(commerce_catalog.validate_unique_bindings(bridge.envCatalog).ok)
+    for _, id in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
+      local registered = assert(defaults.studio_test[id], id)
+      local actual = bridge.envCatalog.items[id]
+      assert.is_string(registered.rawId)
+      assert.is_true(#registered.rawId > 0)
+      assert.is_true(registered.commodityId > 0)
+      assert.are.equal(registered.rawId, actual.rawId)
+      assert.are.equal(registered.commodityId, actual.commodityId)
+      assert.are.same({ { commodityId = registered.commodityId, commodityNum = 1 } }, registered.commodityInfos)
+      assert.are.same(registered.commodityInfos, actual.commodityInfos)
+      assert.is_nil(actual.productId)
+      assert.is_true(actual.visible)
+      assert.are.equal(0, actual.purchaseLimitType)
+    end
+    for _, environment in ipairs({ "server_test", "production" }) do
+      local _, isolated = start_shop({}, { environment = environment })
+      for _, id in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
+        assert.is_nil(isolated.envCatalog.items[id].rawId, id)
+        assert.is_nil(isolated.envCatalog.items[id].commodityId, id)
+      end
+    end
+  end)
+
+  it("显式传空表或局部登记表时，商品桥不补入同环境草稿", function()
+    local bindings, goods = commodity_fixture.shop_catalog()
+    local partial = start_shop(goods, { environment = "studio_test", catalogBindings = { skin_01 = bindings.skin_01 } })
+    assert.is_true(partial.skin_01.canOpenPanel)
+    assert.is_nil(partial.berry_50.rawId)
+    local empty = start_shop(goods, { environment = "studio_test", catalogBindings = {} })
+    assert.is_nil(empty.skin_01.rawId)
+    assert.is_false(empty.skin_01.canOpenPanel)
   end)
 
   it("默认构造按主档环境逐项核实 24 个业务编号与购买窗口", function()
