@@ -424,20 +424,8 @@ local DEFAULT_ITEMS = {
   [commerce_catalog.BUSINESS_IDS.SKIN_10] = make_skin_entry("skin_10", "努力号", 298, 9800, nil),
 }
 
-local function build_empty_env_bindings()
-  local map = {}
-  for _, businessId in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
-    map[businessId] = { rawId = nil, productId = nil, commodityId = nil, commodityInfos = {} }
-  end
-  return map
-end
-
--- 按环境登记的本图绑定表；正式编号未分配前显式留 nil 待核。
-commerce_catalog.ENVIRONMENT_BINDINGS = {
-  studio_test = build_empty_env_bindings(),
-  server_test = build_empty_env_bindings(),
-  production = build_empty_env_bindings(),
-}
+-- 两份目录共用同一环境登记表，未登记的编号在构建目录时保持 nil。
+commerce_catalog.ENVIRONMENT_BINDINGS = m0_catalog.ENVIRONMENT_BINDINGS
 
 local function is_non_empty_string(value)
   return type(value) == "string" and #value > 0
@@ -518,6 +506,7 @@ local function clone_item(base, envBinding, overrideBinding)
     commodityInfos = clone_commodity_infos(base.commodityInfos),
   }
 
+  local hasExplicitInfos = false
   local function apply_binding(binding)
     if type(binding) ~= "table" then
       return
@@ -532,6 +521,7 @@ local function clone_item(base, envBinding, overrideBinding)
       merged.commodityId = is_positive_integer(binding.commodityId) and binding.commodityId or nil
     end
     if binding.commodityInfos ~= nil then
+      hasExplicitInfos = true
       merged.commodityInfos = clone_commodity_infos(binding.commodityInfos)
     end
     if binding.purchaseLimitType ~= nil and math.type(binding.purchaseLimitType) == "integer" then
@@ -545,7 +535,8 @@ local function clone_item(base, envBinding, overrideBinding)
   apply_binding(envBinding)
   apply_binding(overrideBinding)
 
-  if #merged.commodityInfos == 0 and is_positive_integer(merged.commodityId) then
+  -- 兼容只登记道具号的旧绑定，显式给出的空清单保留为待核。
+  if not hasExplicitInfos and is_positive_integer(merged.commodityId) then
     merged.commodityInfos = {
       {
         commodityId = merged.commodityId,
@@ -770,50 +761,34 @@ function commerce_catalog.validate_unique_bindings(envCatalog)
     }
   end
 
-  local seenRawIds = {}
-  local seenProductIds = {}
+  -- GoodsPurchaseCompleted 只传一个 goodsId，草稿号和正式号必须跨列唯一。
+  local seenGoodsIds = {}
   local seenCommodityIds = {}
+  local function register(seen, field, value, businessId)
+    local first = seen[value]
+    if first and first ~= businessId then
+      conflicts[#conflicts + 1] = {
+        field = field,
+        value = value,
+        firstBusinessId = first,
+        duplicateBusinessId = businessId,
+      }
+    else
+      seen[value] = businessId
+    end
+  end
 
   for _, businessId in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
     local item = envCatalog.items[businessId]
     if item then
       if is_non_empty_string(item.rawId) then
-        if seenRawIds[item.rawId] then
-          conflicts[#conflicts + 1] = {
-            field = "rawId",
-            value = item.rawId,
-            firstBusinessId = seenRawIds[item.rawId],
-            duplicateBusinessId = businessId,
-          }
-        else
-          seenRawIds[item.rawId] = businessId
-        end
+        register(seenGoodsIds, "rawId", item.rawId, businessId)
       end
-
       if is_non_empty_string(item.productId) then
-        if seenProductIds[item.productId] then
-          conflicts[#conflicts + 1] = {
-            field = "productId",
-            value = item.productId,
-            firstBusinessId = seenProductIds[item.productId],
-            duplicateBusinessId = businessId,
-          }
-        else
-          seenProductIds[item.productId] = businessId
-        end
+        register(seenGoodsIds, "productId", item.productId, businessId)
       end
-
       if is_positive_integer(item.commodityId) then
-        if seenCommodityIds[item.commodityId] then
-          conflicts[#conflicts + 1] = {
-            field = "commodityId",
-            value = item.commodityId,
-            firstBusinessId = seenCommodityIds[item.commodityId],
-            duplicateBusinessId = businessId,
-          }
-        else
-          seenCommodityIds[item.commodityId] = businessId
-        end
+        register(seenCommodityIds, "commodityId", item.commodityId, businessId)
       end
     end
   end
