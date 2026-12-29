@@ -1,15 +1,34 @@
-# 统一门禁入口。pwsh -NoProfile -File tools/check.ps1 [-Page Unit] [-All] [-Fresh]
-# 输入未变的页面复用上次通过的结果。缺省跳过 slow 页，-All 包含它们，-Fresh 包含它们并忽略已有结果。
+# 统一门禁入口。pwsh -NoProfile -File tools/check.ps1 [-Page Unit] [-Tier l0,l1] [-All] [-Fresh]
+# 输入未变的页面复用上次通过的结果。缺省跳过 slow 页，-Tier 按层级筛选，-All 包含慢页，-Fresh 忽略已有结果（无 -Tier/-Page 时包含慢页）。
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [ValidatePattern('^[A-Za-z]*$')]
   [string]$Page,
+  [string[]]$Tier,
   [switch]$All,
   [switch]$Fresh,
   [string]$WikiDir = "$PSScriptRoot/agnesse"
 )
 
 $ErrorActionPreference = "Stop"
+$validTiers = @('l0', 'l1', 'l2', 'l2.5', 'l3')
+$wantedTiers = @()
+if ($Tier) {
+  $wantedTiers = @(
+    $Tier |
+      ForEach-Object { $_ -split ',' } |
+      ForEach-Object { $_.Trim().ToLowerInvariant() } |
+      Where-Object { $_ -ne '' } |
+      Select-Object -Unique
+  )
+  if ($wantedTiers.Count -eq 0) { throw "参数错误：-Tier 不能为空" }
+  $invalidTiers = @($wantedTiers | Where-Object { $_ -notin $validTiers })
+  if ($invalidTiers.Count -gt 0) {
+    throw "无效层级 $($invalidTiers -join '、')，合法值：$($validTiers -join '、')"
+  }
+}
+if ($Page -and $wantedTiers.Count -gt 0) { throw "参数冲突：-Page 与 -Tier 不能同时使用" }
+if ($All -and $wantedTiers.Count -gt 0) { throw "参数冲突：-All 与 -Tier 不能同时使用" }
 $repo = (Resolve-Path "$PSScriptRoot/..").ProviderPath
 $wiki = (Resolve-Path $WikiDir).ProviderPath
 $agnesseCommit = "13961544a8352622a6d740254d67efbeba3da14c"
@@ -45,20 +64,80 @@ if (-not (Test-Path -LiteralPath "$agnesse/agnesse.jar")) {
   & "$PSScriptRoot/agnesse/build.ps1" -Commit $agnesseCommit -Destination $agnesse -JavaHome $javaHome
 }
 
-$pages = @(Get-ChildItem -LiteralPath "$wiki/AgNesseRoot/Gates" -Filter *.md)
-$skipped = if ($All -or $Fresh -or $Page) { @() } else {
-  @($pages | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match '"tags":\s*\[[^\]]*"slow"' } | ForEach-Object BaseName)
+function Get-GateTags([string]$Path) {
+  $raw = Get-Content -Raw -LiteralPath $Path
+  $start = 0
+  while ($start -lt $raw.Length -and [char]::IsWhiteSpace($raw[$start])) { $start++ }
+  if ($start -ge $raw.Length -or $raw[$start] -ne '{') {
+    throw "门禁页面 $Path 缺少开头的 JSON 头"
+  }
+  $depth = 0
+  $inString = $false
+  $escape = $false
+  $end = -1
+  for ($i = $start; $i -lt $raw.Length; $i++) {
+    $ch = $raw[$i]
+    if ($inString) {
+      if ($escape) { $escape = $false }
+      elseif ($ch -eq '\') { $escape = $true }
+      elseif ($ch -eq '"') { $inString = $false }
+    } else {
+      if ($ch -eq '"') { $inString = $true }
+      elseif ($ch -eq '{') { $depth++ }
+      elseif ($ch -eq '}') {
+        $depth--
+        if ($depth -eq 0) { $end = $i; break }
+      }
+    }
+  }
+  if ($end -lt 0) { throw "门禁页面 $Path 的 JSON 头未闭合" }
+  $header = $raw.Substring($start, $end - $start + 1)
+  try {
+    $meta = $header | ConvertFrom-Json -ErrorAction Stop
+  } catch {
+    throw "门禁页面 $Path 的 JSON 头解析失败：$($_.Exception.Message)"
+  }
+  if ($null -eq $meta -or $null -eq $meta.tags) { return @() }
+  return @($meta.tags | Where-Object { $null -ne $_ } | ForEach-Object { "$($_)".ToLowerInvariant() })
 }
-$expected = @($pages | ForEach-Object BaseName | Where-Object { $_ -notin $skipped })
-if ($Page) { $expected = @($expected | Where-Object { $_ -eq $Page }) }
-if ($expected.Count -eq 0) { throw "没有门禁页面 $Page" }
+
+$pages = @(Get-ChildItem -LiteralPath "$wiki/AgNesseRoot/Gates" -Filter *.md | Sort-Object BaseName)
+$pageMeta = @($pages | ForEach-Object {
+  [pscustomobject]@{
+    File = $_
+    Name = $_.BaseName
+    Tags = @(Get-GateTags $_.FullName)
+  }
+})
+
+$skipped = @()
+if ($Page) {
+  $expected = @($pageMeta | Where-Object { $_.Name -eq $Page } | ForEach-Object Name)
+  if ($expected.Count -eq 0) { throw "没有门禁页面 $Page" }
+} elseif ($wantedTiers.Count -gt 0) {
+  $expected = @($pageMeta | Where-Object {
+    $tags = $_.Tags
+    @($wantedTiers | Where-Object { $_ -in $tags }).Count -gt 0
+  } | ForEach-Object Name)
+  if ($expected.Count -eq 0) { throw "没有匹配层级 $($wantedTiers -join '、') 的门禁页面" }
+} elseif ($All -or $Fresh) {
+  $expected = @($pageMeta | ForEach-Object Name)
+} else {
+  $skipped = @($pageMeta | Where-Object { 'slow' -in $_.Tags } | ForEach-Object Name)
+  $expected = @($pageMeta | Where-Object { $_.Name -notin $skipped } | ForEach-Object Name)
+  if ($expected.Count -eq 0) { throw "没有可运行的默认门禁页面" }
+}
 $target = if ($Page) { "Gates.$($expected[0])?test" } else { "Gates?suite" }
 
 $run = Join-Path $repo "tmp/agnesse/$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $run | Out-Null
 # AgNesse 会在 wiki 旁写 .agnesse/，用副本运行可避免并发争写和污染工作区。
 Copy-Item -LiteralPath "$wiki/AgNesseRoot" -Destination $run -Recurse
-foreach ($name in $skipped) { Remove-Item -LiteralPath "$run/AgNesseRoot/Gates/$name.md" }
+foreach ($meta in $pageMeta) {
+  if ($meta.Name -notin $expected) {
+    Remove-Item -LiteralPath "$run/AgNesseRoot/Gates/$($meta.File.Name)"
+  }
+}
 
 $settings = @{
   JAVA_HOME_21_X64 = $javaHome; SE_AGNESSE_SLIM = "$agnesse/slim.py"; SE_AGNESSE_RUN = $run; SE_AGNESSE_REPO = $repo

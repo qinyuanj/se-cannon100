@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l0"],
   "help": "L0 EmmyLua 诊断基线（仅依赖三端源码与诊断器入口）",
   "prune": false
 }

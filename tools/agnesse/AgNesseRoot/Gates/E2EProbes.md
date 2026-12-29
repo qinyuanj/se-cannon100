@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l2"],
   "help": "L2 轻量 E2E 探针离线单测",
   "prune": false
 }

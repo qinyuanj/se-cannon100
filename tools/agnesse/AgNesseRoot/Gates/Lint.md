@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l0"],
   "help": "L0 全仓 Lua 语法与 Luacheck 零告警检查",
   "prune": false
 }

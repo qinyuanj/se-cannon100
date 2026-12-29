@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l2.5"],
   "help": "L2.5 TLA+ 玩法模型与负例自测（TLC 导出表未变时命中二级缓存）",
   "prune": false
 }

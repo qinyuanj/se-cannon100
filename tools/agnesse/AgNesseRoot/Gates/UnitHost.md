@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l2"],
   "help": "L2 宿主集成、全外观与百船客户端离线用例",
   "prune": false
 }
