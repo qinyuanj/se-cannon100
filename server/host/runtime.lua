@@ -206,7 +206,7 @@ function runtime.start(hooks, bootContextInput)
     pickups = fighting and fighting.pickups,
     syncStats = { listeners = 0, weapons = 0, areas = 0 },
     autoAimLog = {},
-    autoAimLogEnabled = isStudio,
+    autoAimLogEnabled = false,
     hooks = activeHooks,
     playersByAccount = {},
     pendingConnections = {},
@@ -922,7 +922,7 @@ function runtime.start(hooks, bootContextInput)
       return connect_player_admitted(player, relay, instance.connectionSeq)
     end
     local existingPending = instance.pendingConnections[accountKey]
-    if existingPending and existingPending.player == player and existingPending.verified == true
+    if not relay and existingPending and existingPending.player == player and existingPending.verified == true
       and instance.verifiedConnections[player] == existingPending.generation then
       return { action = "already_verified", accountKey = accountKey, generation = existingPending.generation }
     end

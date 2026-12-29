@@ -81,7 +81,7 @@ function boot_context.probe(gameObject)
     services = {},
   }
   local boundHost = game
-  if target ~= nil and boundHost ~= nil and target == boundHost then
+  if target ~= nil and boundHost ~= nil and rawequal(target, boundHost) then
     trustedIdentities[context] = {
       isStudio = isStudio,
       hostIdentity = hostIdentity,
@@ -134,7 +134,7 @@ function boot_context.resolve(context, gameObject)
   end
   if type(context) == "table" then
     local boundHost = game
-    if gameObject ~= nil and boundHost ~= nil and gameObject == boundHost then
+    if gameObject ~= nil and boundHost ~= nil and rawequal(gameObject, boundHost) then
       return boot_context.probe(gameObject)
     end
     return untrusted_context_copy(context)

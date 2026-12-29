@@ -98,13 +98,13 @@ function release_manifest.digest_source_text(text)
   return string.format("%08x", fnv1a(normalize_source_text(text)))
 end
 
--- 三份策划表与编辑器场景预设回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
+-- 三份策划表与编辑器场景/实机回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
 -- 由离线测试重算比对。场景回执仅冻结聚合基线（92 预设/16 根/2126 对象），不伪造逐预设明细。
 release_manifest.SOURCE_DOCUMENT_VERSIONS = {
   ["docs/game-spec.md"] = "6b29a07c",
   ["docs/monetization.md"] = "7f298ae1",
   ["docs/assets-and-map.md"] = "65c00bf6",
-  ["docs/m3-scene-receipt.json"] = "6e8db287",
+  ["docs/m3-scene-receipt.json"] = "2f4f586b",
 }
 
 release_manifest.SCENE_RECEIPT_BASELINE = {

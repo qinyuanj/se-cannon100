@@ -99,6 +99,7 @@ describe("永久自瞄索敌与 PostSimulation 发射", function()
       composeHooks = true, leaseTtlSeconds = 30,
       onControlInput = function() controls = controls + 1 end,
     })
+    bus.server.autoAimLogEnabled = true
     local store = bus.bridge.store
     local callsBefore = #bus.backendFixture.calls
     debug.sethook(function() error("旧服冷却回归超出指令上限", 0) end, "", 100000)

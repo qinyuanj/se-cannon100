@@ -73,12 +73,26 @@ end
 
 function BridgeMethods:load(nowSeconds)
   self.loadCount = self.loadCount + 1
+  if not self.testEntriesEnabled and self.isStudio then
+    for key in pairs(self.schema) do
+      pcall(function()
+        self.configService:ClearTestingValue(key)
+      end)
+    end
+  end
   self.lastLoad = self.guard:load(nowSeconds)
   return self.lastLoad
 end
 
 function BridgeMethods:refresh(nowSeconds)
   self.refreshCount = self.refreshCount + 1
+  if not self.testEntriesEnabled and self.isStudio then
+    for key in pairs(self.schema) do
+      pcall(function()
+        self.configService:ClearTestingValue(key)
+      end)
+    end
+  end
   self.lastRefresh = self.guard:refresh(nowSeconds)
   return self.lastRefresh
 end

@@ -629,6 +629,12 @@ function BridgeMethods:get_queue_stats()
   return stats
 end
 
+function BridgeMethods:set_run_id(runId)
+  if type(runId) == "string" and #runId > 0 then
+    self.aggregator._runId = runId
+  end
+end
+
 local function wrap_hook(hooks, name, wrapper)
   local base = hooks[name]
   hooks[name] = wrapper(base)

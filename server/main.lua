@@ -81,19 +81,6 @@ composedHooks.onSimulationStep = function(runtimeInstance, deltaTimeSim)
   end
 end
 
-local instance = runtime.start(composedHooks, bootContext)
-shipBody:set_on_after_step(function(stepResult, runtimeInstance)
-  routeTracker:handle_after_step(stepResult, runtimeInstance)
-end)
-local shutdownBridge = shutdown_bridge.new({
-  game = bootContext.gameObject,
-  bootContext = bootContext,
-  runtime = instance,
-  profileBridge = profileBridge,
-  runId = instance.banner.runId,
-})
-local shutdownAttach = shutdownBridge:attach()
-local startupHealth = shutdownBridge:get_startup_health()
 local configBridgeRef = nil
 composedHooks.getConfigValue = function(key, fallback)
   if configBridgeRef ~= nil then
@@ -113,10 +100,23 @@ configBridge:load(bootContext:now_seconds())
 local telemetryBridge = telemetry_bridge.new({
   game = bootContext.gameObject,
   buildTag = constants.BUILD_TAG,
-  runId = instance.banner.runId,
   scene = "place:" .. tostring(bootContext:place_id() or "m0_map"),
 })
 telemetry_bridge.install_runtime_hooks(telemetryBridge, composedHooks)
+local instance = runtime.start(composedHooks, bootContext)
+telemetryBridge:set_run_id(instance.banner.runId)
+shipBody:set_on_after_step(function(stepResult, runtimeInstance)
+  routeTracker:handle_after_step(stepResult, runtimeInstance)
+end)
+local shutdownBridge = shutdown_bridge.new({
+  game = bootContext.gameObject,
+  bootContext = bootContext,
+  runtime = instance,
+  profileBridge = profileBridge,
+  runId = instance.banner.runId,
+})
+local shutdownAttach = shutdownBridge:attach()
+local startupHealth = shutdownBridge:get_startup_health()
 shutdown_bridge.install_lifecycle(composedHooks, {
   telemetryBridge = telemetryBridge,
   configBridge = configBridge,
