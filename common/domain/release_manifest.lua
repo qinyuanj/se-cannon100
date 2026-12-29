@@ -13,6 +13,12 @@ local default_commerce_catalog = require("common.domain.commerce_catalog")
 local default_commerce_bindings = require("common.domain.commerce_bindings")
 local default_rewards = require("common.domain.rewards")
 local default_activity_catalog = require("common.domain.activity_catalog")
+local default_ballistics = require("common.domain.ballistics")
+local default_scene_config = require("common.domain.scene_config")
+local default_route_config = require("common.domain.route_config")
+local default_harbor_geometry = require("common.domain.harbor_geometry")
+local default_history_rank_schema = require("common.domain.history_rank_schema")
+local default_repair_ledger = require("common.domain.repair_ledger")
 
 local release_manifest = {}
 
@@ -74,6 +80,32 @@ local function fnv1a(text, seed)
   end
   return hash
 end
+
+local function normalize_source_text(text)
+  return (tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"))
+end
+
+function release_manifest.digest_source_text(text)
+  return string.format("%08x", fnv1a(normalize_source_text(text)))
+end
+
+-- 三份策划表与编辑器场景预设回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
+-- 由离线测试重算比对。场景回执仅冻结聚合基线（92 预设/16 根/2126 对象），不伪造逐预设明细。
+release_manifest.SOURCE_DOCUMENT_VERSIONS = {
+  ["docs/game-spec.md"] = "6b29a07c",
+  ["docs/monetization.md"] = "7f298ae1",
+  ["docs/assets-and-map.md"] = "65c00bf6",
+  ["docs/m3-scene-receipt.json"] = "6e8db287",
+}
+
+release_manifest.SCENE_RECEIPT_BASELINE = {
+  source = "docs/m3-scene-receipt.json",
+  prefabs = 92,
+  roots = 16,
+  objects = 2126,
+  islands = 5,
+  harbors = 4,
+}
 
 local function copy_value(value)
   if type(value) ~= "table" then
@@ -166,9 +198,8 @@ local function is_valid_version_value(kind, value)
   return false
 end
 
--- 运行时迁移清单条目（common/assets/migrated_manifest.lua）与 docs/m3-handoff.md 的编辑器场景预设口径
--- （92 预设/16 根/2126 对象）不同；本指纹只覆盖运行时实际使用的迁移条目完整内容，不冒称覆盖编辑器场景。
--- 三份策划表文档无法在 Lua 运行时直接读取，不伪造文档摘要；规则内容指纹作为版本依据并保留基线引用。
+-- 运行时迁移清单条目内容与 docs/m3-handoff.md 固定的编辑器场景预设聚合回执（92 预设/16 根/2126 对象）
+-- 及三份策划表来源摘要一并纳入 preset；回执只登记聚合基线，不伪造逐预设明细。
 function release_manifest.compute_preset_version(manifest)
   local source = type(manifest) == "table" and manifest or migrated_manifest.get_manifest()
   local entries = type(source.entries) == "table" and source.entries or {}
@@ -186,6 +217,8 @@ function release_manifest.compute_preset_version(manifest)
   end)
   local schemaVersion = source.schemaVersion or migrated_manifest.SCHEMA_VERSION
   local canonical = tostring(schemaVersion) .. "|" .. tostring(#ordered) .. "|" .. canonical_value(ordered)
+    .. "|" .. canonical_value(release_manifest.SOURCE_DOCUMENT_VERSIONS)
+    .. "|" .. canonical_value(release_manifest.SCENE_RECEIPT_BASELINE)
   return tostring(schemaVersion) .. ":" .. string.format("%08x", fnv1a(canonical))
 end
 
@@ -210,6 +243,12 @@ function release_manifest.collect_design_snapshot(sources)
   local commerce_bindings = src.commerce_bindings or default_commerce_bindings
   local rewards = src.rewards or default_rewards
   local activity_catalog = src.activity_catalog or default_activity_catalog
+  local ballistics = src.ballistics or default_ballistics
+  local scene_config = src.scene_config or default_scene_config
+  local route_config = src.route_config or default_route_config
+  local harbor_geometry = src.harbor_geometry or default_harbor_geometry
+  local history_rank_schema = src.history_rank_schema or default_history_rank_schema
+  local repair_ledger = src.repair_ledger or default_repair_ledger
   local snapshot = {
     growth = {},
     equipment = {},
@@ -220,11 +259,26 @@ function release_manifest.collect_design_snapshot(sources)
     commerce_bindings = copy_value(commerce_bindings),
     rewards = {},
     activity_catalog = snapshot_public_module(activity_catalog),
+    growth_behavior = {},
+    ballistics_behavior = {},
+    scene = {},
+    route = {},
+    harbor_geometry = {},
+    history_rank_behavior = {},
+    repair_ledger_behavior = {},
     growth_public = snapshot_public_module(growth_rules),
     equipment_public = snapshot_public_module(equipment_rules),
     ship_stats_public = snapshot_public_module(ship_stats),
     weapons_public = snapshot_public_module(weapons),
     rewards_public = snapshot_public_module(rewards),
+    ballistics_public = snapshot_public_module(ballistics),
+    scene_config_public = snapshot_public_module(scene_config),
+    route_config_public = snapshot_public_module(route_config),
+    harbor_geometry_public = snapshot_public_module(harbor_geometry),
+    history_rank_schema = snapshot_public_module(history_rank_schema),
+    repair_ledger = snapshot_public_module(repair_ledger),
+    source_documents = copy_value(release_manifest.SOURCE_DOCUMENT_VERSIONS),
+    scene_receipt_baseline = copy_value(release_manifest.SCENE_RECEIPT_BASELINE),
   }
 
   for level = 1, growth_rules.MAX_LEVEL do
@@ -529,6 +583,135 @@ function release_manifest.collect_design_snapshot(sources)
       end
     end
   end
+
+  local function fixed_rng(index, maximum)
+    local span = maximum - index + 1
+    if span <= 1 then
+      return index
+    end
+    return index + ((index * 13 + 5) % span)
+  end
+  local representativeSkills = { 1, 10, 23, 19, 20, 27, 28 }
+  for _, level in ipairs({ 2, 5, 10, 20, 32 }) do
+    local skills = {}
+    for index = 1, math.min(#representativeSkills, level - 1) do
+      skills[index] = representativeSkills[index]
+    end
+    local value = { level = level, xpQuarters = 37 * level, skills = skills, choices = {} }
+    local penalty = growth_rules.apply_death_penalty(value, fixed_rng)
+    local replayState, replayDelta = growth_rules.replay_penalty_xp(value, 25 * level, nil)
+    local granted = growth_rules.grant_xp(value, 73 * level, fixed_rng)
+    local fraction = growth_rules.grant_xp_fraction(value, 1, 2, fixed_rng)
+    snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
+      level = level,
+      input = copy_value(value),
+      penalty = penalty,
+      replay = {
+        state = replayState,
+        delta = replayDelta,
+      },
+      grantXp = granted,
+      grantXpFraction = fraction,
+    }
+  end
+  for _, skills in ipairs({ {}, { 1 }, { 1, 10, 23 }, { 1, 10, 23, 19, 20, 27 } }) do
+    snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
+      kind = "deal",
+      skills = copy_value(skills),
+      choices = growth_rules.deal({ skills = copy_value(skills), choices = {} }, fixed_rng),
+    }
+  end
+
+  local probeSalvoCannon = {
+    kind = "salvo", id = "probe-cannon", voyageId = "probe-voyage", firedAt = 100,
+    weapon = "cannon", ammo = "standard", side = "left", hullTier = 4, scale = 1,
+    shipPosition = { x = 0, y = 0, z = 0 }, shipHeadingDeg = 30,
+    origin = { x = 1, y = 2, z = 3 }, target = { x = 40, y = 2, z = -20 },
+    duration = 2, inFlight = { 1, 2, 3 }, radius = 2,
+  }
+  local probeSalvoTorpedo = copy_value(probeSalvoCannon)
+  probeSalvoTorpedo.id, probeSalvoTorpedo.weapon = "probe-torpedo", "torpedo"
+  probeSalvoTorpedo.inFlight = { 1, 2 }
+  for _, fraction in ipairs({ 0, 0.25, 0.5, 0.75, 1 }) do
+    snapshot.ballistics_behavior[#snapshot.ballistics_behavior + 1] = {
+      kind = "arc", fraction = fraction, value = ballistics.cannon_arc(fraction),
+    }
+  end
+  for _, salvo in ipairs({ probeSalvoCannon, probeSalvoTorpedo }) do
+    for index = 1, #salvo.inFlight do
+      local ox, oy, oz = ballistics.projectile_offset(salvo, index)
+      snapshot.ballistics_behavior[#snapshot.ballistics_behavior + 1] = {
+        kind = "offset", salvo = salvo.id, index = index, x = ox, y = oy, z = oz,
+      }
+      for _, now in ipairs({ 100, 101, 102 }) do
+        snapshot.ballistics_behavior[#snapshot.ballistics_behavior + 1] = {
+          kind = "sample", salvo = salvo.id, index = index, now = now,
+          value = ballistics.sample(salvo, index, now),
+        }
+      end
+    end
+  end
+
+  local scene = scene_config.get_scene()
+  snapshot.scene[#snapshot.scene + 1] = scene
+  local defaultRoute = route_config.get_default_route()
+  local routeValid, routeReason = route_config.validate_route(defaultRoute)
+  snapshot.route = {
+    defaultRoute = defaultRoute,
+    approach = route_config.get_approach(),
+    valid = routeValid,
+    reason = routeReason,
+  }
+  local harbor = type(scene) == "table" and scene.harbor or nil
+  if type(harbor) == "table" and type(harbor.center) == "table" then
+    local center = harbor.center
+    local probes = {
+      { x = center.x, y = 0, z = center.z },
+      { x = center.x + 60, y = 0, z = center.z },
+      { x = center.x, y = 0, z = center.z + 60 },
+    }
+    for index, point in ipairs(probes) do
+      snapshot.harbor_geometry[#snapshot.harbor_geometry + 1] = {
+        kind = "in_harbor", index = index, value = harbor_geometry.in_harbor(harbor, point),
+      }
+    end
+    for index = 1, #probes - 1 do
+      local lo, hi = harbor_geometry.harbor_interval(harbor, probes[index], probes[index + 1])
+      snapshot.harbor_geometry[#snapshot.harbor_geometry + 1] = {
+        kind = "interval", index = index, lo = lo, hi = hi,
+      }
+    end
+  end
+
+  local rankStats = history_rank_schema.new_history_stats({
+    revision = 7, totalKills = 5, totalDeaths = 2, maxBounty = 40, totalBounty = 100,
+  })
+  local rankSteps = {
+    observe = history_rank_schema.observe_bounty(rankStats, 75),
+    killBounty = history_rank_schema.record_kill_bounty(rankStats, 25, "kill"),
+    kill = history_rank_schema.record_kill(rankStats, 1),
+    death = history_rank_schema.record_death(rankStats, 1),
+  }
+  snapshot.history_rank_behavior = {
+    steps = rankSteps,
+    stats = history_rank_schema.clone_history_stats(rankStats),
+    boards = history_rank_schema.extract_board_values(rankStats),
+    metadata = history_rank_schema.build_write_metadata(9, "net_kills", "probe-account"),
+  }
+
+  local statuses = {}
+  for _, status in pairs(repair_ledger.STATUS or {}) do
+    statuses[#statuses + 1] = status
+  end
+  table.sort(statuses)
+  for _, from in ipairs(statuses) do
+    for _, to in ipairs(statuses) do
+      snapshot.repair_ledger_behavior[#snapshot.repair_ledger_behavior + 1] = {
+        from = from, to = to, allowed = repair_ledger.can_transition(from, to) == true,
+      }
+    end
+  end
+  snapshot.repair_ledger_behavior.compensationId = repair_ledger.make_compensation_op_id("probe-1")
 
   return snapshot
 end

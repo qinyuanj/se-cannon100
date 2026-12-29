@@ -13,6 +13,10 @@ local bounty_rules = require("common.domain.bounty_rules")
 local commerce_catalog_rules = require("common.domain.commerce_catalog")
 local commerce_bindings_rules = require("common.domain.commerce_bindings")
 local rewards_rules = require("common.domain.rewards")
+local ballistics_rules = require("common.domain.ballistics")
+local scene_config_rules = require("common.domain.scene_config")
+local json = require("dkjson")
+local fs_fixture = require("tests.support.fs_fixture")
 
 local function kinds_of(versions)
   local kinds = {}
@@ -264,6 +268,181 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     local changedSnapshot = release_manifest.collect_design_snapshot({ commerce_bindings = changedBindings })
     assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedSnapshot))
     assert.are.equal(official_catalog.CATALOG_VERSION, release_manifest.get_versions().catalog)
+  end)
+
+  it("design 行为指纹覆盖 growth 惩罚/补发/发放与 ballistics/scene_config 等真实规则源，行为变化即变化", function()
+    local function copy_module(module)
+      local copy = {}
+      for key, value in pairs(module) do
+        copy[key] = value
+      end
+      return copy
+    end
+    local baseSnapshot = release_manifest.collect_design_snapshot()
+    local baseVersion = release_manifest.compute_design_version(baseSnapshot)
+    assert.are.equal(release_manifest.get_versions().design, baseVersion)
+    assert.is_true(#baseSnapshot.growth_behavior >= 9)
+    assert.is_true(#baseSnapshot.ballistics_behavior > 0)
+    assert.are.same(scene_config_rules.get_scene(), baseSnapshot.scene[1])
+    assert.is_true(baseSnapshot.route.valid)
+    assert.is_true(#baseSnapshot.harbor_geometry > 0)
+    assert.is_true(#baseSnapshot.repair_ledger_behavior > 0)
+    assert.is_table(baseSnapshot.history_rank_behavior.boards)
+
+    local penaltyGrowth = copy_module(growth_rules)
+    penaltyGrowth.apply_death_penalty = function(value, rng)
+      local result = growth_rules.apply_death_penalty(value, rng)
+      if type(result) == "table" and type(result.growth) == "table" and result.growth.level > 1 then
+        local changed = deep_copy(result)
+        changed.growth.level = math.max(1, changed.growth.level - 1)
+        return changed
+      end
+      return result
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ growth = penaltyGrowth })
+      )
+    )
+
+    local replayGrowth = copy_module(growth_rules)
+    replayGrowth.replay_penalty_xp = function(before, quarters, maxLevel)
+      local state, delta = growth_rules.replay_penalty_xp(before, quarters, maxLevel)
+      return state, (tonumber(delta) or 0) + 1
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ growth = replayGrowth })
+      )
+    )
+
+    local grantGrowth = copy_module(growth_rules)
+    grantGrowth.grant_xp = function(value, quarters, rng, maxLevel)
+      local result = growth_rules.grant_xp(value, quarters, rng, maxLevel)
+      if type(result) == "table" and type(result.growth) == "table" then
+        local changed = deep_copy(result)
+        changed.growth.xpQuarters = changed.growth.xpQuarters + 1
+        return changed
+      end
+      return result
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ growth = grantGrowth })
+      )
+    )
+
+    local changedBallistics = copy_module(ballistics_rules)
+    changedBallistics.cannon_arc = function(fraction)
+      return ballistics_rules.cannon_arc(fraction) + 0.25
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ ballistics = changedBallistics })
+      )
+    )
+
+    local changedScene = copy_module(scene_config_rules)
+    local sceneCopy = deep_copy(scene_config_rules.get_scene())
+    sceneCopy.__fingerprintProbe = "changed"
+    changedScene.get_scene = function()
+      return deep_copy(sceneCopy)
+    end
+    assert.are_not.equal(
+      baseVersion,
+      release_manifest.compute_design_version(
+        release_manifest.collect_design_snapshot({ scene_config = changedScene })
+      )
+    )
+  end)
+
+  it("营销/玩法/资产文档与场景回执摘要冻结：离线重算一致，聚合基线与回执实际值一致且纳入 preset 与 design", function()
+    local function offline_digest(text)
+      local normalized = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+      local hash = 2166136261
+      for index = 1, #normalized do
+        hash = (hash ~ string.byte(normalized, index)) & 0xFFFFFFFF
+        hash = (hash * 16777619) & 0xFFFFFFFF
+      end
+      return string.format("%08x", hash)
+    end
+    local function read(rel)
+      local body = fs_fixture.slurp(fs_fixture.repo_root() .. "/" .. rel)
+      assert(body, "missing committed source: " .. rel)
+      return body
+    end
+    local docs = release_manifest.SOURCE_DOCUMENT_VERSIONS
+    local expectedDocs = {
+      ["docs/game-spec.md"] = true,
+      ["docs/monetization.md"] = true,
+      ["docs/assets-and-map.md"] = true,
+      ["docs/m3-scene-receipt.json"] = true,
+    }
+    local docCount = 0
+    for rel, expected in pairs(docs) do
+      docCount = docCount + 1
+      assert.is_true(expectedDocs[rel] == true, rel)
+      local body = read(rel)
+      assert.are.equal(expected, offline_digest(body), rel)
+      assert.are.equal(expected, release_manifest.digest_source_text(body), rel)
+    end
+    assert.are.equal(4, docCount)
+
+    local receipt = assert(json.decode(read("docs/m3-scene-receipt.json")))
+    local baseline = release_manifest.SCENE_RECEIPT_BASELINE
+    assert.are.equal("docs/m3-scene-receipt.json", baseline.source)
+    assert.are.equal(92, baseline.prefabs)
+    assert.are.equal(16, baseline.roots)
+    assert.are.equal(2126, baseline.objects)
+    assert.are.equal(5, baseline.islands)
+    assert.are.equal(4, baseline.harbors)
+    assert.are.equal(baseline.prefabs, receipt.applied.prefabs)
+    assert.are.equal(baseline.roots, receipt.applied.roots)
+    assert.are.equal(baseline.objects, receipt.applied.objects)
+    assert.are.equal(baseline.islands, receipt.geometry.islands)
+    assert.are.equal(baseline.harbors, receipt.geometry.harbors)
+
+    local originalDocs = deep_copy(release_manifest.SOURCE_DOCUMENT_VERSIONS)
+    local originalBaseline = deep_copy(release_manifest.SCENE_RECEIPT_BASELINE)
+    local basePreset = release_manifest.compute_preset_version()
+    local baseDesign = release_manifest.compute_design_version(release_manifest.collect_design_snapshot())
+    local ok, err = pcall(function()
+      release_manifest.SOURCE_DOCUMENT_VERSIONS["docs/game-spec.md"] = "00000000"
+      assert.are_not.equal(basePreset, release_manifest.compute_preset_version())
+      assert.are_not.equal(
+        baseDesign,
+        release_manifest.compute_design_version(release_manifest.collect_design_snapshot())
+      )
+      release_manifest.SOURCE_DOCUMENT_VERSIONS["docs/game-spec.md"] = originalDocs["docs/game-spec.md"]
+      release_manifest.SCENE_RECEIPT_BASELINE.objects = baseline.objects + 1
+      assert.are_not.equal(basePreset, release_manifest.compute_preset_version())
+      assert.are_not.equal(
+        baseDesign,
+        release_manifest.compute_design_version(release_manifest.collect_design_snapshot())
+      )
+    end)
+    for key in pairs(release_manifest.SOURCE_DOCUMENT_VERSIONS) do
+      release_manifest.SOURCE_DOCUMENT_VERSIONS[key] = nil
+    end
+    for key, value in pairs(originalDocs) do
+      release_manifest.SOURCE_DOCUMENT_VERSIONS[key] = value
+    end
+    for key in pairs(release_manifest.SCENE_RECEIPT_BASELINE) do
+      release_manifest.SCENE_RECEIPT_BASELINE[key] = nil
+    end
+    for key, value in pairs(originalBaseline) do
+      release_manifest.SCENE_RECEIPT_BASELINE[key] = value
+    end
+    assert.is_true(ok, tostring(err))
+    assert.are.equal(basePreset, release_manifest.compute_preset_version())
+    assert.are.equal(
+      baseDesign,
+      release_manifest.compute_design_version(release_manifest.collect_design_snapshot())
+    )
   end)
 
   it("清单指纹确定可复现，任一版本类变化都会改变指纹", function()

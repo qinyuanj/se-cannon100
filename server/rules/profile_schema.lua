@@ -980,11 +980,22 @@ local function normalize_activity(state)
 end
 
 function profile_schema.upgrade_profile(record)
+  if type(record) ~= "table" then
+    return nil, profile_schema.CANCEL_REASON.INVALID_PROFILE
+  end
   local draft = profile_schema.deep_copy(record, true)
   normalize_stored_sequences(draft)
   local valid, reason = profile_schema.validate_profile(draft)
   if not valid then
-    return nil, reason
+    local compatible = schema_compat.migrate_profile(record)
+    if not compatible.ok or type(compatible.profile) ~= "table" then
+      if compatible.reason == schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION then
+        return nil, profile_schema.CANCEL_REASON.UNSUPPORTED_SCHEMA_VERSION
+      end
+      return nil, reason or compatible.reason
+    end
+    draft = profile_schema.deep_copy(compatible.profile, true)
+    normalize_stored_sequences(draft)
   end
 
   if draft.schemaVersion == profile_schema.LEGACY_SCHEMA_VERSION then

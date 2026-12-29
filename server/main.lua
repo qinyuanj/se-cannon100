@@ -93,22 +93,7 @@ local shutdownBridge = shutdown_bridge.new({
   runId = instance.banner.runId,
 })
 local shutdownAttach = shutdownBridge:attach()
-local startupHealth = {
-  ok = true,
-  shutdownBound = true,
-  restartBound = true,
-  reasons = {},
-}
-if type(shutdownAttach) == "table" and shutdownAttach.ok == false then
-  startupHealth.ok = false
-  startupHealth.shutdownBound = false
-  startupHealth.reasons[#startupHealth.reasons + 1] = "bind_to_close_unavailable"
-  print("[se-cannon100] shutdown_bridge attach failed reason=bind_to_close_unavailable")
-elseif type(shutdownAttach) == "table" and shutdownAttach.restartBound == false then
-  startupHealth.restartBound = false
-  startupHealth.reasons[#startupHealth.reasons + 1] = "restart_signal_unavailable"
-  print("[se-cannon100] shutdown_bridge restart signal unavailable restartBound=false")
-end
+local startupHealth = shutdownBridge:get_startup_health()
 local configBridgeRef = nil
 composedHooks.getConfigValue = function(key, fallback)
   if configBridgeRef ~= nil then
@@ -132,19 +117,11 @@ local telemetryBridge = telemetry_bridge.new({
   scene = "place:" .. tostring(bootContext:place_id() or "m0_map"),
 })
 telemetry_bridge.install_runtime_hooks(telemetryBridge, composedHooks)
-local runtimeReleased = false
-local baseOnStop = composedHooks.onStop
-composedHooks.onStop = function(runtimeInstance)
-  if runtimeReleased then return end
-  runtimeReleased = true
-  telemetryBridge:flush_pending()
-  telemetryBridge:dispose()
-  configBridge:dispose()
-  shutdownBridge:release()
-  if type(baseOnStop) == "function" then
-    baseOnStop(runtimeInstance)
-  end
-end
+shutdown_bridge.install_lifecycle(composedHooks, {
+  telemetryBridge = telemetryBridge,
+  configBridge = configBridge,
+  shutdownBridge = shutdownBridge,
+})
 botRunner = bot_runner.new({
   runtime = instance,
   shipBody = shipBody,
