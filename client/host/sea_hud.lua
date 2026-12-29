@@ -87,6 +87,30 @@ local function build_entries(self, root)
     self.diamonds = ui:label(wallet, "label_diamondBalance", 230, 0, 150, 56, "", 19, ui.colors.ACCENT_BLUE)
 end
 
+local function build_steer(self, root)
+    local ui = self.ui
+    local rect = ui.geometry.topLevel.steerControl
+    local panel = ui:rect(root, "EUILayout", rect)
+    local size = rect.width / ui.scale
+    local circle = "official://image/30013"
+    ui:node(panel, "EUIImage", "img_steerBase", 0, 0, size, size, {
+        Image = circle, Color = ui.colors.BG_SEA_DEEP, Opacity = 0.55,
+    })
+    self.knob = ui:node(panel, "EUIImage", "img_steerKnob", 0, 0, size / 3, size / 3, {
+        Image = circle, Color = ui.colors.ACCENT_GOLD,
+    })
+    self.knob.Anchor = Vector2.New(0.5, 0.5)
+    self.steerCenter = rect.width / 2
+    self.steerRadius = (rect.width - self.knob.Size.x) / 2
+    self:steer(0, 0)
+end
+
+function Methods:steer(x, y)
+    if self.steerX == x and self.steerY == y then return end
+    self.steerX, self.steerY = x, y
+    self.knob.Position = Vector2.New(self.steerCenter + x * self.steerRadius, self.steerCenter + y * self.steerRadius)
+end
+
 local function build_actions(self, root)
     local ui = self.ui
     local frame, actions = ui.geometry.topLevel.actionCluster, ui.geometry.actions
@@ -108,11 +132,37 @@ local function build_actions(self, root)
     self.sprintLabel = ui:label(self.sprint, "label_冲刺", 0, 54, 104, 30, "冲刺", 19, ui.colors.BG_SEA_DEEP)
 end
 
+-- 按钮挂在主屏上，选卡面板仍统一处理按键、倒计时和输入拦截。
+function Methods:mount_skills(bottom)
+    ---@type HudWidgets
+    local ui = self.ui
+    local cluster = self.weaponMount
+    local actions = cluster.actions
+    local pending = ui:button_rect(bottom, ui.geometry.bottomBars.pendingSkill, ui.geometry.topLevel.bottomCenter, "")
+    local repair = ui:button_rect(cluster.root, actions.damageControl, cluster.frame, "")
+    local ram = ui:rect(cluster.root, "EUILayout", actions.ramStatus, cluster.frame)
+    pending.Visible, repair.Visible = false, false
+    ui:label(pending, "label_pendingSkill", 0, 0, 170, 30, "展开选卡", 18)
+    ui:label(repair, "label_damageControl", 0, 8, 104, 36, "损管", 21, ui.colors.BG_SEA_DEEP)
+    self.skillMount = {
+        pending = pending, repair = repair,
+        count = ui:label(pending, "label_pendingSkillCount", 166, 0, 54, 30, "", 20, ui.colors.ACCENT_GOLD),
+        state = ui:label(repair, "label_damageControlState", 0, 44, 104, 36, "", 17, ui.colors.BG_SEA_DEEP),
+        ring = ui:cooldown(repair, "ring_damageControlCD"),
+        ram = ui:label(ram, "label_ramStatus", 0, 0, 132, 80, "", 19, ui.colors.ACCENT_GOLD),
+    }
+end
+
+local function aim_text(aim)
+    if not aim.owned then return "自瞄未解锁" end
+    return aim.autoAimEnabled and "自瞄开启" or "自瞄关闭"
+end
+
 function Methods:show_wallet()
     local shop = self.ui.hud.shop
     if not shop then return end
     local aim = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
-    self.aimState.Text = not aim.owned and "自瞄未解锁" or (aim.autoAimEnabled and "自瞄开启" or "自瞄关闭")
+    self.aimState.Text = aim_text(aim)
     self.aim.ButtonNormalColor = aim.autoAimEnabled and self.ui.colors.ACCENT_BLUE or self.ui.colors.BORDER_STEEL
     set_enabled(self.aim, aim.canToggleAutoAim)
     self.beri.Text = currency.format_compact(shop.ammoShopState.balance) or "核对中"
@@ -127,6 +177,7 @@ function sea_hud.Init(hud, root, screen)
         serial = 0, requests = {}, banner = banner.Init(ui, root),
     }, Methods)
     build_actions(self, root)
+    build_steer(self, root)
     self.mask = ui:node(root, "EUIImage", "mask_modalBackdrop", 0, 0, screen.x / ui.scale, screen.y / ui.scale, {
         Color = ui.colors.BG_SEA_DEEP, Opacity = 0.7, Visible = false, LocalZOrder = 100,
         TouchEnabled = true, SwallowTouchEnabled = true,
@@ -193,15 +244,24 @@ function Methods:reset_scope(snapshot)
     self:show_top({})
 end
 
+local function ready(snapshot)
+    return snapshot.entryId and snapshot.connectionEpoch
+        and snapshot.recoveryStatus == constants.RECOVERY_STATUS.READY
+end
+
 function Methods:sync(runtime, snapshot)
     if not snapshot then return end
     self.runtime, self.snapshot = runtime, snapshot
     if self.entryId ~= snapshot.entryId or self.epoch ~= snapshot.connectionEpoch then
         self:reset_scope(snapshot)
     end
-    self.ready = self.protocol and self.entryId and self.epoch
-        and snapshot.recoveryStatus == constants.RECOVERY_STATUS.READY
-    if not self.ready or self.requests.hud then return end
+    self.ready = self.protocol and ready(snapshot)
+    if snapshot.combat and snapshot.combat.death then self:close() end
+    if self.ready then self:subscribe() end
+end
+
+function Methods:subscribe()
+    if self.requests.hud then return end
     self:request("hud")
     if self.stats.root.Visible then
         local model = self.stats.model

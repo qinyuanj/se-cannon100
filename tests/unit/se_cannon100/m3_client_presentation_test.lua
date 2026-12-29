@@ -681,4 +681,119 @@ describe("M3 客户端表现", function()
     assert.is_true(first.TouchEnabled)
     s.runtime:stop()
   end)
+
+  it("阵亡优先回到复活面板，三类商店开闭按死亡号通知，暂停最多走到最后一秒", function()
+    for _, name in ipairs({ "btn_entryAccessoryShop", "btn_entryGoldShop", "btn_entrySkinShop" }) do
+      local s = scene.start()
+      local entry = name == "btn_entrySkinShop" and "btn_entryActivity" or "btn_entryStats"
+      node(s, entry).OnClicked:Fire()
+      local combat = s.snapshot.combat
+      combat.growth = { level = 1, experience = 0, skills = { 1 }, choices = {} }
+      s.snapshot.controllable = false
+      combat.hp = 0
+      combat.death = { id = "d1", reviveAt = s.state.serverNow + 3 }
+      s:apply()
+      assert.is_false(node(s, "panel_statsModal").Visible)
+      assert.is_false(node(s, "panel_activityModal").Visible)
+      assert.is_false(node(s, "mask_modalBackdrop").Visible)
+      assert.is_true(node(s, "revival_root").Visible)
+      node(s, name).OnClicked:Fire()
+      s:tick(0.1)
+      assert.is_false(node(s, "revival_root").Visible)
+      local opened = last_request(s, "shop")
+      assert.are.same({ true, "d1" }, { opened.open, opened.deathId })
+      combat.death.paused = true
+      s:apply()
+      s:tick(4)
+      if name == "btn_entryAccessoryShop" then
+        s.main.shopPanel:close_ammo_shop()
+      else
+        node(s, "market_close").OnClicked:Fire()
+      end
+      s:tick(0)
+      assert.is_true(node(s, "revival_root").Visible)
+      assert.matches("剩 1 秒", node(s, "revival_timer").Text)
+      assert.is_false(last_request(s, "shop").open)
+      combat.death = { id = "d1", paused = false, reviveAt = s.state.serverNow + 1 }
+      s:apply()
+      s:tick(1)
+      assert.matches("剩 0 秒", node(s, "revival_timer").Text)
+      combat.death, combat.hp = nil, 500
+      s:apply()
+      assert.is_nil(s.screen:FindFirstChild("revival_root", true))
+      s.runtime:stop()
+    end
+  end)
+
+  it("待选、撞击、损管复用原技能操作，收起能继续战斗且损管环按服务时钟更新", function()
+    local s = scene.start()
+    local combat = s.snapshot.combat
+    combat.growth = { level = 3, experience = 0, skills = { 1, 10 }, choices = { 2, 11, 23 } }
+    combat.cooldowns.ram = s.state.serverNow + 5
+    s:apply()
+    node(s, "m1_skill_collapse_btn").OnClicked:Fire()
+    local pending = node(s, "btn_pendingSkill")
+    assert.is_true(pending.Visible)
+    assert.are.equal("1", node(s, "label_pendingSkillCount").Text)
+    assert.matches("冷却 5.0s", node(s, "label_ramStatus").Text)
+    pending.OnClicked:Fire()
+    assert.is_true(node(s, "m1_skill_panel").Visible)
+    node(s, "m1_skill_collapse_btn").OnClicked:Fire()
+    local repair = node(s, "btn_damageControl")
+    assert.is_true(repair.TouchEnabled)
+    repair.OnClicked:Fire()
+    assert.are.equal("repair", last_request(s, "repair").action)
+    combat.cooldowns.repair = s.state.serverNow + 6
+    s:apply()
+    local timer = node(s, "ring_damageControlCD")
+    assert.is_true(timer.Visible)
+    assert.is_false(repair.TouchEnabled)
+    assert.are.equal("panel_actionCluster", repair.Parent.Name)
+    assert.are.equal("panel_bottomCenter", pending.Parent.Name)
+    s:tick(6)
+    assert.is_false(timer.Visible)
+    assert.matches("就绪", node(s, "label_ramStatus").Text)
+    s.runtime:stop()
+  end)
+
+  it("舵盘复用摇杆与键盘的方向和死区，松手与阵亡回中，主屏重建只保留一组输入响应", function()
+    local s = scene.start()
+    local knob = node(s, "img_steerKnob")
+    local centerX, centerY = knob.Position.x, knob.Position.y
+    assert.is_false(knob.TouchEnabled)
+    s.input.stick = s.env.Vector2.New(1, 0)
+    s:tick(0.1)
+    assert.is_true(knob.Position.x > centerX)
+    s.input.stick = s.env.Vector2.New(0.001, 0)
+    s:tick(0.1)
+    assert.are.equal(centerX, knob.Position.x)
+    s.input.IsKeyDown = function(_, key) return key == s.env.Enums.KeyCode.W end
+    s:tick(0.1)
+    assert.is_true(knob.Position.y > centerY)
+    s.snapshot.controllable = false
+    s:apply()
+    s:tick(0.1)
+    assert.are.equal(centerY, knob.Position.y)
+
+    s.snapshot.controllable = true
+    s:apply()
+    s:tick(0)
+    local old = node(s, "btn_entryStats")
+    local oldRepair = node(s, "btn_damageControl")
+    local count = s.input.InputBegan:listener_count()
+    node(s, "panel_m3HudRoot"):Destroy()
+    s:tick(0.1)
+    assert.are.equal(0, old.OnClicked:listener_count())
+    assert.are.equal(0, oldRepair.OnClicked:listener_count())
+    assert.are.equal(1, node(s, "btn_damageControl").OnClicked:listener_count())
+    assert.are.equal(count, s.input.InputBegan:listener_count())
+    assert.is_not_nil(node(s, "btn_fireCannon"))
+    local before = #s.messages
+    node(s, "btn_entryStats").OnClicked:Fire()
+    assert.are.equal(before + 1, #s.messages)
+    assert.is_true(node(s, "panel_statsModal").Visible)
+    s.runtime:stop()
+    assert.are.equal(0, s.input.InputBegan:listener_count())
+    assert.are.equal(0, #s.screen:GetChildren())
+  end)
 end)

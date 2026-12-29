@@ -68,8 +68,10 @@ function Methods:button(parent, name, x, y, width, height, text, click)
     })
     button.Anchor = Vector2.New(0.5, 0.5)
     button.Position = Vector2.New((x + width / 2) * self.scale, parent.Size.y - (y + height / 2) * self.scale)
-    self.hud:_listen(button.OnTouchBegan, function() self.hud:_interrupt_input() end)
-    self.hud:_listen(button.OnClicked, click)
+    if click then
+        self.hud:_listen(button.OnTouchBegan, function() self.hud:_interrupt_input() end)
+        self.hud:_listen(button.OnClicked, click)
+    end
     return button
 end
 

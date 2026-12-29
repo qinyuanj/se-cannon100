@@ -201,6 +201,8 @@ function input_mapper.sample(state, rawInput, nowSeconds)
   end
 
   local localRight, localForward, throttle, inputSource = extract_local_stick(input, state.deadzone)
+  -- 用操船实际采用的本地方向显示舵盘，避开相机旋转与网络节流。
+  state.stickX, state.stickY = localRight * throttle, localForward * throttle
   if throttle <= 0 then
     if state.lastSentMoving then
       return input_mapper.submit_stop(state, now)

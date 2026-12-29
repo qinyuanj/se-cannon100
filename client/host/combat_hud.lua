@@ -300,6 +300,7 @@ function Methods:_ensure_ui()
     local ui = self.sea.ui
     local bottom, bars = ui.geometry.topLevel.bottomCenter, ui.geometry.bottomBars
     local panel = ui:rect(root, "EUIImage", bottom, nil, { Color = ui.colors.BG_PANEL })
+    self.sea:mount_skills(panel)
     local width = bottom.width / ui.scale
     local function progress(rect, label, color, font)
         local bg = { name = "img_" .. rect.name, x = rect.x, y = rect.y, width = rect.width, height = rect.height }
@@ -1081,6 +1082,9 @@ function Methods:tick(runtimeInstance)
     self.areaShipsAt, self.areaSnapshot = nil, nil
     self.vfx:update(now)
     self:render(snapshot, now)
+    if self.sea and self.shipPresentation and self.shipPresentation.get_steering then
+        self.sea:steer(self.shipPresentation:get_steering())
+    end
     self:_render_preview(runtimeInstance)
 end
 
@@ -1153,6 +1157,7 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
     composed.isWeaponInputBlocked = function(point)
         return hud:is_input_blocked(point) or safe_call(base.isWeaponInputBlocked, point) == true
     end
+    composed.getSkillMount = function() return hud.sea and hud.sea.skillMount end
     composed.getWeaponMount = function()
         if not hud.uiBuilt then hud:_ensure_ui() end
         return hud.sea and hud.sea.weaponMount

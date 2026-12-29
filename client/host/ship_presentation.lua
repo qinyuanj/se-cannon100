@@ -593,6 +593,11 @@ function ship_presentation.create(options)
     return self.state.appearanceAdapter
   end
 
+  function instance.get_steering()
+    if not state.controllable or not mapper.lastSentMoving then return 0, 0 end
+    return mapper.stickX, mapper.stickY
+  end
+
   function instance.get_weapon_buttons()
     return weapons and weapons.buttons or nil
   end
