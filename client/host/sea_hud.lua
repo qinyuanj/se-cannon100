@@ -1,4 +1,7 @@
 local constants = require("common.core.constants")
+local catalog = require("common.core.catalog")
+local shop_view = require("client.rules.shop_view")
+local set_enabled = require("client.host.set_button_enabled")
 local layout = require("client.rules.hud_layout")
 local currency = require("common.core.currency_format")
 local widgets = require("client.host.hud_widgets")
@@ -74,8 +77,7 @@ local function build_entries(self, root)
     local rect = top.topEntries
     local entries = ui:rect(root, "EUILayout", rect)
     for _, entry in ipairs(ui.geometry.entries) do
-        local button = ui:button(entries, entry.name, (entry.x - rect.x) / ui.scale, (entry.y - rect.y) / ui.scale,
-            entry.width / ui.scale, entry.height / ui.scale, entry.label, function() self:enter(entry.id) end)
+        local button = ui:button_rect(entries, entry, rect, entry.label, function() self:enter(entry.id) end)
         if entry.id == "activity" then
             self.badge = ui:label(button, "label_activityBadge", 110, 0, 32, 28, "", 20, ui.colors.ACCENT_RED)
         end
@@ -85,9 +87,34 @@ local function build_entries(self, root)
     self.diamonds = ui:label(wallet, "label_diamondBalance", 230, 0, 150, 56, "", 19, ui.colors.ACCENT_BLUE)
 end
 
+local function build_actions(self, root)
+    local ui = self.ui
+    local frame, actions = ui.geometry.topLevel.actionCluster, ui.geometry.actions
+    local cluster = ui:rect(root, "EUILayout", frame)
+    self.weaponMount = { root = cluster, frame = frame, actions = actions }
+    self.aim = ui:button_rect(cluster, actions.autoAimToggle, frame, "", function()
+        local shop = ui.hud.shop
+        if not shop then return end
+        local current = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
+        shop:request_toggle_auto_aim(not current.autoAimEnabled)
+    end)
+    self.aimState = ui:label(self.aim, "label_autoAimState", 0, 0, 104, 56, "自瞄未解锁", 18)
+    self.sprint = ui:button_rect(cluster, actions.sprint, frame, "", function()
+        ui.hud:_interrupt_input()
+        ui.hud:_request_sprint()
+    end)
+    ui:node(self.sprint, "EUIImage", "img_冲刺图标", 30, 8, 44, 44, { Image = ui.hud.assetSelection.sprint })
+    self.sprintRing = ui:cooldown(self.sprint, "ring_sprintCD")
+    self.sprintLabel = ui:label(self.sprint, "label_冲刺", 0, 54, 104, 30, "冲刺", 19, ui.colors.BG_SEA_DEEP)
+end
+
 function Methods:show_wallet()
     local shop = self.ui.hud.shop
     if not shop then return end
+    local aim = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
+    self.aimState.Text = not aim.owned and "自瞄未解锁" or (aim.autoAimEnabled and "自瞄开启" or "自瞄关闭")
+    self.aim.ButtonNormalColor = aim.autoAimEnabled and self.ui.colors.ACCENT_BLUE or self.ui.colors.BORDER_STEEL
+    set_enabled(self.aim, aim.canToggleAutoAim)
     self.beri.Text = currency.format_compact(shop.ammoShopState.balance) or "核对中"
     self.diamonds.Text = currency.format_diamond(shop.viewState.diamondBalance) or "核对中"
 end
@@ -99,6 +126,7 @@ function sea_hud.Init(hud, root, screen)
         ui = ui, top = build_top(ui, root), protocol = ok and protocol or nil,
         serial = 0, requests = {}, banner = banner.Init(ui, root),
     }, Methods)
+    build_actions(self, root)
     self.mask = ui:node(root, "EUIImage", "mask_modalBackdrop", 0, 0, screen.x / ui.scale, screen.y / ui.scale, {
         Color = ui.colors.BG_SEA_DEEP, Opacity = 0.7, Visible = false, LocalZOrder = 100,
         TouchEnabled = true, SwallowTouchEnabled = true,

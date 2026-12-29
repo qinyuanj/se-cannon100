@@ -6,6 +6,7 @@ local sea_map = require("common.domain.sea_map")
 local combat_view = require("client.rules.combat_view")
 local combat_vfx = require("client.host.combat_vfx")
 local sea_hud = require("client.host.sea_hud")
+local widgets = require("client.host.hud_widgets")
 local hud_layout = require("client.rules.hud_layout")
 local hasAssets, assets = pcall(require, "data.CustomAsset")
 local customImages = hasAssets and assets.image
@@ -296,7 +297,6 @@ function Methods:_ensure_ui()
 
     self.sea = sea_hud.Init(self, root, screen)
     self.sea:sync(self.runtimeInstance, self:_current_snapshot(self.runtimeInstance))
-    local radius = math.min(screen.x * 0.078, screen.y * 0.13)
     local ui = self.sea.ui
     local bottom, bars = ui.geometry.topLevel.bottomCenter, ui.geometry.bottomBars
     local panel = ui:rect(root, "EUIImage", bottom, nil, { Color = ui.colors.BG_PANEL })
@@ -336,42 +336,7 @@ function Methods:_ensure_ui()
         }
     end
 
-    local sprintSize = math.max(64, math.min(94, radius * 0.62))
-    local sprintButton = self:_track(safe_call(function()
-        return self.world:CreateUnit("EUIButton", {
-            Parent = root, Name = "btn_冲刺",
-            Anchor = Vector2.New(0.5, 0.5),
-            Position = Vector2.New(screen.x - 4.15 * radius, 2.55 * radius),
-            Size = Vector2.New(sprintSize, sprintSize),
-            NormalImage = IMAGE_BUTTON, PressImage = IMAGE_BUTTON,
-            ButtonNormalColor = self.colors.cyan, ButtonPressColor = self.colors.gold,
-            TouchEnabled = true, SwallowTouchEnabled = true, Disabled = false, Visible = true,
-        })
-    end))
-    if sprintButton then
-        self.sprintButton = sprintButton
-        self.sprintIcon = self:_track(safe_call(function()
-            return self.world:CreateUnit("EUIImage", {
-                Parent = sprintButton, Name = "img_冲刺图标",
-                Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(sprintSize * 0.5, sprintSize * 0.60),
-                Size = Vector2.New(sprintSize * 0.48, sprintSize * 0.48), Image = IMAGE_SPRINT,
-                TouchEnabled = false,
-            })
-        end))
-        local sprintLabel = self:_label(sprintButton, "label_冲刺", "冲刺", 18, self.colors.darkText,
-            Vector2.New(sprintSize * 0.5, sprintSize * 0.22), Vector2.New(sprintSize * 0.9, 24))
-        if sprintLabel then
-            sprintLabel.OutlineEnabled = false
-        end
-        self.sprintLabel = sprintLabel
-        self:_listen(sprintButton.OnTouchBegan, function()
-            self:_interrupt_input()
-        end)
-        self:_listen(sprintButton.OnClicked, function()
-            self:_interrupt_input()
-            self:_request_sprint()
-        end)
-    end
+    self.sprintButton, self.sprintLabel = self.sea.sprint, self.sea.sprintLabel
 
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
@@ -477,7 +442,6 @@ function Methods:_clear_ui_refs()
     self.shieldLabel, self.statusLabel, self.ammoNameLabel = nil, nil, nil
     self.growthLabel, self.effectsLabel = nil, nil
     self.sprintButton = nil
-    self.sprintIcon = nil
     self.sprintLabel = nil
     self.toastNode, self.toastLabel = nil, nil
     self.ammoWidgets = {}
@@ -686,6 +650,7 @@ function Methods:_apply_view(view)
     end
 
     if self.sprintButton then
+        widgets.update_cooldown(self.sea.sprintRing, view.sprintCooldown, view.sprintTotal)
         local flashing = (self.weaponFlashUntil.sprint or 0) > now
         if flashing then
             self.sprintButton.ButtonNormalColor = self.colors.danger
@@ -766,8 +731,7 @@ function Methods:_sync_weapon_overlays(view)
                 local remaining = pair.key == "cannon" and view.cannonCooldown or view.torpedoCooldown
                 local total = pair.key == "cannon" and view.cannonTotal or view.torpedoTotal
                 if current.ring then
-                    current.ring.Visible = remaining > 0.02
-                    current.ring.Percent = math.min(100, remaining / math.max(1, total) * 100)
+                    widgets.update_cooldown(current.ring, remaining, total)
                 end
                 if current.text then
                     current.text.Visible = remaining > 0.05
@@ -1083,7 +1047,7 @@ end
 function Methods:is_input_blocked(point)
     if not point or not self.uiBuilt then return false end
     if self.sea and self.sea.mask.Visible then return true end
-    local candidates = { self.sprintButton }
+    local candidates = { self.sprintButton, self.sea.aim }
     for _, widget in pairs(self.ammoWidgets or {}) do
         candidates[#candidates + 1] = widget.button
     end
@@ -1091,11 +1055,6 @@ function Methods:is_input_blocked(point)
         if node and safe_call(function() return node.Visible end) then
             local hit = safe_call(function() return node:HitTest(point) end)
             if hit == true then return true end
-            local pos, size = node.Position, node.Size
-            if pos and size and math.abs(point.x - pos.x) <= size.x * 0.5
-                and math.abs(point.y - pos.y) <= size.y * 0.5 then
-                return true
-            end
         end
     end
     return false
@@ -1193,6 +1152,10 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
     end
     composed.isWeaponInputBlocked = function(point)
         return hud:is_input_blocked(point) or safe_call(base.isWeaponInputBlocked, point) == true
+    end
+    composed.getWeaponMount = function()
+        if not hud.uiBuilt then hud:_ensure_ui() end
+        return hud.sea and hud.sea.weaponMount
     end
     composed.canUseWeapon = function(weapon)
         return hud:can_use_weapon(weapon)

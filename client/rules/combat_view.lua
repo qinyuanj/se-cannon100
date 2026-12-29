@@ -7,6 +7,7 @@ local catalog = require("common.assets.official_catalog")
 local hud_layout = require("client.rules.hud_layout")
 
 local combat_view = {}
+local SPRINT_COOLDOWN = ship_stats.resolve().sprint.cooldown
 
 combat_view.AMMO_ORDER = hud_layout.AMMO_SLOT_ORDER
 combat_view.DEFAULT_AMMO_ID = hud_layout.DEFAULT_AMMO_ID
@@ -246,6 +247,7 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
         torpedoCooldownUntil = torpedoCooldownUntil,
         torpedoTotal = weapons.cooldown("torpedo", level, learned),
         sprintCooldown = sprintRemaining,
+        sprintTotal = SPRINT_COOLDOWN,
         sprintCooldownUntil = sprintCooldownUntil,
         sprintActive = sprintUntil > serverNow,
         sprintUntil = sprintUntil,

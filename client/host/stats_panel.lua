@@ -1,4 +1,5 @@
 local view = require("client.rules.stats_panel_view")
+local remove = require("client.host.hud_widgets").remove
 
 local stats_panel = {}
 local Methods = {}
@@ -8,12 +9,6 @@ local WIDTH, HEIGHT = 1360, 820
 local ROW_WIDTH, ROW_HEIGHT = 1280, 48
 local REALTIME_WIDTHS = { 80, 180, 84, 100, 108, 120, 114, 240, 254 }
 local HISTORY_WIDTHS = { 200, 480, 600 }
-
-local function remove(node)
-    node.Visible = false
-    node:RemoveFromParent()
-    pcall(function() node:Destroy() end)
-end
 
 local function cells(ui, root, name, columns, widths, color)
     local result, x = {}, 0

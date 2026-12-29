@@ -5,6 +5,13 @@ local widgets = {}
 local Methods = {}
 Methods.__index = Methods
 
+function widgets.remove(node)
+    node.Visible = false
+    node:RemoveFromParent()
+    -- 部分宿主会在移出节点树时直接释放底层节点。
+    pcall(function() node:Destroy() end)
+end
+
 function widgets.color(hex, alpha)
     return Color.New(tonumber(hex:sub(2, 3), 16), tonumber(hex:sub(4, 5), 16),
         tonumber(hex:sub(6, 7), 16), alpha or 255)
@@ -66,12 +73,30 @@ function Methods:button(parent, name, x, y, width, height, text, click)
     return button
 end
 
+function Methods:button_rect(parent, rect, container, text, click)
+    return self:button(parent, rect.name, (rect.x - container.x) / self.scale, (rect.y - container.y) / self.scale,
+        rect.width / self.scale, rect.height / self.scale, text, click)
+end
+
 function Methods:list(parent, name, x, y, width, height, scroll)
     return self:node(parent, "EUIListView", name, x, y, width, height, {
         ScrollDirection = Enums.EUIScrollDirection.Vertical, ItemsMargin = 0,
         BackgroundImage = "official://image/11017", BackgroundOpacity = 0,
         ClippingEnabled = true, ScrollEnabled = scroll, TouchEnabled = scroll,
     })
+end
+
+function Methods:cooldown(button, name)
+    local w, h = button.Size.x / self.scale, button.Size.y / self.scale
+    local size = math.min(w, h)
+    return self:node(button, "EUIProgressTimer", name, (w - size) / 2, (h - size) / 2, size, size, {
+        Image = "official://image/30013", Percent = 0, Color = self.hud.colors.ringMask, Visible = false,
+    })
+end
+
+function widgets.update_cooldown(ring, remaining, total)
+    ring.Visible = remaining > 0.02
+    ring.Percent = math.min(100, remaining / math.max(1, total) * 100)
 end
 
 function Methods:modal(parent, name, width, height)

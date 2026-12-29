@@ -162,8 +162,8 @@ describe("M3 客户端表现", function()
       params = filter
       return { Position = s.env.Vector3.New(origin.x, 1.2, origin.z) }
     end
-    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = cannon.Position })
-    cannon.OnTouchMoved:Fire({ TouchID = 1, MovedPosition = s.env.Vector2.New(cannon.Position.x + 50, cannon.Position.y) })
+    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = scene.screen_position(cannon) })
+    cannon.OnTouchMoved:Fire({ TouchID = 1, MovedPosition = s.env.Vector2.New(scene.screen_position(cannon).x + 50, scene.screen_position(cannon).y) })
     assert.are.equal(1, #params.FilterDescendantsInstances)
     assert.are.equal(s.island, params.FilterDescendantsInstances[1])
     local names = {
@@ -503,6 +503,60 @@ describe("M3 客户端表现", function()
       for i, id in ipairs(hand) do check("m1_skill_icon_" .. i, "icon_skill_" .. id) end
     end
     assert.are.equal(32, count)
+    s.runtime:stop()
+  end)
+
+  it("三档分辨率下自瞄正对鱼雷上方，点击走已有自瞄和冲刺入口，拖炮到取消区不发射", function()
+    for _, w in ipairs({ 1280, 1920, 2560 }) do
+      local s = scene.start(w, w * 9 / 16)
+      local aim, cannon, torpedo = node(s, "btn_autoAimToggle"), node(s, "btn_fireCannon"), node(s, "btn_fireTorpedo")
+      local sprint, cancel = node(s, "btn_sprint"), node(s, "btn_取消瞄准")
+      local center = scene.screen_position
+      local buttons = s.main.shipPresentation.get_weapon_buttons()
+      assert.is_true(cannon == buttons.cannon and torpedo == buttons.torpedo)
+      assert.is_near(center(torpedo).x, center(aim).x, 0.01)
+      assert.is_true(center(aim).y - aim.Size.y / 2 > center(torpedo).y + torpedo.Size.y / 2)
+      assert.is_true(center(sprint).x + sprint.Size.x / 2 < center(torpedo).x - torpedo.Size.x / 2)
+      assert.is_true(center(torpedo).x + torpedo.Size.x / 2 < center(cannon).x - cannon.Size.x / 2)
+      assert.matches("未解锁", node(s, "label_autoAimState").Text)
+      local count = #s.messages
+      cannon.OnTouchBegan:Fire({ TouchID = 3, BeganPosition = center(cannon) })
+      assert.is_true(cancel.Visible)
+      cannon.OnTouchEnded:Fire({ TouchID = 3, EndedPosition = center(cancel) })
+      assert.are.equal(count, #s.messages)
+      s.snapshot.entitlements = { autoAimOwned = true, autoAimEnabled = false }
+      s:apply()
+      aim.OnClicked:Fire()
+      local msg = s.messages[#s.messages]
+      assert.are.equal(constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST, msg.type)
+      assert.is_true(msg.enabled)
+      s.snapshot.entitlements.autoAimEnabled = true
+      s:apply()
+      assert.matches("开启", node(s, "label_autoAimState").Text)
+      sprint.OnClicked:Fire()
+      assert.are.equal("sprint", last_request(s, "sprint").action)
+      s.snapshot.combat.cooldowns = { sprint = s.state.serverNow + 15, torpedo = s.state.serverNow + 5 }
+      s:apply()
+      assert.is_near(50, node(s, "ring_sprintCD").Percent, 0.01)
+      assert.is_near(50, node(s, "ring_torpedoCD").Percent, 0.01)
+      s.runtime:stop()
+    end
+  end)
+
+  it("同步首包在启动栈内回送时，真实客户端立即从同一通道订阅一次赏格", function()
+    local s = scene.start()
+    local bus = require("tests.support.combat_runtime_fixture").start({
+      combat = { scene = require("common.domain.scene_config").get_scene() },
+    }, s.runtime.hooks)
+    local first = bus.client.syncState.currentSnapshot
+    local subscriptions = {}
+    for _, msg in ipairs(bus.sent) do
+      if msg.type == "stats_request" and msg.mode == "hud" then
+        subscriptions[#subscriptions + 1] = { msg.entryId, msg.connectionEpoch }
+      end
+    end
+    assert.are.same({ { first.entryId, first.connectionEpoch } }, subscriptions)
+    bus.client:stop()
     s.runtime:stop()
   end)
 end)

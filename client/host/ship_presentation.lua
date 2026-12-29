@@ -673,6 +673,8 @@ function ship_presentation.create(options)
             intent = intent, operationId = message and message.operationId, reason = reason,
           })
         end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked, {
+          mount = runtimeInstance.hooks and runtimeInstance.hooks.getWeaponMount
+            and runtimeInstance.hooks.getWeaponMount(),
           canUseWeapon = function(weapon)
             local guard = runtimeInstance.hooks and runtimeInstance.hooks.canUseWeapon
             if type(guard) ~= "function" then return true end

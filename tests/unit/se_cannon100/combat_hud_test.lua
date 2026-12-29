@@ -133,15 +133,15 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
   end)
 
-  it("保留武器按钮与商店坐标，五弹位顺序正确且所有交互区互不遮挡", function()
+  it("右下动作按主屏规格排布并保留取消热区，五弹位顺序正确且所有交互区互不遮挡", function()
     local s = make_scene()
     local buttons = s.shipPresentation.get_weapon_buttons()
     local cannon, torpedo, cancel = buttons.cannon, buttons.torpedo, buttons.cancel
-    assert.is_near(1653.24, cannon.Position.x, 0.01)
-    assert.is_near(259.74, cannon.Position.y, 0.01)
-    assert.is_near(1449.66, torpedo.Position.x, 0.01)
-    assert.is_near(224.64, torpedo.Position.y, 0.01)
-    assert.is_near(1554.96, cancel.Position.x, 0.01)
+    assert.is_near(1822, screen_position(cannon).x, 0.01)
+    assert.is_near(98, screen_position(cannon).y, 0.01)
+    assert.is_near(1686, screen_position(torpedo).x, 0.01)
+    assert.is_near(84, screen_position(torpedo).y, 0.01)
+    assert.is_near(1554.96, screen_position(cancel).x, 0.01)
     assert.is_near(245.7, cancel.Size.x, 0.01)
     assert.is_near(95.472, cancel.Size.y, 0.01)
 
@@ -162,7 +162,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       assert.is_false(label.TouchEnabled)
     end
 
-    local sprint = s.screen:FindFirstChild("btn_冲刺", true)
+    local sprint = s.screen:FindFirstChild("btn_sprint", true)
     local shopRect = s.shopPanel.rootNode
     local wasdRect = { Position = vec(170, 170), Size = vec(340, 340), Anchor = vec(0.5, 0.5) }
     local interactive = { sprint, b2, b1, b3, b4, b5 }
@@ -189,6 +189,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.screen:FindFirstChild("panel_m3HudRoot", true):Destroy()
     s.tick(0.1)
     assert.is_true(old._destroyed)
+    buttons = s.shipPresentation.get_weapon_buttons()
     for _, weapon in ipairs({ "cannon", "torpedo" }) do
       local count = 0
       for _, node in ipairs(buttons[weapon]:GetChildren()) do
@@ -214,8 +215,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal("4.0", cdText.Text)
 
     local cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 1, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 1, EndedPosition = screen_position(cannon) })
     assert.are.equal(1, #s.state.shots)
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "cooldown", cooldownUntil = 105 })
     s.tick(0.7)
@@ -235,8 +236,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_true(s.combatHud.combatState:now().inHarbor)
     assert.is_truthy(s.screen:FindFirstChild("label_战斗状态", true).Text:find("港内", 1, true))
     cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 2, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 2, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 2, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 2, EndedPosition = screen_position(cannon) })
     assert.are.equal(2, #s.state.shots)
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = false, reason = "in_harbor" })
     assert.is_truthy(s.combatHud:get_debug_snapshot().toast:find("港内禁攻", 1, true))
@@ -282,7 +283,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, #s.state.shipActions)
     assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
 
-    s.screen:FindFirstChild("btn_冲刺", true).OnClicked:Fire()
+    s.screen:FindFirstChild("btn_sprint", true).OnClicked:Fire()
     assert.are.same({ { action = "sprint" } }, s.state.shipActions)
     assert.is_false(s.combatHud:get_debug_snapshot().sprintActive)
     s.hooks.onWeaponReceipt(s.runtime, { action = "sprint", accepted = false, reason = "cooldown", cooldownUntil = 106 })
@@ -297,8 +298,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
 
     s.apply_combat({ ammoId = 4, ownedAmmo = { 1 } })
     local cannon = s.shipPresentation.get_weapon_buttons().cannon
-    cannon.OnTouchBegan:Fire({ TouchID = 5, BeganPosition = cannon.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 5, EndedPosition = cannon.Position })
+    cannon.OnTouchBegan:Fire({ TouchID = 5, BeganPosition = screen_position(cannon) })
+    cannon.OnTouchEnded:Fire({ TouchID = 5, EndedPosition = screen_position(cannon) })
     assert.are.equal(0, #s.state.shots)
     assert.are.equal("ammo_locked", s.combatHud:get_debug_snapshot().lastReason)
 
@@ -320,8 +321,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local cannon = buttons.cannon
     s.hull:PivotTo(ship_fixture.cframe(50, 0, 50, 0))
     s.tick(0.03)
-    cannon.OnTouchBegan:Fire({ TouchID = 9, BeganPosition = cannon.Position })
-    local dragPoint = vec(cannon.Position.x + 45, cannon.Position.y)
+    cannon.OnTouchBegan:Fire({ TouchID = 9, BeganPosition = screen_position(cannon) })
+    local dragPoint = vec(screen_position(cannon).x + 45, screen_position(cannon).y)
     cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = dragPoint })
     local aim = s.shipPresentation.weaponPreview:now()
     assert.is_not_nil(aim)
@@ -348,8 +349,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_near(1.2, s.combatHud:get_debug_snapshot().preview.target.y, 1e-6)
     s.state.groundHeight = nil
 
-    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = buttons.cancel.Position })
-    cannon.OnTouchEnded:Fire({ TouchID = 9, EndedPosition = buttons.cancel.Position })
+    cannon.OnTouchMoved:Fire({ TouchID = 9, MovedPosition = screen_position(buttons.cancel) })
+    cannon.OnTouchEnded:Fire({ TouchID = 9, EndedPosition = screen_position(buttons.cancel) })
     assert.are.equal(0, #s.state.shots)
     assert.is_nil(s.combatHud:get_debug_snapshot().preview)
     assert.is_false(find_scene_node(s.state, "hud_落点准星").Visible)
