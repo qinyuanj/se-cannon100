@@ -36,11 +36,19 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 退出前卸载武器监听、恢复跟随相机，服务端确认临时刚体、机器人和在途弹残留均为 0。`play stop --wait-idle` 后回到空闲编辑态。`trace-closed.json` 为 `FRESH_COMPLETE`，错误和警告各 0。`map-dirty-after-stop.json` 为 `dirty=false`，`code-diff-after-stop.json` 三类差异均为 0。
 
-待验范围包括静态化后的七阶十杀双船实船交会、未拍摄港门的逐门目视、无实例命中的逐株归因，以及后续 HUD 射线修订部署后的 PC 拖瞄复验。
+待验范围包括静态化后的七阶十杀双船实船交会、未拍摄港门的逐门目视，以及无实例命中的逐株归因。
 
-### 后续客户端修复的最终 PC 回归（待执行）
+### 审查修复后的最终 PC 回归
 
-本机试玩完成后，任务分支合入 `9271c8c`，该提交调整客户端拖瞄射线的起点与初始化，并同步工具和测试。上节实机数据只对应 `42e6692`。`9271c8c` 部署到绑定宿主后的最终单人 PC 回归尚未执行，结果在此补记。
+上节实机数据只对应 `42e6692`。随后合入 `9271c8c`，调整客户端拖瞄射线的起点与初始化，并把含主线兼容改动的运行时提交 `d8b9b46` 部署到绑定宿主；部署回读 `editor_verified=true`、`unchanged=152`。2026-12-29 在同一绑定草稿另起正常入口单人 PC 会话 `d6073bf`，原始回执位于 `tmp/spec106/live-final/`，脱敏数据见回执的 `livePlaytest.followUpRegression`。
+
+| 项目 | 最终运行时实测 |
+| --- | --- |
+| 自由落体 | `(-22, 2, 0)` 与 `(-80, 2, 0)` 两枚同规格动态刚体在 1,523 毫秒后均到 `Y=-26.827`，触碰记录均为空，临时刚体已销毁。原 `大地板` 四项物理、碰撞、触碰、阴影开关均为 `false`。 |
+| 客户端拖瞄 | `SimulateSwipe` 过程中捕获 `active=cannon aimMode=drag rangeFraction=0.2804`。12 个 `preview=true` 样本中 9 个为海面 `Y=0`，3 个吸附岛岸，落点为 `(-25.067, 1.655, 190.934)` 与 `(-24.086, 1.679, 187.160)`。松手提交一次 `drag`，三发生成并全部回收。 |
+| 静态弹道与净宽 | 正常入口读回 16 门，等效扫球净宽 `17.803～19.944`，超过双船需求 `12.647142`，最小余量 `5.156`。正式 `projectile_cast` 的 15 条炮弧为 `clear=10 terrain_hit=5`；四港外海鱼雷均由 `static_terrain` 拦截。 |
+| 出生点与朝向 | 启动日志为 `spawn_points=2 total_capacity=100`。玩家在北港以 `315°` 出船，正式 `register_bot` 临时注册 8 艘覆盖四港及不同泊位，朝向全部为 `315°`；移除后临时船为 0、在场仍为 1。 |
+| 退出 | 新会话 `d6073bf` 的 `log trace` 为 `FRESH_COMPLETE`，首尾标记齐全，`errorCount=0`、`warningCount=0`、`windowComplete=true`。停止试玩后为空闲编辑态，`dirty=false`，在线代码差异 `differs/only-local/only-on-map=0/0/0`、`unchanged=152`，客户端监听、服务端临时刚体、机器人和在途弹均无残留。 |
 
 ## M3 五岛四港集中试玩（#79）
 

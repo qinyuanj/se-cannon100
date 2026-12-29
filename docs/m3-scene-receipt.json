@@ -276,13 +276,93 @@
     "gaps": [
       "七阶十杀双船实船交会",
       "抽查范围以外港门的逐门目视",
-      "无实例命中的逐株归因",
-      "后续 HUD 射线修订部署后的 PC 拖瞄复验"
+      "无实例命中的逐株归因"
     ],
     "followUpRegression": {
-      "commit": "9271c8c",
-      "status": "not_run",
-      "scope": "部署客户端拖瞄射线起点与初始化修复后的正常入口单人 PC 回归"
+      "status": "passed",
+      "fixCommit": "9271c8c",
+      "testedCommit": "d8b9b46657fcd55a42df8b6a93458996bf08ad07",
+      "playSession": "d6073bf",
+      "rawDirectory": "tmp/spec106/live-final/",
+      "scope": "部署客户端拖瞄射线起点与初始化修复后的正常入口单人 PC 回归",
+      "drop": {
+        "westOfCenterStart": [-22, 2, 0],
+        "openSeaStart": [-80, 2, 0],
+        "elapsedMs": 1523,
+        "westOfCenterEndY": -26.827,
+        "openSeaEndY": -26.827,
+        "touchCount": 0,
+        "destroyed": 2,
+        "floor": {
+          "physicsActive": false,
+          "canCollide": false,
+          "canQuery": false,
+          "canTouch": false
+        },
+        "evidence": ["drop-start.json", "drop-read.json"]
+      },
+      "dragAim": {
+        "input": "SimulateSwipe",
+        "dragStateCaptured": true,
+        "rangeFractionSample": 0.2804,
+        "previewSamples": 12,
+        "seaSamples": 9,
+        "shoreSamples": 3,
+        "shoreTargets": [
+          { "x": -25.067, "y": 1.655, "z": 190.934 },
+          { "x": -24.086, "y": 1.679, "z": 187.160 },
+          { "x": -24.086, "y": 1.679, "z": 187.160 }
+        ],
+        "dragIntents": 1,
+        "projectilesLaunched": 3,
+        "projectilesRemoved": 3,
+        "evidence": ["hud-preview-samples.txt", "weapon-after-drag.json", "drag-aiming-rock-raw.png"]
+      },
+      "gateSweep": {
+        "gates": 16,
+        "radius": 2.861786,
+        "physicalWidthRange": [20.123, 22.8],
+        "centerSpanRange": [12.079, 14.22],
+        "effectiveSweepWidthRange": [17.803, 19.944],
+        "twoSweepWidthRequired": 12.647142,
+        "minimumSlack": 5.156,
+        "twoShipMeetingTested": false,
+        "evidence": "sweep16.json"
+      },
+      "projectiles": {
+        "cannonArcs": 15,
+        "clear": 10,
+        "staticTerrainHits": 5,
+        "torpedoesIntercepted": 4,
+        "evidence": "projectile-probe.json"
+      },
+      "spawn": {
+        "spawnPoints": 2,
+        "totalCapacity": 100,
+        "playerHeadingDeg": 315,
+        "temporaryBots": 8,
+        "botHeadingsDeg": [315, 315, 315, 315, 315, 315, 315, 315],
+        "temporaryBotsRemaining": 0,
+        "evidence": ["startup-spawn-log.json", "spawn-heading-probe.json"]
+      },
+      "exit": {
+        "freshness": "FRESH_COMPLETE",
+        "hasRunBegin": true,
+        "hasRunEnd": true,
+        "errorCount": 0,
+        "warningCount": 0,
+        "windowComplete": true,
+        "editorState": "idle",
+        "dirty": false,
+        "codeDiff": { "differs": 0, "only-local": 0, "only-on-map": 0, "unchanged": 152 },
+        "temporaryObjectsRemaining": 0,
+        "shotsInFlight": 0,
+        "evidence": ["trace-closed.json", "map-dirty-after-stop.json", "code-diff-after-stop.json", "final-client-cleanup.json", "final-server-cleanup.json"]
+      },
+      "notRerun": [
+        "七阶十杀双船实船交会",
+        "五岛四十株树冠逐株下扫"
+      ]
     }
   }
 }
