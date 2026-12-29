@@ -763,6 +763,26 @@ it("M3 有效分享按北京自然日去重，永久事件各发一次，离场�
   assert.is_true(updated.state.permanentTasks.claimed.subscribe)
 end)
 
+it("M3 离场补写迟到，租约已释放或已换入场时都要报告失败", function()
+  local state = social_engine()
+  local bus = start_two(nil, nil, nil, state.options)
+  local entry = { accountKey = "alpha", entryId = bus:session().entryId }
+  local finish
+  bus.server.hooks.onSessionCleanup = function(_, cleanup) finish = cleanup.beforeRelease end
+  bus.backendFixture:queue_update_fault(schema.build_storage_key("alpha"), { kind = "before_transform_error" })
+  bus.player.AuthorSubscribeChanged:emit(0, 1)
+  bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  local store = bus.bridge.store
+  assert.is_true(store:release_entry(entry, bus.now).ok)
+  assert.are.same({ ok = false }, finish(bus.now))
+  assert.is_true(store:acquire_entry({
+    accountKey = "alpha", entryId = "next", actorKind = constants.ACTOR_KINDS.PLAYER, ownerId = "new-owner",
+  }, bus.now).ok)
+  assert.are.same({ ok = false }, finish(bus.now))
+  assert.are.equal(0, bus:profile().wallet.diamondBalance)
+end)
+
 it("M3 换连接后同步已提交活动、丢弃旧请求回包，继续签到及重查邀新", function()
   local state = social_engine()
   local bus = start_two(nil, nil, nil, state.options)
@@ -772,6 +792,9 @@ it("M3 换连接后同步已提交活动、丢弃旧请求回包，继续签到�
   bus:drain()
   local current = bus.client.syncState.currentSnapshot
   assert.is_true(current.connectionEpoch > snapshot.connectionEpoch)
+  for _, received in ipairs(bus.received) do
+    if received.type == "activity_sync" then assert.are_not.equal("previous", received.requestId) end
+  end
   local msg = assert(last_message(bus, "activity_sync"))
   assert.is_true(sea.valid_message(msg, current))
   assert.is_nil(msg.requestId)
