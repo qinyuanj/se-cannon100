@@ -531,3 +531,241 @@ describe("server.host.telemetry_bridge (M4-B1 日志聚合与正式埋点薄桥�
     bridge:dispose()
   end)
 end)
+
+local function make_shutdown_game()
+  local state = {
+    clock = 0,
+    totalWait = 0,
+    bindToCloseCallbacks = {},
+    bindToCloseRegistrations = 0,
+    restartSignal = ordered_signal(),
+  }
+  local gameObject = { PlaceId = "place-m4-test", ServerRestartScheduled = state.restartSignal }
+  local world = { GetServerTime = function() return state.clock end }
+  local taskService = {
+    Wait = function(_, seconds)
+      state.clock = state.clock + seconds
+      state.totalWait = state.totalWait + seconds
+    end,
+    Spawn = function(_, fn) fn() end,
+  }
+  local runService = { IsStudio = function() return false end }
+  function gameObject:GetService(name)
+    if name == "World" then return world end
+    if name == "Task" then return taskService end
+    if name == "RunService" then return runService end
+    return nil
+  end
+  function gameObject:GenerateGUID() return "m4-guid-" .. tostring(state.clock) end
+  function gameObject:BindToClose(callback)
+    state.bindToCloseRegistrations = state.bindToCloseRegistrations + 1
+    state.bindToCloseCallbacks[#state.bindToCloseCallbacks + 1] = callback
+  end
+  function state:fireBindToClose(reason)
+    for _, callback in ipairs(self.bindToCloseCallbacks) do
+      callback(reason)
+    end
+  end
+  return gameObject, state
+end
+
+local function make_fake_shutdown_runtime()
+  local runtimeInstance = { hooks = {}, registry = { sessionsByAccount = {} } }
+  function runtimeInstance:begin_shutdown()
+    if self.shuttingDown then
+      return
+    end
+    self.shuttingDown = true
+    self.beginShutdownCalls = (self.beginShutdownCalls or 0) + 1
+    if type(self.hooks.onShutdown) == "function" then
+      self.hooks.onShutdown(self)
+    end
+  end
+  function runtimeInstance:prepare_leave() return nil end
+  return runtimeInstance
+end
+
+local function make_in_memory_storage()
+  local buckets = {}
+  return {
+    get = function(key) return buckets[key] end,
+    update = function(key, transform)
+      local nextValue = transform(buckets[key], nil)
+      if nextValue == nil then
+        return nil
+      end
+      buckets[key] = deep_copy(nextValue)
+      return nextValue
+    end,
+  }
+end
+
+local function make_minimal_host_utils()
+  return {
+    safe_call = function(fn, ...)
+      if type(fn) == "function" then
+        return fn(...)
+      end
+      return nil
+    end,
+    server_now = function(world) return world:GetServerTime() end,
+    disconnect_list = function() end,
+    shallow_copy_hooks = function(hooks)
+      local copy = {}
+      for key, value in pairs(hooks or {}) do
+        copy[key] = value
+      end
+      return copy
+    end,
+  }
+end
+
+describe("server.host.shutdown_bridge (M4-B1 重启排空与 BindToClose 30 秒编排)", function()
+  it("独立模式只绑定一次 BindToClose，在途任务排空受 30 秒硬上限钳制且重复触发幂等", function()
+    local gameObject, state = make_shutdown_game()
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", make_host_env(gameObject))
+    local ticks = 0
+    local bridge = shutdown_bridge.new({
+      game = gameObject,
+      maxCloseWaitSeconds = 60,
+      stepIntervalSeconds = 0.5,
+      executor = function() return { status = "in_flight" } end,
+      onTick = function() ticks = ticks + 1 end,
+    })
+    assert.are.equal(30, shutdown_bridge.BIND_TO_CLOSE_TIMEOUT_SECONDS)
+    local attached = bridge:attach()
+    assert.are.equal("standalone", attached.mode)
+    assert.are.equal("shutdown_bridge", attached.bindToCloseOwner)
+    assert.are.equal(attached, bridge:attach())
+    assert.are.equal(1, state.bindToCloseRegistrations)
+    assert.are.equal(1, #state.bindToCloseCallbacks)
+
+    assert.is_true(bridge:register_inflight_settlement({ taskId = "settle-a", accountKey = "acc-a" }).ok)
+    assert.is_true(bridge:register_inflight_settlement({ taskId = "settle-b", accountKey = "acc-b" }).ok)
+
+    state.restartSignal:emit(5, "restart", { reason = "deploy" })
+    assert.is_true(bridge.restartScheduled)
+    assert.are.equal("draining", bridge:get_phase())
+    assert.is_false(bridge:accepting_new_operations())
+    local rejected = bridge:register_inflight_settlement({ taskId = "settle-c", accountKey = "acc-c" })
+    assert.is_false(rejected.ok)
+    assert.are.equal("server_restarting", rejected.reason)
+
+    state:fireBindToClose("close")
+    local report = bridge.lastReport
+    assert.is_not_nil(report)
+    assert.are.equal(30, report.elapsedSeconds)
+    assert.are.equal(30, report.maxWaitSeconds)
+    assert.is_true(report.timedOutReached)
+    assert.are.equal(2, report.totalTasks)
+    assert.are.equal(2, report.timedOut)
+    assert.are.equal(0, report.succeeded)
+    assert.are.equal(0, report.pendingReview)
+    assert.is_true(state.totalWait <= 30 + 1e-9)
+    assert.is_true(state.totalWait >= 29.5)
+    assert.is_true(ticks > 0)
+
+    local waitsAfterClose = state.totalWait
+    state:fireBindToClose("close-again")
+    assert.are.equal(waitsAfterClose, state.totalWait)
+    assert.are.equal(report, bridge.lastReport)
+    assert.are.equal(1, state.bindToCloseRegistrations)
+  end)
+
+  it("独立模式任务成功时不等待，报告分类与完成数守恒", function()
+    local gameObject, state = make_shutdown_game()
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", make_host_env(gameObject))
+    local bridge = shutdown_bridge.new({
+      game = gameObject,
+      executor = function(taskView)
+        if taskView.kind == "settlement" then
+          return { status = "succeeded" }
+        end
+        return { status = "cancelled", reason = "lease_released" }
+      end,
+    })
+    assert.are.equal("standalone", bridge:attach().mode)
+    assert.is_true(bridge:register_inflight_settlement({ taskId = "settle-1", accountKey = "acc-1" }).ok)
+    assert.is_true(bridge:register_account_release({ taskId = "release-1", accountKey = "acc-1" }).ok)
+    state:fireBindToClose("done")
+    local report = bridge.lastReport
+    assert.is_not_nil(report)
+    assert.are.equal(0, report.elapsedSeconds)
+    assert.are.equal(0, state.totalWait)
+    assert.are.equal(2, report.totalTasks)
+    assert.are.equal(1, report.succeeded)
+    assert.are.equal(1, report.cancelled)
+    assert.are.equal(0, report.timedOut)
+    assert.is_false(report.timedOutReached)
+  end)
+
+  it("委托模式与 datastore_bridge 共用唯一 BindToClose 绑定和 30 秒预算，重启与关闭重复触发不冲突", function()
+    local gameObject, state = make_shutdown_game()
+    local stubs = { ["server.host.host_utils"] = make_minimal_host_utils() }
+    local env = make_host_env(gameObject, { __stubs = stubs })
+    local datastore_bridge = load_host_module("server/host/datastore_bridge.lua", env)
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", env)
+    local profileBridge = datastore_bridge.new({
+      storage = make_in_memory_storage(),
+      environment = "production",
+      testScope = "production",
+    })
+    local runtimeInstance = make_fake_shutdown_runtime()
+    local bridge = shutdown_bridge.new({
+      game = gameObject,
+      runtime = runtimeInstance,
+      profileBridge = profileBridge,
+    })
+
+    local attached = bridge:attach()
+    assert.are.equal("delegated", attached.mode)
+    assert.are.equal("datastore_bridge", attached.bindToCloseOwner)
+    assert.are.equal(1, state.bindToCloseRegistrations)
+    assert.is_true(profileBridge.closeBound)
+    assert.are.equal(attached, bridge:attach())
+    assert.are.equal(1, state.bindToCloseRegistrations)
+
+    state.restartSignal:emit(120, "restart", { reason = "deploy" })
+    assert.are.equal(1, runtimeInstance.beginShutdownCalls)
+    assert.is_true(bridge.restartScheduled)
+    assert.are.equal(120, bridge.restartInfo.restartTime)
+    assert.are.equal("restart", bridge.restartInfo.closeReason)
+    assert.are.equal("deploy", bridge.restartInfo.attributes.reason)
+    assert.is_not_nil(bridge.lastReport)
+    assert.are.equal(0, bridge.lastReport.totalTasks)
+    assert.is_false(bridge.lastReport.timedOutReached)
+    assert.are.equal("closed", bridge:get_phase())
+
+    local waitsAfterRestart = state.totalWait
+    state:fireBindToClose("close")
+    assert.are.equal(1, runtimeInstance.beginShutdownCalls)
+    assert.are.equal(waitsAfterRestart, state.totalWait)
+    assert.are.equal(1, state.bindToCloseRegistrations)
+    assert.is_true(state.totalWait <= 30 + 1e-9)
+    local reportAfterClose = bridge.lastReport
+    state:fireBindToClose("close-again")
+    assert.are.equal(reportAfterClose, bridge.lastReport)
+    assert.are.equal(1, runtimeInstance.beginShutdownCalls)
+  end)
+
+  it("委托模式仅 BindToClose 触发时 Runtime 只关闭一次并生成排空报告", function()
+    local gameObject, state = make_shutdown_game()
+    local stubs = { ["server.host.host_utils"] = make_minimal_host_utils() }
+    local env = make_host_env(gameObject, { __stubs = stubs })
+    local datastore_bridge = load_host_module("server/host/datastore_bridge.lua", env)
+    local shutdown_bridge = load_host_module("server/host/shutdown_bridge.lua", env)
+    local profileBridge = datastore_bridge.new({ storage = make_in_memory_storage() })
+    local runtimeInstance = make_fake_shutdown_runtime()
+    local bridge = shutdown_bridge.new({ game = gameObject, runtime = runtimeInstance, profileBridge = profileBridge })
+    assert.are.equal("delegated", bridge:attach().mode)
+    assert.is_false(bridge.restartScheduled)
+
+    state:fireBindToClose("shutdown")
+    assert.are.equal(1, runtimeInstance.beginShutdownCalls)
+    assert.is_not_nil(bridge.lastReport)
+    assert.are.equal(0, bridge.lastReport.totalTasks)
+    assert.is_false(bridge.lastReport.timedOutReached)
+    assert.is_true(state.totalWait <= 30 + 1e-9)
+    assert.are.equal("closed", bridge:get_phase())
+  end)
+end)
