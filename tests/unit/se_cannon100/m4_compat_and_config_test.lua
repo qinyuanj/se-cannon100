@@ -532,6 +532,45 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_true(profile_schema.validate_profile(subRes.profile))
   end)
 
+  it("profile_schema.upgrade_profile 接通缺字段修复：补全当前版、保留未知扩展、不改入参并拒绝未来版与损坏档", function()
+    local partial = make_valid_v3_profile()
+    partial.activity = nil
+    partial.historyRank = nil
+    partial.seasonBadge = { rank = 1 }
+    partial.growth.seasonMarker = { keep = "nested" }
+    local before = schema_compat.deep_copy(partial)
+
+    local upgraded, err = profile_schema.upgrade_profile(partial)
+    assert.is_table(upgraded, tostring(err))
+    assert.are.equal(profile_schema.SCHEMA_VERSION, upgraded.schemaVersion)
+    assert.is_table(upgraded.activity)
+    assert.is_table(upgraded.historyRank)
+    assert.is_true(profile_schema.validate_profile(upgraded))
+    assert.are.same({ rank = 1 }, upgraded.seasonBadge)
+    assert.are.same({ keep = "nested" }, upgraded.growth.seasonMarker)
+    assert.is_true(schema_compat.deep_equals(before, partial))
+    assert.is_nil(partial.activity)
+    assert.is_nil(partial.historyRank)
+
+    local future = make_valid_v3_profile()
+    future.schemaVersion = profile_schema.SCHEMA_VERSION + 1
+    future.seasonBadge = { rank = 99 }
+    local futureBefore = schema_compat.deep_copy(future)
+    local futureUpgraded, futureReason = profile_schema.upgrade_profile(future)
+    assert.is_nil(futureUpgraded)
+    assert.are.equal("unsupported_schema_version", futureReason)
+    assert.is_true(schema_compat.deep_equals(futureBefore, future))
+
+    local corrupted = make_valid_v3_profile()
+    corrupted.growth.level = 0
+    corrupted.wallet = "corrupted"
+    local corruptedBefore = schema_compat.deep_copy(corrupted)
+    local corruptedUpgraded, corruptedReason = profile_schema.upgrade_profile(corrupted)
+    assert.is_nil(corruptedUpgraded)
+    assert.is_string(corruptedReason)
+    assert.is_true(schema_compat.deep_equals(corruptedBefore, corrupted))
+  end)
+
   it("v3 activity 与 historyRank 的 SE 浮点整化、claimedHistory __count 剥离与 invite 字符串档位键归整", function()
     local seRecord = make_valid_v3_profile()
     seRecord.schemaVersion = 3.0

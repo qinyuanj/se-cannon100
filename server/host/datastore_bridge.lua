@@ -42,7 +42,50 @@ local function classify_unresolved_reason(reason)
   return "pendingReview"
 end
 
+local function requests_production_scope(testScope, context)
+  if profile_schema.is_production_scope({ testScope = testScope }) then
+    return true
+  end
+  if type(context) ~= "table" then
+    return false
+  end
+  if profile_schema.is_production_scope({
+    production = context.production,
+    productionScope = context.productionScope,
+    environment = context.environment,
+    testScope = context.testScope,
+  }) then
+    return true
+  end
+  return type(context.storageScope) == "table" and profile_schema.is_production_scope(context.storageScope)
+end
+
+local function validate_datastore_open_scope(testScope, context)
+  if not requests_production_scope(testScope, context) then
+    return true, nil
+  end
+  local hostIdentity = nil
+  local isStudio = nil
+  if type(context) == "table" then
+    hostIdentity = context.hostIdentity
+    isStudio = context.isStudio
+  end
+  if hostIdentity == "server" and isStudio == false then
+    return true, nil
+  end
+  return false, string.format(
+    "production datastore access denied: host identity not confirmed hostIdentity=%s isStudio=%s scope=%s",
+    tostring(hostIdentity),
+    tostring(isStudio),
+    tostring(testScope)
+  )
+end
+
 local function open_se_datastore_handle(dataStoreName, testScope, context)
+  local scopeAllowed, scopeErr = validate_datastore_open_scope(testScope, context)
+  if not scopeAllowed then
+    return nil, scopeErr
+  end
   local getOptionsCtor = DataStoreGetOptions
   local setOptionsCtor = DataStoreSetOptions
   if type(getOptionsCtor) ~= "table" or type(getOptionsCtor.New) ~= "function" then
@@ -814,7 +857,7 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     self.closeDeadline = started + maxWait
     -- 关服名单必须在任何排空之前建立，确保首轮 drain 才完成的离场保存也进入报告分类。
     local tracker = self.store:begin_shutdown_tracking(started)
-    runtimeInstance:begin_shutdown()
+    local runtimeLedger = runtimeInstance:begin_shutdown()
     -- 对账回读还可能向另一账号投递写入，先等整个任务链空闲，再冻结离场清单。
     drain()
     local orchestratorReport = nil
@@ -873,10 +916,15 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     })
     local succeeded, cancelled, timedOut, pendingReview = 0, 0, 0, 0
     local countedTasks = {}
+    local reportTasks = {}
+    local function add_task_view(task)
+      countedTasks[task.taskId] = true
+      reportTasks[#reportTasks + 1] = task
+    end
     local orchestratorTasks = orchestratorReport and orchestratorReport.tasks or {}
     for _, task in ipairs(orchestratorTasks) do
       if type(task) == "table" and task.taskId ~= nil then
-        countedTasks[task.taskId] = true
+        add_task_view(task)
         if task.status == "succeeded" then
           succeeded = succeeded + 1
         elseif task.status == "cancelled" then
@@ -891,28 +939,73 @@ function BridgeMethods:bind_to_close(runtimeInstance)
     for _, item in ipairs(trackerReport.unresolved or {}) do
       if not countedTasks[item.taskKey] then
         local category = classify_unresolved_reason(item.reason)
+        local status = "pending_review"
         if category == "cancelled" then
+          status = "cancelled"
           cancelled = cancelled + 1
         elseif category == "timedOut" then
+          status = "timed_out"
           timedOut = timedOut + 1
         else
           pendingReview = pendingReview + 1
         end
-        countedTasks[item.taskKey] = true
+        add_task_view({
+          taskId = item.taskKey,
+          kind = "account_save",
+          accountKey = item.accountKey,
+          entryId = item.entryId,
+          storageKey = item.storageKey,
+          status = status,
+          reason = item.reason,
+        })
       end
     end
     for _, taskKey in ipairs(tracker.taskKeys or {}) do
       if not countedTasks[taskKey] then
         local done = self.store.completedSaveTasks and self.store.completedSaveTasks[taskKey]
         if type(done) == "table" then
+          local status = "pending_review"
           if done.ok == true then
+            status = "succeeded"
             succeeded = succeeded + 1
           elseif done.status == profile_schema.COMMIT_STATUS.CANCELLED then
+            status = "cancelled"
             cancelled = cancelled + 1
           else
             pendingReview = pendingReview + 1
           end
-          countedTasks[taskKey] = true
+          add_task_view({
+            taskId = taskKey,
+            kind = "account_save",
+            status = status,
+            reason = done.reason,
+          })
+        end
+      end
+    end
+    local releaseOutcomes = {}
+    for _, task in ipairs(orchestratorTasks) do
+      if type(task) == "table" and task.kind == shutdown_orchestrator.TASK_KINDS.ACCOUNT_RELEASE then
+        local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
+        releaseOutcomes[key] = { status = task.status, reason = task.reason }
+      end
+    end
+    if type(runtimeInstance.finalize_shutdown_ledger) == "function" then
+      runtimeInstance:finalize_shutdown_ledger(releaseOutcomes, now)
+    end
+    local runtimeTasks = type(runtimeLedger) == "table" and type(runtimeLedger.tasks) == "table"
+      and runtimeLedger.tasks or {}
+    for _, task in ipairs(runtimeTasks) do
+      if type(task) == "table" and task.taskId ~= nil and not countedTasks[task.taskId] then
+        add_task_view(task)
+        if task.status == "succeeded" then
+          succeeded = succeeded + 1
+        elseif task.status == "cancelled" then
+          cancelled = cancelled + 1
+        elseif task.status == "timed_out" or task.status == "timedOut" then
+          timedOut = timedOut + 1
+        else
+          pendingReview = pendingReview + 1
         end
       end
     end
@@ -923,7 +1016,7 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       elapsedSeconds = trackerReport.elapsedSeconds,
       timedOutReached = (orchestratorReport and orchestratorReport.timedOutReached == true)
         or timedOut > 0,
-      totalTasks = succeeded + cancelled + timedOut + pendingReview,
+      totalTasks = #reportTasks,
       succeeded = succeeded,
       cancelled = cancelled,
       timedOut = timedOut,
@@ -932,7 +1025,7 @@ function BridgeMethods:bind_to_close(runtimeInstance)
       unresolved = trackerReport.unresolved,
       remainingPendingCount = trackerReport.remainingPendingCount,
       orchestrator = orchestratorReport,
-      tasks = orchestratorReport and orchestratorReport.tasks or {},
+      tasks = reportTasks,
     }
     completed = true
     lastReport = report

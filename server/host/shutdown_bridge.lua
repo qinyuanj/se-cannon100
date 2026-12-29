@@ -11,6 +11,75 @@ shutdown_bridge.MODES = {
   DELEGATED = "delegated",
 }
 
+function shutdown_bridge.build_startup_health(attachResult)
+  local health = {
+    ok = true,
+    shutdownBound = true,
+    restartBound = true,
+    reasons = {},
+  }
+  if type(attachResult) == "table" and attachResult.ok == false then
+    health.ok = false
+    health.shutdownBound = false
+    health.reasons[#health.reasons + 1] = "bind_to_close_unavailable"
+  elseif type(attachResult) == "table" and attachResult.restartBound == false then
+    health.restartBound = false
+    health.reasons[#health.reasons + 1] = "restart_signal_unavailable"
+  end
+  return health
+end
+
+local function copy_startup_health(health)
+  local copy = {
+    ok = health.ok,
+    shutdownBound = health.shutdownBound,
+    restartBound = health.restartBound,
+    reasons = {},
+  }
+  for index = 1, #(health.reasons or {}) do
+    copy.reasons[index] = health.reasons[index]
+  end
+  return copy
+end
+
+function shutdown_bridge.install_lifecycle(hooks, components)
+  assert(type(hooks) == "table", "hooks must be a table")
+  local cfg = type(components) == "table" and components or {}
+  local baseOnStop = hooks.onStop
+  local released = false
+  hooks.onStop = function(runtimeInstance)
+    if released then
+      return
+    end
+    released = true
+    local telemetryBridge = cfg.telemetryBridge
+    if telemetryBridge ~= nil then
+      if type(telemetryBridge.flush_pending) == "function" then
+        telemetryBridge:flush_pending()
+      end
+      if type(telemetryBridge.dispose) == "function" then
+        telemetryBridge:dispose()
+      end
+    end
+    local configBridge = cfg.configBridge
+    if configBridge ~= nil and type(configBridge.dispose) == "function" then
+      configBridge:dispose()
+    end
+    local shutdownBridge = cfg.shutdownBridge
+    if shutdownBridge ~= nil and type(shutdownBridge.release) == "function" then
+      shutdownBridge:release()
+    end
+    if type(baseOnStop) == "function" then
+      baseOnStop(runtimeInstance)
+    end
+  end
+  return {
+    is_released = function()
+      return released
+    end,
+  }
+end
+
 local BridgeMethods = {}
 BridgeMethods.__index = BridgeMethods
 
@@ -100,6 +169,8 @@ function shutdown_bridge.new(config)
     closeGeneration = 0,
     releasePending = false,
     listenersInstalled = false,
+    health = nil,
+    startupHealth = nil,
     previousCloseReportListener = nil,
     previousCloseRestartListener = nil,
     orchestratorConfig = {
@@ -297,7 +368,24 @@ function BridgeMethods:attach()
       restartBound = restartBound,
     }
   end
+  self.health = shutdown_bridge.build_startup_health(self.attachResult)
+  self.startupHealth = copy_startup_health(self.health)
+  if self.health.ok == false then
+    print(string.format(
+      "[se-cannon100] shutdown_bridge attach failed reason=%s",
+      tostring(self.health.reasons[1])
+    ))
+  elseif self.health.restartBound == false then
+    print("[se-cannon100] shutdown_bridge restart signal unavailable restartBound=false")
+  end
   return self.attachResult
+end
+
+function BridgeMethods:get_startup_health()
+  if self.startupHealth == nil then
+    return nil
+  end
+  return copy_startup_health(self.startupHealth)
 end
 
 function BridgeMethods:bind_to_close(closeReason)
@@ -379,6 +467,8 @@ function BridgeMethods:dispose()
   end
   self.attached = false
   self.attachResult = nil
+  self.health = nil
+  self.startupHealth = nil
   self.lastReport = nil
   self.restartScheduled = false
   self.restartInfo = nil

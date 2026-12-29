@@ -184,7 +184,25 @@ function runtime.start(hooks, bootContextInput)
     connectionSeq = 0,
     salvoConfigLocks = {},
     deathConfigLocks = {},
+    pendingDeathTasks = {},
+    shutdownLedger = nil,
   }
+  local pendingDeathTasks = instance.pendingDeathTasks
+
+  local function track_pending_death(accountKey, entryId, voyageId, deathId, now)
+    if type(deathId) ~= "string" or pendingDeathTasks[deathId] then
+      return
+    end
+    pendingDeathTasks[deathId] = {
+      taskId = "pending_death:" .. deathId,
+      kind = "pending_death",
+      deathId = deathId,
+      accountKey = accountKey,
+      entryId = entryId,
+      voyageId = voyageId,
+      acceptedAtSeconds = now,
+    }
+  end
 
   function instance:verify_peer_release(peer)
     local verdict = release_manifest.verify(self.releaseHandshake, peer)
@@ -460,6 +478,7 @@ function runtime.start(hooks, bootContextInput)
     end)
     if result.action == "spawned" then
       if previousDeath and previousDeath.id then
+        pendingDeathTasks[previousDeath.id] = nil
         release_death_config(previousDeath.id)
       end
       if result.previousVoyageId then area.remove(field, result.previousVoyageId) end
@@ -589,6 +608,7 @@ function runtime.start(hooks, bootContextInput)
       local victim = death.victim
       local deathId = victim and victim.combat and victim.combat.death and victim.combat.death.id or nil
       if deathId and victim then
+        track_pending_death(victim.accountKey, victim.entryId, victim.voyageId, deathId, now)
         lock_death_config(deathId, {
           accountKey = victim.accountKey,
           entryId = victim.entryId,
@@ -810,6 +830,10 @@ function runtime.start(hooks, bootContextInput)
     local accountKey = tostring(player.UserId)
     local previous = instance.playersByAccount[accountKey]
     if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if requireReleaseHandshake and previous ~= nil and previous ~= player then
+      retiredPlayers[previous] = true
+      instance.verifiedConnections[previous] = nil
+    end
     local existing = session_registry.get_session(registry, accountKey)
     local same = not relay and previous == player and existing and existing.state ~= constants.SESSION_STATE.DISCONNECTED
     local connectionId = same and existing.connectionId
@@ -857,11 +881,18 @@ function runtime.start(hooks, bootContextInput)
     local accountKey = tostring(player.UserId)
     local previous = instance.playersByAccount[accountKey]
     if relay and previous ~= nil and previous ~= player then return { action = "ignored", reason = "stale_player" } end
+    if requireReleaseHandshake and previous ~= nil and previous ~= player then
+      return { action = "ignored", reason = "bound_to_other_player" }
+    end
     if not requireReleaseHandshake then
       instance.connectionSeq = instance.connectionSeq + 1
       return connect_player_admitted(player, relay, instance.connectionSeq)
     end
     local existingPending = instance.pendingConnections[accountKey]
+    if existingPending and existingPending.player == player and existingPending.verified == true
+      and instance.verifiedConnections[player] == existingPending.generation then
+      return { action = "already_verified", accountKey = accountKey, generation = existingPending.generation }
+    end
     if existingPending and existingPending.player == player and existingPending.verified ~= true and not relay then
       return { action = "pending_release_verification", accountKey = accountKey }
     end
@@ -1014,8 +1045,8 @@ function runtime.start(hooks, bootContextInput)
 
     local bound = instance.playersByAccount[accountKey]
     if bound ~= player then
-      -- 首包可以比 PlayerAdded 早，旧连接和已正式离场的玩家不能靠发包重新绑定。
-      if bound or not isSyncRequest or not playersService
+      -- 首包可以比 PlayerAdded 早；同账号新 Player 只有携带合法握手且平台当前归属它时才能原子顶替旧绑定。
+      if not isSyncRequest or not playersService
         or playersService:GetPlayerByUserId(accountKey) ~= player then return end
     end
 
@@ -1244,11 +1275,138 @@ function runtime.start(hooks, bootContextInput)
   end
 
   function instance:begin_shutdown()
-    if self.closing then return end
+    if self.closing then return self.shutdownLedger end
     self.closing = true
     safe_call(self.hooks.onShutdown, self)
     self:stop()
     if #weaponQueue > 0 then process_batch() end
+    local now = server_now()
+    local tasks, seen = {}, {}
+    local function add_task(task)
+      if task.taskId and not seen[task.taskId] then
+        seen[task.taskId] = true
+        tasks[#tasks + 1] = task
+      end
+    end
+    local function session_for_voyage(voyageId)
+      for _, session in pairs(registry.sessionsByAccount) do
+        if session.voyageId == voyageId then
+          return session.accountKey, session.entryId
+        end
+      end
+      return nil, nil
+    end
+    local salvoIds = {}
+    for id, object in pairs(field.objects) do
+      if type(object) == "table" and object.kind == "salvo" then
+        salvoIds[#salvoIds + 1] = id
+      end
+    end
+    table.sort(salvoIds)
+    for _, salvoId in ipairs(salvoIds) do
+      local object = field.objects[salvoId]
+      local accountKey, entryId = session_for_voyage(object.voyageId)
+      area.remove(field, salvoId)
+      release_salvo_config(salvoId)
+      add_task({
+        taskId = "salvo:" .. salvoId,
+        kind = "salvo",
+        salvoId = salvoId,
+        voyageId = object.voyageId,
+        accountKey = accountKey,
+        entryId = entryId,
+        status = "cancelled",
+        reason = "shutdown_cancelled",
+        acceptedAtSeconds = object.firedAt,
+        finishedAtSeconds = now,
+      })
+    end
+    local deathIds = {}
+    for deathId in pairs(pendingDeathTasks) do
+      deathIds[#deathIds + 1] = deathId
+    end
+    table.sort(deathIds)
+    for _, deathId in ipairs(deathIds) do
+      local record = pendingDeathTasks[deathId]
+      local persisted = false
+      local bridge = progression and progression.bridge
+      local store = bridge and bridge.store
+      if store ~= nil and type(store.get_active_lease) == "function" and record.accountKey then
+        local lease = store:get_active_lease(record.accountKey)
+        local profile = lease and lease.profile
+        if type(profile) == "table" then
+          if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
+            persisted = true
+          end
+          if not persisted then
+            for _, death in ipairs(profile.deathHistory or {}) do
+              if type(death) == "table" and death.deathId == deathId then
+                persisted = true
+                break
+              end
+            end
+          end
+        end
+      end
+      local task = {
+        taskId = record.taskId,
+        kind = "pending_death",
+        deathId = deathId,
+        accountKey = record.accountKey,
+        entryId = record.entryId,
+        voyageId = record.voyageId,
+        acceptedAtSeconds = record.acceptedAtSeconds,
+      }
+      if persisted then
+        task.status = "succeeded"
+        task.reason = "persisted"
+        task.finishedAtSeconds = now
+      else
+        task.status = "in_flight"
+        task.reason = "persistence_pending"
+      end
+      add_task(task)
+    end
+    local cancelled = 0
+    for _, task in ipairs(tasks) do
+      if task.status == "cancelled" then cancelled = cancelled + 1 end
+    end
+    self.shutdownLedger = {
+      tasks = tasks,
+      totalTasks = #tasks,
+      cancelled = cancelled,
+      reason = "shutdown_cancelled",
+    }
+    return self.shutdownLedger
+  end
+
+  function instance:finalize_shutdown_ledger(outcomes, nowSeconds)
+    local ledger = self.shutdownLedger
+    if not ledger then return nil end
+    local now = type(nowSeconds) == "number" and nowSeconds or server_now()
+    for _, task in ipairs(ledger.tasks) do
+      if task.kind == "pending_death" and task.status == "in_flight" then
+        local key = tostring(task.accountKey or "") .. ":" .. tostring(task.entryId or "")
+        local outcome = type(outcomes) == "table" and outcomes[key] or nil
+        local status = outcome and outcome.status or "timed_out"
+        local reason = outcome and outcome.reason or nil
+        if status == "succeeded" then
+          task.status = "succeeded"
+          task.reason = reason or "persisted"
+        elseif status == "cancelled" then
+          task.status = "cancelled"
+          task.reason = reason or "shutdown_cancelled"
+        elseif status == "pending_review" or status == "pendingReview" then
+          task.status = "pending_review"
+          task.reason = reason or "pending_review"
+        else
+          task.status = "timed_out"
+          task.reason = reason or "shutdown_timeout"
+        end
+        task.finishedAtSeconds = now
+      end
+    end
+    return ledger
   end
 
   if runService and runService.PostSimulation then
@@ -1289,6 +1447,13 @@ function runtime.start(hooks, bootContextInput)
     if revival and result.action == "pending_death" then
       local pendingDeath = result.session and result.session.combat and result.session.combat.death or nil
       if pendingDeath and pendingDeath.id then
+        track_pending_death(
+          result.session.accountKey,
+          result.session.entryId,
+          result.session.voyageId,
+          pendingDeath.id,
+          server_now()
+        )
         lock_death_config(pendingDeath.id, {
           accountKey = result.session.accountKey,
           entryId = result.session.entryId,
