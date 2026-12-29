@@ -3,6 +3,8 @@
 -- 回调与客户端上报只触发服务端查询核对；真实玩家严格走 CommodityService，机器人模拟返回值仅限 LOCAL_BOT。
 local catalog = require("common.core.catalog")
 local constants = require("common.core.constants")
+local commerce_catalog = require("common.domain.commerce_catalog")
+local commerce_bindings = require("common.domain.commerce_bindings")
 local protocol = require("common.protocol.protocol")
 local host_utils = require("server.host.host_utils")
 local session_registry = require("server.rules.session_registry")
@@ -19,6 +21,29 @@ local safe_call = host_utils.safe_call
 local server_now = host_utils.server_now
 local disconnect_list = host_utils.disconnect_list
 
+local function build_runtime_catalog(environment, bindings)
+  local envCatalog = commerce_catalog.build_environment_catalog(environment, bindings)
+  local ambiguous = {}
+  for _, conflict in ipairs(commerce_catalog.validate_unique_bindings(envCatalog).conflicts) do
+    ambiguous[conflict.firstBusinessId] = true
+    ambiguous[conflict.duplicateBusinessId] = true
+  end
+
+  for _, id in ipairs(envCatalog.orderedIds) do
+    local item = envCatalog.items[id]
+    local infos = item.commodityInfos
+    if ambiguous[id] or #infos ~= 1 or infos[1].commodityId ~= item.commodityId
+      or infos[1].commodityNum ~= item.quantity then
+      item = commerce_catalog.get_default_item(id)
+      envCatalog.items[id] = item
+    end
+    -- #70 的目录按分类描述礼包，主档账本沿用 M2 的礼包标记与万贝里字段。
+    item.pack = item.category == commerce_catalog.CATEGORIES.GIFT_PACK or nil
+    item.beriPerUnit = item.berryPerUnit
+  end
+  return envCatalog
+end
+
 function commodity_bridge.new(profileBridge, config)
   assert(type(profileBridge) == "table" and type(profileBridge.store) == "table", "profileBridge with store required")
   local cfg = type(config) == "table" and config or {}
@@ -33,7 +58,8 @@ function commodity_bridge.new(profileBridge, config)
     or (profileBridge.isolation and profileBridge.isolation.environment)
     or (isStudio and "studio_test" or "server_test")
 
-  local envCatalog = catalog.build_environment_catalog(environment, cfg.catalogBindings)
+  local bindings = cfg.catalogBindings or commerce_bindings[environment]
+  local envCatalog = build_runtime_catalog(environment, bindings)
   local ledger = entitlement_ledger.new({
     envCatalog = envCatalog,
     profileStore = profileBridge.store,
@@ -240,7 +266,7 @@ function BridgeMethods:_enqueue_reconcile(
       return expectedConnectionEpoch and not active_connection(runtimeInstance, accountKey, entryId, expectedConnectionEpoch)
     end
     if stale_report() or not store:verify_async_guard(guard, accountKey, entryId) then return end
-    local targetIds = businessId and { businessId } or catalog.ORDERED_BUSINESS_IDS
+    local targetIds = businessId and { businessId } or self.envCatalog.orderedIds
     local queryPlayer = runtimeInstance.playersByAccount and runtimeInstance.playersByAccount[accountKey] or player
     local queries = {}
     for _, id in ipairs(targetIds) do

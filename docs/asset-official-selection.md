@@ -1,10 +1,10 @@
 # SE 官方表现选配与皮肤预览图截取规范
 
-本文沉淀《百人海战大乱斗》不走原图搬迁的 SE 官方资产选配台账、待补美术缺口清单，以及供各批次船体迁移子任务（#14、#16、#17、#18）复用的统一船体三视图与 10 款战舰皮肤商店预览图截取规范。原图 3D 资产搬迁策略见 [assets-and-map.md](assets-and-map.md) 与 [ADR-0007](adr/0007-computer-use-asset-migration.md)，玩法与商品规格见 [game-spec.md](game-spec.md) 与 [monetization.md](monetization.md)。
+本文沉淀《百人海战大乱斗》不走原图搬迁的 SE 官方资产选配台账、自定义图片发布记录，以及供各批次船体迁移子任务（#14、#16、#17、#18）复用的统一船体三视图与 10 款战舰皮肤商店预览图截取规范。原图 3D 资产搬迁策略见 [assets-and-map.md](assets-and-map.md) 与 [ADR-0007](adr/0007-computer-use-asset-migration.md)，玩法与商品规格见 [game-spec.md](game-spec.md) 与 [monetization.md](monetization.md)。
 
 ## 1. 真源与编号口径
 
-- **机器可读单一真源。** 全部 114 项选配条目与缺口记录统一维护于 [official_catalog.lua](../common/assets/official_catalog.lua)（零引擎依赖纯 Lua），机械格式校验与仓库官方资产表溯源由 [official_catalog_test.lua](../tests/unit/se_cannon100/official_catalog_test.lua) 强校验。本文侧重选配依据、视觉复核结论、缺口排期与拍摄标准，不逐行镜像 Lua 源码。
+- **机器可读单一真源。** [official_catalog.lua](../common/assets/official_catalog.lua) 维护 114 项选配条目，按业务键从 [custom_image_manifest.lua](../common/assets/custom_image_manifest.lua) 读取自定义图片 URI。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua) 逐项核对官方资产出处和独立的发布回执。
 - **两代编号不混用。** 本仓存在两套官方检索源：① 宿主同步导出的 [OfficialAsset.lua](../data/OfficialAsset.lua)（`official://mesh|effect|audio|image/...`，含 `--Duplicated Names!` 同名注释段）；② `.teamai/docs/eggy-se/assets/*.csv` 与 `editor-cli docs search --docset asset`（提供 `WorldUnit`/`RenderUnit`/`EffectUnit` 的 `official://preset/...`、包围盒半长及 AI 外观描述）。严禁按显示名猜拼 URI，也禁止把 CSV 编号直接当作 `OfficialAsset.lua` 编号互换；仅在两侧编号与外观描述完成交叉复核后才登记 `csvRef`。
 - **外观名实核验结论。** 实查 `image.csv` 与 `model.csv` 发现多处“名称与实际外观不符”的条目，选配时均以实际外观描述为准：
   - `official://image/11065` 名称为「对」，实际外观为三峰纯金宝石皇冠（适配榜首称号「海贼王」）；
@@ -24,8 +24,8 @@
 | 28 件配件图标 (`ui_icon_accessory`) | 28 | 28 | 0 | — |
 | 24 项商业化商品图标 (`ui_icon_goods`) | 24 | 24 | 0 | — |
 | 五榜与称号图标 (`ui_icon_leaderboard_title`) | 6 | 6 | 0 | — |
-| 免费活动图标 (`ui_icon_activity`) | 7 | 5 | 2 | M3: 2 |
-| **合计** | **114** | **112** | **2** | **M3: 2** |
+| 免费活动图标 (`ui_icon_activity`) | 7 | 7 | 0 | — |
+| **合计** | **114** | **114** | **0** | — |
 
 ## 2. 场景功能物件选配（3 项）
 
@@ -77,19 +77,15 @@
   - 4 档万贝里包（`11044`、`11046`、`15445`、`15797`）、5 档钻石包（`14149`、`15109`、`16116`、`15573`、`16621`）、新手礼包（`11074`）、钻石战舰礼包（`14027`）、自瞄（`15114` 环形准星）、立即复活（`15897` 轮回新生）、免惩罚复活（`15112` 森之庇佑）。
   - `skin_01`～`skin_10` 共 10 款战舰皮肤商店预览图按 ADR-0007 统一由迁入船体按第 6 节规范截图生成，不以官方通用图标充数。
 - **五榜与称号（6 选配 / 0 缺口）：** 赏格榜/海贼王（`11065` 三峰皇冠）、赏金榜/赏金收割王（`11061` 胜利奖杯）、击杀榜/纵横四海（`14186` 剑盾徽章）、净击杀榜/制霸七武海（`11152` 盾翼勋章）、连杀榜/超神（`11006` 缎带星芒勋章，备选 `21535`）、临时称号/称号终结者（`14012` 准星击败徽标）。
-- **免费活动（5 选配 / 2 缺口）：** 每日分享（`10020` 三态按钮）、点赞（`17348` 二态按钮）、收藏（`11053` 金色五角星，备选 `10068`）、邀请首次进图（`12044` 牵手爱心）、粉丝团（`12068` 应援荧光棒）；七日签到小图标与订阅铃铛图标归 M3 缺口。
+- **免费活动（5 项官方图、2 项定制图）**　每日分享（`10020` 三态按钮）、点赞（`17348` 二态按钮）、收藏（`11053` 金色五角星，备选 `10068`）、邀请首次进图（`12044` 牵手爱心）、粉丝团（`12068` 应援荧光棒）。七日签到与订阅使用 #73 签收的定制图标。
 
 ## 5. 自定义图片与待补美术缺口
 
 2026-12-28，按发布代理核实的 30 份图片回执登记 `icon_skill_28`～`32`、`icon_accessory_03`、`06`～`09`、`15`～`19`、`24`～`28` 和 `icon_goods_skin_01`～`10`。技能和配件使用 256 × 256 定制图，皮肤使用 512 × 512 商店图。
 
-`custom://` 本身不含资源类型。按业务键核实图片后，将回执 URI 记入 `assetUri`，来源为 `custom_image`，类型为 `image`，状态为 `selected`。客户端优先取本图 `CustomAsset.image` 的有效同名别名，缺失或格式无效时读取目录。
+`custom://` 本身不含资源类型。核实 `Image` 类型后，将回调中的真实 URI 按业务键登记到图片清单。目录将其映射为 `assetUri`，来源为 `custom_image`，类型为 `image`，状态为 `selected`。调用 `icon_uri` 时优先取本图 `CustomAsset.image` 的有效同名别名，缺失或格式无效时读取目录。
 
-所有缺口项在 `official_catalog.lua` 中 `status = "gap"`、`assetUri = nil`，严禁捏造 URI；开发期可按需读取 `temporaryFallbackUri` 防止 UI 空框，但发布验收前须替换为真实成品。
-
-| 补齐路径 | 涵盖业务键 | 数量 | 最晚交付里程碑 | 开发期临时占位 URI | 缺口原因与补齐方式 |
-| --- | --- | ---: | --- | --- | --- |
-| 定制 2D 图标上传 (`custom_2d_art_upload`) | `icon_activity_sign_in_7d`、`icon_activity_subscribe` | 2 | M3 | `31004` / `11041` | `31004` 为弹窗底图而非方形图标；官方库缺铃铛/订阅图标 |
+出现新缺口时，在 `official_catalog.lua` 将条目标为 `status = "gap"`，保留 `assetUri = nil`，严禁捏造 URI。开发期可按需读取 `temporaryFallbackUri` 防止 UI 空框，发布验收前须替换为真实成品。
 
 ## 6. 船体三视图与 10 款战舰皮肤商店预览图截取规范
 
@@ -180,11 +176,11 @@ tmp/asset-previews/
 
 - `<ship_key>` 取值范围：基础舰 `ship_lv1`～`ship_lv7`，皮肤舰 `skin_01`～`skin_10`（与 [migrated_manifest.lua](../common/assets/migrated_manifest.lua)、[game-spec.md](game-spec.md) 及 [monetization.md](monetization.md) 完全对齐）。
 - `<skin_key>` 取值范围：`skin_01`～`skin_10`。
-- 上传为 SE 自定义图片后，须将实际返回的 `custom://<id>` 登记回资产清单，并将 [official_catalog.lua](../common/assets/official_catalog.lua) 中对应皮肤项的状态由缺口切换为已落地资产引用。
+- 上传为 SE 自定义图片后，须将实际返回的 `custom://<id>` 登记到[图片清单](../common/assets/custom_image_manifest.lua)，并将 [official_catalog.lua](../common/assets/official_catalog.lua) 中对应皮肤项的状态由缺口切换为已落地资产引用。
 
 ## 7. 验证记录
 
-对照 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 和 `editor-cli docs search --docset asset` 核查了 114 项需求。官方选配 82 项，另有 30 项自定义图片和 2 项活动图标缺口。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua)核对官方标识、类型与出处。场景物件、粒子尺寸和音效仍待对应玩法联调时逐项预览、实听。
+对照 [OfficialAsset.lua](../data/OfficialAsset.lua)、`.teamai/docs/eggy-se/assets/*.csv` 和 `editor-cli docs search --docset asset` 核查了 114 项需求。官方选配 82 项，自定义图片 32 项，缺口 0 项。[选配测试](../tests/unit/se_cannon100/official_catalog_test.lua)核对官方标识、类型与出处。场景物件、粒子尺寸和音效仍待对应玩法联调时逐项预览、实听。
 
 保存重开后，用 `World:CaptureScreenshot` 为 17 艘船、3 种弹体和 3 套岛礁拍摄了 69 张带尺三视图。战舰Lv1 的水线近景中，船底低于方块下沿约 0.2 个编辑器长度单位。探路批人工审图通过后，已完成[样船与弹体 PC 试玩](assets-and-map.md#可驾驶战舰装配与-77-组外观规格)。
 
@@ -209,3 +205,11 @@ tmp/asset-previews/
 **未测范围**包括实际升阶选卡页、配件商店其余分类、战舰商城第二页，以及其他账号、移动端和正式服的资源可见性。本轮沿用已有图片和别名配置，未上传、发布、登记别名、付费或改动真实玩家档案。
 
 本轮仅启动一局。停局后 `log trace` 为 `FRESH_COMPLETE`，零错误、零警告。恢复宿主后，113 个 Lua 文件与测试前备份的哈希逐一相同，`code diff` 三类差异均为零，地图为 `idle`、`dirty=false`，独占锁已释放。
+
+### 7.2 M3 活动图片发布与目录复核（#73、#74）
+
+2026-12-29，按 #73 签收范围核对 SHA-256，在绑定草稿的空闲编辑态逐张调用 `PublishService:PublishAsync`。七日签到 `icon_activity_sign_in_7d` 和订阅 `icon_activity_subscribe` 各收到一次成功回调，均为 512 × 512。先用 `AssetService:ListCustomAssets("Image")` 按名称和 ID 核对清单，再向 `GetAssetById` 分别传入回执 ID 和 URI。两张图片的查询结果均与回调一致，类型为 `Image`，权限为受限。
+
+本次会话加载图片目录后，发布前清单为空，发布后清单和按 ID 查询均命中新增的 2 张。其余 30 张复用 #64 的资产，逐份核对历史上传回执中的 URI、尺寸、类型及两种查询结果。32 个业务键对应 32 个不同的 URI。活动面板的实际渲染留待 #79 集中试玩。
+
+`GetAssetAliasMap()` 返回空表。发布服务的别名写入地图自定义数据 `asset_alias`，`ExportCustomAsset` 导出单项 JSON 元数据。宿主导出的 `CustomAsset.lua` 仅有 `model` 分类，与仓库文件一致。`lua tools/cli.lua sync` 预演为 0 待写入、0 待删除、7 未变。当前图片均可从目录取得回执 URI。

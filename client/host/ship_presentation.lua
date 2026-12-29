@@ -593,6 +593,11 @@ function ship_presentation.create(options)
     return self.state.appearanceAdapter
   end
 
+  function instance.get_steering()
+    if not state.controllable or not mapper.lastSentMoving then return 0, 0 end
+    return mapper.stickX, mapper.stickY
+  end
+
   function instance.get_weapon_buttons()
     return weapons and weapons.buttons or nil
   end
@@ -673,6 +678,8 @@ function ship_presentation.create(options)
             intent = intent, operationId = message and message.operationId, reason = reason,
           })
         end, runtimeInstance.hooks and runtimeInstance.hooks.isWeaponInputBlocked, {
+          mount = runtimeInstance.hooks and runtimeInstance.hooks.getWeaponMount
+            and runtimeInstance.hooks.getWeaponMount(),
           canUseWeapon = function(weapon)
             local guard = runtimeInstance.hooks and runtimeInstance.hooks.canUseWeapon
             if type(guard) ~= "function" then return true end

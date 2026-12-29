@@ -255,7 +255,7 @@ function battle.fire(state, session, intent, now)
   if combat_protocol.is_sunk(combat) then
     return deny("dead")
   end
-  if geometry.in_harbor(state.scene.harbor, session.shipPosition) then
+  if geometry.in_harbor(state.scene, session.shipPosition) then
     return deny("in_harbor")
   end
   if combat.sealedUntil and now < combat.sealedUntil then
@@ -496,7 +496,7 @@ local function add_ship(frame, previous, session, harborEntries, harborRepairs)
     pickups.sync_shield(session.combat, ship.effects)
   end
 
-  local enter, leave = geometry.harbor_interval(frame.scene.harbor, a, b)
+  local enter, leave = geometry.harbor_interval(frame.scene, a, b)
   if enter then
     local dt = frame.now - frame.start
     harborEntries[#harborEntries + 1] = {
@@ -800,7 +800,7 @@ local function projectile_damage(frame, event, ship, eventOrder)
     return nil
   end
   local pose = runtime_pose(ship, event.ratio)
-  if geometry.in_harbor(frame.scene.harbor, pose.position)
+  if geometry.in_harbor(frame.scene, pose.position)
     or continuous_effects.is_shielded(combat, event.time) then
     return nil
   end
@@ -863,7 +863,7 @@ local function resolve_ignite_tick(frame, ship, bucket, layer, eventOrder)
   local ratio = frame_ratio(frame, tick.time)
   local pose = runtime_pose(ship, ratio)
   local skippedShield = false
-  if geometry.in_harbor(frame.scene.harbor, pose.position) then
+  if geometry.in_harbor(frame.scene, pose.position) then
     continuous_effects.clear_damage(bucket)
   else
     skippedShield = continuous_effects.is_shielded(combat, tick.time)
@@ -938,8 +938,8 @@ local function resolve_ram(state, frame, candidate, rammedThisFrame, eventOrder)
     return
   end
   local firstPose, secondPose = candidate.firstPose, candidate.secondPose
-  if geometry.in_harbor(frame.scene.harbor, firstPose.position)
-    or geometry.in_harbor(frame.scene.harbor, secondPose.position) then
+  if geometry.in_harbor(frame.scene, firstPose.position)
+    or geometry.in_harbor(frame.scene, secondPose.position) then
     return
   end
 
@@ -1388,7 +1388,7 @@ function battle.advance(state, sessions, field, now, repairs)
           local dx = otherPose.position.x - origin.x
           local dz = otherPose.position.z - origin.z
           if dx * dx + dz * dz <= reward.radius * reward.radius + TIME_EPSILON
-            and not geometry.in_harbor(frame.scene.harbor, otherPose.position)
+            and not geometry.in_harbor(frame.scene, otherPose.position)
             and not continuous_effects.is_shielded(otherCombat, pickupTime) then
             pickups.grant_storm(otherCombat, otherShip.effects, pickupTime, reward.duration)
             pickups.grant_rain(otherCombat, pickupTime, pickups.STORM_RAIN_SECONDS)

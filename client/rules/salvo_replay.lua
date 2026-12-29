@@ -1,6 +1,7 @@
 local ballistics = require("common.domain.ballistics")
 local ship_stats = require("common.domain.ship_stats")
 local weapons = require("common.domain.weapons")
+local manifest = require("common.assets.migrated_manifest")
 
 local salvo_replay = {}
 
@@ -18,9 +19,28 @@ local function copy_position(point)
     return { x = point.x, y = point.y, z = point.z }
 end
 
-local function copy_salvo(salvo)
+-- ADR 0002/0003：仅离膛表现随皮肤平移，两舷沿同阶阵列展开，弹道和鱼雷管沿用权威参数。
+local function launch_shift(salvo, skin)
+    if salvo.weapon ~= "cannon" or not skin then return nil end
+    local entry = manifest.get_entry(skin)
+    if not entry or entry.shipKind ~= "skin" then return nil end
+    local base = manifest.get_entry("ship_lv" .. salvo.hullTier).calibration.muzzleOffset
+    local art = entry.calibration.muzzleOffset
+    local across = (math.abs(art.x) - base.x) * (salvo.side == "left" and -1 or 1)
+    local along = art.z - base.z
+    local yaw = math.rad(salvo.shipHeadingDeg or 0)
+    local scale = salvo.scale or 1
+    return {
+        x = (across * math.cos(yaw) + along * math.sin(yaw)) * scale,
+        y = (art.y - base.y) * scale,
+        z = (along * math.cos(yaw) - across * math.sin(yaw)) * scale,
+    }
+end
+
+local function copy_salvo(salvo, skin)
     return {
         kind = "salvo",
+        launchShift = launch_shift(salvo, skin),
         id = salvo.id,
         voyageId = salvo.voyageId,
         firedAt = salvo.firedAt,
@@ -135,10 +155,25 @@ local function new_retention()
     return retained
 end
 
+local function visual_point(salvo, now)
+    local point = ballistics.sample(salvo, 1, now)
+    local shift = salvo.launchShift
+    if shift then
+        local duration = math.min(FRESH_MUZZLE_SECONDS, salvo.duration)
+        local weight = math.min(1, 1 - (now - salvo.firedAt) / duration)
+        if weight > 0 then
+            point.x = point.x + shift.x * weight
+            point.y = point.y + shift.y * weight
+            point.z = point.z + shift.z * weight
+        end
+    end
+    return point
+end
+
 -- 同轮弹体平行飞行，调用方按原弹序叠加偏移，共享的方向只读。
 function salvo_replay.sample_motion(salvo, now)
-    local point = ballistics.sample(salvo, 1, now)
-    local before = ballistics.sample(salvo, 1, math.max(salvo.firedAt, now - DIRECTION_INTERVAL_SECONDS))
+    local point = visual_point(salvo, now)
+    local before = visual_point(salvo, math.max(salvo.firedAt, now - DIRECTION_INTERVAL_SECONDS))
     local dx, dy, dz = point.x - before.x, point.y - before.y, point.z - before.z
     local length = math.sqrt(dx * dx + dy * dy + dz * dz)
     if length <= MIN_DIRECTION_LENGTH then
@@ -253,13 +288,13 @@ function salvo_replay.new()
         salvo.inFlight = nextFlight
     end
 
-    local function observe(salvo, now, fromArea, actions)
+    local function observe(salvo, now, fromArea, actions, skin)
         if not valid_salvo(salvo) then return end
         local entry = instance.entries[salvo.id]
         local initial = entry == nil
         if initial then
             entry = {
-                salvo = copy_salvo(salvo),
+                salvo = copy_salvo(salvo, skin),
                 shots = {},
                 seenInArea = fromArea == true,
                 shotCount = weapons.shot_count(salvo.weapon, salvo.hullTier),
@@ -271,7 +306,7 @@ function salvo_replay.new()
                 actions[#actions + 1] = {
                     type = "muzzle",
                     salvo = entry.salvo,
-                    position = copy_position(salvo.origin),
+                    position = visual_point(entry.salvo, salvo.firedAt),
                 }
             end
         elseif fromArea then
@@ -288,19 +323,21 @@ function salvo_replay.new()
         end
     end
 
-    function instance:observe_salvo(salvo, now, fromArea)
+    function instance:observe_salvo(salvo, now, fromArea, skin)
         local _ = self
         local actions = {}
-        observe(salvo, now, fromArea, actions)
+        observe(salvo, now, fromArea, actions, skin)
         return actions
     end
 
     function instance:reconcile_area(objects, now)
         local actions = {}
-        local salvosById = {}
+        local salvosById, skins = {}, {}
         for _, object in pairs(objects or {}) do
             if type(object) == "table" and object.kind == "salvo" and type(object.id) == "string" then
                 salvosById[object.id] = object
+            elseif type(object) == "table" and object.kind == "ship" and object.skin then
+                skins[object.voyageId or object.id] = object.skin
             end
         end
         local changedIds = {}
@@ -311,7 +348,8 @@ function salvo_replay.new()
         end
         table.sort(changedIds)
         for _, id in ipairs(changedIds) do
-            observe(salvosById[id], now, true, actions)
+            local salvo = salvosById[id]
+            observe(salvo, now, true, actions, skins[salvo.voyageId])
         end
         local removedIds = {}
         for id, entry in pairs(self.entries) do

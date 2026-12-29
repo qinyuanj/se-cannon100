@@ -1,6 +1,6 @@
 -- 纯 Lua 5.4 架构依赖扫描器（仅依赖标准库 + lfs，零外部二进制依赖）。
 -- 面向 se-cannon100 三端架构守卫，兼顾与 uml-viewer ir 的口径对齐、防绕过补强，
--- 并作为 repo_contracts_test.lua 的唯一词法与沙箱/引擎全局检测真源（JUD-1）。
+-- 并作为 repo_contracts_test.lua 的唯一词法与沙箱/引擎全局检测真源。
 local lfs = require("lfs")
 
 local M = {}
