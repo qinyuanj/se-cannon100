@@ -4,6 +4,7 @@
 -- 写档结果未知时必须以 UseCache=false 且 WithKeyInfo=true 回读并核对 processedOps[opId]；
 -- 多原因冻结锁互相独立；终态修复台账不可覆写；离线账号先登记待办不盲写。
 local catalog = require("common.core.catalog")
+local activity_catalog = require("common.domain.activity_catalog")
 local growth_rules = require("common.domain.growth")
 local repair_ledger = require("common.domain.repair_ledger")
 local history_rank_schema = require("common.domain.history_rank_schema")
@@ -338,17 +339,14 @@ local function apply_cumulative_delivery_in_draft(draft, item, verdict, params, 
   }
 end
 
----归一化 SE DataStore 读回的 activities 扩展表，防止浮点整值导致 activity_ledger 判非法并重置签到。
-local function normalize_activities_integers(activities)
-  if type(activities) ~= "table" then
-    return activities
+---归一化 SE DataStore 读回的正式 v3 activity 表，防止浮点整值、__count 或字符串档位键导致活动状态误判。
+local function normalize_activity_integers(activity)
+  if type(activity) ~= "table" then
+    return activity
   end
-  local copy = profile_schema.deep_copy(activities)
+  local copy = profile_schema.deep_copy(activity, true)
+  copy.wallet = nil
   copy.schemaVersion = floor_if_number(copy.schemaVersion)
-  if type(copy.wallet) == "table" then
-    copy.wallet.diamonds = floor_if_number(copy.wallet.diamonds)
-    copy.wallet.beri = floor_if_number(copy.wallet.beri)
-  end
   if type(copy.grantedTotals) == "table" then
     copy.grantedTotals.diamonds = floor_if_number(copy.grantedTotals.diamonds)
     copy.grantedTotals.beri = floor_if_number(copy.grantedTotals.beri)
@@ -380,6 +378,15 @@ local function normalize_activities_integers(activities)
   if type(copy.invite) == "table" then
     copy.invite.highestObservedCount = floor_if_number(copy.invite.highestObservedCount)
     copy.invite.totalGrantedDiamonds = floor_if_number(copy.invite.totalGrantedDiamonds)
+    if type(copy.invite.claimedThresholds) == "table" then
+      for _, tier in ipairs(activity_catalog.list_invite_tiers()) do
+        local strKey = tostring(tier.threshold)
+        if copy.invite.claimedThresholds[strKey] == true then
+          copy.invite.claimedThresholds[tier.threshold] = true
+          copy.invite.claimedThresholds[strKey] = nil
+        end
+      end
+    end
   end
   if type(copy.fanClub) == "table" then
     copy.fanClub.claimedHighestLevel = floor_if_number(copy.fanClub.claimedHighestLevel)
@@ -387,6 +394,15 @@ local function normalize_activities_integers(activities)
     copy.fanClub.totalGrantedBeri = floor_if_number(copy.fanClub.totalGrantedBeri)
   end
   return copy
+end
+
+local function build_activity_work_state(draft)
+  local state = activity_ledger.new_state(normalize_activity_integers(draft.activity))
+  state.wallet = {
+    diamonds = draft.wallet.diamondBalance,
+    beri = draft.wallet.beriBalance,
+  }
+  return state
 end
 
 local function run_serialized(store, accountKey, entryId, opId, taskFn)
@@ -2065,15 +2081,202 @@ local function merge_delivery_evidence(targetEnt, existingEnt)
   end
 end
 
+local function merge_sign_in_state(targetSign, existingSign)
+  for dayKey, claimed in pairs(existingSign.claimedByDayKey) do
+    if claimed == true then
+      targetSign.claimedByDayKey[dayKey] = true
+    end
+  end
+
+  local merged = {}
+  local seenKeys = {}
+  local function append_history(list)
+    for index = 1, #list do
+      local entry = list[index]
+      if type(entry) == "table" then
+        local dedupKey = is_non_empty_string(entry.dayKey) and ("k:" .. entry.dayKey)
+          or (is_non_negative_integer(entry.dayIndex) and ("i:" .. tostring(math.floor(entry.dayIndex))))
+          or ("pos:" .. tostring(#merged + 1))
+        if not seenKeys[dedupKey] then
+          seenKeys[dedupKey] = true
+          merged[#merged + 1] = profile_schema.deep_copy(entry)
+        end
+      end
+    end
+  end
+  append_history(targetSign.claimedHistory)
+  append_history(existingSign.claimedHistory)
+
+  table.sort(merged, function(a, b)
+    local ai = is_non_negative_integer(a.dayIndex) and a.dayIndex or 0
+    local bi = is_non_negative_integer(b.dayIndex) and b.dayIndex or 0
+    if ai ~= bi then
+      return ai < bi
+    end
+    return tostring(a.dayKey or "") < tostring(b.dayKey or "")
+  end)
+
+  if #merged > activity_catalog.SIGN_IN_MAX_DAYS then
+    local trimmed = {}
+    for index = 1, activity_catalog.SIGN_IN_MAX_DAYS do
+      trimmed[index] = merged[index]
+    end
+    merged = trimmed
+  end
+
+  targetSign.claimedHistory = merged
+  targetSign.claimedDays = #merged
+  if #merged > 0 then
+    local latest = merged[#merged]
+    if is_non_negative_integer(latest.dayIndex) then
+      targetSign.lastClaimDayIndex = math.floor(latest.dayIndex)
+    end
+    if is_non_empty_string(latest.dayKey) then
+      targetSign.lastClaimDayKey = latest.dayKey
+    end
+  end
+  if is_non_negative_integer(existingSign.lastClaimDayIndex)
+    and (targetSign.lastClaimDayIndex == nil or existingSign.lastClaimDayIndex > targetSign.lastClaimDayIndex) then
+    targetSign.lastClaimDayIndex = math.floor(existingSign.lastClaimDayIndex)
+    if is_non_empty_string(existingSign.lastClaimDayKey) then
+      targetSign.lastClaimDayKey = existingSign.lastClaimDayKey
+    end
+  end
+end
+
+local function merge_activity_state(backupActivity, existingActivity)
+  local target = activity_ledger.new_state(normalize_activity_integers(backupActivity))
+  if type(existingActivity) == "table" then
+    local existing = activity_ledger.new_state(normalize_activity_integers(existingActivity))
+    target.grantedTotals.diamonds = math.max(target.grantedTotals.diamonds, existing.grantedTotals.diamonds)
+    target.grantedTotals.beri = math.max(target.grantedTotals.beri, existing.grantedTotals.beri)
+
+    merge_sign_in_state(target.signIn, existing.signIn)
+
+    for dayKey, entry in pairs(existing.dailyShare.claimedByDayKey) do
+      if target.dailyShare.claimedByDayKey[dayKey] == nil then
+        target.dailyShare.claimedByDayKey[dayKey] = profile_schema.deep_copy(entry)
+      end
+    end
+    local uniqueShareDays = 0
+    for _ in pairs(target.dailyShare.claimedByDayKey) do
+      uniqueShareDays = uniqueShareDays + 1
+    end
+    target.dailyShare.claimedCount = math.max(
+      target.dailyShare.claimedCount,
+      existing.dailyShare.claimedCount,
+      uniqueShareDays
+    )
+
+    for _, taskId in ipairs(activity_catalog.PERMANENT_TASK_ORDER) do
+      target.permanentTasks.claimed[taskId] = target.permanentTasks.claimed[taskId] == true
+        or existing.permanentTasks.claimed[taskId] == true
+    end
+    if target.permanentTasks.claimed.subscribe == true then
+      target.permanentTasks.pendingVerification.subscribe = nil
+    elseif target.permanentTasks.pendingVerification.subscribe == nil
+      and type(existing.permanentTasks.pendingVerification.subscribe) == "table" then
+      target.permanentTasks.pendingVerification.subscribe =
+        profile_schema.deep_copy(existing.permanentTasks.pendingVerification.subscribe)
+    end
+
+    target.invite.highestObservedCount = math.max(
+      target.invite.highestObservedCount,
+      existing.invite.highestObservedCount
+    )
+    target.invite.totalGrantedDiamonds = math.max(
+      target.invite.totalGrantedDiamonds,
+      existing.invite.totalGrantedDiamonds
+    )
+    for threshold, claimed in pairs(existing.invite.claimedThresholds) do
+      if claimed == true then
+        target.invite.claimedThresholds[threshold] = true
+      end
+    end
+
+    target.fanClub.claimedHighestLevel = math.max(
+      target.fanClub.claimedHighestLevel,
+      existing.fanClub.claimedHighestLevel
+    )
+    target.fanClub.highestObservedLevel = math.max(
+      target.fanClub.highestObservedLevel,
+      existing.fanClub.highestObservedLevel
+    )
+    target.fanClub.totalGrantedBeri = math.max(
+      target.fanClub.totalGrantedBeri,
+      existing.fanClub.totalGrantedBeri
+    )
+    if type(existing.fanClub.pendingVerification) == "table" then
+      target.fanClub.pendingVerification = profile_schema.deep_copy(existing.fanClub.pendingVerification)
+    end
+    if type(target.fanClub.pendingVerification) == "table"
+      and is_non_negative_integer(target.fanClub.pendingVerification.observedLevel)
+      and target.fanClub.claimedHighestLevel >= target.fanClub.pendingVerification.observedLevel then
+      target.fanClub.pendingVerification = nil
+    end
+  end
+  target.wallet = nil
+  return target
+end
+
+local function merge_history_rank_state(backupRank, existingRank, maxRevision)
+  local cap = math.max(0, math.floor(tonumber(maxRevision) or 0))
+  local b = type(backupRank) == "table" and backupRank or nil
+  local e = type(existingRank) == "table" and existingRank or nil
+  local bBoard = b and type(b.boardRevisions) == "table" and b.boardRevisions or {}
+  local eBoard = e and type(e.boardRevisions) == "table" and e.boardRevisions or {}
+  local bSynced = b and type(b.syncedRevisions) == "table" and b.syncedRevisions or {}
+  local eSynced = e and type(e.syncedRevisions) == "table" and e.syncedRevisions or {}
+
+  local boardRevisions = {}
+  local syncedRevisions = {}
+  local dirtyBoards = {}
+  local maxBoardRev = 0
+
+  for _, id in ipairs(history_rank_schema.BOARD_ORDER) do
+    local synced = math.min(
+      cap,
+      math.max(0, math.floor(tonumber(bSynced[id]) or 0), math.floor(tonumber(eSynced[id]) or 0))
+    )
+    local boardRev = math.min(
+      cap,
+      math.max(synced, math.floor(tonumber(bBoard[id]) or 0), math.floor(tonumber(eBoard[id]) or 0))
+    )
+    syncedRevisions[id] = synced
+    boardRevisions[id] = boardRev
+    if boardRev > synced then
+      dirtyBoards[id] = true
+    end
+    if boardRev > maxBoardRev then
+      maxBoardRev = boardRev
+    end
+  end
+
+  local rankRev = math.min(
+    cap,
+    math.max(maxBoardRev, math.floor(tonumber(b and b.revision) or 0), math.floor(tonumber(e and e.revision) or 0))
+  )
+  return {
+    revision = rankRev,
+    dirtyBoards = dirtyBoards,
+    boardRevisions = boardRevisions,
+    syncedRevisions = syncedRevisions,
+  }
+end
+
 local function apply_backup_baseline(draft, normalizedBackup)
   local existingEnt = type(draft.entitlements) == "table" and profile_schema.deep_copy(draft.entitlements) or nil
+  local existingActivity = type(draft.activity) == "table" and profile_schema.deep_copy(draft.activity) or nil
+  local existingHistoryRank = type(draft.historyRank) == "table" and profile_schema.deep_copy(draft.historyRank) or nil
   draft.wallet = profile_schema.deep_copy(normalizedBackup.wallet)
   draft.growth = profile_schema.deep_copy(normalizedBackup.growth)
   draft.equipment = profile_schema.deep_copy(normalizedBackup.equipment)
   draft.reviveCounts = profile_schema.deep_copy(normalizedBackup.reviveCounts)
   draft.entitlements = profile_schema.deep_copy(normalizedBackup.entitlements)
-  -- 保留并合并当前可读主档已有的去重依据、累计份数与永久权益，绝不因回滚基线丢失已入账凭据。
+  -- 保留并合并当前可读主档已有的去重依据、累计份数、永久权益与 v3 活动防重进度，绝不因回滚基线丢失已入账凭据。
   merge_delivery_evidence(draft.entitlements, existingEnt)
+  draft.activity = merge_activity_state(normalizedBackup.activity, existingActivity)
+  draft.historyRank = merge_history_rank_state(normalizedBackup.historyRank, existingHistoryRank, draft.revision)
   draft.deathHistory = profile_schema.deep_copy(normalizedBackup.deathHistory)
   draft.reconciliation = profile_schema.deep_copy(normalizedBackup.reconciliation)
   draft.pendingDeath = profile_schema.deep_copy(normalizedBackup.pendingDeath)
@@ -2254,13 +2457,18 @@ local function recover_via_raw_storage(self, normalizedBackup, params, nowSecond
       end
     end
 
-    local candidate = currentCompat and currentCompat.ok
+    local previousValid = currentCompat and currentCompat.ok
       and profile_schema.deep_copy(currentCompat.profile)
+      or nil
+    local candidate = previousValid
+      and profile_schema.deep_copy(previousValid)
       or profile_schema.deep_copy(normalizedBackup)
+    candidate.schemaVersion = profile_schema.SCHEMA_VERSION
     apply_recovery_payload(candidate, self.envCatalog, normalizedBackup, params, nowSeconds)
     candidate.accountKey = params.accountKey
     candidate.storageKey = storageKey
     candidate.revision = math.max(math.floor(tonumber(candidate.revision) or 1), 1) + 1
+    profile_schema.update_history(candidate, previousValid)
     candidate.lease = type(candidate.lease) == "table" and candidate.lease or {}
     candidate.lease.ownerId = ownerId
     candidate.lease.entryId = is_non_empty_string(params.entryId) and params.entryId or candidate.lease.entryId
@@ -2303,7 +2511,8 @@ local function build_rebuilt_history_stats(profile, remoteMaxBoardRevision)
   local deaths = history and history.deaths or 0
   local maxBounty = history and history.maxBounty or 0
   local totalBounty = history and history.bountyEarned or 0
-  local targetRevision = math.max(tonumber(remoteMaxBoardRevision) or 0, profile.revision or 1) + 1
+  local rankRevision = type(profile.historyRank) == "table" and tonumber(profile.historyRank.revision) or 0
+  local targetRevision = math.max(tonumber(remoteMaxBoardRevision) or 0, profile.revision or 1, rankRevision) + 1
 
   return history_rank_schema.new_history_stats({
     revision = targetRevision,
@@ -2483,7 +2692,7 @@ function RepairMethods:recover_corrupted_profile_and_rebuild_ranks(params)
   }
 end
 
----将七日签到奖励通过主档串行队列原子写入账号钱包，强制冻结守卫并对 activities 做 SE 浮点整化防护。
+---将七日签到奖励通过主档串行队列原子写入正式 v3 draft.activity 与账号钱包，强制冻结守卫并对 SE 浮点整化防护。
 ---@param params table
 ---@return table
 function RepairMethods:claim_sign_in_into_profile(params)
@@ -2512,15 +2721,17 @@ function RepairMethods:claim_sign_in_into_profile(params)
       opId = opId,
       opType = "activity_sign_in_credit",
       mutator = function(draft)
-        local normalizedActivities = normalize_activities_integers(draft.activities)
-        local nextActivities, claimRes = activity_ledger.claim_sign_in(normalizedActivities, {
+        local workState = build_activity_work_state(draft)
+        local nextActivity, claimRes = activity_ledger.claim_sign_in(workState, {
           serverTimeSeconds = serverTimeSeconds,
         })
         if not claimRes.ok or not claimRes.mutated then
           return false, claimRes.reason or "already_claimed_today"
         end
-        draft.activities = nextActivities
-        draft.wallet.diamondBalance = draft.wallet.diamondBalance + claimRes.grantedDiamonds
+        draft.wallet.diamondBalance = nextActivity.wallet.diamonds
+        draft.wallet.beriBalance = nextActivity.wallet.beri
+        nextActivity.wallet = nil
+        draft.activity = nextActivity
         return true, {
           dayNumber = claimRes.dayNumber,
           dayKey = claimRes.dayKey,
@@ -2540,7 +2751,7 @@ function RepairMethods:claim_sign_in_into_profile(params)
         nowSeconds = nowSeconds,
       })
       local latestProfile = latest.ok and latest.record or nil
-      local normalized = latestProfile and normalize_activities_integers(latestProfile.activities) or nil
+      local normalized = latestProfile and normalize_activity_integers(latestProfile.activity) or nil
       return {
         ok = true,
         claimed = false,
@@ -2569,7 +2780,7 @@ function RepairMethods:claim_sign_in_into_profile(params)
     claimed = not isReplay,
     alreadyClaimed = isReplay,
     grantedDiamonds = isReplay and 0 or (opResult.grantedDiamonds or 0),
-    claimedDays = opResult.claimedDays or (commitRes.profile.activities and commitRes.profile.activities.signIn.claimedDays),
+    claimedDays = opResult.claimedDays or (commitRes.profile.activity and commitRes.profile.activity.signIn.claimedDays),
     diamondBalance = commitRes.profile.wallet.diamondBalance,
     profileRevision = commitRes.revision,
     profile = commitRes.profile,

@@ -95,22 +95,82 @@ local function make_valid_v2_profile()
   }
 end
 
+local function make_valid_v3_profile()
+  local profile = make_valid_v2_profile()
+  profile.schemaVersion = 3
+  profile.activity = {
+    schemaVersion = 1,
+    grantedTotals = {
+      diamonds = 0,
+      beri = 0,
+    },
+    signIn = {
+      claimedDays = 0,
+      lastClaimDayIndex = nil,
+      lastClaimDayKey = nil,
+      claimedByDayKey = {},
+      claimedHistory = {},
+    },
+    dailyShare = {
+      claimedByDayKey = {},
+      claimedCount = 0,
+    },
+    permanentTasks = {
+      claimed = {
+        like = false,
+        favorite = false,
+        subscribe = false,
+      },
+      pendingVerification = {},
+    },
+    invite = {
+      highestObservedCount = 0,
+      claimedThresholds = {},
+      totalGrantedDiamonds = 0,
+    },
+    fanClub = {
+      claimedHighestLevel = 0,
+      highestObservedLevel = 0,
+      totalGrantedBeri = 0,
+      pendingVerification = nil,
+    },
+  }
+  profile.historyRank = {
+    revision = 7,
+    dirtyBoards = {},
+    boardRevisions = {
+      max_bounty = 7,
+      net_kills = 7,
+      total_bounty = 7,
+    },
+    syncedRevisions = {
+      max_bounty = 7,
+      net_kills = 7,
+      total_bounty = 7,
+    },
+  }
+  return profile
+end
+
 describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
-  it("当前完整 v2 主档通过迁移保持幂等，不修改原表并保留未知扩展字段", function()
-    local source = make_valid_v2_profile()
-    source.activities = { signInDays = 3, lastDayKey = "2026-12-28" }
+  it("当前完整 v3 主档通过迁移保持幂等，不修改原表并保留未知扩展字段", function()
+    local source = make_valid_v3_profile()
+    source.seasonPass = { season = 3, level = 12 }
     source.historyStats = { revision = 9, netKills = 4 }
 
     local first = schema_compat.migrate_profile(source)
-    assert.is_true(first.ok)
+    assert.is_true(first.ok, tostring(first.reason))
     assert.are.equal(schema_compat.PROFILE_STATES.CURRENT, first.state)
     assert.is_true(first.allowOverwrite)
     assert.is_false(first.recoveryProtected)
     assert.are.equal(schema_compat.RECOVERY_STATES.NONE, first.recoveryState)
     assert.is_false(first.changed)
     assert.is_false(first.migrated)
+    assert.are.equal(3, first.sourceSchemaVersion)
+    assert.are.equal(3, first.targetSchemaVersion)
+    assert.are.equal(3, first.supportedSchemaVersion)
     assert.are.same({}, first.repairedFields)
-    assert.are.same({ "activities", "historyStats" }, first.preservedUnknownFields)
+    assert.are.same({ "historyStats", "seasonPass" }, first.preservedUnknownFields)
     assert.are.same(source, first.profile)
     assert.is_not.equal(source, first.profile)
 
@@ -122,9 +182,9 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.same(first.profile, second.profile)
   end)
 
-  it("未知新版档（schemaVersion 高于当前支持版本）严格拒绝覆写并输出恢复态保护信号", function()
-    local futureProfile = make_valid_v2_profile()
-    futureProfile.schemaVersion = 3
+  it("未知新版档（schemaVersion=4 高于当前支持版本 3）严格拒绝覆写并输出恢复态保护信号", function()
+    local futureProfile = make_valid_v3_profile()
+    futureProfile.schemaVersion = 4
     futureProfile.futureSeasonData = { season = 4, rankPoints = 1880 }
 
     local result = schema_compat.migrate_profile(futureProfile)
@@ -135,8 +195,8 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(schema_compat.RECOVERY_STATES.RECOVERING, result.recoveryState)
     assert.are.equal(schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION, result.reason)
     assert.is_nil(result.profile)
-    assert.are.equal(3, result.sourceSchemaVersion)
-    assert.are.equal(2, result.supportedSchemaVersion)
+    assert.are.equal(4, result.sourceSchemaVersion)
+    assert.are.equal(3, result.supportedSchemaVersion)
     -- 原档完整保存在只读快照中，且独立拷贝不受外部修改影响
     assert.are.same(futureProfile, result.originalSnapshot)
     assert.is_not.equal(futureProfile, result.originalSnapshot)
@@ -152,7 +212,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(schema_compat.REASONS.NOT_A_TABLE, nonTable.reason)
     assert.is_nil(nonTable.profile)
 
-    local missingLease = make_valid_v2_profile()
+    local missingLease = make_valid_v3_profile()
     missingLease.lease = nil
     local leaseRes = schema_compat.migrate_profile(missingLease)
     assert.is_false(leaseRes.ok)
@@ -163,7 +223,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_nil(leaseRes.profile)
     assert.are.same(missingLease, leaseRes.originalSnapshot)
 
-    local missingProcessedOps = make_valid_v2_profile()
+    local missingProcessedOps = make_valid_v3_profile()
     missingProcessedOps.processedOps = nil
     local opsRes = schema_compat.migrate_profile(missingProcessedOps)
     assert.is_false(opsRes.ok)
@@ -173,7 +233,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_nil(opsRes.profile)
   end)
 
-  it("旧版 v1 主档安全升级至 v2，归一 SE __count 与浮点整型，保留 M1->M2 满经验与未知扩展字段且二次迁移幂等", function()
+  it("旧版 v1 主档安全升级至 v3，补齐 activity/historyRank，归一 SE __count 与浮点整型并保持二次迁移幂等", function()
     local legacy = {
       schemaVersion = 1.0,
       revision = 4.0,
@@ -240,7 +300,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     local legacyBefore = schema_compat.deep_copy(legacy, false)
 
     local res = schema_compat.migrate_profile(legacy)
-    assert.is_true(res.ok)
+    assert.is_true(res.ok, tostring(res.reason))
     assert.are.equal(schema_compat.PROFILE_STATES.LEGACY, res.state)
     assert.is_true(res.allowOverwrite)
     assert.is_false(res.recoveryProtected)
@@ -248,14 +308,14 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_true(res.changed)
     assert.is_true(res.migrated)
     assert.are.equal(1, res.sourceSchemaVersion)
-    assert.are.equal(2, res.targetSchemaVersion)
+    assert.are.equal(3, res.targetSchemaVersion)
     assert.are.same({ "customBlob", "seasonBanner" }, res.preservedUnknownFields)
 
     -- 绝不原地修改入参
     assert.are.same(legacyBefore, legacy)
 
     local p = res.profile
-    assert.are.equal(2, p.schemaVersion)
+    assert.are.equal(3, p.schemaVersion)
     assert.are.equal("integer", math.type(p.schemaVersion))
     assert.are.equal("integer", math.type(p.revision))
     assert.are.equal("integer", math.type(p.lease.epoch))
@@ -304,6 +364,20 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(70, p.statistics.history.bountyEarned)
     assert.are.equal(90, p.statistics.history.maxBounty)
 
+    -- v3 正式 activity 与 historyRank 初始化（kills=1, deaths=1 -> net_kills=0 不脏；max_bounty=90, total_bounty=70 标脏）
+    assert.are.equal(1, p.activity.schemaVersion)
+    assert.is_nil(p.activity.wallet)
+    assert.are.same({ diamonds = 0, beri = 0 }, p.activity.grantedTotals)
+    assert.are.equal(0, p.activity.signIn.claimedDays)
+    assert.are.same({ like = false, favorite = false, subscribe = false }, p.activity.permanentTasks.claimed)
+    assert.are.equal(4, p.historyRank.revision)
+    assert.are.same({ max_bounty = true, total_bounty = true }, p.historyRank.dirtyBoards)
+    assert.are.same({ max_bounty = 4, net_kills = 0, total_bounty = 4 }, p.historyRank.boardRevisions)
+    assert.are.same({ max_bounty = 0, net_kills = 0, total_bounty = 0 }, p.historyRank.syncedRevisions)
+
+    local validV1ToV3, errV1ToV3 = profile_schema.validate_profile(p)
+    assert.is_true(validV1ToV3, tostring(errV1ToV3))
+
     -- 未知业务对象内的 __count 不被误剥离
     assert.are.same({ __count = 7, label = "must_preserve_business_count" }, p.customBlob)
     assert.are.equal("s0_pioneer", p.seasonBanner)
@@ -317,8 +391,55 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.same(p, rerun.profile)
   end)
 
-  it("缺字段 v2 主档安全补齐非关键子域并保留已有数据与未知字段，且 classify_profile 一致", function()
-    local partial = make_valid_v2_profile()
+  it("旧版 v2 主档安全升级至 v3，补齐 activity 与 historyRank 并与 profile_schema.upgrade_profile 对齐", function()
+    local v2 = make_valid_v2_profile()
+    v2.customTag = "v2_keep"
+
+    local res = schema_compat.migrate_profile(v2)
+    assert.is_true(res.ok, tostring(res.reason))
+    assert.are.equal(schema_compat.PROFILE_STATES.LEGACY, res.state)
+    assert.is_true(res.changed)
+    assert.is_true(res.migrated)
+    assert.are.equal(2, res.sourceSchemaVersion)
+    assert.are.equal(3, res.targetSchemaVersion)
+    assert.are.same({ "customTag" }, res.preservedUnknownFields)
+
+    local upgraded, upgradeErr = profile_schema.upgrade_profile(v2)
+    assert.is_table(upgraded, tostring(upgradeErr))
+
+    local p = res.profile
+    assert.are.equal(3, p.schemaVersion)
+    assert.is_nil(p.activity.wallet)
+    assert.are.same(upgraded.activity, p.activity)
+    assert.are.same(upgraded.historyRank, p.historyRank)
+    assert.are.equal(7, p.historyRank.revision)
+    assert.are.same({ max_bounty = true, net_kills = true, total_bounty = true }, p.historyRank.dirtyBoards)
+    assert.are.same({ max_bounty = 7, net_kills = 7, total_bounty = 7 }, p.historyRank.boardRevisions)
+    assert.are.same({ max_bounty = 0, net_kills = 0, total_bounty = 0 }, p.historyRank.syncedRevisions)
+    assert.are.equal("v2_keep", p.customTag)
+
+    local validOk, validErr = profile_schema.validate_profile(p)
+    assert.is_true(validOk, tostring(validErr))
+
+    -- 二次迁移幂等
+    local second = schema_compat.migrate_profile(p)
+    assert.is_true(second.ok)
+    assert.are.equal(schema_compat.PROFILE_STATES.CURRENT, second.state)
+    assert.is_false(second.changed)
+    assert.are.same(p, second.profile)
+
+    -- 缺 statistics 的 v2 档升级至 v3 同样派生统计与 historyRank
+    local v2NoStats = make_valid_v2_profile()
+    v2NoStats.statistics = nil
+    local resNoStats = schema_compat.migrate_profile(v2NoStats)
+    assert.is_true(resNoStats.ok, tostring(resNoStats.reason))
+    local upNoStats = assert(profile_schema.upgrade_profile(v2NoStats))
+    assert.are.same(upNoStats.statistics, resNoStats.profile.statistics)
+    assert.are.same(upNoStats.historyRank, resNoStats.profile.historyRank)
+  end)
+
+  it("缺字段 v3 主档安全补齐非关键子域（含缺 activity/historyRank 及其子字段），且 classify_profile 一致", function()
+    local partial = make_valid_v3_profile()
     partial.reviveCounts = nil
     partial.statistics = {
       entry = { kills = 0, deaths = 0, bestStreak = 0, maxBounty = 0, bountyEarned = 0 },
@@ -337,23 +458,25 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       spawnedConfirmed = true,
       committedAtSeconds = 905,
     }
-    partial.activities = { signInDays = 1 }
+    partial.activity = nil
+    partial.historyRank = nil
+    partial.seasonBadge = { rank = 1 }
 
     local cls = schema_compat.classify_profile(partial)
-    assert.is_true(cls.ok)
+    assert.is_true(cls.ok, tostring(cls.reason))
     assert.are.equal(schema_compat.PROFILE_STATES.MISSING_FIELDS, cls.state)
     assert.is_true(cls.allowOverwrite)
     assert.is_false(cls.recoveryProtected)
     assert.is_true(#cls.missingFields > 0)
 
     local res = schema_compat.migrate_profile(partial)
-    assert.is_true(res.ok)
+    assert.is_true(res.ok, tostring(res.reason))
     assert.are.equal(schema_compat.PROFILE_STATES.MISSING_FIELDS, res.state)
     assert.is_true(res.allowOverwrite)
     assert.is_false(res.recoveryProtected)
     assert.is_true(res.changed)
     assert.is_false(res.migrated)
-    assert.are.same({ "activities" }, res.preservedUnknownFields)
+    assert.are.same({ "seasonBadge" }, res.preservedUnknownFields)
     assert.are.same(cls.missingFields, res.repairedFields)
 
     local p = res.profile
@@ -369,7 +492,13 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(5, p.revivalSpawn.shieldDurationSeconds)
     assert.is_table(p.statistics)
     assert.are.equal(1, p.statistics.history.deaths)
-    assert.are.same({ signInDays = 1 }, p.activities)
+    assert.are.equal(1, p.activity.schemaVersion)
+    assert.is_nil(p.activity.wallet)
+    assert.are.equal(7, p.historyRank.revision)
+    assert.is_true(p.historyRank.dirtyBoards.max_bounty)
+    assert.is_true(p.historyRank.dirtyBoards.net_kills)
+    assert.are.same({ rank = 1 }, p.seasonBadge)
+    assert.is_true(profile_schema.validate_profile(p))
 
     -- 再次迁移进入当前态且幂等
     local second = schema_compat.migrate_profile(p)
@@ -377,9 +506,115 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(schema_compat.PROFILE_STATES.CURRENT, second.state)
     assert.is_false(second.changed)
     assert.are.same({}, second.repairedFields)
+
+    -- 局部缺失 activity 与 historyRank 子字段补齐（保留已有活动记录）
+    local subPartial = make_valid_v3_profile()
+    subPartial.activity.grantedTotals = nil
+    subPartial.activity.fanClub = nil
+    subPartial.activity.permanentTasks.claimed.subscribe = nil
+    subPartial.activity.signIn.claimedDays = 1
+    subPartial.activity.signIn.claimedByDayKey = { ["2026-12-28"] = true }
+    subPartial.activity.signIn.claimedHistory = {
+      { dayIndex = 20815, dayKey = "2026-12-28", rewardDiamonds = 100 },
+    }
+    subPartial.historyRank.dirtyBoards = nil
+    subPartial.historyRank.syncedRevisions.total_bounty = nil
+    local subRes = schema_compat.migrate_profile(subPartial)
+    assert.is_true(subRes.ok, tostring(subRes.reason))
+    assert.are.equal(schema_compat.PROFILE_STATES.MISSING_FIELDS, subRes.state)
+    assert.are.equal(1, subRes.profile.activity.signIn.claimedDays)
+    assert.is_false(subRes.profile.activity.permanentTasks.claimed.subscribe)
+    assert.are.same({ diamonds = 0, beri = 0 }, subRes.profile.activity.grantedTotals)
+    assert.are.equal(0, subRes.profile.activity.fanClub.claimedHighestLevel)
+    assert.are.equal(0, subRes.profile.historyRank.syncedRevisions.total_bounty)
+    assert.is_true(subRes.profile.historyRank.dirtyBoards.total_bounty)
+    assert.is_nil(subRes.profile.historyRank.dirtyBoards.max_bounty)
+    assert.is_true(profile_schema.validate_profile(subRes.profile))
   end)
 
-  it("业务子域类型损坏或越界（负余额、非法技能链、越界等级、非法权益）拒绝覆写并停在恢复态", function()
+  it("v3 activity 与 historyRank 的 SE 浮点整化、claimedHistory __count 剥离与 invite 字符串档位键归整", function()
+    local seRecord = make_valid_v3_profile()
+    seRecord.schemaVersion = 3.0
+    seRecord.activity = {
+      schemaVersion = 1.0,
+      grantedTotals = { diamonds = 2740.0, beri = 300.0 },
+      signIn = {
+        claimedDays = 1.0,
+        lastClaimDayIndex = 20815.0,
+        lastClaimDayKey = "2026-12-28",
+        claimedByDayKey = { ["2026-12-28"] = true },
+        claimedHistory = {
+          { dayIndex = 20815.0, dayKey = "2026-12-28", rewardDiamonds = 100.0 },
+          __count = 1,
+        },
+      },
+      dailyShare = {
+        claimedByDayKey = {
+          ["2026-12-28"] = { dayIndex = 20815.0, mapId = "m4_map", rewardDiamonds = 100.0 },
+        },
+        claimedCount = 1.0,
+      },
+      permanentTasks = {
+        claimed = { like = true, favorite = false, subscribe = false },
+        pendingVerification = {},
+      },
+      invite = {
+        highestObservedCount = 5.0,
+        claimedThresholds = { ["1"] = true, ["3"] = true, ["5"] = true },
+        totalGrantedDiamonds = 2340.0,
+      },
+      fanClub = {
+        claimedHighestLevel = 3.0,
+        highestObservedLevel = 4.0,
+        totalGrantedBeri = 300.0,
+        pendingVerification = { status = "pending_verification", observedLevel = 4.0 },
+      },
+    }
+    seRecord.historyRank = {
+      revision = 7.0,
+      dirtyBoards = { net_kills = true },
+      boardRevisions = { max_bounty = 7.0, net_kills = 7.0, total_bounty = 7.0 },
+      syncedRevisions = { max_bounty = 7.0, net_kills = 5.0, total_bounty = 7.0 },
+    }
+
+    local res = schema_compat.migrate_profile(seRecord)
+    assert.is_true(res.ok, tostring(res.reason))
+    local act = res.profile.activity
+    assert.are.equal("integer", math.type(act.schemaVersion))
+    assert.are.equal("integer", math.type(act.grantedTotals.diamonds))
+    assert.are.equal("integer", math.type(act.grantedTotals.beri))
+    assert.are.equal("integer", math.type(act.signIn.claimedDays))
+    assert.are.equal("integer", math.type(act.signIn.lastClaimDayIndex))
+    assert.is_nil(act.signIn.claimedHistory.__count)
+    assert.are.equal("integer", math.type(act.signIn.claimedHistory[1].dayIndex))
+    assert.are.equal("integer", math.type(act.signIn.claimedHistory[1].rewardDiamonds))
+    assert.are.equal("integer", math.type(act.dailyShare.claimedCount))
+    assert.are.equal("integer", math.type(act.invite.highestObservedCount))
+    assert.are.equal("integer", math.type(act.invite.totalGrantedDiamonds))
+    assert.are.same({ [1] = true, [3] = true, [5] = true }, act.invite.claimedThresholds)
+    assert.is_nil(act.invite.claimedThresholds["1"])
+    assert.are.equal("integer", math.type(act.fanClub.claimedHighestLevel))
+    assert.are.equal("integer", math.type(act.fanClub.highestObservedLevel))
+    assert.are.equal("integer", math.type(act.fanClub.totalGrantedBeri))
+
+    local hr = res.profile.historyRank
+    assert.are.equal("integer", math.type(hr.revision))
+    assert.are.equal("integer", math.type(hr.boardRevisions.max_bounty))
+    assert.are.equal("integer", math.type(hr.syncedRevisions.net_kills))
+
+    local validOk, validErr = profile_schema.validate_profile(res.profile)
+    assert.is_true(validOk, tostring(validErr))
+
+    -- 空 claimedHistory = { __count = 0 } 正确剥离
+    local emptyHist = make_valid_v3_profile()
+    emptyHist.activity.signIn.claimedHistory = { __count = 0 }
+    local emptyRes = schema_compat.migrate_profile(emptyHist)
+    assert.is_true(emptyRes.ok, tostring(emptyRes.reason))
+    assert.are.same({}, emptyRes.profile.activity.signIn.claimedHistory)
+    assert.is_nil(emptyRes.profile.activity.signIn.claimedHistory.__count)
+  end)
+
+  it("业务子域类型损坏或越界（含 v3 activity/historyRank 非法态）拒绝覆写并停在恢复态", function()
     local cases = {
       {
         name = "负钻石余额",
@@ -460,10 +695,85 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
           p.statistics.history.kills = -1
         end,
       },
+      {
+        name = "v3 activity schemaVersion 非 1",
+        mutate = function(p)
+          p.activity.schemaVersion = 2
+        end,
+      },
+      {
+        name = "v3 activity.signIn.claimedDays 超上限 8",
+        mutate = function(p)
+          p.activity.signIn.claimedDays = 8
+        end,
+      },
+      {
+        name = "v3 activity.signIn.claimedHistory 长度与 claimedDays 不符",
+        mutate = function(p)
+          p.activity.signIn.claimedDays = 1
+          p.activity.signIn.claimedHistory = {}
+        end,
+      },
+      {
+        name = "v3 activity.permanentTasks.claimed.like 非布尔",
+        mutate = function(p)
+          p.activity.permanentTasks.claimed.like = 1
+        end,
+      },
+      {
+        name = "v3 activity.permanentTasks.pendingVerification.subscribe 非表",
+        mutate = function(p)
+          p.activity.permanentTasks.pendingVerification.subscribe = "invalid"
+        end,
+      },
+      {
+        name = "v3 activity.dailyShare.claimedCount 为负",
+        mutate = function(p)
+          p.activity.dailyShare.claimedCount = -1
+        end,
+      },
+      {
+        name = "v3 activity.invite.highestObservedCount 非整数",
+        mutate = function(p)
+          p.activity.invite.highestObservedCount = 1.5
+        end,
+      },
+      {
+        name = "v3 activity.fanClub.claimedHighestLevel 为负",
+        mutate = function(p)
+          p.activity.fanClub.claimedHighestLevel = -1
+        end,
+      },
+      {
+        name = "v3 historyRank.revision 超过主档 revision",
+        mutate = function(p)
+          p.historyRank.revision = p.revision + 1
+        end,
+      },
+      {
+        name = "v3 historyRank.boardRevisions 超出 historyRank.revision",
+        mutate = function(p)
+          p.historyRank.boardRevisions.max_bounty = p.historyRank.revision + 1
+        end,
+      },
+      {
+        name = "v3 historyRank.syncedRevisions 超过 boardRevisions",
+        mutate = function(p)
+          p.historyRank.boardRevisions.net_kills = 5
+          p.historyRank.syncedRevisions.net_kills = 6
+        end,
+      },
+      {
+        name = "v3 historyRank.dirtyBoards 与修订差值矛盾",
+        mutate = function(p)
+          p.historyRank.syncedRevisions.total_bounty = 3
+          p.historyRank.dirtyBoards.total_bounty = nil
+        end,
+      },
     }
 
     for _, case in ipairs(cases) do
-      local bad = make_valid_v2_profile()
+      local bad = make_valid_v3_profile()
       case.mutate(bad)
       local res = schema_compat.migrate_profile(bad)
       assert.is_false(res.ok, case.name)
@@ -473,28 +783,26 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       assert.are.equal(schema_compat.RECOVERY_STATES.RECOVERING, res.recoveryState, case.name)
       assert.is_nil(res.profile, case.name)
       assert.are.same(bad, res.originalSnapshot, case.name)
+      -- 与 profile_schema.validate_profile 对 v3 损坏档的拒绝结果保持一致
+      local psOk = profile_schema.validate_profile(bad)
+      assert.is_false(psOk, "profile_schema 亦应拒绝: " .. case.name)
     end
   end)
 
-  it("上一版本构建兼容读取契约：支持未知嵌套字段保留、单调补发写入验收与更高版本回退拒绝覆写", function()
-    local upgradedV2 = make_valid_v2_profile()
-    upgradedV2.activities = {
-      schemaVersion = 1,
-      signIn = { claimedDays = { [1] = true }, totalClaimed = 1 },
-    }
-    upgradedV2.historyStats = {
-      revision = 15,
-      totalKills = 20,
-      totalDeaths = 8,
-      netKills = 12,
-    }
-    upgradedV2.wallet.eventCurrency = 99
-    upgradedV2.entitlements.vipMeta = { tier = 2, badge = "founder" }
-    upgradedV2.lease.clusterTag = "cn_east_1"
-    upgradedV2.isolation.regionTag = "east"
-    upgradedV2.statistics.seasonTag = "s2"
-    upgradedV2.statistics.history.extraScore = 77
-    upgradedV2.pendingDeath = {
+  it("上一版本构建兼容读取契约：同 v3 带未知扩展字段透传保留、单调补发验收、v2 读 v3 与 v3 读 v4 拒绝覆写", function()
+    local upgradedV3 = make_valid_v3_profile()
+    upgradedV3.seasonPass = { season = 4, points = 500 }
+    upgradedV3.historyStats = { revision = 15, netKills = 12 }
+    upgradedV3.activity.futureBonus = { enabled = true }
+    upgradedV3.activity.signIn.extraSignTag = "keep_sign_in"
+    upgradedV3.historyRank.extraRankTag = "keep_rank"
+    upgradedV3.wallet.eventCurrency = 99
+    upgradedV3.entitlements.vipMeta = { tier = 2, badge = "founder" }
+    upgradedV3.lease.clusterTag = "cn_east_1"
+    upgradedV3.isolation.regionTag = "east"
+    upgradedV3.statistics.seasonTag = "s2"
+    upgradedV3.statistics.history.extraScore = 77
+    upgradedV3.pendingDeath = {
       deathId = "pd_compat_1",
       status = "pending",
       level = 3,
@@ -506,7 +814,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       pauseReasons = {},
       customPendingTag = "keep_pending",
     }
-    upgradedV2.revivalSpawn = {
+    upgradedV3.revivalSpawn = {
       deathId = "death_0",
       voyageId = "voyage_2",
       settlementMode = "normal",
@@ -515,8 +823,8 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       shieldDurationSeconds = 5,
       customSpawnTag = "keep_spawn",
     }
-    upgradedV2.deathHistory[1].customHistoryTag = "keep_history"
-    upgradedV2.reconciliation.incomingKills = {
+    upgradedV3.deathHistory[1].customHistoryTag = "keep_history"
+    upgradedV3.reconciliation.incomingKills = {
       {
         deathId = "d_rec_1",
         status = "clue_pending",
@@ -527,7 +835,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
         xpQuarters = 400,
       },
     }
-    upgradedV2.reconciliation.outgoingDeaths = {
+    upgradedV3.reconciliation.outgoingDeaths = {
       {
         deathId = "d_out_1",
         status = "reward_pending",
@@ -539,17 +847,20 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       },
     }
 
-    -- 契约 A：上一版本构建（支持 v2）纯读回透传，未知顶层与嵌套字段 100% 保留
-    local passthroughReport = schema_compat.check_previous_build_compatibility(upgradedV2, {
-      previousSupportedVersion = 2,
+    -- 契约 A：同 v3 构建（默认 previousSupportedVersion = 3）读带未知顶层与嵌套扩展字段的 v3 档，100% 透传保留
+    local passthroughReport = schema_compat.check_previous_build_compatibility(upgradedV3, {
+      previousSupportedVersion = 3,
     })
-    assert.is_true(passthroughReport.ok)
+    assert.is_true(passthroughReport.ok, tostring(passthroughReport.reason))
     assert.are.equal("compatible_passthrough", passthroughReport.mode)
     assert.is_true(passthroughReport.allowOverwrite)
     assert.is_false(passthroughReport.recoveryProtected)
     assert.is_true(passthroughReport.unknownFieldsPreserved)
     assert.is_true(passthroughReport.deliveryBasisPreserved)
-    assert.are.same(upgradedV2.activities, passthroughReport.profile.activities)
+    assert.are.same(upgradedV3.seasonPass, passthroughReport.profile.seasonPass)
+    assert.are.same({ enabled = true }, passthroughReport.profile.activity.futureBonus)
+    assert.are.equal("keep_sign_in", passthroughReport.profile.activity.signIn.extraSignTag)
+    assert.are.equal("keep_rank", passthroughReport.profile.historyRank.extraRankTag)
     assert.are.equal("east", passthroughReport.profile.isolation.regionTag)
     assert.are.equal("s2", passthroughReport.profile.statistics.seasonTag)
     assert.are.equal(77, passthroughReport.profile.statistics.history.extraScore)
@@ -557,7 +868,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal("keep_spawn", passthroughReport.profile.revivalSpawn.customSpawnTag)
     assert.are.equal("keep_history", passthroughReport.profile.deathHistory[1].customHistoryTag)
 
-    -- 契约 A2：上一版本对已升级档执行合法补发写入（单调新增 creditedCounts / deliveryEvidence / incomingKills / outgoingDeaths）
+    -- 契约 A2：同 v3 构建对扩展档执行合法单调补发写入，兼容检查通过
     local afterGrant = schema_compat.deep_copy(passthroughReport.profile, false)
     afterGrant.revision = afterGrant.revision + 1
     afterGrant.wallet.diamondBalance = afterGrant.wallet.diamondBalance + 100
@@ -577,8 +888,8 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       xpQuarters = 400,
     }
     afterGrant.reconciliation.outgoingDeaths[1].status = "confirmed"
-    local grantReport = schema_compat.check_previous_build_compatibility(upgradedV2, {
-      previousSupportedVersion = 2,
+    local grantReport = schema_compat.check_previous_build_compatibility(upgradedV3, {
+      previousSupportedVersion = 3,
       afterRecord = afterGrant,
     })
     assert.is_true(grantReport.ok, tostring(grantReport.reason))
@@ -587,11 +898,11 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.are.equal(600, grantReport.profile.wallet.diamondBalance)
     assert.are.equal(3, grantReport.profile.entitlements.creditedCounts.diamond_100)
 
-    -- 契约 B：若写入后丢失未知顶层/嵌套字段（含 isolation/statistics/pendingDeath/revivalSpawn/deathHistory[*]）或削减交付依据，必须可证伪地失败
+    -- 契约 B：若写入后丢失未知顶层/嵌套字段（含 activity/historyRank 子域扩展键）或削减交付依据，必须可证伪地失败
     local lostTop = schema_compat.deep_copy(passthroughReport.profile, false)
-    lostTop.activities = nil
-    local rLostTop = schema_compat.check_previous_build_compatibility(upgradedV2, {
-      previousSupportedVersion = 2,
+    lostTop.seasonPass = nil
+    local rLostTop = schema_compat.check_previous_build_compatibility(upgradedV3, {
+      previousSupportedVersion = 3,
       afterRecord = lostTop,
     })
     assert.is_false(rLostTop.ok)
@@ -606,12 +917,15 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       function(p) p.pendingDeath.customPendingTag = nil end,
       function(p) p.revivalSpawn.customSpawnTag = nil end,
       function(p) p.deathHistory[1].customHistoryTag = nil end,
+      function(p) p.activity.futureBonus = nil end,
+      function(p) p.activity.signIn.extraSignTag = nil end,
+      function(p) p.historyRank.extraRankTag = nil end,
     }
     for idx, mutate in ipairs(lostNestedCases) do
       local broken = schema_compat.deep_copy(passthroughReport.profile, false)
       mutate(broken)
-      local rep = schema_compat.check_previous_build_compatibility(upgradedV2, {
-        previousSupportedVersion = 2,
+      local rep = schema_compat.check_previous_build_compatibility(upgradedV3, {
+        previousSupportedVersion = 3,
         afterRecord = broken,
       })
       assert.is_false(rep.ok, "nested unknown loss case #" .. tostring(idx))
@@ -621,8 +935,8 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
 
     local shrunkCounts = schema_compat.deep_copy(passthroughReport.profile, false)
     shrunkCounts.entitlements.creditedCounts.diamond_100 = 1
-    local rShrunk = schema_compat.check_previous_build_compatibility(upgradedV2, {
-      previousSupportedVersion = 2,
+    local rShrunk = schema_compat.check_previous_build_compatibility(upgradedV3, {
+      previousSupportedVersion = 3,
       afterRecord = shrunkCounts,
     })
     assert.is_false(rShrunk.ok)
@@ -631,36 +945,57 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
 
     local droppedDelivery = schema_compat.deep_copy(passthroughReport.profile, false)
     droppedDelivery.entitlements.deliveryEvidence.diamond_100.deliveries.dlv_1 = nil
-    local rDropped = schema_compat.check_previous_build_compatibility(upgradedV2, {
-      previousSupportedVersion = 2,
+    local rDropped = schema_compat.check_previous_build_compatibility(upgradedV3, {
+      previousSupportedVersion = 3,
       afterRecord = droppedDelivery,
     })
     assert.is_false(rDropped.ok)
     assert.is_false(rDropped.deliveryBasisPreserved)
     assert.are.equal("delivery_basis_lost", rDropped.reason)
 
-    -- 契约 C：已升级至 schemaVersion=3 后构建回退至只支持 v2 的旧版，必须拒绝覆写并保护原档
-    local upgradedV3 = schema_compat.deep_copy(upgradedV2, false)
-    upgradedV3.schemaVersion = 3
-    upgradedV3.v3GuildState = { guildId = "g_77", contribution = 500 }
-
-    local rollbackReport = schema_compat.check_previous_build_compatibility(upgradedV3, {
+    -- 契约 C1：已升级至 schemaVersion=3 后构建回退至只支持 v2 的旧版，必须拒绝覆写并保护原档
+    local rollbackV2ReadV3 = schema_compat.check_previous_build_compatibility(upgradedV3, {
       previousSupportedVersion = 2,
     })
-    assert.is_true(rollbackReport.ok)
-    assert.are.equal("protected_reject_overwrite", rollbackReport.mode)
-    assert.is_false(rollbackReport.allowOverwrite)
-    assert.is_true(rollbackReport.recoveryProtected)
-    assert.are.equal(schema_compat.RECOVERY_STATES.RECOVERING, rollbackReport.recoveryState)
-    assert.are.equal(schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION, rollbackReport.reason)
-    assert.is_nil(rollbackReport.profile)
-    assert.are.same(upgradedV3, rollbackReport.originalSnapshot)
+    assert.is_true(rollbackV2ReadV3.ok)
+    assert.are.equal("protected_reject_overwrite", rollbackV2ReadV3.mode)
+    assert.is_false(rollbackV2ReadV3.allowOverwrite)
+    assert.is_true(rollbackV2ReadV3.recoveryProtected)
+    assert.are.equal(schema_compat.RECOVERY_STATES.RECOVERING, rollbackV2ReadV3.recoveryState)
+    assert.are.equal(schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION, rollbackV2ReadV3.reason)
+    assert.is_nil(rollbackV2ReadV3.profile)
+    assert.are.same(upgradedV3, rollbackV2ReadV3.originalSnapshot)
+
+    -- 契约 C2：未来 schemaVersion=4 档回退至当前 v3 构建，同样拒绝覆写并保护原档
+    local upgradedV4 = schema_compat.deep_copy(upgradedV3, false)
+    upgradedV4.schemaVersion = 4
+    upgradedV4.v4GuildState = { guildId = "g_77", contribution = 500 }
+    local rollbackV3ReadV4 = schema_compat.check_previous_build_compatibility(upgradedV4, {
+      previousSupportedVersion = 3,
+    })
+    assert.is_true(rollbackV3ReadV4.ok)
+    assert.are.equal("protected_reject_overwrite", rollbackV3ReadV4.mode)
+    assert.is_false(rollbackV3ReadV4.allowOverwrite)
+    assert.is_true(rollbackV3ReadV4.recoveryProtected)
+    assert.are.same(upgradedV4, rollbackV3ReadV4.originalSnapshot)
+
+    -- 契约 C3：上一版本 v2 构建读带未知字段的 v2 档仍能干净透传且不强塞 v3 字段
+    local v2WithExtra = make_valid_v2_profile()
+    v2WithExtra.futurePreview = { tag = "preview" }
+    local v2Report = schema_compat.check_previous_build_compatibility(v2WithExtra, {
+      previousSupportedVersion = 2,
+    })
+    assert.is_true(v2Report.ok, tostring(v2Report.reason))
+    assert.are.equal("compatible_passthrough", v2Report.mode)
+    assert.is_nil(v2Report.profile.activity)
+    assert.is_nil(v2Report.profile.historyRank)
+    assert.are.same({ tag = "preview" }, v2Report.profile.futurePreview)
 
     -- 契约 D：损坏原档不能被误判为正常兼容通过
-    local corrupted = schema_compat.deep_copy(upgradedV2, false)
+    local corrupted = schema_compat.deep_copy(upgradedV3, false)
     corrupted.wallet.diamondBalance = -50
     local corruptedReport = schema_compat.check_previous_build_compatibility(corrupted, {
-      previousSupportedVersion = 2,
+      previousSupportedVersion = 3,
     })
     assert.is_false(corruptedReport.ok)
     assert.are.equal("corrupted_rejected", corruptedReport.mode)
@@ -668,7 +1003,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_true(corruptedReport.recoveryProtected)
   end)
 
-  it("对齐 profile_schema 新建档语义：statistics==nil 为 CURRENT 且不改档，lease.entryId 与浮点整型归一严格一致", function()
+  it("对齐 profile_schema v3 新建档语义：statistics==nil 为 CURRENT 且不改档，lease.entryId 与浮点整型归一严格一致", function()
     local created = profile_schema.create_new_profile({
       accountKey = "acc_align_3003",
       ownerId = "srv_align",
@@ -681,23 +1016,26 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
         testAccountAlias = "align_3003",
       },
     })
+    assert.are.equal(3, created.schemaVersion)
     local migratedCreated = schema_compat.migrate_profile(created)
-    assert.is_true(migratedCreated.ok)
+    assert.is_true(migratedCreated.ok, tostring(migratedCreated.reason))
     assert.are.equal(schema_compat.PROFILE_STATES.CURRENT, migratedCreated.state)
     assert.is_false(migratedCreated.changed)
     assert.are.same({}, migratedCreated.repairedFields)
     assert.is_nil(migratedCreated.profile.statistics)
+    assert.are.same(created.activity, migratedCreated.profile.activity)
+    assert.are.same(created.historyRank, migratedCreated.profile.historyRank)
     local validCreated, errCreated = profile_schema.validate_profile(migratedCreated.profile)
     assert.is_true(validCreated, tostring(errCreated))
 
-    -- lease.entryId == "" 仅在 statistics ~= nil 时校验拒绝（与 profile_schema.lua:564-567 严格一致）
+    -- lease.entryId == "" 仅在 statistics ~= nil 时校验拒绝（与 profile_schema.validate_profile 严格一致）
     local emptyEntryNoStats = schema_compat.deep_copy(created, false)
     emptyEntryNoStats.lease.entryId = ""
     local psOkNoStats = profile_schema.validate_profile(emptyEntryNoStats)
     local scNoStats = schema_compat.migrate_profile(emptyEntryNoStats)
     assert.are.equal(psOkNoStats, scNoStats.ok)
 
-    local emptyEntryWithStats = make_valid_v2_profile()
+    local emptyEntryWithStats = make_valid_v3_profile()
     emptyEntryWithStats.lease.entryId = ""
     local psOkWithStats = profile_schema.validate_profile(emptyEntryWithStats)
     local scWithStats = schema_compat.migrate_profile(emptyEntryWithStats)
@@ -705,7 +1043,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_false(scWithStats.ok)
 
     -- 补齐全部 deathHistory 与 reconciliation 浮点整型归一
-    local floatRecord = make_valid_v2_profile()
+    local floatRecord = make_valid_v3_profile()
     floatRecord.deathHistory = {
       {
         deathId = "d_float_1",
@@ -753,7 +1091,8 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
       wallet = { diamondBalance = 100 },
     }
     local migratedV1 = schema_compat.migrate_profile(legacyV1)
-    assert.is_true(migratedV1.ok)
+    assert.is_true(migratedV1.ok, tostring(migratedV1.reason))
+    assert.are.equal(3, migratedV1.profile.schemaVersion)
     local validV1, errV1 = profile_schema.validate_profile(migratedV1.profile)
     assert.is_true(validV1, tostring(errV1))
   end)

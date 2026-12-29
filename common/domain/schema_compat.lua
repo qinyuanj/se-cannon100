@@ -10,11 +10,12 @@ local equipment_rules = require("common.domain.equipment")
 local ship_stats = require("common.domain.ship_stats")
 local bounty_rules = require("common.domain.bounty_rules")
 local weapons = require("common.domain.weapons")
+local activity_catalog = require("common.domain.activity_catalog")
 local history_rank_schema = require("common.domain.history_rank_schema")
 
 local schema_compat = {
   LEGACY_SCHEMA_VERSION = 1,
-  CURRENT_SCHEMA_VERSION = 2,
+  CURRENT_SCHEMA_VERSION = 3,
   MAX_SAFE_INTEGER = history_rank_schema.MAX_SAFE_INTEGER,
   MAX_IDENTIFIER_BYTES = 160,
   DEFAULT_SHIELD_DURATION_SECONDS = 5,
@@ -41,7 +42,7 @@ local schema_compat = {
   },
 }
 
-local KNOWN_TOP_FIELDS = {
+local KNOWN_TOP_FIELDS_V2 = {
   schemaVersion = true,
   revision = true,
   accountKey = true,
@@ -62,6 +63,37 @@ local KNOWN_TOP_FIELDS = {
   revivalSpawn = true,
   statistics = true,
 }
+
+local KNOWN_TOP_FIELDS = {
+  schemaVersion = true,
+  revision = true,
+  accountKey = true,
+  actorKind = true,
+  storageKey = true,
+  isolation = true,
+  lease = true,
+  testProgress = true,
+  processedOps = true,
+  growth = true,
+  wallet = true,
+  reviveCounts = true,
+  equipment = true,
+  deathHistory = true,
+  reconciliation = true,
+  entitlements = true,
+  pendingDeath = true,
+  revivalSpawn = true,
+  statistics = true,
+  activity = true,
+  historyRank = true,
+}
+
+local function known_top_fields_for(version)
+  if type(version) == "number" and version < 3 then
+    return KNOWN_TOP_FIELDS_V2
+  end
+  return KNOWN_TOP_FIELDS
+end
 
 local RECONCILIATION_INT_FIELDS = {
   "hitOrder",
@@ -177,13 +209,14 @@ function schema_compat.deep_equals(a, b)
   return true
 end
 
-local function collect_unknown_top_fields(record)
+local function collect_unknown_top_fields(record, supportedVersion)
   local unknown = {}
   if type(record) ~= "table" then
     return unknown
   end
+  local known = known_top_fields_for(supportedVersion)
   for key in pairs(record) do
-    if not KNOWN_TOP_FIELDS[key] then
+    if not known[key] then
       unknown[#unknown + 1] = tostring(key)
     end
   end
@@ -211,6 +244,9 @@ end
 
 local function normalize_stored_sequences(draft)
   normalize_sequence_field(draft, "deathHistory")
+  if type(draft.activity) == "table" then
+    normalize_sequence_field(draft.activity.signIn, "claimedHistory")
+  end
   normalize_sequence_field(draft.growth, "skills")
   normalize_sequence_field(draft.growth, "choices")
   normalize_sequence_field(draft.equipment, "owned")
@@ -259,6 +295,80 @@ local function default_entitlements()
     revocationRecords = {},
     pendingReconcile = false,
   }
+end
+
+local function default_permanent_task_claimed()
+  local claimed = {}
+  for _, id in ipairs(activity_catalog.PERMANENT_TASK_ORDER) do
+    claimed[id] = false
+  end
+  return claimed
+end
+
+local function default_activity()
+  return {
+    schemaVersion = 1,
+    grantedTotals = {
+      diamonds = 0,
+      beri = 0,
+    },
+    signIn = {
+      claimedDays = 0,
+      lastClaimDayIndex = nil,
+      lastClaimDayKey = nil,
+      claimedByDayKey = {},
+      claimedHistory = {},
+    },
+    dailyShare = {
+      claimedByDayKey = {},
+      claimedCount = 0,
+    },
+    permanentTasks = {
+      claimed = default_permanent_task_claimed(),
+      pendingVerification = {},
+    },
+    invite = {
+      highestObservedCount = 0,
+      claimedThresholds = {},
+      totalGrantedDiamonds = 0,
+    },
+    fanClub = {
+      claimedHighestLevel = 0,
+      highestObservedLevel = 0,
+      totalGrantedBeri = 0,
+      pendingVerification = nil,
+    },
+  }
+end
+
+local function default_history_rank()
+  local stats = history_rank_schema.new_history_stats()
+  return {
+    revision = 0,
+    dirtyBoards = {},
+    boardRevisions = stats.boardRevisions,
+    syncedRevisions = stats.syncedRevisions,
+  }
+end
+
+local function sync_history_rank_from_statistics(draft)
+  local counts = type(draft.statistics) == "table" and type(draft.statistics.history) == "table"
+    and draft.statistics.history or {}
+  local rank = draft.historyRank
+  local current = history_rank_schema.extract_board_values(history_rank_schema.new_history_stats({
+    totalKills = counts.kills,
+    totalDeaths = counts.deaths,
+    maxBounty = counts.maxBounty,
+    totalBounty = counts.bountyEarned,
+  }))
+  local rev = math.floor(draft.revision)
+  for _, id in ipairs(history_rank_schema.BOARD_ORDER) do
+    if current[id] ~= 0 then
+      rank.revision = rev
+      rank.boardRevisions[id] = rev
+      rank.dirtyBoards[id] = true
+    end
+  end
 end
 
 local function empty_stats()
@@ -519,6 +629,76 @@ local function validate_stats_block(stats)
     and is_non_negative_integer(stats.bountyEarned)
 end
 
+local function validate_history_rank(rank, profileRevision)
+  if type(rank) ~= "table"
+    or not is_non_negative_integer(rank.revision)
+    or rank.revision > profileRevision
+    or type(rank.boardRevisions) ~= "table"
+    or type(rank.syncedRevisions) ~= "table"
+    or type(rank.dirtyBoards) ~= "table" then
+    return false
+  end
+  for _, id in ipairs(history_rank_schema.BOARD_ORDER) do
+    local revision = rank.boardRevisions[id]
+    local synced = rank.syncedRevisions[id]
+    if not is_non_negative_integer(revision)
+      or not is_non_negative_integer(synced)
+      or revision > rank.revision
+      or synced > revision
+      or (rank.dirtyBoards[id] == true) ~= (revision > synced) then
+      return false
+    end
+  end
+  return true
+end
+
+local function validate_activity_sign_in(sign)
+  return type(sign) == "table"
+    and is_non_negative_integer(sign.claimedDays)
+    and sign.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS
+    and type(sign.claimedByDayKey) == "table"
+    and is_dense_sequence(sign.claimedHistory)
+    and #sign.claimedHistory == sign.claimedDays
+end
+
+local function validate_activity_tasks(tasks)
+  if type(tasks) ~= "table"
+    or type(tasks.claimed) ~= "table"
+    or type(tasks.pendingVerification) ~= "table" then
+    return false
+  end
+  for _, id in ipairs(activity_catalog.PERMANENT_TASK_ORDER) do
+    if type(tasks.claimed[id]) ~= "boolean" then
+      return false
+    end
+  end
+  local pending = tasks.pendingVerification.subscribe
+  return pending == nil or type(pending) == "table"
+end
+
+local function validate_activity_social(invite, fan)
+  return type(invite) == "table"
+    and is_non_negative_integer(invite.highestObservedCount)
+    and type(invite.claimedThresholds) == "table"
+    and type(fan) == "table"
+    and is_non_negative_integer(fan.claimedHighestLevel)
+    and is_non_negative_integer(fan.highestObservedLevel)
+    and (fan.pendingVerification == nil or type(fan.pendingVerification) == "table")
+end
+
+local function validate_activity(state)
+  if type(state) ~= "table" or state.schemaVersion ~= 1 then
+    return false
+  end
+  local share = state.dailyShare
+  return type(share) == "table"
+    and is_non_negative_integer(share.claimedCount)
+    and type(share.claimedByDayKey) == "table"
+    and validate_activity_sign_in(state.signIn)
+    and validate_activity_tasks(state.permanentTasks)
+    and validate_activity_social(state.invite, state.fanClub)
+end
+
 local function validate_core_fields(draft)
   if not is_positive_integer(draft.revision) then
     return false
@@ -584,12 +764,18 @@ local function validate_domain_fields(draft)
   if draft.revivalSpawn ~= nil and not validate_revival_spawn(draft.revivalSpawn) then
     return false
   end
-  -- 与 server/rules/profile_schema.lua:564-567 保持一致：statistics 为 nil 时合法，存在时联动校验 lease.entryId。
+  -- 与 profile_schema.validate_profile 保持一致：statistics 为 nil 时合法，存在时联动校验 lease.entryId。
   if draft.statistics ~= nil then
     if type(draft.statistics) ~= "table"
       or not validate_stats_block(draft.statistics.entry)
       or not validate_stats_block(draft.statistics.history)
       or (draft.lease.entryId ~= nil and not is_non_empty_string(draft.lease.entryId)) then
+      return false
+    end
+  end
+  if draft.schemaVersion >= 3 then
+    if not validate_history_rank(draft.historyRank, draft.revision)
+      or not validate_activity(draft.activity) then
       return false
     end
   end
@@ -798,6 +984,204 @@ local function normalize_history_and_reconciliation_integers(draft)
   end
 end
 
+local function fill_nested_defaults(container, prefix, field, defaults, repaired)
+  local current = container[field]
+  if current == nil then
+    container[field] = defaults
+    repaired[#repaired + 1] = prefix .. "." .. field
+    return true
+  end
+  if type(current) ~= "table" then
+    return false
+  end
+  local keys = {}
+  for key in pairs(defaults) do
+    keys[#keys + 1] = key
+  end
+  table.sort(keys)
+  for index = 1, #keys do
+    local key = keys[index]
+    if current[key] == nil then
+      current[key] = defaults[key]
+      repaired[#repaired + 1] = prefix .. "." .. field .. "." .. key
+    end
+  end
+  return true
+end
+
+local function repair_activity_defaults(draft, repaired)
+  if draft.activity == nil then
+    draft.activity = default_activity()
+    repaired[#repaired + 1] = "activity"
+    return true
+  end
+  if type(draft.activity) ~= "table" then
+    return false
+  end
+  local act = draft.activity
+  if act.schemaVersion == nil then
+    act.schemaVersion = 1
+    repaired[#repaired + 1] = "activity.schemaVersion"
+  end
+  local defaults = default_activity()
+  if not fill_nested_defaults(act, "activity", "grantedTotals", defaults.grantedTotals, repaired) then
+    return false
+  end
+  if not fill_nested_defaults(act, "activity", "signIn", {
+    claimedDays = 0,
+    claimedByDayKey = {},
+    claimedHistory = {},
+  }, repaired) then
+    return false
+  end
+  if not fill_nested_defaults(act, "activity", "dailyShare", defaults.dailyShare, repaired) then
+    return false
+  end
+  if act.permanentTasks == nil then
+    act.permanentTasks = defaults.permanentTasks
+    repaired[#repaired + 1] = "activity.permanentTasks"
+  elseif type(act.permanentTasks) ~= "table" then
+    return false
+  else
+    if not fill_nested_defaults(
+      act.permanentTasks,
+      "activity.permanentTasks",
+      "claimed",
+      default_permanent_task_claimed(),
+      repaired
+    ) then
+      return false
+    end
+    if act.permanentTasks.pendingVerification == nil then
+      act.permanentTasks.pendingVerification = {}
+      repaired[#repaired + 1] = "activity.permanentTasks.pendingVerification"
+    elseif type(act.permanentTasks.pendingVerification) ~= "table" then
+      return false
+    end
+  end
+  if not fill_nested_defaults(act, "activity", "invite", defaults.invite, repaired) then
+    return false
+  end
+  if not fill_nested_defaults(act, "activity", "fanClub", {
+    claimedHighestLevel = 0,
+    highestObservedLevel = 0,
+    totalGrantedBeri = 0,
+  }, repaired) then
+    return false
+  end
+  return true
+end
+
+local function repair_history_rank_defaults(draft, repaired)
+  if draft.historyRank == nil then
+    draft.historyRank = default_history_rank()
+    sync_history_rank_from_statistics(draft)
+    repaired[#repaired + 1] = "historyRank"
+    return true
+  end
+  if type(draft.historyRank) ~= "table" then
+    return false
+  end
+  local rank = draft.historyRank
+  if rank.revision == nil then
+    rank.revision = 0
+    repaired[#repaired + 1] = "historyRank.revision"
+  end
+  local defaults = default_history_rank()
+  if not fill_nested_defaults(rank, "historyRank", "boardRevisions", defaults.boardRevisions, repaired) then
+    return false
+  end
+  if not fill_nested_defaults(rank, "historyRank", "syncedRevisions", defaults.syncedRevisions, repaired) then
+    return false
+  end
+  if rank.dirtyBoards == nil then
+    rank.dirtyBoards = {}
+    for _, id in ipairs(history_rank_schema.BOARD_ORDER) do
+      local boardRev = rank.boardRevisions[id]
+      local syncedRev = rank.syncedRevisions[id]
+      if is_non_negative_integer(boardRev) and is_non_negative_integer(syncedRev) and boardRev > syncedRev then
+        rank.dirtyBoards[id] = true
+      end
+    end
+    repaired[#repaired + 1] = "historyRank.dirtyBoards"
+  elseif type(rank.dirtyBoards) ~= "table" then
+    return false
+  end
+  return true
+end
+
+local function ensure_v3_fields_repaired(draft, repairedFields, effectiveVersion)
+  if effectiveVersion < 3 then
+    return true
+  end
+  if not repair_activity_defaults(draft, repairedFields) then
+    return false
+  end
+  if not repair_history_rank_defaults(draft, repairedFields) then
+    return false
+  end
+  return true
+end
+
+local function normalize_activity_entry_numbers(entry)
+  if type(entry) ~= "table" then
+    return
+  end
+  if is_integer_number(entry.dayIndex) then
+    entry.dayIndex = math.floor(entry.dayIndex)
+  end
+  if is_integer_number(entry.rewardDiamonds) then
+    entry.rewardDiamonds = math.floor(entry.rewardDiamonds)
+  end
+end
+
+-- SE 可把整数回读为浮点数并将非连续档位键转为字符串，归整为精确整数与数字档位键以对齐 activity_ledger/profile_schema。
+local function normalize_activity(state)
+  state.schemaVersion = math.floor(state.schemaVersion)
+  local sign, share, invite, fan = state.signIn, state.dailyShare, state.invite, state.fanClub
+  sign.claimedDays = math.floor(sign.claimedDays)
+  sign.lastClaimDayIndex = math.tointeger(sign.lastClaimDayIndex)
+  for index = 1, #sign.claimedHistory do
+    normalize_activity_entry_numbers(sign.claimedHistory[index])
+  end
+  local totals = state.grantedTotals
+  if type(totals) == "table" then
+    totals.diamonds = math.tointeger(totals.diamonds)
+    totals.beri = math.tointeger(totals.beri)
+  end
+  share.claimedCount = math.floor(share.claimedCount)
+  for _, entry in pairs(share.claimedByDayKey) do
+    normalize_activity_entry_numbers(entry)
+  end
+  invite.highestObservedCount = math.floor(invite.highestObservedCount)
+  invite.totalGrantedDiamonds = math.tointeger(invite.totalGrantedDiamonds)
+  local claimed = invite.claimedThresholds
+  for _, tier in ipairs(activity_catalog.list_invite_tiers()) do
+    local key = tostring(tier.threshold)
+    if claimed[key] == true then
+      claimed[tier.threshold], claimed[key] = true, nil
+    end
+  end
+  fan.claimedHighestLevel = math.floor(fan.claimedHighestLevel)
+  fan.highestObservedLevel = math.floor(fan.highestObservedLevel)
+  fan.totalGrantedBeri = math.tointeger(fan.totalGrantedBeri)
+  if type(fan.pendingVerification) == "table" then
+    for _, key in ipairs({ "observedLevel", "verifiedMaxLevel", "unverifiedLevels" }) do
+      if is_integer_number(fan.pendingVerification[key]) then
+        fan.pendingVerification[key] = math.floor(fan.pendingVerification[key])
+      end
+    end
+  end
+end
+
+local function normalize_history_rank(rank)
+  rank.revision = math.floor(rank.revision)
+  for _, id in ipairs(history_rank_schema.BOARD_ORDER) do
+    rank.boardRevisions[id] = math.floor(rank.boardRevisions[id])
+    rank.syncedRevisions[id] = math.floor(rank.syncedRevisions[id])
+  end
+end
+
 local function normalize_integer_fields(draft)
   draft.schemaVersion = math.floor(draft.schemaVersion)
   draft.revision = math.floor(draft.revision)
@@ -825,6 +1209,10 @@ local function normalize_integer_fields(draft)
   if draft.statistics ~= nil then
     normalize_stats_block(draft.statistics.entry)
     normalize_stats_block(draft.statistics.history)
+  end
+  if draft.schemaVersion >= 3 then
+    normalize_activity(draft.activity)
+    normalize_history_rank(draft.historyRank)
   end
 end
 
@@ -873,7 +1261,7 @@ end
 
 local function ensure_statistics_repaired(draft, repairedFields, isLegacyUpgrade)
   if draft.statistics == nil then
-    -- 标准 v2 新建档允许 statistics == nil；仅 v1 旧档升级时按既有规则派生统计基线。
+    -- 新建当前版主档允许 statistics == nil；仅旧版档升级时按既有规则派生统计基线。
     if not isLegacyUpgrade then
       return true
     end
@@ -959,7 +1347,7 @@ function schema_compat.migrate_profile(record, options)
     )
   end
 
-  local unknownTopFields = collect_unknown_top_fields(record)
+  local unknownTopFields = collect_unknown_top_fields(record, opts.supported)
   local sourceVersion, headerRejection = check_version_header(record, opts, unknownTopFields)
   if headerRejection then
     return headerRejection
@@ -982,8 +1370,11 @@ function schema_compat.migrate_profile(record, options)
   end
 
   local migrated = sourceVersion < opts.target
+  local effectiveVersion = migrated and opts.target or sourceVersion
   local repairedOk, repairedFields = repair_missing_fields(draft)
-  if not repairedOk or not ensure_statistics_repaired(draft, repairedFields, migrated) then
+  if not repairedOk
+    or not ensure_statistics_repaired(draft, repairedFields, migrated)
+    or not ensure_v3_fields_repaired(draft, repairedFields, effectiveVersion) then
     return make_rejected_result(
       schema_compat.PROFILE_STATES.CORRUPTED,
       schema_compat.REASONS.CORRUPTED_DOMAIN_FIELD,
@@ -1165,6 +1556,54 @@ local KNOWN_NESTED_FIELDS = {
     firstSpawnAtSeconds = true,
     shieldUntilSeconds = true,
   },
+  activity = {
+    schemaVersion = true,
+    grantedTotals = true,
+    signIn = true,
+    dailyShare = true,
+    permanentTasks = true,
+    invite = true,
+    fanClub = true,
+  },
+  historyRank = {
+    revision = true,
+    dirtyBoards = true,
+    boardRevisions = true,
+    syncedRevisions = true,
+  },
+}
+
+local KNOWN_ACTIVITY_SUB_FIELDS = {
+  grantedTotals = {
+    diamonds = true,
+    beri = true,
+  },
+  signIn = {
+    claimedDays = true,
+    lastClaimDayIndex = true,
+    lastClaimDayKey = true,
+    claimedByDayKey = true,
+    claimedHistory = true,
+  },
+  dailyShare = {
+    claimedByDayKey = true,
+    claimedCount = true,
+  },
+  permanentTasks = {
+    claimed = true,
+    pendingVerification = true,
+  },
+  invite = {
+    highestObservedCount = true,
+    claimedThresholds = true,
+    totalGrantedDiamonds = true,
+  },
+  fanClub = {
+    claimedHighestLevel = true,
+    highestObservedLevel = true,
+    totalGrantedBeri = true,
+    pendingVerification = true,
+  },
 }
 
 local function unknown_keys_preserved_in_table(beforeSub, afterSub, knownKeys)
@@ -1182,16 +1621,32 @@ local function unknown_keys_preserved_in_table(beforeSub, afterSub, knownKeys)
   return true
 end
 
-local function unknown_fields_preserved(beforeRecord, afterRecord)
+local function unknown_fields_preserved(beforeRecord, afterRecord, supportedVersion)
   if type(beforeRecord) ~= "table" or type(afterRecord) ~= "table" then
     return false
   end
-  if not unknown_keys_preserved_in_table(beforeRecord, afterRecord, KNOWN_TOP_FIELDS) then
+  local knownTop = known_top_fields_for(supportedVersion)
+  if not unknown_keys_preserved_in_table(beforeRecord, afterRecord, knownTop) then
     return false
   end
   for containerName, knownKeys in pairs(KNOWN_NESTED_FIELDS) do
-    if not unknown_keys_preserved_in_table(beforeRecord[containerName], afterRecord[containerName], knownKeys) then
+    if knownTop[containerName]
+      and not unknown_keys_preserved_in_table(beforeRecord[containerName], afterRecord[containerName], knownKeys) then
       return false
+    end
+  end
+  if knownTop.activity and type(beforeRecord.activity) == "table" then
+    if type(afterRecord.activity) ~= "table" then
+      return false
+    end
+    for subName, subKnown in pairs(KNOWN_ACTIVITY_SUB_FIELDS) do
+      if not unknown_keys_preserved_in_table(
+        beforeRecord.activity[subName],
+        afterRecord.activity[subName],
+        subKnown
+      ) then
+        return false
+      end
     end
   end
   if type(beforeRecord.statistics) == "table" then
@@ -1492,7 +1947,7 @@ function schema_compat.check_previous_build_compatibility(upgradedRecord, option
     }
   end
 
-  local unknownOk = unknown_fields_preserved(upgradedRecord, roundTrip.profile)
+  local unknownOk = unknown_fields_preserved(upgradedRecord, roundTrip.profile, previousVersion)
   local deliveryOk = delivery_basis_preserved(initial.profile, roundTrip.profile)
   local failureReason = nil
   if not unknownOk then

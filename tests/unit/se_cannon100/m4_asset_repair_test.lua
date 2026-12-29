@@ -1232,6 +1232,13 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(100, first.grantedDiamonds)
     assert.are.equal(100, first.diamondBalance)
     assert.are.equal(1, first.claimedDays)
+    assert.is_nil(first.profile.activities)
+    assert.is_table(first.profile.activity)
+    assert.is_nil(first.profile.activity.wallet)
+    assert.are.equal(1, first.profile.activity.signIn.claimedDays)
+    assert.are.equal(100, first.profile.activity.grantedTotals.diamonds)
+    local okValidSign, errSign = profile_schema.validate_profile(first.profile)
+    assert.is_true(okValidSign, tostring(errSign))
 
     local second = repair:claim_sign_in_into_profile({
       accountKey = "acct_signin_1",
@@ -1733,7 +1740,7 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(1, #repair:get_freeze_locks("acct_locks_rev"))
   end)
 
-  it("全动作离线待办、底层真实损坏主档恢复、历史榜失败不结案、皮肤 paid 合并与 activities 浮点整化防护", function()
+  it("全动作离线待办、底层真实损坏主档恢复、历史榜失败不结案、皮肤 paid 合并与 v3 activity 浮点整化防护", function()
     local backend, _, open_writer = build_test_harness()
     local store, _, repair = open_writer("writer-A")
 
@@ -1788,7 +1795,7 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     -- 100 (补发) + 50 (补偿) - 30 (撤销扣回) = 120 钻
     assert.are.equal(120, afterFlush.record.wallet.diamondBalance)
 
-    -- 2. [B-10] + Standards #10：activities SE 浮点回读（claimedDays=1.0, schemaVersion=1.0）不重置签到不双发
+    -- 2. [B-10] + Standards #10：正式 v3 activity SE 浮点与 __count 回读不重置签到不双发，且无 activities/wallet 双份结构
     local day1Sec = 1735660800 + 3600
     local sign1 = repair:claim_sign_in_into_profile({
       accountKey = "acct_off_all",
@@ -1799,14 +1806,21 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     })
     assert.is_true(sign1.ok and sign1.claimed)
     assert.are.equal(220, sign1.diamondBalance)
+    assert.is_nil(sign1.profile.activities)
+    assert.is_nil(sign1.profile.activity.wallet)
+    assert.are.equal(1, sign1.profile.activity.signIn.claimedDays)
+    assert.are.equal(100, sign1.profile.activity.grantedTotals.diamonds)
 
-    -- 模拟 SE DataStore 回读将 activities 内整数全部变成 Lua float
+    -- 模拟 SE DataStore 回读将正式 v3 activity 内整数变成 Lua float、附加 __count 与字符串档位键
     local rawKey = acqOff.profile.storageKey
     local rawDoc = backend:peek_raw(DATASTORE_NAME, TEST_SCOPE, rawKey)
-    rawDoc.activities.schemaVersion = rawDoc.activities.schemaVersion + 0.0
-    rawDoc.activities.wallet.diamonds = rawDoc.activities.wallet.diamonds + 0.0
-    rawDoc.activities.signIn.claimedDays = rawDoc.activities.signIn.claimedDays + 0.0
-    rawDoc.activities.signIn.lastClaimDayIndex = rawDoc.activities.signIn.lastClaimDayIndex + 0.0
+    rawDoc.activity.schemaVersion = rawDoc.activity.schemaVersion + 0.0
+    rawDoc.activity.grantedTotals.diamonds = rawDoc.activity.grantedTotals.diamonds + 0.0
+    rawDoc.activity.grantedTotals.beri = rawDoc.activity.grantedTotals.beri + 0.0
+    rawDoc.activity.signIn.claimedDays = rawDoc.activity.signIn.claimedDays + 0.0
+    rawDoc.activity.signIn.lastClaimDayIndex = rawDoc.activity.signIn.lastClaimDayIndex + 0.0
+    rawDoc.activity.signIn.claimedHistory.__count = 1
+    rawDoc.activity.invite.claimedThresholds = { ["1"] = true }
     backend:seed_raw(DATASTORE_NAME, TEST_SCOPE, rawKey, rawDoc)
 
     local sign2 = repair:claim_sign_in_into_profile({
@@ -1822,6 +1836,9 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(0, sign2.grantedDiamonds)
     assert.are.equal(220, sign2.diamondBalance)
     assert.are.equal(1, sign2.claimedDays)
+    assert.is_nil(sign2.profile.activities)
+    assert.is_nil(sign2.profile.activity.wallet)
+    assert.is_true(sign2.profile.activity.invite.claimedThresholds[1])
 
     -- 3. [B-10] verify_unknown_delivery_readback 依据 processedOps[opId] 精确区分本次新入账与旧渠道已入账
     -- 构造：交付已在旧 processedOps (diamond_100:dlv:...) 中入账，但当前未知提交失败未落新 opId
@@ -1858,10 +1875,19 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     backup.wallet.diamondBalance = 300
     backup.wallet.beriBalance = 500
     backup.entitlements.skins.skin_01 = { paid = 6800, gold = false, refunded = false }
+    backup.activity.permanentTasks.claimed.like = true
+    backup.activity.grantedTotals.diamonds = 200
+    backup.activity.signIn.claimedDays = 1
+    backup.activity.signIn.lastClaimDayIndex = 20088
+    backup.activity.signIn.lastClaimDayKey = "2024-12-31"
+    backup.activity.signIn.claimedByDayKey["2024-12-31"] = true
+    backup.activity.signIn.claimedHistory = {
+      { dayIndex = 20088, dayKey = "2024-12-31", rewardDiamonds = 100 },
+    }
     local corruptStorageKey = acqCorrupt.profile.storageKey
 
     -- 真实破坏底层 DataStore payload，使 profile_store 普通读/改直接报 invalid_profile
-    backend:seed_raw(DATASTORE_NAME, TEST_SCOPE, corruptStorageKey, { schemaVersion = 2, wallet = "BROKEN_PAYLOAD" })
+    backend:seed_raw(DATASTORE_NAME, TEST_SCOPE, corruptStorageKey, { schemaVersion = 3, activity = "BROKEN_PAYLOAD" })
     local brokenRead = store:read_account_profile({ accountKey = "acct_real_corrupt", nowSeconds = 105 })
     assert.is_false(brokenRead.ok)
 
@@ -1891,15 +1917,23 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(repair_ledger.STATUS.PENDING_VERIFICATION, noRankRes.record.status)
     assert.is_true(repair:is_account_frozen("acct_real_corrupt"))
 
-    -- 校验底层已恢复合法主档、皮肤保留了原 paid=6800 且合并了 gold=true、万贝里消费已扣除
+    -- 校验底层已恢复合法 v3 主档、保留 activity/historyRank、皮肤保留原 paid=6800 且合并 gold=true、万贝里消费已扣除
     local restoredRead = store:read_account_profile({ accountKey = "acct_real_corrupt", nowSeconds = 110 })
     assert.is_true(restoredRead.ok, tostring(restoredRead.reason))
+    assert.are.equal(3, restoredRead.record.schemaVersion)
     assert.are.equal(250, restoredRead.record.wallet.diamondBalance)
     assert.are.equal(300, restoredRead.record.wallet.beriBalance)
     assert.are.equal(6800, restoredRead.record.entitlements.skins.skin_01.paid)
     assert.is_true(restoredRead.record.entitlements.skins.skin_01.gold)
+    assert.is_nil(restoredRead.record.activity.wallet)
+    assert.is_true(restoredRead.record.activity.permanentTasks.claimed.like)
+    assert.are.equal(1, restoredRead.record.activity.signIn.claimedDays)
+    assert.is_true(restoredRead.record.historyRank.revision <= restoredRead.record.revision)
+    local restoredValid, restoredErr = profile_schema.validate_profile(restoredRead.record)
+    assert.is_true(restoredValid, tostring(restoredErr))
 
-    -- 4b. 传入会失败的 historyRankSync 同样停留在 PENDING_VERIFICATION，且 apply_backup_baseline 保留当前主档已有去重依据
+    -- 4b. 传入会失败的 historyRankSync 同样停留在 PENDING_VERIFICATION，
+    -- 且 apply_backup_baseline 保留并合并当前主档已有去重依据、v3 activity 进度与合法 historyRank
     local failingRankSync = {
       on_player_reenter = function()
         return { attempted = 3, succeeded = 2, failed = 1, hasPendingDirty = true }
@@ -1912,7 +1946,7 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
       testAccountAlias = "m4_repair_unit",
     }, 200)
     assert.is_true(acqAfter.ok)
-    -- 在当前可读主档写入一条备份中尚不存在的去重依据 dlv_only_in_current
+    -- 在当前可读主档写入一条备份中尚不存在的去重依据 dlv_only_in_current 与后续已领活动记录（favorite + 第 2 天签到）
     assert.is_true(store:apply_account_mutation({
       accountKey = "acct_real_corrupt",
       entryId = "entry-rc-2",
@@ -1925,15 +1959,34 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
           deliveries = { dlv_only_in_current = { deliveryId = "dlv_only_in_current", units = 1 } },
           versions = {},
         }
+        draft.activity.permanentTasks.claimed.favorite = true
+        draft.activity.signIn.claimedDays = 2
+        draft.activity.signIn.lastClaimDayIndex = 20089
+        draft.activity.signIn.lastClaimDayKey = "2025-01-01"
+        draft.activity.signIn.claimedByDayKey["2025-01-01"] = true
+        draft.activity.signIn.claimedHistory[2] = {
+          dayIndex = 20089,
+          dayKey = "2025-01-01",
+          rewardDiamonds = 200,
+        }
+        draft.activity.grantedTotals.diamonds = 550
         return true, {}
       end,
     }, 202).ok)
 
+    local highRevBackup = profile_schema.clone_profile(restoredRead.record)
+    highRevBackup.revision = 25
+    highRevBackup.historyRank = {
+      revision = 25,
+      dirtyBoards = { max_bounty = true },
+      boardRevisions = { max_bounty = 25, net_kills = 20, total_bounty = 20 },
+      syncedRevisions = { max_bounty = 20, net_kills = 20, total_bounty = 20 },
+    }
     local failRankRes = repair:recover_corrupted_profile_and_rebuild_ranks({
       repairId = "rep-rc-failrank",
       accountKey = "acct_real_corrupt",
       entryId = "entry-rc-2",
-      backupProfile = restoredRead.record,
+      backupProfile = highRevBackup,
       historyRankSync = failingRankSync,
       nowSeconds = 205,
     })
@@ -1943,6 +1996,15 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.is_true(repair:is_account_frozen("acct_real_corrupt"))
     assert.is_not_nil(failRankRes.profile.entitlements.deliveryEvidence.diamond_100.deliveries.dlv_only_in_current)
     assert.are.equal(1, failRankRes.profile.entitlements.creditedCounts.diamond_100)
+    -- 验证 v3 activity 单调合并：备份的 like 与当前档的 favorite/第 2 天签到全部保留且不含 wallet
+    assert.is_nil(failRankRes.profile.activity.wallet)
+    assert.is_true(failRankRes.profile.activity.permanentTasks.claimed.like)
+    assert.is_true(failRankRes.profile.activity.permanentTasks.claimed.favorite)
+    assert.are.equal(2, failRankRes.profile.activity.signIn.claimedDays)
+    assert.are.equal(550, failRankRes.profile.activity.grantedTotals.diamonds)
+    assert.is_true(failRankRes.profile.historyRank.revision <= failRankRes.profile.revision)
+    local failRankValid, failRankErr = profile_schema.validate_profile(failRankRes.profile)
+    assert.is_true(failRankValid, tostring(failRankErr))
 
     -- 5. [M-2] 离线登记 manual_ruling 与 profile_recovery 待办并在上线后串行回放完成
     local acqOff2 = store:acquire_entry({

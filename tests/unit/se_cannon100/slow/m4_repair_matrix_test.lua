@@ -345,7 +345,11 @@ local function run_single_case(permIndex, perm, cutPoint)
   assert.is_not_nil(deliveries[DELIVERY_2], caseKey .. " 缺少第 2 笔交付依据")
   assert.is_nil(deliveries["dlv_stale_poison_A"], caseKey .. " 不得出现旧服 A 毒丸交付")
   assert.is_nil(deliveries["dlv_stale_poison_B"], caseKey .. " 不得出现旧服 B 毒丸交付")
-  assert.are.equal(1, finalProfile.activities.signIn.claimedDays, caseKey .. " 首日签到天数必须为 1")
+  assert.is_nil(finalProfile.activities, caseKey .. " 不得残留旧临时字段 activities")
+  assert.is_table(finalProfile.activity, caseKey .. " 必须写入正式 v3 activity 字段")
+  assert.is_nil(finalProfile.activity.wallet, caseKey .. " v3 activity 不得含双份 wallet")
+  assert.are.equal(1, finalProfile.activity.signIn.claimedDays, caseKey .. " 首日签到天数必须为 1")
+  assert.are.equal(100, finalProfile.activity.grantedTotals.diamonds, caseKey .. " 首日签到累计发放应为 100 钻")
 
   -- 额外再换全新 repairId 重放人工核对一次，验证余额仍为 300 且修订号零增长。
   local extraManual = writerB.repair:reconcile_payment_delivery({
