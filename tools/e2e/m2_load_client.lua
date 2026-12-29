@@ -213,7 +213,7 @@ function probe.read(bounds)
   local view = hud.vfx:get_debug()
   local stats = view.stats
   local cleaned = view.activeProjectileCount == 0 and view.activeEffectCount == 0
-    and view.pendingDestroy == 0
+    and view.pendingDestroy == 0 and view.activeRemoteShips == 0
     and view.idleCannon == 0 and view.idleTorpedo == 0 and view.idleShips == 0 and view.idleEffects == 0
     and view.activeFloatCount == 0 and view.nearbyHpBars == 0 and view.wakeEffectCount == 0
     and view.shieldEffectCount == 0 and stats.spawnedProjectiles == stats.removedProjectiles
@@ -224,7 +224,7 @@ function probe.read(bounds)
     "impacts=" .. stats.impacts, "duplicates=" .. stats.duplicateHitsIgnored, "sinks=" .. stats.sinkSounds,
     "spawned=" .. stats.spawnedProjectiles, "removed=" .. stats.removedProjectiles,
     "idleCannon=" .. view.idleCannon, "idleTorpedo=" .. view.idleTorpedo, "idleShips=" .. view.idleShips,
-    "idleEffects=" .. view.idleEffects,
+    "idleEffects=" .. view.idleEffects, "activeRemoteShips=" .. tostring(view.activeRemoteShips),
     "pendingDestroy=" .. view.pendingDestroy,
     "loggedFrames=" .. (loggedFrames or 0),
     "projectiles=" .. view.activeProjectileCount, "effects=" .. view.activeEffectCount,

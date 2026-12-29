@@ -124,6 +124,197 @@ describe("主档与战斗的双端入口", function()
     assert.are.equal(1, controls)
   end)
 
+  local function interrupted_recovery(config)
+    local bus, _, _, bridge, tasks, storage = start(nil, config or { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(key, transform)
+      bridge.store.storage.update = update
+      storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+      storage:queue_get_fault(key, { message = "readback_failed" })
+      return update(key, transform)
+    end
+    bridge.taskService.Wait = function(_, seconds) coroutine.yield(seconds) end
+    local worker = coroutine.create(table.remove(tasks, 1))
+    local ok, wait = coroutine.resume(worker)
+    assert.is_true(ok, tostring(wait))
+    assert.equal("suspended", coroutine.status(worker))
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.equal("bridge-guid-1", storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+    return bus, bridge, storage, worker, tasks
+  end
+
+  it("认领已提交但首次核对失败，恢复等待中离场后异主可立即认领", function()
+    local bus, bridge, storage, worker = interrupted_recovery()
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus.now = 6
+    assert(coroutine.resume(worker))
+    assert.equal("dead", coroutine.status(worker))
+    bus:drain()
+    local nextStore = require("server.rules.profile_store").new({
+      isolation = bridge.isolation, storage = storage:open_handle("progression", "test", "next"),
+    })
+    local nextEntry = nextStore:acquire_entry({ accountKey = "alpha", entryId = "new", ownerId = "other" }, bus.now)
+    assert.is_true(nextEntry.allowSpawn, nextEntry.reason)
+    assert.equal(2, nextEntry.epoch)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
+  it("认领预读期间已离场，迟到的空档结果不能再建档", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local get = bridge.store.storage.get
+    bridge.store.storage.get = function(...)
+      bridge.store.storage.get = get
+      bus.players.PlayerRemoving:emit(bus.player)
+      return get(...)
+    end
+    bus:drain()
+    assert.equal(1, #storage.calls)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha"))
+    assert.equal(0, bridge.store:pending_acquire_count())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+  end)
+
+  it("认领写在途时离场，回包后仅核对释放，不向业务暴露临时写者", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local store = bridge.store
+    local update = store.storage.update
+    local exposed
+    store.storage.update = function(...)
+      local record, info = update(...)
+      if record.lease.ownerId then
+        bus.players.PlayerRemoving:emit(bus.player)
+      else
+        exposed = store:get_active_lease("alpha")
+      end
+      return record, info
+    end
+    bus:drain()
+    assert.is_nil(exposed)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha").lease.ownerId)
+    assert.equal(0, store:pending_acquire_count())
+    assert.equal(0, #store:list_unresolved_saves())
+    assert.equal(0, #store:list_pending_save_tasks())
+  end)
+
+  it("恢复写落盘后离场，迟到的 311 在冷却结束后核对并释放原租约", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      bridge.store.storage.update = update
+      update(...)
+      bus.players.PlayerRemoving:emit(bus.player)
+      error({ code = 311, message = "rejected", retryAfterSeconds = 2 }, 0)
+    end
+    local waits = {}
+    bridge.taskService.Wait = function(_, seconds)
+      assert.equal(1, #bridge.store:list_pending_save_tasks())
+      waits[#waits + 1] = seconds
+      bus.now = bus.now + seconds
+    end
+    bus:drain()
+    assert.same({ 2 }, waits)
+    assert.equal(0, #tasks)
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    local remote = storage:peek_raw("progression", "test", "alpha")
+    assert.is_nil(remote.lease.ownerId)
+    assert.equal("bridge-guid-1", remote.lease.releaseReceipt.ownerId)
+  end)
+
+  it("恢复写变换前已离场，迟到的 311 无需再等冷却、读档或释放", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    bridge.store.storage.update = function()
+      bus.players.PlayerRemoving:emit(bus.player)
+      error({ code = 311, message = "rejected", retryAfterSeconds = 2 }, 0)
+    end
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus:drain()
+    assert.equal(5, bus.now)
+    assert.equal(1, #storage.calls)
+    assert.is_nil(storage:peek_raw("progression", "test", "alpha"))
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+  end)
+
+  it("关服接管恢复中未确认的认领，核对遇 311 后按原持有者释放", function()
+    local bus, bridge, storage, worker, tasks = interrupted_recovery()
+    storage:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 2 })
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds)
+      bus.now = bus.now + seconds
+      if coroutine.status(worker) == "suspended" then
+        assert(coroutine.resume(worker))
+      elseif tasks[1] then
+        table.remove(tasks, 1)()
+      end
+    end
+    bus.shutdown("test")
+    local remote = storage:peek_raw("progression", "test", "alpha")
+    assert.is_nil(remote.lease.ownerId)
+    assert.equal("bridge-guid-1", remote.lease.releaseReceipt.ownerId)
+    assert.equal(1, remote.lease.epoch)
+    assert.is_true(bus.now >= 7 and bus.now < 35)
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+  end)
+
+  it("恢复重试终止后清理已放弃的认领，核对仍失败时只留一笔未决", function()
+    local bus, _, _, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(key, transform)
+      bridge.store.storage.update = update
+      storage:queue_update_fault(key, { kind = "unknown_after_commit" })
+      storage:queue_get_fault(key, { message = "readback_failed" })
+      storage:queue_get_fault(key, { message = "still_unavailable" })
+      return update(key, transform)
+    end
+    bus:drain()
+    assert.equal(constants.RECOVERY_STATUS.FAILED, bus:session().recoveryStatus)
+    local unresolved = bridge.store:list_unresolved_saves()
+    assert.equal(1, #unresolved)
+    assert.equal(bus:session().entryId, unresolved[1].entryId)
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.equal(1, #bridge.store:list_unresolved_saves())
+    assert.equal(4, #storage.calls)
+  end)
+
+  it("认领已落盘时关服耗尽预算，未决只登记一次，迟到回包不能激活旧写者", function()
+    local bus, _, _, bridge, tasks, storage = start(nil, {
+      deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.25, leaseTtlSeconds = 45,
+    })
+    local entryId = bus:session().entryId
+    local update = bridge.store.storage.update
+    bridge.store.storage.update = function(...)
+      local record, info = update(...)
+      coroutine.yield("committed")
+      return record, info
+    end
+    local worker = coroutine.create(table.remove(tasks, 1))
+    assert.equal("committed", select(2, coroutine.resume(worker)))
+    bridge:bind_to_close(bus.server)
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    bus.shutdown("test")
+    assert.near(5.25, bus.now, 0.000001)
+    local unresolved = bridge.store:list_unresolved_saves()
+    assert.equal(1, #unresolved)
+    assert.equal("shutdown_timeout", unresolved[1].reason)
+    assert.equal(entryId, unresolved[1].entryId)
+    local calls = #storage.calls
+    assert(coroutine.resume(worker))
+    assert.equal("dead", coroutine.status(worker))
+    assert.equal(calls, #storage.calls)
+    assert.is_nil(bridge.store:get_active_lease("alpha"))
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(1, #bridge.store:list_unresolved_saves())
+  end)
+
   it("关服时钟停滞且写槽任务未恢复时，等待次数仍受截止约束", function()
     local bus, _, _, bridge, _, storage = start(nil, {
       deferredRecovery = true, shutdownWaitTimeoutSeconds = 0.3,

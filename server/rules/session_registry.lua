@@ -684,6 +684,15 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
   return build_snapshot_message(session, session.lastRequestId)
 end
 
+function session_registry.bot_first_choice_id(session)
+  return session.voyageId .. ":first"
+end
+
+function session_registry.build_bot_first_choice(session)
+  return combat.build_ship_action(session.entryId, session.voyageId, session_registry.bot_first_choice_id(session),
+    { action = "choose_skill", choiceNumber = 1, skillId = 10 }, session.connectionEpoch)
+end
+
 -- 入队和物理步受理时都核对权限。同号已裁定、正在裁定或被拒绝时直接返回结果。
 function session_registry.check_weapon_intent(state, sender, payload)
   local valid, reason = combat.validate_intent(payload)

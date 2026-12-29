@@ -626,14 +626,7 @@ function RunnerMethods:choose_first_skill(botId, nowSeconds)
       choiceNumber = 1,
     }
   end
-  local operationId = session.voyageId .. ":first"
-  local payload, buildReason = combat.build_ship_action(
-    session.entryId,
-    session.voyageId,
-    operationId,
-    { action = "choose_skill", choiceNumber = 1, skillId = 10 },
-    session.connectionEpoch
-  )
+  local payload, buildReason = session_registry.build_bot_first_choice(session)
   if not payload then
     return { ok = false, reason = buildReason or "invalid_payload", skillId = 10 }
   end
@@ -648,9 +641,9 @@ function RunnerMethods:choose_first_skill(botId, nowSeconds)
     accepted = receipt ~= nil and receipt.accepted == true,
     reason = receipt and receipt.reason or result.reason,
     retryAtSeconds = result.retryAtSeconds,
-    operationId = operationId,
-    skillId = 10,
-    choiceNumber = 1,
+    operationId = payload.operationId,
+    skillId = payload.skillId,
+    choiceNumber = payload.choiceNumber,
     payload = payload,
     result = result,
   }

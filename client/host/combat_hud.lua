@@ -1222,6 +1222,7 @@ function Methods:get_debug_snapshot()
 end
 
 function Methods:stop()
+    self.vfx:destroy()
     if self.stopped then return end
     self.stopped = true
     if self.previewSubscription then
@@ -1232,7 +1233,6 @@ function Methods:stop()
         self.combatSubscription:dispose()
         self.combatSubscription = nil
     end
-    self.vfx:destroy()
     self:destroy_ui()
     self.latestAim = nil
     self.currentPreview = nil

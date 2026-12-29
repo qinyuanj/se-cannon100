@@ -1370,6 +1370,47 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     })
   end)
 
+  it("停局断开心跳后弹体连续两次销毁失败，解除挂接并在停局内完成回收", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    s.hooks.onAreaChanged(s.runtime, { c = make_area_salvo("c", s.state.serverNow, { 1 }) })
+    local root = assert(s.world:FindFirstChild("弹体_cannon_1"))
+    local destroy, calls = root.Destroy, 0
+    function root:Destroy()
+      calls = calls + 1
+      if calls <= 2 then error("暂时无法销毁") end
+      destroy(self)
+    end
+    s.hooks.onStop(s.runtime)
+    assert.is_true(root._destroyed)
+    assert.is_nil(root.Parent)
+    s.hooks.onStop(s.runtime)
+    assert.equal(3, calls)
+    local closed = s.loadView.stop()
+    assert.matches("spawned=1 removed=1", closed)
+    assert.matches("pendingDestroy=0", closed)
+    assert.matches("cleaned=true", closed)
+  end)
+
+  it("停局销毁持续失败时先脱离世界，重复停止只处理剩余实例", function()
+    local s = make_scene()
+    s.hooks.onAreaChanged(s.runtime, { c = make_area_salvo("c", s.state.serverNow, { 1 }) })
+    local root = assert(s.world:FindFirstChild("弹体_cannon_1"))
+    local destroy = root.Destroy
+    function root:Destroy() error("暂时无法销毁") end
+    s.hooks.onStop(s.runtime)
+    assert.is_nil(root.Parent)
+    assert.is_false(root._destroyed)
+    assert.equal(1, s.combatHud:get_debug_snapshot().vfx.pendingDestroy)
+    root.Destroy = destroy
+    s.hooks.onStop(s.runtime)
+    assert.is_true(root._destroyed)
+    local closed = s.combatHud:get_debug_snapshot().vfx
+    assert.equal(0, closed.pendingDestroy)
+    assert.equal(1, closed.stats.removedProjectiles)
+  end)
+
   it("弹体闲置到期或换船时销毁失败，清场须等下次心跳真正移除残留实例", function()
     for _, recycle in ipairs({ "idle", "change" }) do
       local s = make_scene()
@@ -1524,6 +1565,66 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
     local stats = s.combatHud:get_debug_snapshot().vfx.stats
     assert.are.same({ 2, 1 }, { stats.shieldRipples, stats.impacts })
+  end)
+
+  it("远船池满后解绑的船模即使销毁失败也要脱离船体，停局回收所有实例", function()
+    local s = make_scene()
+    local ships, hulls, roots = {}, {}, {}
+    for i = 1, 17 do
+      local id = "remote" .. i
+      hulls[i] = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(60 + i, 0, 55), ModelVisible = true,
+      })
+      hulls[i].Parent = s.world
+      ships[id] = { kind = "ship", id = id, hp = 500, hullTier = 7 }
+    end
+    s.hooks.onAreaChanged(s.runtime, ships)
+    for i, hull in ipairs(hulls) do roots[i] = assert(hull:FindFirstChild("prefab_root")) end
+    s.hooks.onAreaChanged(s.runtime, { remote17 = ships.remote17 })
+    assert.equal(16, s.combatHud:get_debug_snapshot().vfx.idleShips)
+    local root = roots[17]
+    local destroy, failures = root.Destroy, 2
+    function root:Destroy()
+      if failures > 0 then
+        failures = failures - 1
+        error("暂时无法销毁")
+      end
+      destroy(self)
+    end
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_true(hulls[17].ModelVisible)
+    assert.is_false(root.Parent == hulls[17])
+    assert.equal(1, s.combatHud:get_debug_snapshot().vfx.pendingDestroy)
+    s.hooks.onStop(s.runtime)
+    for _, model in ipairs(roots) do assert.is_true(model._destroyed) end
+    local closed = s.combatHud:get_debug_snapshot().vfx
+    assert.equal(0, closed.idleShips)
+    assert.equal(0, closed.pendingDestroy)
+    assert.equal(0, closed.activeRemoteShips)
+  end)
+
+  it("远船血条创建失败时，已绑定的静止船模仍阻止清场", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    s.env.game:GetService("SceneGui").CreateSceneNodeAtPosition = function() return nil end
+    local hull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "remote", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    hull.Parent = s.world
+    s.hooks.onAreaChanged(s.runtime, { remote = { kind = "ship", id = "remote", hp = 500, hullTier = 7 } })
+    assert.is_not_nil(hull:FindFirstChild("prefab_root"))
+    assert.is_false(hull.ModelVisible)
+    local live = s.loadView.read()
+    assert.matches("bars=0", live)
+    assert.matches("cleaned=false", live)
+    assert.matches("activeRemoteShips=1", live)
+    assert.equal(1, s.combatHud:get_debug_snapshot().vfx.activeRemoteShips)
+    s.hooks.onStop(s.runtime)
+    assert.is_true(hull.ModelVisible)
+    local closed = s.loadView.stop()
+    assert.matches("activeRemoteShips=0", closed)
+    assert.matches("cleaned=true", closed)
   end)
 
   it("压测回收必须等闲置炮弹、鱼雷和远船全部释放", function()

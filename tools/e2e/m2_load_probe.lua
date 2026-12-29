@@ -441,9 +441,11 @@ function read_sample()
   for _ in pairs(bridge.saveCompletionListeners) do listeners = listeners + 1 end
   local inFlight = in_flight()
   local unresolved = store:list_unresolved_saves()
+  local pendingAcquires = store:pending_acquire_count()
+  local pendingSaves = #store:list_pending_save_tasks()
   local cleaned = stopped and batch:cleared() and occupied == 1 and #ships <= 1 and units == #ships
     and botLeases == 0 and listeners == 0 and writes.writing == 0 and inFlight == 0
-    and #store:list_pending_save_tasks() == 0
+    and pendingSaves == 0 and pendingAcquires == 0
     and #unresolved == 0 and not next(runtime.areaState.shotsBySalvo)
   local fields = {
     "M2_LOAD", "run=" .. runtime.banner.runId, "phase=" .. (batch and batch.phase or "idle"),
@@ -453,7 +455,7 @@ function read_sample()
     "ships=" .. #ships, "units=" .. units, "outside=" .. outside, "fullShips=" .. fullShips,
     "playerX=" .. (player and player.x or "none"), "playerZ=" .. (player and player.z or "none"),
     "persistent=" .. tostring(store.persistent), "cleaned=" .. tostring(cleaned == true),
-    "pending=" .. #store:list_pending_save_tasks(), "unresolved=" .. #unresolved,
+    "pending=" .. pendingSaves, "pendingAcquires=" .. pendingAcquires, "unresolved=" .. #unresolved,
     "unresolvedReasons=" .. summarize_reasons(unresolved),
     "elapsed=" .. (started and at - started or 0), "combat=" .. (firing and at - firing or 0),
     "botLeases=" .. (stopped and botLeases or "unsampled"), "listeners=" .. listeners, "inFlight=" .. inFlight,

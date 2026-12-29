@@ -101,6 +101,50 @@ local function defer_claim_readback(store, backend, target, now)
 end
 
 describe("DataStore 共享准入回归", function()
+  it("结构化 504 按版本冲突重试，消息里的期望版本 412 不改变错误类型", function()
+    local backend, clock = datastore_fixture.new(), { now = 61 }
+    local store = new_bridge(backend, clock).store
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    backend:queue_update_fault("alpha", {
+      kind = "version_conflict", code = 504, message = "version mismatch: expected 412",
+    })
+    local written = mutation(store, alpha, "progress", clock.now)
+    assert.is_true(written.ok)
+    assert.equal(2, written.attempts)
+    assert.equal(1, written.profile.testProgress)
+    backend:queue_update_fault("alpha", {
+      kind = "before_transform_error", code = 412, message = "504 VersionMismatch",
+    })
+    local unavailable = mutation(store, alpha, "next", clock.now)
+    assert.is_false(unavailable.ok)
+    assert.equal(1, unavailable.attempts)
+  end)
+
+  it("释放丢回包后核对遇 311，冷却期再请求记一次拒绝，零派发", function()
+    local backend, clock = datastore_fixture.new(), { now = 1 }
+    local store = new_bridge(backend, clock).store
+    local alpha = account("alpha")
+    assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+    local request = release_params(alpha, "release")
+    backend:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+    backend:queue_get_fault("alpha", { code = 311, message = "rejected", retryAfterSeconds = 4 })
+    assert.is_true(store:release_entry(request, clock.now).readbackDeferred)
+    local before = store.governor:snapshot().admission
+    clock.now = 2
+    local waiting = store:release_entry(request, clock.now)
+    assert.is_true(waiting.notDispatched)
+    assert.equal("cooldown", waiting.admissionReason)
+    assert.equal(5, waiting.retryAtSeconds)
+    local after = store.governor:snapshot().admission
+    assert.equal(before.actualDispatches, after.actualDispatches)
+    assert.equal(before.notDispatched + 1, after.notDispatched)
+    assert.equal(before.deniedCooldown + 1, after.deniedCooldown)
+    clock.now = 5
+    assert.is_true(store:release_entry(request, clock.now).ok)
+    assert.equal(before.actualUpdates, store.governor:snapshot().admission.actualUpdates)
+  end)
+
   it("同账号切换入场共用一份首续租保留", function()
     local clock = { now = 1 }
     local store = new_bridge(datastore_fixture.new(), clock, { readQuotaPerWindow = 5 }).store
@@ -164,6 +208,43 @@ describe("DataStore 共享准入回归", function()
     assert.equal(0, store:read_account_profile(new).record.testProgress)
   end)
 
+  it("旧认领未确认就过期，迟到的离场请求不得释放复用入场号的新写者", function()
+    local backend, clock = datastore_fixture.new(), { now = 61 }
+    local store = new_bridge(backend, clock).store
+    local old, new = account("alpha"), account("alpha")
+    new.ownerId = "new-owner"
+    defer_claim_readback(store, backend, old, clock.now)
+    clock.now = 106
+    assert.equal(2, store:acquire_entry(new, clock.now).epoch)
+    local task = store:register_leave_save_task(old, clock.now)
+    local result = store:run_leave_save_task(task.taskKey, clock.now)
+    assert.equal("lease_lost", result.reason)
+    assert.equal(0, store:pending_acquire_count())
+    assert.equal(0, #store:list_unresolved_saves())
+    assert.is_true(mutation(store, new, "current", clock.now).ok)
+    assert.equal("new-owner", store:read_account_profile(new).record.lease.ownerId)
+  end)
+
+  it("续租冲突期间同账号换代，旧写者的迟到重试不能再消耗新租约额度", function()
+    local backend, clock = datastore_fixture.new(), { now = 61 }
+    local store = new_bridge(backend, clock).store
+    local old, new = account("alpha", "old"), account("alpha", "new")
+    new.ownerId = "new-owner"
+    assert.is_true(store:acquire_entry(old, clock.now).ok)
+    clock.now = 93
+    backend:queue_update_fault("alpha", {
+      kind = "version_conflict",
+      onConflictMutate = function()
+        clock.now = 106
+        assert.equal(2, store:acquire_entry(new, clock.now).epoch)
+      end,
+    })
+    local late = store:renew_lease("alpha", old.entryId, clock.now)
+    assert.equal("lease_lost", late.reason)
+    assert.equal(3, store.governor:snapshot().quota.writesUsed)
+    assert.is_true(mutation(store, new, "current", clock.now).ok)
+  end)
+
   it("同一账号连续两次认领丢回包时，各自按原入场核对", function()
     local backend, clock = datastore_fixture.new(), { now = 61 }
     local store = new_bridge(backend, clock).store
@@ -221,7 +302,57 @@ describe("DataStore 共享准入回归", function()
     assert.equal(1, #backend.calls)
   end)
 
-  it("32 舰挤满普通读后一笔续租丢回包，额外核对等到下窗，其他 31 舰如期续租", function()
+  it("续租落盘后跨过本窗最后一个周期才回包，下一笔续租的读写保留始终有效", function()
+    for _, sentAt in ipairs({ 61, 87.99 }) do
+      local clock = { now = sentAt - 32 }
+      local store = new_bridge(datastore_fixture.new(), clock).store
+      store.governor:set_scene_player_count(1)
+      local alpha, beta = account("alpha"), account("beta")
+      assert.is_true(store:acquire_entry(alpha, clock.now).ok)
+      clock.now = sentAt
+      for _ = 1, 98 do assert.is_true(store:read_account_profile(beta).ok) end
+      local update = store.storage.update
+      store.storage.update = function(...)
+        store.storage.update = update
+        local record, info = update(...)
+        coroutine.yield("committed")
+        return record, info
+      end
+      local flight = coroutine.create(function() return store:tick_renewals(clock.now)[1] end)
+      assert.equal("committed", select(2, coroutine.resume(flight)))
+      assert.equal(1, store.governor:snapshot().quota.reserved)
+      clock.now = 88.01
+      assert.equal(1, store.governor:snapshot().quota.reserved)
+      assert.equal("read_quota", store:read_account_profile(beta).admissionReason)
+      local resumed, first = coroutine.resume(flight)
+      assert.is_true(resumed)
+      assert.is_true(first.ok)
+      clock.now = sentAt + 32
+      assert.is_true(store:tick_renewals(clock.now)[1].ok)
+      local quota = store.governor:snapshot().quota
+      assert.equal(100, quota.readsUsed)
+      assert.equal(2, quota.writesUsed)
+      assert.is_true(store:allows_session_actions("alpha", alpha.entryId, sentAt + 45))
+    end
+  end)
+
+  it("离场登记后仅余在场船的续租份额，迟到的续租不得挤占", function()
+    local clock = { now = 59 }
+    local store = new_bridge(datastore_fixture.new(), clock, { readQuotaPerWindow = 4 }).store
+    local leaving, sailing = account("alpha"), account("beta")
+    assert.is_true(store:acquire_entry(leaving, clock.now).ok)
+    assert.is_true(store:acquire_entry(sailing, clock.now).ok)
+    clock.now = 99
+    store:register_leave_save_task(leaving, clock.now)
+    for _ = 1, 3 do assert.is_true(store:read_account_profile(sailing).ok) end
+    assert.equal(1, store.governor:snapshot().quota.reserved)
+    local late = store:renew_lease("alpha", leaving.entryId, clock.now)
+    assert.equal("read_quota", late.admissionReason)
+    assert.is_true(store:renew_lease("beta", sailing.entryId, clock.now).ok)
+    assert.is_true(store:allows_session_actions("beta", sailing.entryId, 104))
+  end)
+
+  local function full_renewal_window(fault)
     local backend, clock = datastore_fixture.new(), { now = 59 }
     local store = new_bridge(backend, clock, { scenePlayerQuota = true }).store
     store.governor:set_scene_player_count(1)
@@ -233,7 +364,7 @@ describe("DataStore 共享准入回归", function()
     store.storage.update = function(key, transform)
       if not uncertain then
         uncertain = key
-        backend:queue_update_fault(key, { kind = "unknown_after_commit" })
+        backend:queue_update_fault(key, fault)
       end
       return update(key, transform)
     end
@@ -245,6 +376,30 @@ describe("DataStore 共享准入回归", function()
       end)
     end
     for now = 91, 104 do tick(now) end
+    return store, outcomes, uncertain, tick
+  end
+
+  for _, fault in ipairs({
+    { kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 2 },
+    { kind = "before_transform_error" },
+    { kind = "version_conflict" },
+  }) do
+    it("32 舰挤满普通读后首笔续租失败，其余 31 舰各自续租一次 " .. (fault.code or fault.kind), function()
+      local store, outcomes, failed = full_renewal_window(fault)
+      local quota = store.governor:snapshot().quota
+      assert.equal(100, quota.readsUsed)
+      assert.equal(32, quota.writesUsed)
+      assert.equal(31, quota.activeLeaseCount)
+      assert.equal("lease_expired", outcomes[failed].reason)
+      for i = 1, 32 do
+        local key = "ship" .. i
+        assert.equal(key ~= failed, store:allows_session_actions(key, account(key).entryId, 104), key)
+      end
+    end)
+  end
+
+  it("32 舰挤满普通读后一笔续租丢回包，额外核对等到下窗，其他 31 舰如期续租", function()
+    local store, outcomes, uncertain, tick = full_renewal_window({ kind = "unknown_after_commit" })
     local snapshot = store.governor:snapshot()
     assert.equal(32, snapshot.quota.writesUsed)
     assert.equal(100, snapshot.quota.readsUsed)
@@ -259,7 +414,7 @@ describe("DataStore 共享准入回归", function()
     assert.is_true(outcomes[uncertain].recoveredFromUnknown)
     assert.equal(1, store.governor:snapshot().quota.readsUsed)
     assert.equal(0, store.governor:snapshot().quota.writesUsed)
-    assert.is_true(store:allows_session_actions(uncertain, account(uncertain).entryId, clock.now))
+    assert.is_true(store:allows_session_actions(uncertain, account(uncertain).entryId, 120))
   end)
 
   it("普通业务自报续租优先级不能动用最后一份续租保留", function()
@@ -429,6 +584,32 @@ describe("DataStore 共享准入回归", function()
     assert.equal(before + 1, #backend.calls)
     assert.equal("get", backend.calls[#backend.calls].op)
     assert.is_true(mutation(current, new, "new-progress", clock.now).ok)
+  end)
+
+  it("认领变换前遇 311，迟到重试沿用首笔修订并让位给同持有者的新入场", function()
+    for _, sharedStore in ipairs({ true, false }) do
+      local backend, clock = datastore_fixture.new(), { now = 118 }
+      local previous = new_bridge(backend, clock).store
+      local current = sharedStore and previous or new_bridge(backend, clock).store
+      local old, new = account("alpha", "e1"), account("alpha", "e2")
+      backend:queue_update_fault("alpha", {
+        kind = "before_transform_error", code = 311, message = "rejected", retryAfterSeconds = 2,
+      })
+      local first = previous:acquire_entry(old, clock.now)
+      assert.is_false(first.transformRan)
+      assert.is_false(first.readbackRequired)
+      assert.equal(120, first.retryAtSeconds)
+      assert.equal(2, #backend.calls)
+      clock.now = 120
+      assert.is_true(current:acquire_entry(new, clock.now).ok)
+      clock.now = 121
+      local late = previous:acquire_entry(old, clock.now)
+      assert.is_false(late.allowSpawn)
+      assert.equal("lease_lost", late.reason)
+      assert.is_false(mutation(previous, old, "obsolete", clock.now).ok)
+      assert.is_true(mutation(current, new, "latest", clock.now).ok)
+      assert.equal("e2", current:read_account_profile(new).record.lease.entryId)
+    end
   end)
 
   it("旧认领丢回包后重试不能夺回同持有者的新入场", function()
