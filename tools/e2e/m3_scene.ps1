@@ -1,8 +1,10 @@
-# 现图沿用同一 -OutDir：Repair 预演 → Before → Repair -Apply → Check → Snapshot → 保存重开 → Verify。
+# 现图沿用同一 -OutDir：Before → Repair -Apply → StaticVisual -Apply → StaticObstacles -Apply
+# → Check → Snapshot → 保存重开 → Verify。静态回退按第二阶段、第一阶段逆序执行。
 # Rollback 预演后显式加 -Apply -AllowDelete，仅删除本批浅滩。旧样板仍走 Before → Place -Site ... -Apply。
 [CmdletBinding()]
 param(
-  [ValidateSet("Plan","Before","Place","Repair","Rollback","Check","Snapshot","Verify")]
+  [ValidateSet("Plan","Before","Place","Repair","Rollback","StaticVisual","StaticObstacles",
+    "RollbackStaticVisual","RollbackStaticObstacles","Check","Snapshot","Verify")]
   [string]$Action = "Plan",
   [ValidatePattern('^[a-z_]+$')][string]$Site,
   [string]$OutDir = "tmp/m3-scene",
@@ -53,6 +55,9 @@ $script = Get-Content -Raw -LiteralPath "$PSScriptRoot/m3_scene.lua"
 function Invoke-Scene([string]$Mode, [string]$Batch, [int]$Group) {
   Assert-Target
   $revision = if ($Batch) { '"{0:N}"' -f [guid]$Batch } else { 'nil' }
+  $static = $Mode -in "PlanVisual","ApplyVisual","CheckVisual","RollbackVisual",
+    "PlanObstacles","ApplyObstacles","CheckObstacles","RollbackObstacles"
+  $staticFlag = if ($static) { "true" } else { "false" }
   $lua = @"
 local scene = (function()
 $script
@@ -60,10 +65,14 @@ end)()
 local plan = $plan
 local world = editor:GetService("World")
 local rows = {}
-if "$Mode" == "Check" then
+if $staticFlag then
+  return table.concat(scene.static_optimize(world, plan, "$Mode"), "~")
+end
+if "$Mode" == "Check" or "$Mode" == "GeometryCheck" then
   local selected = "$Site"
   if selected == "" then selected = nil end
-  return table.concat(scene.check(world, editor:GetService("DebugService"), Vector3.New, plan, selected, $revision), "~")
+  local requireStatic = "$Mode" == "Check"
+  return table.concat(scene.check(world, editor:GetService("DebugService"), Vector3.New, plan, selected, $revision, requireStatic), "~")
 end
 if "$Mode" ~= "Sites" and "$Mode" ~= "Place" and "$Mode" ~= "Owned" then
   local result = scene.repair(world, Vector3.New, plan, "$Mode", $revision, $Group)
@@ -148,7 +157,7 @@ if ($Action -in "Repair","Rollback") {
     if (!$Apply) { return }
     if (!$AllowDelete) { throw "回退删除本批浅滩须同时传 -Apply -AllowDelete" }
     Invoke-Scene "Rollback" $before.revision
-    Invoke-Scene "Check"
+    Invoke-Scene "GeometryCheck"
     Assert-Same $before (Read-Inventory) @("objects","prefabs","roots","poses","checks")
     return
   }
@@ -158,7 +167,34 @@ if ($Action -in "Repair","Rollback") {
     Start-Sleep -Milliseconds 250
   }
   Invoke-Scene "Walls" $before.revision
-  Invoke-Scene "Check" $before.revision
+  Invoke-Scene "GeometryCheck" $before.revision
+  return
+}
+if ($Action -in "StaticVisual","StaticObstacles") {
+  if (!$expanded) { throw "静态优化需要完整五岛四港" }
+  $stage = if ($Action -eq "StaticVisual") { "Visual" } else { "Obstacles" }
+  if (!$Apply) {
+    Invoke-Scene "Plan$stage"
+    return
+  }
+  $before = Read-Before
+  Invoke-Scene "Apply$stage"
+  Invoke-Scene "Check$stage"
+  Invoke-Scene "GeometryCheck" $before.revision
+  return
+}
+if ($Action -in "RollbackStaticVisual","RollbackStaticObstacles") {
+  if (!$expanded) { throw "静态回退需要完整五岛四港" }
+  $stage = if ($Action -eq "RollbackStaticVisual") { "Visual" } else { "Obstacles" }
+  if (!$Apply) {
+    Invoke-Scene "CheckAll"
+    "回退预演 $stage：显式传 -Apply 执行"
+    return
+  }
+  $before = Read-Before
+  Invoke-Scene "Rollback$stage"
+  if ($stage -eq "Obstacles") { Invoke-Scene "CheckVisual" }
+  Invoke-Scene "GeometryCheck" $before.revision
   return
 }
 if ($Action -eq "Place") {
@@ -166,7 +202,7 @@ if ($Action -eq "Place") {
   Read-Before | Out-Null
   Invoke-Scene "Place"
   Start-Sleep -Milliseconds 250
-  Invoke-Scene "Check"
+  Invoke-Scene "GeometryCheck"
   return
 }
 if ($Action -eq "Check") {
@@ -178,7 +214,7 @@ if ($Action -eq "Before") {
     throw "首次盘点须从已保存的样板或完整五岛四港开始，复跑请复用原目录"
   }
   if ($expanded) {
-    $checks = @(Invoke-Scene "Check")
+    $checks = @(Invoke-Scene "GeometryCheck")
     if ($checks -match '^revision=') { throw "现图已修订，请复用原目录" }
   }
   $before = Read-Inventory
@@ -211,6 +247,10 @@ if ($before.revision) {
         '^harbor_(\w+)/RenderUnit\|harbor_\1_gate_[1-4]\|' { $fields[2] = $fields[4] = '' }
         # #110 在几何修订之后关闭双出生点查询。
         '^SpawnLocationUnit\|出生点\|' { $fields[9] = '' }
+        # #110 两阶段静态优化是预期变化，快照与重开仍按真实值逐行比对。
+        '(?:^|/)WorldUnit\|' { $fields[12] = '' }
+        '(?:^|/)RenderUnit\|' { $fields[8] = '' }
+        '^绕岛试航水面/SkinUnit\|' { $fields[3] = '' }
       }
       $fields -join '|'
     }

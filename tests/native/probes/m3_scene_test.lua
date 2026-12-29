@@ -69,6 +69,169 @@ local function repair(world)
   scene.repair(world, vector3, plan, "Walls", "本批")
 end
 
+local function static_world()
+  local vector = require("tests.support.ship_probe_fixture").vector
+  local function find_parent(parent, target)
+    for _, child in ipairs(parent.children) do
+      if child == target then return parent end
+      local found = find_parent(child, target)
+      if found then return found end
+    end
+  end
+  local world
+  local function make(parent, kind, name, props)
+    local obj = {
+      Name = name, kind = kind, children = {}, props = props or {},
+      attributes = {},
+      position = vector(), scale = vector(1, 1, 1), rotation = { x = 0, y = 0, z = 0, w = 1 },
+    }
+    if kind == "WorldUnit" or kind == "RenderUnit" or kind == "SpawnLocationUnit" or kind == "SkinUnit" then
+      obj.props.IsStaticOptimization = false
+    end
+    if parent then table.insert(parent.children, obj) end
+    function obj:GetUnitType() return self.kind end
+    function obj:GetChildren() return self.children end
+    function obj:GetDescendants()
+      local values = {}
+      for _, child in ipairs(self.children) do
+        values[#values + 1] = child
+        for _, item in ipairs(child:GetDescendants()) do values[#values + 1] = item end
+      end
+      return values
+    end
+    function obj:FindFirstChild(key)
+      for _, child in ipairs(self.children) do
+        if child.Name == key then return child end
+      end
+    end
+    function obj:GetProperty(key)
+      if key == "Scale" then return self.scale end
+      if key == "Capacity" and self.kind == "SpawnLocationUnit" then return 1 end
+      return self.props[key]
+    end
+    function obj:AddAttribute(key, value) self.attributes[key] = value end
+    function obj:GetAttribute(key) return self.attributes[key] end
+    function obj:SetProperty(key, value)
+      if key ~= "IsStaticOptimization" then
+        self.props[key] = value
+        return
+      end
+      if value == true then
+        local function down(unit, isRoot)
+          if unit.props.IsStaticOptimization ~= nil and (isRoot or not unit.skipParentCascade) then
+            unit.props.IsStaticOptimization = true
+          end
+          for _, child in ipairs(unit.children) do down(child, false) end
+        end
+        down(self, true)
+      else
+        local unit = self
+        while unit do
+          if unit.props.IsStaticOptimization ~= nil then unit.props.IsStaticOptimization = false end
+          unit = find_parent(world, unit)
+        end
+      end
+    end
+    function obj:SetParent(newParent)
+      local old = find_parent(world, self)
+      if old then
+        for i, child in ipairs(old.children) do
+          if child == self then table.remove(old.children, i) break end
+        end
+      end
+      if newParent then table.insert(newParent.children, self) end
+    end
+    return obj
+  end
+
+  world = make(nil, "World", "World")
+  function world:CreateUnit(kind, opts)
+    return make(self, kind, opts and opts.Name or kind)
+  end
+  make(world, "Script", "__GlobalTriggerSystem__")
+  make(world, "Script", "__OfficialPackageReferenceBootstrap__")
+  local meta = { visual = {}, obstacles = {}, spawns = {}, containers = {} }
+  meta.floor = make(world, "WorldUnit", "大地板", {
+    PhysicsActive = false, CanCollide = false, CanTouch = false, CanQuery = false,
+    CastShadow = false, ModelVisible = false,
+  })
+  for i = 1, 2 do
+    meta.spawns[i] = make(world, "SpawnLocationUnit", "出生点", { CanQuery = true })
+  end
+  local sea = make(world, "Folder", "sea_environment")
+  for i = 1, 22 do
+    meta.visual[#meta.visual + 1] = make(sea, "RenderUnit", "sea_render_" .. i, {
+      PhysicsActive = nil, CanCollide = nil, CanQuery = nil, ModelVisible = true,
+    })
+  end
+  meta.water = make(world, "RenderUnit", "绕岛试航水面", { ModelVisible = true })
+  meta.visual[#meta.visual + 1] = meta.water
+  meta.skin = make(meta.water, "SkinUnit", "水体材质", { SkinId = "official://skin/250173_12" })
+  meta.skin.skipParentCascade = true
+
+  local plan = scene.plan()
+  for _, site in ipairs(plan.sites) do
+    if site.gates then
+      local root = make(world, "Folder", site.root)
+      if not site.sample then root:AddAttribute("M3SceneSite", site.id) end
+      local body = make(root, "ModelUnit", site.id .. "_body")
+      meta.containers[#meta.containers + 1] = root
+      meta.containers[#meta.containers + 1] = body
+      for i = 1, 60 do
+        meta.visual[#meta.visual + 1] = make(body, "WorldUnit", site.id .. "_decor_" .. i, {
+          PhysicsActive = false, CanCollide = false, CanQuery = false,
+        })
+      end
+      for i = 1, 6 do
+        meta.obstacles[#meta.obstacles + 1] = make(body, "WorldUnit", site.id .. "_rock_" .. i, {
+          PhysicsActive = true, CanCollide = true, CanQuery = true,
+        })
+      end
+      for i = 1, 100 do
+        meta.obstacles[#meta.obstacles + 1] = make(body, "WorldUnit", site.id .. "_trunk_" .. i, {
+          PhysicsActive = true, CanCollide = true, CanQuery = true, ModelVisible = false,
+        })
+      end
+      for _, gate in ipairs(site.gates) do
+        local wall = make(root, "RenderUnit", gate.name, { ModelVisible = true })
+        meta.visual[#meta.visual + 1] = wall
+      end
+    else
+      local root = make(world, "ModelUnit", site.root)
+      if not site.sample then root:AddAttribute("M3SceneSite", site.id) end
+      local body = make(root, "ModelUnit", site.id .. "_body")
+      meta.containers[#meta.containers + 1] = root
+      meta.containers[#meta.containers + 1] = body
+      for i = 1, 23 do
+        meta.visual[#meta.visual + 1] = make(body, "WorldUnit", site.id .. "_decor_" .. i, {
+          PhysicsActive = false, CanCollide = false, CanQuery = false,
+        })
+      end
+      for i = 1, 5 do
+        meta.obstacles[#meta.obstacles + 1] = make(body, "WorldUnit", site.id .. "_rock_" .. i, {
+          PhysicsActive = true, CanCollide = true, CanQuery = true,
+        })
+      end
+      for i = 1, 40 do
+        meta.obstacles[#meta.obstacles + 1] = make(body, "WorldUnit", site.id .. "_trunk_" .. i, {
+          PhysicsActive = true, CanCollide = true, CanQuery = true, ModelVisible = false,
+        })
+      end
+    end
+  end
+  return world, meta, plan
+end
+
+local function all_static(units, expected)
+  for _, unit in ipairs(units) do
+    assert.are.equal(expected, unit:GetProperty("IsStaticOptimization"), unit.Name)
+  end
+end
+
+local function static_row(world, plan, mode)
+  return table.concat(scene.static_optimize(world, plan, mode), "~")
+end
+
 describe("五岛四港现图修订", function()
   it("M1 样板检查接受修订后的环境数量，仍逐件检查原浅滩", function()
     local world, _, sea, run = current_world()
@@ -469,5 +632,158 @@ describe("M3 编辑态布景", function()
     local gap = scene.point_clearance({ x = 4, z = 8 }, { box }, 2)
     assert.is_near(3, gap, 1e-6)
     assert.is_true(scene.point_clearance({ x = 0, z = 4.5 }, { box }, 2) < 0)
+  end)
+end)
+
+describe("M3 两阶段静态优化", function()
+  it("第一阶段只开启 394 个纯视觉节点，逐项回读并阻止父级级联误开障碍与出生点", function()
+    local world, meta, plan = static_world()
+    assert.are.equal(394, #meta.visual)
+    assert.are.equal(649, #meta.obstacles)
+    assert.are.equal(2, #meta.spawns)
+    assert.are.equal(
+      "Visual|targets=394|pending=394|obstacles=0|spawn_query=2|floor_static=false",
+      static_row(world, plan, "PlanVisual")
+    )
+    all_static(meta.visual, false)
+    all_static(meta.obstacles, false)
+    assert.is_true(meta.spawns[1]:GetProperty("CanQuery"))
+
+    assert.are.equal(
+      "Visual|targets=394|written=394|skins=1|static=394|obstacles=0|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyVisual")
+    )
+    all_static(meta.visual, true)
+    all_static(meta.obstacles, false)
+    assert.is_true(meta.skin:GetProperty("IsStaticOptimization"))
+    for _, spawn in ipairs(meta.spawns) do
+      assert.is_false(spawn:GetProperty("IsStaticOptimization"))
+      assert.is_false(spawn:GetProperty("CanQuery"))
+    end
+    assert.is_false(meta.floor:GetProperty("IsStaticOptimization"))
+    for _, container in ipairs(meta.containers) do
+      assert.is_nil(container:GetProperty("IsStaticOptimization"))
+    end
+    assert.are.equal(
+      "Visual|targets=394|static=394|obstacles=0|spawn_query=0|floor_static=false",
+      static_row(world, plan, "CheckVisual")
+    )
+    assert.are.equal(
+      "Visual|targets=394|written=0|skins=0|static=394|obstacles=0|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyVisual")
+    )
+  end)
+
+  it("第二阶段逐项开启 649 个障碍且不翻转视觉与出生点，两阶段重跑零漂移", function()
+    local world, meta, plan = static_world()
+    assert.are.equal(
+      "Obstacles|targets=649|pending=649|visual=0|spawn_query=2|floor_static=false",
+      static_row(world, plan, "PlanObstacles")
+    )
+    static_row(world, plan, "ApplyVisual")
+    assert.are.equal(
+      "Obstacles|targets=649|written=649|static=649|visual=394|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyObstacles")
+    )
+    all_static(meta.visual, true)
+    all_static(meta.obstacles, true)
+    for _, spawn in ipairs(meta.spawns) do
+      assert.is_false(spawn:GetProperty("IsStaticOptimization"))
+      assert.is_false(spawn:GetProperty("CanQuery"))
+    end
+    assert.is_false(meta.floor:GetProperty("IsStaticOptimization"))
+    assert.are.equal(
+      "All|visual=394|obstacles=649|spawns=2|spawn_query=0|floor_static=false",
+      static_row(world, plan, "CheckAll")
+    )
+    assert.are.equal(
+      "Obstacles|targets=649|written=0|static=649|visual=394|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyObstacles")
+    )
+    assert.are.equal(
+      "Visual|targets=394|written=0|skins=0|static=394|obstacles=649|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyVisual")
+    )
+    assert.are.equal(
+      "Visual|targets=394|static=394|obstacles=649|spawn_query=0|floor_static=false",
+      static_row(world, plan, "CheckVisual")
+    )
+    assert.are.equal(
+      "Obstacles|targets=649|static=649|visual=394|spawn_query=0|floor_static=false",
+      static_row(world, plan, "CheckObstacles")
+    )
+  end)
+
+  it("跨阶段父子关系在写入前拒绝，出生点黑名单在任意阶段重跑后修复并保持", function()
+    local world, meta, plan = static_world()
+    meta.obstacles[1]:SetParent(meta.visual[1])
+    assert.has_error(function() static_row(world, plan, "ApplyVisual") end)
+    all_static(meta.visual, false)
+    all_static(meta.obstacles, false)
+    assert.is_true(meta.spawns[1]:GetProperty("CanQuery"))
+
+    local clean, clean_meta, clean_plan = static_world()
+    static_row(clean, clean_plan, "ApplyVisual")
+    static_row(clean, clean_plan, "ApplyObstacles")
+    clean_meta.spawns[1]:SetProperty("IsStaticOptimization", true)
+    clean_meta.spawns[1]:SetProperty("CanQuery", true)
+    assert.has_error(function() static_row(clean, clean_plan, "CheckAll") end)
+    assert.are.equal(
+      "Obstacles|targets=649|written=0|static=649|visual=394|spawn_query=0|floor_static=false",
+      static_row(clean, clean_plan, "ApplyObstacles")
+    )
+    assert.is_false(clean_meta.spawns[1]:GetProperty("IsStaticOptimization"))
+    assert.is_false(clean_meta.spawns[1]:GetProperty("CanQuery"))
+
+    local extra = clean:CreateUnit("SpawnLocationUnit", { Name = "出生点" })
+    assert(extra)
+    extra:SetProperty("CanQuery", false)
+    assert.has_error(function() static_row(clean, clean_plan, "PlanVisual") end, "出生点数量异常 3")
+  end)
+
+  it("回退必须先第二阶段再第一阶段，保留出生点守卫且可再次启用", function()
+    local world, meta, plan = static_world()
+    static_row(world, plan, "ApplyVisual")
+    static_row(world, plan, "ApplyObstacles")
+    assert.has_error(function() static_row(world, plan, "RollbackVisual") end, "须先回退第二阶段")
+    assert.are.equal(
+      "Obstacles|targets=649|cleared=649|static=0|visual=394|spawn_query=0|floor_static=false",
+      static_row(world, plan, "RollbackObstacles")
+    )
+    all_static(meta.visual, true)
+    all_static(meta.obstacles, false)
+    assert.is_true(meta.skin:GetProperty("IsStaticOptimization"))
+    assert.are.equal(
+      "Visual|targets=394|cleared=394|static=0|obstacles=0|spawn_query=0|floor_static=false",
+      static_row(world, plan, "RollbackVisual")
+    )
+    all_static(meta.visual, false)
+    all_static(meta.obstacles, false)
+    assert.is_false(meta.skin:GetProperty("IsStaticOptimization"))
+    for _, spawn in ipairs(meta.spawns) do
+      assert.is_false(spawn:GetProperty("IsStaticOptimization"))
+      assert.is_false(spawn:GetProperty("CanQuery"))
+    end
+    assert.are.equal(
+      "Visual|targets=394|written=394|skins=1|static=394|obstacles=0|spawn_query=0|floor_static=false",
+      static_row(world, plan, "ApplyVisual")
+    )
+  end)
+
+  it("CheckAll 拒绝漏开、误开及出生点查询或地板静态标记", function()
+    local world, meta, plan = static_world()
+    static_row(world, plan, "ApplyVisual")
+    static_row(world, plan, "ApplyObstacles")
+    meta.visual[1].props.IsStaticOptimization = false
+    assert.has_error(function() static_row(world, plan, "CheckAll") end)
+    meta.visual[1].props.IsStaticOptimization = true
+    meta.obstacles[1].props.IsStaticOptimization = false
+    assert.has_error(function() static_row(world, plan, "CheckAll") end)
+    meta.obstacles[1].props.IsStaticOptimization = true
+    meta.spawns[1].props.CanQuery = true
+    assert.has_error(function() static_row(world, plan, "CheckAll") end)
+    static_row(world, plan, "ApplyObstacles")
+    meta.floor.props.IsStaticOptimization = true
+    assert.has_error(function() static_row(world, plan, "CheckAll") end)
   end)
 end)

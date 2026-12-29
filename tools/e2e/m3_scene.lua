@@ -487,6 +487,285 @@ function scene.repair(world, vector, plan, mode, batch, group)
   set_floor(floor, vector, false)
 end
 
+local STATIC_COUNTS = { visual = 394, obstacles = 649, spawns = 2 }
+
+local function static_value(unit)
+  local value = unit:GetProperty("IsStaticOptimization")
+  assert(type(value) == "boolean", unit.Name .. " 缺少 IsStaticOptimization")
+  return value
+end
+
+local function static_targets(world, plan)
+  local sites = {}
+  for _, site in ipairs(plan.sites) do
+    assert(scene.inspect(world, site), "缺少岛港 " .. site.id)
+    sites[site.root] = true
+  end
+  local targets = { visual = {}, obstacles = {}, spawns = {} }
+  local floor
+  local function add(group, unit, path)
+    targets[group][#targets[group] + 1] = { unit = unit, path = path }
+  end
+  local function visit(unit, path, inSite)
+    local kind = unit:GetUnitType()
+    if kind == "RenderUnit" then
+      for _, key in ipairs({ "BodyType", "PhysicsMeshId", "PhysicsActive", "CanCollide", "CanTouch", "CanQuery" }) do
+        assert(unit:GetProperty(key) == nil, path .. " 非纯渲染 " .. key)
+      end
+      add("visual", unit, path)
+    elseif kind == "SpawnLocationUnit" then
+      add("spawns", unit, path)
+    elseif kind == "WorldUnit" then
+      local active = unit:GetProperty("PhysicsActive")
+      assert(type(active) == "boolean", path .. " 缺少 PhysicsActive")
+      if unit.Name == "大地板" then
+        assert(not floor, "重复大地板")
+        floor = unit
+      elseif active then
+        assert(inSite, path .. " 位于岛港外")
+        assert(unit:GetProperty("CanCollide") == true and unit:GetProperty("CanQuery") == true,
+          path .. " 障碍物理开关不齐")
+        add("obstacles", unit, path)
+      else
+        assert(inSite, path .. " 非岛港装饰")
+        assert(unit:GetProperty("CanCollide") == false and unit:GetProperty("CanQuery") == false,
+          path .. " 装饰碰撞未关闭")
+        add("visual", unit, path)
+      end
+    end
+    for _, child in ipairs(unit:GetChildren()) do
+      visit(child, path .. "/" .. child.Name, inSite)
+    end
+  end
+  for _, root in ipairs(world:GetChildren()) do
+    visit(root, root.Name, sites[root.Name] == true)
+  end
+  assert(floor, "缺少大地板")
+  assert(#targets.visual == STATIC_COUNTS.visual, "纯视觉节点数量异常 " .. #targets.visual)
+  assert(#targets.obstacles == STATIC_COUNTS.obstacles, "静态障碍体数量异常 " .. #targets.obstacles)
+  assert(#targets.spawns == STATIC_COUNTS.spawns, "出生点数量异常 " .. #targets.spawns)
+  for _, group in pairs(targets) do
+    table.sort(group, function(a, b) return a.path < b.path end)
+  end
+  for _, entry in ipairs(targets.visual) do
+    for _, child in ipairs(entry.unit:GetDescendants()) do
+      local kind = child:GetUnitType()
+      if kind == "SpawnLocationUnit" or kind == "WorldUnit" and child.Name == "大地板"
+        or kind == "WorldUnit" and child:GetProperty("PhysicsActive") == true then
+        error("视觉件子树包含障碍或受保护对象 " .. entry.path)
+      end
+    end
+  end
+  for _, entry in ipairs(targets.obstacles) do
+    for _, child in ipairs(entry.unit:GetDescendants()) do
+      local kind = child:GetUnitType()
+      if kind == "RenderUnit" or kind == "SpawnLocationUnit"
+        or kind == "WorldUnit" and child:GetProperty("PhysicsActive") == false then
+        error("障碍体子树包含视觉或受保护对象 " .. entry.path)
+      end
+    end
+  end
+  return targets, floor
+end
+
+local function static_count(entries)
+  local count = 0
+  for _, entry in ipairs(entries) do
+    if static_value(entry.unit) then count = count + 1 end
+  end
+  return count
+end
+
+local function spawn_query_count(spawns)
+  local count = 0
+  for _, entry in ipairs(spawns) do
+    if entry.unit:GetProperty("CanQuery") == true then count = count + 1 end
+  end
+  return count
+end
+
+local function guard_spawns(spawns, apply)
+  for _, entry in ipairs(spawns) do
+    local unit = entry.unit
+    assert(unit.Name == "出生点" and unit:GetProperty("Capacity") == 1, "出生点契约异常 " .. entry.path)
+    if apply then
+      if static_value(unit) then
+        unit:SetProperty("IsStaticOptimization", false)
+        assert(static_value(unit) == false, "出生点黑名单回读失败 " .. entry.path)
+      end
+      if unit:GetProperty("CanQuery") ~= false then
+        unit:SetProperty("CanQuery", false)
+        assert(unit:GetProperty("CanQuery") == false, "出生点关闭查询失败 " .. entry.path)
+      end
+    end
+    assert(static_value(unit) == false, "出生点不得静态优化 " .. entry.path)
+    assert(unit:GetProperty("CanQuery") == false, "出生点必须关闭查询 " .. entry.path)
+  end
+end
+
+local function guard_floor(floor)
+  assert(static_value(floor) == false, "大地板不在静态优化白名单")
+end
+
+local function write_static(entries, value)
+  local changed = 0
+  for _, entry in ipairs(entries) do
+    if static_value(entry.unit) ~= value then
+      entry.unit:SetProperty("IsStaticOptimization", value)
+      changed = changed + 1
+    end
+    assert(static_value(entry.unit) == value, entry.path .. " IsStaticOptimization 回读失败")
+  end
+  return changed
+end
+
+local function write_visual_skins(entries)
+  local changed = 0
+  local function visit(unit)
+    for _, child in ipairs(unit:GetChildren()) do
+      if child:GetUnitType() == "SkinUnit" then
+        if static_value(child) ~= true then
+          child:SetProperty("IsStaticOptimization", true)
+          changed = changed + 1
+        end
+        assert(static_value(child) == true, child.Name .. " 皮肤静态优化回读失败")
+      end
+      visit(child)
+    end
+  end
+  for _, entry in ipairs(entries) do visit(entry.unit) end
+  return changed
+end
+
+local function guard_visual_skins(entries)
+  local function visit(unit)
+    for _, child in ipairs(unit:GetChildren()) do
+      if child:GetUnitType() == "SkinUnit" then
+        assert(static_value(child) == true, child.Name .. " 皮肤未随视觉件静态优化")
+      end
+      visit(child)
+    end
+  end
+  for _, entry in ipairs(entries) do visit(entry.unit) end
+end
+
+local function clear_visual_tree(unit)
+  local cleared = 0
+  for _, child in ipairs(unit:GetChildren()) do
+    cleared = cleared + clear_visual_tree(child)
+  end
+  local kind = unit:GetUnitType()
+  if (kind == "WorldUnit" or kind == "RenderUnit" or kind == "SkinUnit") and static_value(unit) then
+    unit:SetProperty("IsStaticOptimization", false)
+    assert(static_value(unit) == false, unit.Name .. " 回退回读失败")
+    cleared = cleared + 1
+  end
+  return cleared
+end
+
+function scene.static_optimize(world, plan, mode)
+  local action = mode:match("^(%u%l+)")
+  local stage = action and mode:sub(#action + 1)
+  assert(action == "Plan" or action == "Apply" or action == "Check" or action == "Rollback", "未知静态优化操作 " .. mode)
+  assert(stage == "Visual" or stage == "Obstacles" or stage == "All", "未知静态优化阶段 " .. mode)
+  assert(stage ~= "All" or action == "Check", "仅 Check 支持全阶段 " .. mode)
+
+  local targets, floor = static_targets(world, plan)
+  local visual = static_count(targets.visual)
+  local obstacles = static_count(targets.obstacles)
+  local queries = spawn_query_count(targets.spawns)
+  local floor_static = tostring(static_value(floor))
+  if stage == "All" then
+    guard_spawns(targets.spawns, false)
+    guard_floor(floor)
+    assert(visual == #targets.visual, "第一阶段未完成 " .. visual .. "/" .. #targets.visual)
+    guard_visual_skins(targets.visual)
+    assert(obstacles == #targets.obstacles, "第二阶段未完成 " .. obstacles .. "/" .. #targets.obstacles)
+    return { string.format("All|visual=%d|obstacles=%d|spawns=%d|spawn_query=%d|floor_static=%s",
+      visual, obstacles, #targets.spawns, queries, floor_static) }
+  end
+
+  if action == "Plan" then
+    if stage == "Visual" then
+      return { string.format("Visual|targets=%d|pending=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
+        #targets.visual, #targets.visual - visual, obstacles, queries, floor_static) }
+    end
+    return { string.format("Obstacles|targets=%d|pending=%d|visual=%d|spawn_query=%d|floor_static=%s",
+      #targets.obstacles, #targets.obstacles - obstacles, visual, queries, floor_static) }
+  end
+
+  if action == "Apply" then
+    guard_spawns(targets.spawns, true)
+    guard_floor(floor)
+    if stage == "Visual" then
+      local before = {}
+      for i, entry in ipairs(targets.obstacles) do before[i] = static_value(entry.unit) end
+      local written = write_static(targets.visual, true)
+      local skins = write_visual_skins(targets.visual)
+      for i, entry in ipairs(targets.obstacles) do
+        assert(static_value(entry.unit) == before[i], "第一阶段级联误改障碍 " .. entry.path)
+      end
+      guard_spawns(targets.spawns, false)
+      guard_floor(floor)
+      visual = static_count(targets.visual)
+      obstacles = static_count(targets.obstacles)
+      queries = spawn_query_count(targets.spawns)
+      assert(visual == #targets.visual, "第一阶段回读不齐 " .. visual .. "/" .. #targets.visual)
+      return { string.format("Visual|targets=%d|written=%d|skins=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
+        #targets.visual, written, skins, visual, obstacles, queries, floor_static) }
+    end
+    assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
+    guard_visual_skins(targets.visual)
+    local written = write_static(targets.obstacles, true)
+    guard_spawns(targets.spawns, false)
+    guard_floor(floor)
+    visual = static_count(targets.visual)
+    obstacles = static_count(targets.obstacles)
+    queries = spawn_query_count(targets.spawns)
+    assert(visual == #targets.visual and obstacles == #targets.obstacles, "第二阶段回读不齐")
+    return { string.format("Obstacles|targets=%d|written=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
+      #targets.obstacles, written, obstacles, visual, queries, floor_static) }
+  end
+
+  guard_spawns(targets.spawns, false)
+  guard_floor(floor)
+  if stage == "Visual" then
+    if action == "Check" then
+      assert(visual == #targets.visual, "第一阶段未完成 " .. visual .. "/" .. #targets.visual)
+      guard_visual_skins(targets.visual)
+      return { string.format("Visual|targets=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
+        #targets.visual, visual, obstacles, queries, floor_static) }
+    end
+    assert(obstacles == 0, "须先回退第二阶段")
+    local cleared = 0
+    for _, entry in ipairs(targets.visual) do
+      if static_value(entry.unit) then cleared = cleared + 1 end
+    end
+    for _, entry in ipairs(targets.visual) do clear_visual_tree(entry.unit) end
+    visual = static_count(targets.visual)
+    assert(visual == 0, "第一阶段回退不齐 " .. visual)
+    return { string.format("Visual|targets=%d|cleared=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
+      #targets.visual, cleared, visual, obstacles, queries, floor_static) }
+  end
+  if action == "Check" then
+    assert(visual == #targets.visual and obstacles == #targets.obstacles, "全阶段状态不符")
+    guard_visual_skins(targets.visual)
+    return { string.format("Obstacles|targets=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
+      #targets.obstacles, obstacles, visual, queries, floor_static) }
+  end
+  assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
+  local cleared = write_static(targets.obstacles, false)
+  visual = static_count(targets.visual)
+  obstacles = static_count(targets.obstacles)
+  queries = spawn_query_count(targets.spawns)
+  assert(visual == #targets.visual and obstacles == 0, "第二阶段回退不齐")
+  guard_visual_skins(targets.visual)
+  guard_spawns(targets.spawns, false)
+  guard_floor(floor)
+  return { string.format("Obstacles|targets=%d|cleared=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
+    #targets.obstacles, cleared, obstacles, visual, queries, floor_static) }
+end
+
 local function terrain(root, service, vector, rocks, trees, boxes)
   local stems, crowns = {}, {}
   local rockCount, decor = 0, 0
@@ -584,7 +863,7 @@ local function check_port(root, site, service, vector, plan, boxes, rows)
   end
 end
 
-function scene.check(world, service, vector, plan, selected, batch)
+function scene.check(world, service, vector, plan, selected, batch, require_static)
   local rows = selected and {} or scene.repair(world, vector, plan, "Check", batch)
   local boxes = {}
   for _, site in ipairs(plan.sites) do
@@ -608,6 +887,10 @@ function scene.check(world, service, vector, plan, selected, batch)
       assert(gap > 0, row)
       rows[#rows + 1] = row
     end
+  end
+  if require_static then
+    local static_rows = scene.static_optimize(world, plan, "CheckAll")
+    for _, row in ipairs(static_rows) do rows[#rows + 1] = row end
   end
   return rows
 end

@@ -607,7 +607,10 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
           fields[#fields + 1] = tostring(unit:GetProperty(key))
         end
         if kind == "SpawnLocationUnit" then property("Capacity") end
-        if kind == "SkinUnit" then property("SkinId") end
+        if kind == "SkinUnit" then
+          property("SkinId")
+          property("IsStaticOptimization")
+        end
         if physical or kind == "RenderUnit" then
           property("RenderMeshId")
           if physical then
@@ -618,6 +621,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
           property("ModelVisible")
           if physical then property("BodyType") end
           property("SkinId")
+          property("IsStaticOptimization")
         end
         record(table.concat(fields, "|"))
         inventory(unit, path .. unit.Name .. "/")
