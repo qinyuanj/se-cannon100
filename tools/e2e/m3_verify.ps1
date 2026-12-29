@@ -11,8 +11,15 @@ $plan = & lua -e 'print(require("dkjson").encode(require("tools.e2e.m3_verify_pr
 if ($LASTEXITCODE -ne 0) { throw "生成 M3 预检清单失败" }
 function Read-M3Evidence([string]$Side, [string[]]$Expected) {
   $tag = "suite=m3_preflight parent=$parent realm=$Side run="
-  $lines = @($log | Where-Object { $_.Contains($tag) })
-  $prefix = "\[info/$Side\]\s+\[TEST\]\[E2E\]"
+  # Studio 原始日志把 print 的字符串放在成对的引号内。只去掉完整外层，保留截断检测。
+  $lines = @(foreach ($line in $log) {
+    if (-not $line.Contains($tag)) { continue }
+    if ($line -cnotmatch "^(?:\[\d\d:\d\d:\d\d\.\d{3}\] )?\[info/$Side\]\s+(\x22?)([^\x22]+)\1$") {
+      throw "$Side 日志来源或引号不完整"
+    }
+    $Matches[2]
+  })
+  $prefix = '^\[TEST\]\[E2E\]'
   if ($lines.Count -ne $Expected.Count + 3 -or
       $lines[0] -cnotmatch "$prefix BEGIN $tag(\S+) (build=\S+ protocol=\d+)$") {
     throw "$Side 运行记录不全或 BEGIN 无效"
@@ -31,7 +38,7 @@ function Read-M3Evidence([string]$Side, [string[]]$Expected) {
     }
     $id, $fields = $Matches[1], $Matches[2]
     if ($id -cin $matrix.gates) {
-      if ($fields -cnotmatch '^ left=(hit|clear) right=(hit|clear)$') { throw "$id 缺侧道结果" }
+      if ($fields -cnotmatch '^ out=clear in=clear left=(hit|clear) right=(hit|clear)$') { throw "$id 缺双向结果" }
       if ($fields.Contains("hit")) { $sideHits += "$id$fields" }
     } elseif ($fields) { throw "$Side 检查点格式异常" }
   }

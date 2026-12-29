@@ -47,6 +47,9 @@ local function server()
     assert.near(2.861786, radius, 1e-5)
     casts[#casts + 1] = { start = start, delta = delta }
     local center = params.FilterDescendantsInstances[1].center
+    if self.returnBlocked and center and (start.x - center.x) * delta.x + (start.z - center.z) * delta.z < 0 then
+      return {}
+    end
     if self.sideBlocked and center then
       local cross = (start.x - center.x) * delta.z - (start.z - center.z) * delta.x
       if math.abs(cross) > 0.01 then return {} end
@@ -58,13 +61,18 @@ local function server()
     PhysicsService = physics,
     World = { FindFirstChild = function(_, name) return roots[name] end },
   }
+  local registry = require("server.rules.session_registry").new({
+    runId = "srv-one", scene = scene, spawnPoints = { { id = "spawn", capacity = 1 } },
+  })
+  registry.sessionsByAccount.pc = {
+    actorKind = "player", state = "active", recoveryStatus = "ready", entryId = "entry1", voyageId = "boat1",
+  }
   local main = {
-    profileBridge = { isolation = { testScope = scope } },
+    profileBridge = { isolation = { testScope = scope, environment = "studio_test" } },
+    profileStore = { persistent = true },
     runtime = {
       banner = { runId = "srv-one", side = "server", buildTag = "sample", protocolVersion = 6 },
-      registry = { sessionsByAccount = { pc = {
-        actorKind = "player", state = "active", recoveryStatus = "ready", entryId = "entry1", voyageId = "boat1",
-      } } },
+      registry = registry,
     },
   }
   local env = setmetatable({
@@ -145,13 +153,22 @@ describe("M3 仅离线准备的注入文件", function()
   end)
   teardown(function() fs.rmrf(dir) end)
 
-  it("正常服务端入口逐段球扫，四港岩岸命中对照和每门三道都须有回执", function()
+  it("正常服务端入口逐段球扫，每门中线双向、两条相向侧道和四港岩岸都有回执", function()
     local env, lines, casts = server()
     assert(loadfile(dir .. "/server.lua", "t", env))()
     assert.matches("BEGIN .*run=srv%-one", lines[1])
     assert.matches("RESULT .*status=PASS", lines[#lines])
-    assert.equal(4 + 20 * 3 + 16 * 3, #casts)
+    assert.equal(4 + 20 * 3 + 16 * 4, #casts)
+    assert.matches("id=harbor_north_gate_1 out=clear in=clear left=clear right=clear", lines[3])
+    assert.near(-casts[4].delta.z, casts[5].delta.z, 1e-5)
     assert.equal(20 + 16 + 3, #lines)
+  end)
+
+  it("中线仅返港遇阻也须失败", function()
+    local env, lines, _, _, physics = server()
+    physics.returnBlocked = true
+    assert.has_error(assert(loadfile(dir .. "/server.lua", "t", env)))
+    assert.matches("RESULT .*status=FAIL", lines[#lines])
   end)
 
   it("拒绝默认档和未就绪的玩家，门道受阻立即停测并留下失败终态", function()
@@ -168,6 +185,22 @@ describe("M3 仅离线准备的注入文件", function()
     physics.blocked = true
     assert.has_error(probe)
     assert.equal(2, #casts)
+    assert.matches("RESULT .*status=FAIL", lines[#lines])
+  end)
+
+  it("拒绝运行时仍用旧单港、缺四港路由或隔离档回落到内存的场次", function()
+    local env, lines, casts, main = server()
+    local probe = assert(loadfile(dir .. "/server.lua", "t", env))
+    local registry = main.runtime.registry
+    registry.scene = require("common.domain.scene_config").get_scene()
+    assert.has_error(probe)
+    registry.scene = scene
+    main.profileStore.persistent = false
+    assert.has_error(probe)
+    main.profileStore.persistent = true
+    registry.router = nil
+    assert.has_error(probe)
+    assert.equal(0, #casts)
     assert.matches("RESULT .*status=FAIL", lines[#lines])
   end)
 
@@ -209,9 +242,9 @@ describe("M3 仅离线准备的注入文件", function()
     local env, lines, casts, _, physics = server()
     physics.sideBlocked = true
     assert(loadfile(dir .. "/server.lua", "t", env))()
-    assert.matches("id=harbor_north_gate_1 left=hit right=hit", lines[3])
-    assert.matches("id=harbor_east_gate_4 left=hit right=hit", lines[18])
-    assert.equal(112, #casts)
+    assert.matches("id=harbor_north_gate_1 out=clear in=clear left=hit right=hit", lines[3])
+    assert.matches("id=harbor_east_gate_4 out=clear in=clear left=hit right=hit", lines[18])
+    assert.equal(128, #casts)
   end)
 
   it("客户端缺一张图时超时失败，迟到回执不再写入，监听和船体归零", function()
@@ -239,8 +272,12 @@ describe("M3 仅离线准备的注入文件", function()
     local view, clientLog, heartbeat = client()
     assert(loadfile(dir .. "/client.lua", "t", view))()
     for _ = 1, 160 do heartbeat:emit(0.25) end
-    local log = "[info/server] " .. table.concat(serverLog, "\n[info/server] ")
-      .. "\n[info/client] " .. table.concat(clientLog, "\n[info/client] ")
+    -- 同 M2 实机 Studio.log，print 的字符串带双引号，截断的末行不能作为成功回执。
+    local function studio(side, lines)
+      local prefix = '[01:00:00.000] [info/' .. side .. '] "'
+      return prefix .. table.concat(lines, '"\n' .. prefix) .. '"'
+    end
+    local log = studio("server", serverLog) .. "\n" .. studio("client", clientLog)
     local function review(content)
       fs.write_file(dir .. "/play.log", content)
       return verify("-VerifyOnly", "-OutDir", dir)
@@ -250,8 +287,9 @@ describe("M3 仅离线准备的注入文件", function()
     local result = assert(json.decode(output))
     assert.is_true(result.preflight_passed)
     assert.is_false(result.all_passed)
-    assert.not_equal(0, review(log:gsub("[^\n]+id=t7_skin_10_tenkill\n", "")))
+    assert.not_equal(0, review(log:gsub('[^\n]+id=t7_skin_10_tenkill"\n', "")))
     assert.not_equal(0, review(log:gsub("run=cli%-one", "run=cli-old", 1)))
+    assert.not_equal(0, review(log:sub(1, -2)))
     assert.not_equal(0, review(log:match("^(.*)\n")))
   end)
 

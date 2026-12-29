@@ -73,8 +73,11 @@ function verify.plan()
   }
 end
 
-local function sweep(emit)
-  local scene = sea_map.get_scene()
+local function sweep(registry, emit)
+  -- 使用 #77 实际启动的对局。独立加载海图会把仍用旧单港的入口误判为成功。
+  local scene = registry.scene
+  assert(scene and #scene.islands == 5 and #scene.harbors == 4
+    and registry.router and #registry.router.harbors == 4, "runtime_sea")
   local routes = routes_for(scene)
   local physics = game:GetService("PhysicsService")
   local world = game:GetService("World")
@@ -99,13 +102,14 @@ local function sweep(emit)
       local middle, edge = (a + b) * 0.5, b - a
       local normal = middle - center
       local half = normal * (GATE_HALF_SWEEP_METERS / normal.Magnitude)
-      local function lane(distance)
-        local start = middle - half + edge * (distance / edge.Magnitude)
-        return physics:Spherecast(start, radius, half * 2, params) and "hit" or "clear"
+      local function lane(direction, distance)
+        local start = middle - half * direction + edge * (distance / edge.Magnitude)
+        return physics:Spherecast(start, radius, half * (2 * direction), params) and "hit" or "clear"
       end
-      assert(lane(0) == "clear", gate.name)
+      assert(lane(1, 0) == "clear", gate.name .. "_out")
+      assert(lane(-1, 0) == "clear", gate.name .. "_in")
       -- #75 门洞的投影介于双受击盒和双扫球宽度之间，偏移道留给双船实过裁定。
-      emit(gate.name .. " left=" .. lane(-radius) .. " right=" .. lane(radius))
+      emit(gate.name .. " out=clear in=clear left=" .. lane(1, -radius) .. " right=" .. lane(-1, radius))
     end
   end
   params.FilterDescendantsInstances = terrain
@@ -120,7 +124,9 @@ local function sweep(emit)
 end
 
 local function player_session(main, scope)
-  assert(scope:match("^m1_contest_m3[a-z0-9]+$") and main.profileBridge.isolation.testScope == scope, "scope")
+  local isolation = main.profileBridge.isolation
+  assert(scope:match("^m1_contest_m3[a-z0-9]+$") and isolation.testScope == scope
+    and isolation.environment == "studio_test" and main.profileStore.persistent == true, "scope")
   local player
   for _, actor in pairs(main.runtime.registry.sessionsByAccount) do
     if actor.actorKind == "player" then
@@ -229,7 +235,7 @@ function verify.start(side, scope, parent, hull)
     if side == "client" then return check_client(main, run, hull, log, listen, finish) end
     local player = player_session(main, scope)
     log("CASE", "id=ready entry=" .. player.entryId .. " voyage=" .. player.voyageId)
-    sweep(function(id) log("CASE", "id=" .. id) end)
+    sweep(main.runtime.registry, function(id) log("CASE", "id=" .. id) end)
     finish(true)
   end)
   if not ok then
