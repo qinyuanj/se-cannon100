@@ -111,7 +111,6 @@ function asset_repair.new(config)
   local instance = {
     envCatalog = config.envCatalog,
     profileStore = config.profileStore,
-    diamondLedger = config.diamondLedger,
     historyRankSync = config.historyRankSync,
     environment = is_non_empty_string(config.environment) and config.environment or "studio_test",
     records = {},
@@ -131,8 +130,23 @@ function RepairMethods:_save_record(record)
   return repair_ledger.clone_record(record)
 end
 
+function RepairMethods:_transition_and_save(record, transition)
+  local nextRec = assert(repair_ledger.transition_record(record, transition))
+  return self:_save_record(nextRec)
+end
+
 function RepairMethods:get_record(repairId)
   return repair_ledger.clone_record(self.records[repairId])
+end
+
+---按登记先后顺序返回全部修复台账的深拷贝快照（确定性顺序，不依赖 pairs）。
+---@return table[]
+function RepairMethods:list_records()
+  local out = {}
+  for index = 1, #self.recordOrder do
+    out[index] = repair_ledger.clone_record(self.records[self.recordOrder[index]])
+  end
+  return out
 end
 
 function RepairMethods:list_offline_todos(accountKey)
@@ -180,14 +194,13 @@ function RepairMethods:_enqueue_offline_todo(record, params, originalDeliveryId,
   end
   list[#list + 1] = todo
 
-  local queuedRecord = assert(repair_ledger.transition_record(record, {
+  local saved = self:_transition_and_save(record, {
     toStatus = repair_ledger.STATUS.OFFLINE_QUEUED,
     reason = "account_offline_deferred",
     actor = "asset_repair",
     nowSeconds = nowSeconds,
     originalDeliveryId = originalDeliveryId,
-  }))
-  local saved = self:_save_record(queuedRecord)
+  })
   return {
     ok = true,
     deferred = true,
@@ -205,7 +218,7 @@ local function verify_unknown_delivery_readback(self, record, params, businessId
     nowSeconds = nowSeconds,
   })
   if readRes.ok and type(readRes.record) == "table" and has_delivery_recorded(readRes.record, businessId, originalDeliveryId) then
-    local closedRecord = assert(repair_ledger.transition_record(record, {
+    local saved = self:_transition_and_save(record, {
       toStatus = repair_ledger.STATUS.CLOSED,
       reason = "confirmed_after_uncached_readback",
       actor = "asset_repair",
@@ -218,8 +231,7 @@ local function verify_unknown_delivery_readback(self, record, params, businessId
         originalDeliveryId = originalDeliveryId,
         confirmedByUncachedReadback = true,
       },
-    }))
-    local saved = self:_save_record(closedRecord)
+    })
     return {
       ok = true,
       mutated = false,
@@ -234,19 +246,84 @@ local function verify_unknown_delivery_readback(self, record, params, businessId
     }
   end
 
-  local pendingRecord = assert(repair_ledger.transition_record(record, {
+  local saved = self:_transition_and_save(record, {
     toStatus = repair_ledger.STATUS.PENDING_VERIFICATION,
     reason = "unknown_commit_unconfirmed_after_readback",
     actor = "asset_repair",
     nowSeconds = nowSeconds,
     originalDeliveryId = originalDeliveryId,
-  }))
-  local saved = self:_save_record(pendingRecord)
+  })
   return {
     ok = false,
     mutated = false,
     credited = false,
     reason = "unknown_commit_unconfirmed",
+    record = saved,
+  }
+end
+
+local function resolve_duplicate_payment_noop(self, baseRecord, accountKey, originalDeliveryId, nowSeconds)
+  local latestRead = self.profileStore:read_account_profile({
+    accountKey = accountKey,
+    nowSeconds = nowSeconds,
+  })
+  local latestProfile = latestRead.ok and latestRead.record or nil
+  local saved = self:_transition_and_save(baseRecord, {
+    toStatus = repair_ledger.STATUS.CLOSED,
+    reason = "duplicate_delivery_noop",
+    actor = "asset_repair",
+    nowSeconds = nowSeconds,
+    profileRevision = latestProfile and latestProfile.revision or baseRecord.profileRevision,
+    originalDeliveryId = originalDeliveryId,
+    resolution = {
+      code = repair_ledger.RESOLUTION_CODES.ALREADY_CREDITED_DISPLAY_RESTORED,
+      summary = "原交付编号已入账，仅恢复显示不重复入账",
+      originalDeliveryId = originalDeliveryId,
+      appliedDeltaDiamonds = 0,
+    },
+  })
+  return {
+    ok = true,
+    mutated = false,
+    credited = false,
+    alreadyCredited = true,
+    deltaDiamonds = 0,
+    diamondBalance = latestProfile and latestProfile.wallet.diamondBalance or nil,
+    profileRevision = latestProfile and latestProfile.revision or nil,
+    profile = latestProfile,
+    record = saved,
+  }
+end
+
+local function finalize_payment_commit(self, baseRecord, commitRes, originalDeliveryId, nowSeconds)
+  local isReplay = commitRes.idempotentReplay == true
+  local opResult = type(commitRes.opResult) == "table" and commitRes.opResult or {}
+  local resolutionCode = isReplay
+    and repair_ledger.RESOLUTION_CODES.ALREADY_CREDITED_DISPLAY_RESTORED
+    or repair_ledger.RESOLUTION_CODES.CREDITED_BY_ORIGINAL_DELIVERY
+  local saved = self:_transition_and_save(baseRecord, {
+    toStatus = repair_ledger.STATUS.CLOSED,
+    reason = isReplay and "idempotent_replay_noop" or "credited_by_original_delivery",
+    actor = "asset_repair",
+    nowSeconds = nowSeconds,
+    profileRevision = commitRes.revision,
+    originalDeliveryId = originalDeliveryId,
+    resolution = {
+      code = resolutionCode,
+      summary = isReplay and "操作重放仅恢复显示" or "按原交付编号完成补发",
+      originalDeliveryId = originalDeliveryId,
+      appliedDeltaDiamonds = isReplay and 0 or (opResult.deltaDiamonds or 0),
+    },
+  })
+  return {
+    ok = true,
+    mutated = not isReplay,
+    credited = not isReplay,
+    alreadyCredited = isReplay,
+    deltaDiamonds = isReplay and 0 or (opResult.deltaDiamonds or 0),
+    diamondBalance = commitRes.profile.wallet.diamondBalance,
+    profileRevision = commitRes.revision,
+    profile = commitRes.profile,
     record = saved,
   }
 end
@@ -257,6 +334,9 @@ end
 function RepairMethods:reconcile_payment_delivery(params)
   assert(type(params) == "table", "params must be a table")
   local nowSeconds = is_finite_number(params.nowSeconds) and params.nowSeconds or 0
+  if is_non_empty_string(params.accountKey) and self:is_account_frozen(params.accountKey) then
+    return { ok = false, mutated = false, credited = false, reason = "account_transactions_frozen" }
+  end
   local businessId = params.businessId or catalog.BUSINESS_IDS.DIAMOND_100
   local item = catalog.find_by_business_id(self.envCatalog, businessId)
   if not item then
@@ -268,7 +348,6 @@ function RepairMethods:reconcile_payment_delivery(params)
     return { ok = false, credited = false, reason = "invalid_units" }
   end
 
-  local expectedDiamonds = (item.diamondPerUnit or 0) * units
   local baseRecord, createErr = repair_ledger.create_record({
     repairId = params.repairId,
     accountKey = params.accountKey,
@@ -277,7 +356,7 @@ function RepairMethods:reconcile_payment_delivery(params)
     businessId = businessId,
     originalDeliveryId = params.originalDeliveryId,
     profileRevision = params.expectedRevision or 0,
-    knownDelta = { diamonds = expectedDiamonds, units = units },
+    knownDelta = { diamonds = (item.diamondPerUnit or 0) * units, units = units },
     sourceChannel = params.sourceChannel or repair_ledger.SOURCE_CHANNELS.MANUAL_AUDIT,
     evidence = params.evidence,
     nowSeconds = nowSeconds,
@@ -288,7 +367,7 @@ function RepairMethods:reconcile_payment_delivery(params)
 
   local verdict = repair_ledger.evaluate_delivery_evidence(params.evidence, params.originalDeliveryId)
   if not verdict.trusted then
-    local pendingRecord = assert(repair_ledger.transition_record(baseRecord, {
+    local saved = self:_transition_and_save(baseRecord, {
       toStatus = repair_ledger.STATUS.PENDING_VERIFICATION,
       reason = verdict.reason,
       actor = "evidence_guard",
@@ -298,8 +377,7 @@ function RepairMethods:reconcile_payment_delivery(params)
         summary = "凭据不可作为交付证明，已保留待核对且禁止入账",
         reason = verdict.reason,
       },
-    }))
-    local saved = self:_save_record(pendingRecord)
+    })
     return {
       ok = false,
       mutated = false,
@@ -355,86 +433,20 @@ function RepairMethods:reconcile_payment_delivery(params)
   if not commitRes.ok then
     if commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR
       and commitRes.detail == "duplicate_delivery_noop" then
-      local latestRead = self.profileStore:read_account_profile({
-        accountKey = params.accountKey,
-        nowSeconds = nowSeconds,
-      })
-      local latestProfile = latestRead.ok and latestRead.record or nil
-      local closedDup = assert(repair_ledger.transition_record(baseRecord, {
-        toStatus = repair_ledger.STATUS.CLOSED,
-        reason = "duplicate_delivery_noop",
-        actor = "asset_repair",
-        nowSeconds = nowSeconds,
-        profileRevision = latestProfile and latestProfile.revision or baseRecord.profileRevision,
-        originalDeliveryId = originalDeliveryId,
-        resolution = {
-          code = repair_ledger.RESOLUTION_CODES.ALREADY_CREDITED_DISPLAY_RESTORED,
-          summary = "原交付编号已入账，仅恢复显示不重复入账",
-          originalDeliveryId = originalDeliveryId,
-          appliedDeltaDiamonds = 0,
-        },
-      }))
-      local saved = self:_save_record(closedDup)
-      return {
-        ok = true,
-        mutated = false,
-        credited = false,
-        alreadyCredited = true,
-        deltaDiamonds = 0,
-        diamondBalance = latestProfile and latestProfile.wallet.diamondBalance or nil,
-        profileRevision = latestProfile and latestProfile.revision or nil,
-        profile = latestProfile,
-        record = saved,
-      }
+      return resolve_duplicate_payment_noop(self, baseRecord, params.accountKey, originalDeliveryId, nowSeconds)
     end
-
-    local failReason = commitRes.reason == profile_schema.CANCEL_REASON.ABORTED_BY_MUTATOR
-      and tostring(commitRes.detail or "repair_aborted")
-      or tostring(commitRes.reason or commitRes.error or "repair_failed")
-    local saved = self:_save_record(baseRecord)
     return {
       ok = false,
       mutated = false,
       credited = false,
       alreadyCredited = false,
       deltaDiamonds = 0,
-      reason = failReason,
-      record = saved,
+      reason = extract_commit_fail_reason(commitRes, "repair_failed"),
+      record = self:_save_record(baseRecord),
     }
   end
 
-  local isReplay = commitRes.idempotentReplay == true
-  local opResult = type(commitRes.opResult) == "table" and commitRes.opResult or {}
-  local resolutionCode = isReplay
-    and repair_ledger.RESOLUTION_CODES.ALREADY_CREDITED_DISPLAY_RESTORED
-    or repair_ledger.RESOLUTION_CODES.CREDITED_BY_ORIGINAL_DELIVERY
-  local closedRecord = assert(repair_ledger.transition_record(baseRecord, {
-    toStatus = repair_ledger.STATUS.CLOSED,
-    reason = isReplay and "idempotent_replay_noop" or "credited_by_original_delivery",
-    actor = "asset_repair",
-    nowSeconds = nowSeconds,
-    profileRevision = commitRes.revision,
-    originalDeliveryId = originalDeliveryId,
-    resolution = {
-      code = resolutionCode,
-      summary = isReplay and "操作重放仅恢复显示" or "按原交付编号完成补发",
-      originalDeliveryId = originalDeliveryId,
-      appliedDeltaDiamonds = isReplay and 0 or (opResult.deltaDiamonds or 0),
-    },
-  }))
-  local saved = self:_save_record(closedRecord)
-
-  return {
-    ok = true,
-    mutated = not isReplay,
-    credited = not isReplay,
-    alreadyCredited = isReplay,
-    deltaDiamonds = isReplay and 0 or (opResult.deltaDiamonds or 0),
-    diamondBalance = commitRes.profile.wallet.diamondBalance,
-    profileRevision = commitRes.revision,
-    profile = commitRes.profile,
-    record = saved,
-  }
+  return finalize_payment_commit(self, baseRecord, commitRes, originalDeliveryId, nowSeconds)
 end
 
 ---账号取得合法写入权后，串行核对并执行离线登记的全部待办。
@@ -659,7 +671,7 @@ function RepairMethods:handle_revocation_or_adjustment(params)
       reason = opResult.suspendReason or "suspended_for_manual_ruling",
       frozenAtSeconds = nowSeconds,
     }
-    local suspendedRec = assert(repair_ledger.transition_record(baseRecord, {
+    local saved = self:_transition_and_save(baseRecord, {
       toStatus = repair_ledger.STATUS.SUSPENDED_FOR_MANUAL_RULING,
       reason = opResult.suspendReason or "spent_or_disputed_revocation",
       actor = "asset_repair",
@@ -671,8 +683,7 @@ function RepairMethods:handle_revocation_or_adjustment(params)
         summary = "余额已消费或存在争议，已暂停受影响交易并保留现状交人工裁定",
         revocationId = params.revocationId,
       },
-    }))
-    local saved = self:_save_record(suspendedRec)
+    })
     return {
       ok = true,
       suspended = true,
@@ -685,7 +696,7 @@ function RepairMethods:handle_revocation_or_adjustment(params)
     }
   end
 
-  local closedRec = assert(repair_ledger.transition_record(baseRecord, {
+  local saved = self:_transition_and_save(baseRecord, {
     toStatus = repair_ledger.STATUS.CLOSED,
     reason = "revocation_debited",
     actor = "asset_repair",
@@ -697,8 +708,7 @@ function RepairMethods:handle_revocation_or_adjustment(params)
       revocationId = params.revocationId,
       debitedDiamonds = revokedDiamonds,
     },
-  }))
-  local saved = self:_save_record(closedRec)
+  })
   return {
     ok = true,
     suspended = false,
@@ -799,7 +809,7 @@ function RepairMethods:resolve_manual_ruling(params)
   local resCode = decision == "waive"
     and repair_ledger.RESOLUTION_CODES.MANUAL_RULING_WAIVED
     or repair_ledger.RESOLUTION_CODES.MANUAL_RULING_ADJUSTED
-  local closedRec = assert(repair_ledger.transition_record(existing, {
+  local saved = self:_transition_and_save(existing, {
     toStatus = repair_ledger.STATUS.CLOSED,
     reason = "manual_ruling_" .. decision,
     actor = params.decidedBy,
@@ -814,8 +824,7 @@ function RepairMethods:resolve_manual_ruling(params)
       debitedDiamonds = debitDiamonds,
       decidedBy = params.decidedBy,
     },
-  }))
-  local saved = self:_save_record(closedRec)
+  })
   return {
     ok = true,
     alreadyApplied = commitRes.idempotentReplay == true,
@@ -898,7 +907,7 @@ function RepairMethods:grant_compensation(params)
       and commitRes.detail == "compensation_already_granted" then
       local latest = self.profileStore:read_account_profile({ accountKey = params.accountKey, nowSeconds = nowSeconds })
       local latestProfile = latest.ok and latest.record or nil
-      local closedDup = assert(repair_ledger.transition_record(baseRecord, {
+      local savedDup = self:_transition_and_save(baseRecord, {
         toStatus = repair_ledger.STATUS.CLOSED,
         reason = "compensation_already_granted",
         actor = "asset_repair",
@@ -910,21 +919,21 @@ function RepairMethods:grant_compensation(params)
           compensationId = params.compensationId,
           compensationDiamonds = 0,
         },
-      }))
+      })
       return {
         ok = true,
         credited = false,
         alreadyGranted = true,
         diamondBalance = latestProfile and latestProfile.wallet.diamondBalance or nil,
         profileRevision = latestProfile and latestProfile.revision or nil,
-        record = self:_save_record(closedDup),
+        record = savedDup,
       }
     end
     return { ok = false, credited = false, reason = extract_commit_fail_reason(commitRes, "compensation_failed") }
   end
 
   local isReplay = commitRes.idempotentReplay == true
-  local closedRec = assert(repair_ledger.transition_record(baseRecord, {
+  local saved = self:_transition_and_save(baseRecord, {
     toStatus = repair_ledger.STATUS.CLOSED,
     reason = isReplay and "compensation_already_granted" or "compensation_granted",
     actor = "asset_repair",
@@ -937,7 +946,7 @@ function RepairMethods:grant_compensation(params)
       compensationDiamonds = isReplay and 0 or diamonds,
       compensationBeri = isReplay and 0 or beri,
     },
-  }))
+  })
   return {
     ok = true,
     credited = not isReplay,
@@ -945,7 +954,7 @@ function RepairMethods:grant_compensation(params)
     diamondBalance = commitRes.profile.wallet.diamondBalance,
     profileRevision = commitRes.revision,
     profile = commitRes.profile,
-    record = self:_save_record(closedRec),
+    record = saved,
   }
 end
 
@@ -1045,7 +1054,7 @@ function RepairMethods:reconcile_death_mismatch(params)
 
   local consistent = #discrepancies == 0 and deathSettlementCount == 1
   local targetStatus = consistent and repair_ledger.STATUS.CLOSED or repair_ledger.STATUS.PENDING_VERIFICATION
-  local nextRec = assert(repair_ledger.transition_record(baseRecord, {
+  local saved = self:_transition_and_save(baseRecord, {
     toStatus = targetStatus,
     reason = consistent and "death_reconciled" or discrepancies[1],
     actor = "asset_repair",
@@ -1063,7 +1072,7 @@ function RepairMethods:reconcile_death_mismatch(params)
       deathId = params.deathId,
       discrepancies = profile_schema.deep_copy(discrepancies),
     },
-  }))
+  })
 
   return {
     ok = true,
@@ -1071,7 +1080,7 @@ function RepairMethods:reconcile_death_mismatch(params)
     deathSettlementCount = deathSettlementCount,
     settlementMode = matchedDeath and matchedDeath.settlementMode or nil,
     discrepancies = discrepancies,
-    record = self:_save_record(nextRec),
+    record = saved,
   }
 end
 
@@ -1304,7 +1313,7 @@ function RepairMethods:recover_corrupted_profile_and_rebuild_ranks(params)
   end
 
   self.frozenAccounts[params.accountKey] = nil
-  local closedRec = assert(repair_ledger.transition_record(baseRecord, {
+  local saved = self:_transition_and_save(baseRecord, {
     toStatus = repair_ledger.STATUS.CLOSED,
     reason = "profile_restored_and_ranks_rebuilt",
     actor = "asset_repair",
@@ -1316,14 +1325,14 @@ function RepairMethods:recover_corrupted_profile_and_rebuild_ranks(params)
       diamondBalance = commitRes.profile.wallet.diamondBalance,
       rebuiltRankSummary = rankSummary,
     },
-  }))
+  })
 
   return {
     ok = true,
     profile = commitRes.profile,
     profileRevision = commitRes.revision,
     rankSummary = rankSummary,
-    record = self:_save_record(closedRec),
+    record = saved,
   }
 end
 

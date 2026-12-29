@@ -381,7 +381,6 @@ local function build_test_harness()
     local repair = asset_repair.new({
       envCatalog = envCatalog,
       profileStore = store,
-      diamondLedger = ledger,
       environment = "studio_test",
     })
     return store, ledger, repair
@@ -928,6 +927,20 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     repair:freeze_account_for_corruption("acct_corrupt_1", "corrupted_datastore_payload", 420)
     assert.is_true(repair:is_account_frozen("acct_corrupt_1"))
 
+    -- 冻结期间拒绝普通支付补发变更该账号资产
+    local blockedPay = repair:reconcile_payment_delivery({
+      repairId = "rep-corrupt-blocked-pay",
+      accountKey = "acct_corrupt_1",
+      entryId = "entry-corrupt-1",
+      businessId = "diamond_100",
+      originalDeliveryId = "dlv_blocked_during_freeze",
+      sourceChannel = repair_ledger.SOURCE_CHANNELS.AUTO_RECOVER,
+      evidence = { kind = repair_ledger.EVIDENCE_KINDS.PLATFORM_DELIVERY_ID, deliveryId = "dlv_blocked_during_freeze" },
+      nowSeconds = 422,
+    })
+    assert.is_false(blockedPay.ok)
+    assert.are.equal("account_transactions_frozen", blockedPay.reason)
+
     -- 执行主档损坏恢复与历史三榜重建：
     -- 1. 重放已在备份中的 dlv_backup_1（绝不双发）+ 新增晚到已确认 dlv_late_2 (+100 钻)
     -- 2. 保留备份后已确认消费 spend_post_1 (-60 钻) -> 净余额应为 100 + 100 - 60 = 140
@@ -1145,5 +1158,12 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(100, waived.diamondBalance)
     assert.is_false(repair:is_account_frozen("acct_edge_cases"))
     assert.are.equal(repair_ledger.RESOLUTION_CODES.MANUAL_RULING_WAIVED, waived.record.resolution.code)
+
+    -- 确定性台账列表导出且拷贝隔离
+    local listed = repair:list_records()
+    assert.is_true(#listed >= 5)
+    assert.are.equal("rep-unk-not-committed-1", listed[1].repairId)
+    listed[1].status = "tampered"
+    assert.are.equal(repair_ledger.STATUS.PENDING_VERIFICATION, repair:get_record("rep-unk-not-committed-1").status)
   end)
 end)

@@ -81,7 +81,6 @@ local function open_writer(backend, writerTag)
   local repair = asset_repair.new({
     envCatalog = SHARED_ENV_CATALOG,
     profileStore = store,
-    diamondLedger = ledger,
     environment = "studio_test",
   })
   return {

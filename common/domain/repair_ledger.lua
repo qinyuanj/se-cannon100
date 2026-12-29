@@ -230,54 +230,40 @@ function repair_ledger.make_compensation_op_id(compensationId)
   return "repair:compensation:" .. compensationId
 end
 
+local function pending_verdict(reason, kind)
+  return {
+    trusted = false,
+    outcome = "pending_verification",
+    reason = reason,
+    evidenceKind = kind,
+  }
+end
+
 ---判别支付/补发凭据是否可信；严格拦截截图、客户端成功提示、随机/拼凑编号与仅可变库存。
 ---@param evidence any
 ---@param fallbackDeliveryId? string
 ---@return table
 function repair_ledger.evaluate_delivery_evidence(evidence, fallbackDeliveryId)
   if type(evidence) ~= "table" then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = "missing_evidence",
-    }
+    return pending_verdict("missing_evidence", nil)
   end
 
   local kind = evidence.kind
   if not is_non_empty_string(kind) then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = "missing_evidence_kind",
-    }
+    return pending_verdict("missing_evidence_kind", nil)
   end
 
   local untrustedReason = UNTRUSTED_EVIDENCE_REASONS[kind]
   if untrustedReason then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = untrustedReason,
-      evidenceKind = kind,
-    }
+    return pending_verdict(untrustedReason, kind)
   end
 
   if evidence.isRandom == true or evidence.synthetic == true then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = "untrusted_evidence_random_id",
-      evidenceKind = kind,
-    }
+    return pending_verdict("untrusted_evidence_random_id", kind)
   end
 
   if not TRUSTED_DELIVERY_EVIDENCE_KINDS[kind] then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = "unsupported_evidence_kind",
-      evidenceKind = kind,
-    }
+    return pending_verdict("unsupported_evidence_kind", kind)
   end
 
   local deliveryId = is_non_empty_string(evidence.deliveryId) and evidence.deliveryId
@@ -286,12 +272,7 @@ function repair_ledger.evaluate_delivery_evidence(evidence, fallbackDeliveryId)
     or nil
 
   if not deliveryId then
-    return {
-      trusted = false,
-      outcome = "pending_verification",
-      reason = "missing_original_delivery_id",
-      evidenceKind = kind,
-    }
+    return pending_verdict("missing_original_delivery_id", kind)
   end
 
   return {
@@ -326,10 +307,7 @@ local function validate_compensation_requirements(record, transition)
   return true, nil
 end
 
----创建单条异常资产修复台账记录（纯函数，返回新表，不修改入参）。
----@param params table
----@return table?, string?
-function repair_ledger.create_record(params)
+local function validate_common_record_fields(params)
   if type(params) ~= "table" then
     return nil, "invalid_params"
   end
@@ -348,20 +326,25 @@ function repair_ledger.create_record(params)
   if params.businessId ~= nil and not catalog.is_valid_business_id(params.businessId) then
     return nil, "invalid_business_id"
   end
-
-  local nowSeconds = params.nowSeconds
-  if not is_finite_number(nowSeconds) or nowSeconds < 0 then
+  if not is_finite_number(params.nowSeconds) or params.nowSeconds < 0 then
     return nil, "invalid_timestamp"
   end
+  return normalize_known_delta(params.knownDelta)
+end
 
+---创建单条异常资产修复台账记录（纯函数，返回新表，不修改入参）。
+---@param params table
+---@return table?, string?
+function repair_ledger.create_record(params)
+  local knownDelta, fieldErr = validate_common_record_fields(params)
+  if not knownDelta then
+    return nil, fieldErr
+  end
+
+  local nowSeconds = params.nowSeconds
   local profileRevision = params.profileRevision == nil and 0 or params.profileRevision
   if not is_non_negative_integer(profileRevision) then
     return nil, "invalid_profile_revision"
-  end
-
-  local knownDelta, deltaErr = normalize_known_delta(params.knownDelta)
-  if not knownDelta then
-    return nil, deltaErr
   end
 
   local initialStatus = params.status or STATUS.OPEN
@@ -527,6 +510,19 @@ function repair_ledger.transition_record(record, transition)
   return nextRecord, nil
 end
 
+local function make_suspend_preview(currentDiamonds, debitAmount, reason)
+  return {
+    ok = true,
+    canAutoApply = false,
+    involvesSpentBalance = currentDiamonds < debitAmount,
+    recommendedAction = "suspend_for_manual_ruling",
+    reason = reason,
+    currentDiamondBalance = currentDiamonds,
+    projectedDiamondBalance = currentDiamonds,
+    shortfallDiamonds = math.max(0, debitAmount - currentDiamonds),
+  }
+end
+
 ---人工改余额、扣回或批量修复前的单账号纯试算（零副作用，不修改入参主档）。
 ---@param profile table
 ---@param plan table
@@ -569,40 +565,13 @@ function repair_ledger.preview_manual_adjustment(profile, plan)
   if deltaDiamonds < 0 then
     local debitAmount = -deltaDiamonds
     if plan.platformResultVerified ~= true then
-      return {
-        ok = true,
-        canAutoApply = false,
-        involvesSpentBalance = currentDiamonds < debitAmount,
-        recommendedAction = "suspend_for_manual_ruling",
-        reason = "platform_result_unverified",
-        currentDiamondBalance = currentDiamonds,
-        projectedDiamondBalance = currentDiamonds,
-        shortfallDiamonds = math.max(0, debitAmount - currentDiamonds),
-      }
+      return make_suspend_preview(currentDiamonds, debitAmount, "platform_result_unverified")
     end
     if plan.disputed == true then
-      return {
-        ok = true,
-        canAutoApply = false,
-        involvesSpentBalance = currentDiamonds < debitAmount,
-        recommendedAction = "suspend_for_manual_ruling",
-        reason = "disputed_revocation",
-        currentDiamondBalance = currentDiamonds,
-        projectedDiamondBalance = currentDiamonds,
-        shortfallDiamonds = math.max(0, debitAmount - currentDiamonds),
-      }
+      return make_suspend_preview(currentDiamonds, debitAmount, "disputed_revocation")
     end
     if currentDiamonds < debitAmount then
-      return {
-        ok = true,
-        canAutoApply = false,
-        involvesSpentBalance = true,
-        recommendedAction = "suspend_for_manual_ruling",
-        reason = "insufficient_balance_spent",
-        currentDiamondBalance = currentDiamonds,
-        projectedDiamondBalance = currentDiamonds,
-        shortfallDiamonds = debitAmount - currentDiamonds,
-      }
+      return make_suspend_preview(currentDiamonds, debitAmount, "insufficient_balance_spent")
     end
   end
 
@@ -644,29 +613,11 @@ function repair_ledger.create_offline_todo(params)
   if not is_non_empty_string(params.todoId) then
     return nil, "invalid_todo_id"
   end
-  if not is_non_empty_string(params.repairId) then
-    return nil, "invalid_repair_id"
-  end
-  if not is_non_empty_string(params.accountKey) then
-    return nil, "invalid_account_key"
-  end
-  if not is_non_empty_string(params.environment) then
-    return nil, "invalid_environment"
-  end
-  if not VALID_ANOMALY_TYPES[params.anomalyType] then
-    return nil, "invalid_anomaly_type"
-  end
-  if params.businessId ~= nil and not catalog.is_valid_business_id(params.businessId) then
-    return nil, "invalid_business_id"
+  local knownDelta, fieldErr = validate_common_record_fields(params)
+  if not knownDelta then
+    return nil, fieldErr
   end
   local nowSeconds = params.nowSeconds
-  if not is_finite_number(nowSeconds) or nowSeconds < 0 then
-    return nil, "invalid_timestamp"
-  end
-  local knownDelta, deltaErr = normalize_known_delta(params.knownDelta)
-  if not knownDelta then
-    return nil, deltaErr
-  end
 
   return {
     todoId = params.todoId,
