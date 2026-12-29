@@ -1,6 +1,7 @@
 local catalog = require("common.core.catalog")
 local commerce_catalog = require("common.domain.commerce_catalog")
 local protocol = require("common.protocol.protocol")
+local shop_view = require("client.rules.shop_view")
 local commodity_fixture = require("tests.support.commodity_fixture")
 local datastore_fixture = require("tests.support.datastore_fixture")
 local runtime_fixture = require("tests.support.combat_runtime_fixture")
@@ -118,6 +119,26 @@ describe("M3 商品桥", function()
       assert.is_true(item.canOpenPanel, id)
       assert.are.equal(goods[item.rawId].PurchaseLimit, item.permanentLimit, id)
     end
+  end)
+
+  it("Studio 待审核的 24 件商品可预览，商店开窗预检返回原商品号", function()
+    local bindings, goods = commodity_fixture.shop_catalog()
+    for _, info in pairs(goods) do
+      info.Status = catalog.GOODS_STATUS.Pending
+    end
+    local items, _, bus = start_shop(goods, { environment = "studio_test", catalogBindings = bindings })
+    for _, id in ipairs(commerce_catalog.ORDERED_BUSINESS_IDS) do
+      assert.is_true(items[id].canOpenPanel, id)
+    end
+
+    local view = shop_view.new()
+    shop_view.apply_shop_state_sync(view, bus.received[#bus.received])
+    local request = shop_view.request_open_panel(view, "berry_50", bus.client.syncState)
+    assert.are.equal("send_open_panel_request", request.action)
+    bus.remote:FireServer(request.message)
+    local result = shop_view.handle_open_panel_result(view, bus.received[#bus.received])
+    assert.are.equal("show_purchase_panel", result.action)
+    assert.are.equal(bindings.berry_50.rawId, result.rawId)
   end)
 
   it("同环境保留旧商品与局部覆盖，缺失项和未登记环境均禁止开窗", function()

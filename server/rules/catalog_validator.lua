@@ -66,18 +66,15 @@ local function has_any_price_entry(priceTable)
   return type(priceTable) == "table" and next(priceTable) ~= nil
 end
 
-local function is_status_allowed(status, options)
-  if status == nil then
+local function is_status_allowed(status, environment, options)
+  if status == nil or status == catalog.GOODS_STATUS.Normal then
     return true
   end
-  if status == catalog.GOODS_STATUS.Normal then
-    return true
+  if type(options) ~= "table" or options.allowDraftStatus ~= true then
+    return false
   end
-  local opts = type(options) == "table" and options or {}
-  if opts.allowDraftStatus == true and status == catalog.GOODS_STATUS.PendingApproval then
-    return true
-  end
-  return false
+  return status == catalog.GOODS_STATUS.PendingApproval
+    or (environment == "studio_test" and status == catalog.GOODS_STATUS.Pending)
 end
 
 local function find_runtime_goods_by_item(runtimeGoods, item)
@@ -173,7 +170,7 @@ function catalog_validator.validate_runtime_item(envCatalog, runtimeGoods, busin
   if goodsInfo.IsForSale == false and item.visible == true then
     add_error(errors, "not_for_sale", "IsForSale=false")
   end
-  if not is_status_allowed(goodsInfo.Status, options) then
+  if not is_status_allowed(goodsInfo.Status, envCatalog.environment, options) then
     add_error(errors, "status_invalid", tostring(goodsInfo.Status))
   end
 

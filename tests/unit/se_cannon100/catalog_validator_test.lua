@@ -2,11 +2,11 @@ local catalog = require("common.core.catalog")
 local catalog_validator = require("server.rules.catalog_validator")
 
 describe("common.m0.catalog 与 server.rules.catalog_validator", function()
-  local function build_bound_catalog()
+  local function build_bound_catalog(environment)
     local bindings = require("tests.support.commodity_fixture").shop_catalog()
     bindings.auto_aim.productId = nil
     bindings.diamond_100.productId = nil
-    return catalog.build_environment_catalog("studio_test", bindings)
+    return catalog.build_environment_catalog(environment or "studio_test", bindings)
   end
 
   local function build_valid_runtime_goods()
@@ -171,6 +171,40 @@ describe("common.m0.catalog 与 server.rules.catalog_validator", function()
     local batchErr = catalog_validator.validate_runtime_item(envCatalog, runtimeGoods, "diamond_100")
     assert.is_false(batchErr.ok)
     assert.are.equal("batch_limit_mismatch", batchErr.errors[1].code)
+  end)
+
+  it("待审核商品仅在 studio_test 启用草稿预览时通过目录校验", function()
+    local envCatalog = build_bound_catalog()
+    local goods = build_valid_runtime_goods()
+    local preview = { allowDraftStatus = true }
+    goods.raw_auto_aim_001.Status = catalog.GOODS_STATUS.Pending
+    goods.raw_diamond_100_001.Status = catalog.GOODS_STATUS.PendingApproval
+
+    local report = catalog_validator.validate_runtime_catalog(envCatalog, goods, preview)
+    assert.are.same({}, report.items.auto_aim.errors)
+    assert.is_true(report.ok)
+    assert.are.equal(catalog.GOODS_STATUS.Pending, goods.raw_auto_aim_001.Status)
+    local disabled = catalog_validator.validate_runtime_item(envCatalog, goods, "auto_aim", { allowDraftStatus = false })
+    assert.are.equal("status_invalid", disabled.errors[1].code)
+    for _, environment in ipairs({ "server_test", "production" }) do
+      local other = build_bound_catalog(environment)
+      local check = catalog_validator.validate_runtime_item(other, goods, "auto_aim", preview)
+      assert.are.equal("status_invalid", check.errors[1].code)
+    end
+  end)
+
+  it("草稿预览仍拒绝下架、拒审和隐藏商品", function()
+    local envCatalog = build_bound_catalog()
+    local goods = build_valid_runtime_goods()
+    local status = catalog.GOODS_STATUS
+    goods.raw_auto_aim_001.Status = status.Offshelf
+    goods.raw_diamond_100_001.Status = status.ReviewFail
+    goods.fixture_berry_50.Status = status.Pending
+    goods.fixture_berry_50.Visible = false
+    local report = catalog_validator.validate_runtime_catalog(envCatalog, goods, { allowDraftStatus = true })
+    assert.are.equal("status_invalid", report.items.auto_aim.errors[1].code)
+    assert.are.equal("status_invalid", report.items.diamond_100.errors[1].code)
+    assert.are.equal("visibility_mismatch", report.items.berry_50.errors[1].code)
   end)
 
   it("开窗前置校验：校验目录、恢复/核对状态与限购后才返回 RawId", function()
