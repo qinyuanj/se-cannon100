@@ -259,9 +259,8 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
   if self.inFlightRecoveryEntries[entryId] then
     return
   end
-  self.inFlightRecoveryEntries[entryId] = true
-
   local ownerId = game:GenerateGUID()
+  self.inFlightRecoveryEntries[entryId] = ownerId
   local actorKind = session.actorKind or constants.ACTOR_KINDS.PLAYER
   local alias = (player and player.GetName and player:GetName()) or session.displayName or self.isolation.testAccountAlias
 
@@ -272,13 +271,14 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
     local notifiedOwner
     local result
 
-    while true do
-      local currentSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-      if self.closing or not currentSession or currentSession.entryId ~= entryId then
-        self.inFlightRecoveryEntries[entryId] = nil
-        return
-      end
+    local function recovering()
+      local current = session_registry.get_session(runtimeInstance.registry, accountKey)
+      return not self.closing and current and current.entryId == entryId
+        and current.state == constants.SESSION_STATE.RECOVERING
+        and current.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
+    end
 
+    while recovering() do
       result = self.store:acquire_entry({
         accountKey = accountKey,
         actorKind = actorKind,
@@ -288,7 +288,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
       }, self:_now())
 
       local waitingLease = result.state == "waiting_lease"
-      if result.ok or not (waitingLease or result.retryable or result.throttled) then break end
+      if result.ok or not recovering() or not (waitingLease or result.retryable or result.throttled) then break end
       if waitingLease and result.holderOwnerId ~= notifiedOwner and not self.closing
         and actorKind == constants.ACTOR_KINDS.PLAYER then
         notifiedOwner = result.holderOwnerId
@@ -313,12 +313,7 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
     self.inFlightRecoveryEntries[entryId] = nil
 
     if self.closing then return end
-    local latestSession = session_registry.get_session(runtimeInstance.registry, accountKey)
-    local stillRecovering = latestSession
-      and latestSession.entryId == entryId
-      and latestSession.state == constants.SESSION_STATE.RECOVERING
-      and latestSession.recoveryStatus == constants.RECOVERY_STATUS.RECOVERING
-    if not stillRecovering then
+    if not recovering() then
       local activeLease = self.store:get_active_lease(accountKey)
       if result and result.ok and activeLease and activeLease.ownerId == ownerId then
         self:schedule_leave_save({ accountKey = accountKey, entryId = entryId, actorKind = actorKind })
@@ -353,6 +348,9 @@ function BridgeMethods:start_recovery(runtimeInstance, player, session)
         tostring(result and result.reason or "unknown")
       ))
       runtimeInstance:fail_recovery(accountKey)
+      if self.store:pending_acquire_count(accountKey, entryId) > 0 then
+        self:schedule_leave_save({ accountKey = accountKey, entryId = entryId, actorKind = actorKind, ownerId = ownerId })
+      end
     end
   end)
   self:_pump_account_queue(accountKey)
@@ -553,6 +551,7 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   local taskInfo = self.store:register_leave_save_task({
     accountKey = cleanup.accountKey,
     entryId = cleanup.entryId,
+    ownerId = cleanup.ownerId or self.inFlightRecoveryEntries[cleanup.entryId],
     actorKind = cleanup.actorKind,
   }, started)
 

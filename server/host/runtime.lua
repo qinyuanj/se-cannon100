@@ -462,7 +462,7 @@ function runtime.start(hooks)
       progression:submit(self, session, payload, function(decision)
         local retry
         if not decision.accepted and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
-          and payload.action == "choose_skill" and payload.operationId == session.voyageId .. ":first"
+          and payload.action == "choose_skill" and payload.operationId == session_registry.bot_first_choice_id(session)
           and (decision.retryable or decision.reason == schema.CANCEL_REASON.LEASE_RENEW_FAILED) then
           retry = { retryAtSeconds = server_now()
             + math.max(constants.SYNC_RETRY_INTERVAL_SECONDS, decision.retryAfterSeconds or 0) }
@@ -843,8 +843,7 @@ function runtime.start(hooks)
       if progression and result.action == "spawned" then progression:reconcile_kills(self, session) end
       if progression and session.actorKind == constants.ACTOR_KINDS.LOCAL_BOT
         and result.action == "spawned" and combat.needs_first_choice(session.combat) then
-        local first = combat.build_ship_action(session.entryId, session.voyageId, session.voyageId .. ":first",
-          { action = "choose_skill", choiceNumber = 1, skillId = 10 }, session.connectionEpoch)
+        local first = session_registry.build_bot_first_choice(session)
         self:submit_weapon_intent(session, first)
       end
     end

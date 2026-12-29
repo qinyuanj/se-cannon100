@@ -38,6 +38,7 @@ local PROJECTILE_IDLE_SECONDS = 10
 local EFFECT_IDLE_SECONDS = 2
 local SHIP_IDLE_SECONDS = 30
 local MAX_IDLE_SHIP_MODELS = 16
+local STOP_DESTROY_RETRIES = 2
 local STAGING_Y_METERS = -500
 
 local PROJECTILE_ASSET_KEY = {
@@ -72,8 +73,9 @@ end
 
 local function release_root(instance, root)
     if not root then return end
-    if destroy_unit(root) or not safe_call(function() return root.Parent end) then
+    if destroy_unit(root) then
         instance.pendingDestroy[root] = nil
+        return true
     else
         -- 已出战场的实例仍可能挂在世界中。销毁成功前由后续心跳继续接管。
         instance.pendingDestroy[root] = true
@@ -108,10 +110,11 @@ local function detach_ship(instance, visual)
     end
     if visual.handle then
         local pool = instance.idleShips
-        local staging = #pool < MAX_IDLE_SHIP_MODELS and instance.staging
-        local ok, root = pcall(visual.adapter.detach, visual.handle, visual.hull, staging)
+        local ok, root = pcall(visual.adapter.detach, visual.handle, visual.hull, instance.staging)
         if not ok then
             release_root(instance, visual.handle.rootUnit)
+        elseif root and #pool >= MAX_IDLE_SHIP_MODELS then
+            release_root(instance, root)
         elseif root then
             pool[#pool + 1] = {
                 root = root, uri = visual.modelUri, scale = visual.modelScale,
@@ -1153,7 +1156,7 @@ function combat_vfx.new(deps)
         self.pendingTargets = {}
         for _, template in pairs(self.templates) do
             if template then
-                destroy_unit(template)
+                release_root(self, template)
             end
         end
         self.templates = {}
@@ -1168,12 +1171,17 @@ function combat_vfx.new(deps)
     end
 
     function instance:destroy()
-        if self.destroyed then
-            return
+        if not self.destroyed then
+            self.destroyed = true
+            self:clear()
         end
-        self:clear()
-        for root in pairs(self.pendingDestroy) do release_root(self, root) end
-        self.destroyed = true
+        -- 停局时运行时心跳已断开，销毁失败的根节点先脱离世界，再做有界重试。
+        for root in pairs(self.pendingDestroy) do
+            safe_call(function() root.Parent = nil end)
+            for _ = 1, STOP_DESTROY_RETRIES do
+                if release_root(self, root) then break end
+            end
+        end
     end
 
     function instance:get_debug()
@@ -1196,8 +1204,9 @@ function combat_vfx.new(deps)
             local pool = idle[group]
             idleEffects = idleEffects + (pool.tail - pool.head + 1)
         end
-        local shieldCount, wakeCount = 0, 0
+        local shieldCount, wakeCount, activeRemoteShips = 0, 0, 0
         for _, visual in pairs(self.shipVisuals) do
+            if visual.handle then activeRemoteShips = activeRemoteShips + 1 end
             if visual.barNode then
                 barCount = barCount + 1
             end
@@ -1208,6 +1217,7 @@ function combat_vfx.new(deps)
             idleCannon = idle.cannon.tail - idle.cannon.head + 1,
             idleTorpedo = idle.torpedo.tail - idle.torpedo.head + 1,
             idleShips = #self.idleShips,
+            activeRemoteShips = activeRemoteShips,
             idleEffects = idleEffects,
             pendingDestroy = pendingDestroy,
             activeProjectileCount = (function()

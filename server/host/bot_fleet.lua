@@ -180,10 +180,14 @@ end
 
 function fleet:cleared()
   if self.phase ~= "stopped" then return false end
+  local bridge = self.runner.profileBridge
+  local unresolved = {}
+  for _, save in ipairs(bridge.store:list_unresolved_saves()) do unresolved[save.accountKey] = true end
   for _, boat in ipairs(self.boats) do
     local status = self.runner:get_bot_status(boat.key)
     if status.bot.phase ~= local_bot.PHASES.DESTROYED or not status.residual.isClean
-      or self.runner.profileBridge.inFlightRecoveryEntries[boat.entryId] then return false end
+      or bridge.inFlightRecoveryEntries[boat.entryId] or unresolved[boat.key]
+      or bridge.store:pending_acquire_count(boat.key) > 0 then return false end
   end
   return true
 end

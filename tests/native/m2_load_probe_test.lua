@@ -300,6 +300,26 @@ describe("样板负载 PC 探针", function()
     assert.are.equal(9, metrics.rolling60sPeakReads)
   end)
 
+  it("稳态读跨窗后回退一毫秒，按派发时间重排后仍能发现 101 次滚动峰值", function()
+    local bus = fixture.start_bus({ scope = "m1_contest_loadrollback" })
+    local bridge = bus.profileBridge
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, false)
+    bridge.setLoadReadPhase("steady")
+    for _, event in ipairs({ { 1, 50 }, { 60.99, 50 }, { 61, 1 }, { 60.999, 1 } }) do
+      bus.now = event[1]
+      for _ = 1, event[2] do
+        assert.is_true(bridge.store:read_account_profile({ accountKey = "alpha", stage = "settlement" }).ok)
+      end
+    end
+    local stats = bridge.readLoadStats()
+    assert.equal(102, stats.periods.steady.totalReads)
+    assert.equal(52, stats.periods.steady.fixed60sPeakReads)
+    assert.equal(101, stats.periods.steady.rolling60sPeakReads)
+    assert.is_false(stats.periods.steady.withinLimit)
+    assert.equal(101, stats.byStage.settlement.rolling60sPeakReads)
+    assert.equal(101, stats.rolling60sPeakReads)
+  end)
+
   it("冷启动读峰值超额独立留档，稳态滚动窗单独判定 100 次边界", function()
     local bus = fixture.start_bus({ scope = "m1_contest_loadperiods" })
     local bridge = bus.profileBridge
@@ -860,7 +880,7 @@ describe("样板负载 PC 探针", function()
     assert.equal(retriesBefore, bridge.loadStats.acquireRetries)
   end)
 
-  local function exercise(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize, nearLimit)
+  local function run_until_cleanup(full, returnToBattle, disconnected, aimFault, firstChoiceFault, initialFleetSize, nearLimit)
     local bus = fixture.start_bus({
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
@@ -1003,7 +1023,7 @@ describe("样板负载 PC 探针", function()
       end
       probe.stop()
       bus:flush_tasks()
-      return
+      return formed, enabled, read
     end
     if full then
       for _ = 1, 30 do bus:frame(0.1) end
@@ -1026,7 +1046,7 @@ describe("样板负载 PC 探针", function()
       assert.equal("true", probe.stop():match("cleaned=(%w+)"))
       assert.matches("matched=false", probe.read("unknown"))
       assert.matches("autoMatched=false", probe.firing())
-      return formed, probe.firing(), closed
+      return formed, probe.firing(), read
     end
     for _ = 1, 110 do bus:frame(0.1) end
     local fired = read()
@@ -1059,14 +1079,46 @@ describe("样板负载 PC 探针", function()
     assert.equal("false", read().cleaned)
     local unresolved = store.list_unresolved_saves
     function store:list_unresolved_saves()
-      return { { reason = "lease_lost" }, { reason = "含账号的异常信息" }, { reason = "lease_lost" } }
+      return {
+        { accountKey = "alpha", reason = "lease_lost" }, { accountKey = "beta", reason = "含账号的异常信息" },
+        { accountKey = "gamma", reason = "lease_lost" },
+      }
     end
     assert.equal("lease_lost:2,other:1", read().unresolvedReasons)
     store.list_unresolved_saves = unresolved
     orphan = false
-    local closed = read()
-    return formed, fired, closed, probe.readStats, bus.profileBridge
+    return formed, fired, read, probe.readStats, bus.profileBridge
   end
+
+  local function exercise(...)
+    local formed, fired, read, readStats, bridge = run_until_cleanup(...)
+    return formed, fired, read(), readStats, bridge
+  end
+
+  it("清场采样识别未确认认领，即使该账号尚未激活租约", function()
+    local _, _, read, _, bridge = run_until_cleanup(false)
+    local store = bridge.store
+    local storage = store.storage
+    local update, get = storage.update, storage.get
+    storage.update = function(key, transform)
+      storage.update = update
+      update(key, transform)
+      storage.get = function()
+        storage.get = get
+        error("readback_failed", 0)
+      end
+      error("datastore_timeout_after_commit", 0)
+    end
+    local account = { accountKey = "pending", entryId = "enter", ownerId = "owner" }
+    assert.is_true(store:acquire_entry(account, 300).readbackDeferred)
+    assert.is_nil(store:get_active_lease(account.accountKey))
+    assert.equal("false", read().cleaned)
+    assert.equal(1, read().pendingAcquires)
+    local leave = store:register_leave_save_task(account, 301)
+    assert.is_true(store:run_leave_save_task(leave.taskKey, 301).ok)
+    assert.equal(0, read().pendingAcquires)
+    assert.equal("true", read().cleaned)
+  end)
 
   it("自瞄解锁遇一次 311 按原业务编号重试后全队启用", function()
     local _, fired, closed = exercise(false, false, nil, "311 NormalReadSpaceThrottle")

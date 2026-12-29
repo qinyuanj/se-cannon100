@@ -149,6 +149,7 @@ function Methods:_ensure_quota_window(nowSeconds)
     quota.windowId = windowId
     quota.readsUsed = 0
     quota.writesUsed = 0
+    quota.renewalDispatches = {}
     quota.peakScenePlayers = 0
   end
   return quota
@@ -197,7 +198,8 @@ local function quota_limits(self, nowSeconds, request)
       nowSeconds,
       (quota.windowId + 1) * quota.windowSeconds,
       quota.reservedPerLease,
-      request and request.renewalAccountKey
+      request and request.renewalAccountKey,
+      quota.renewalDispatches
     )
     reserved = ok and normalize_quota(value)
       or active_quota_lease_count(self) * quota.reservedPerLease
@@ -317,6 +319,8 @@ function Methods:acquire(options)
     quota.peakScenePlayers = math.max(quota.peakScenePlayers, quota.liveScenePlayers)
     quota.readsUsed = quota.readsUsed + 1
     if kind == "update" then quota.writesUsed = quota.writesUsed + 1 end
+    local key = opts.renewalAccountKey
+    if key then quota.renewalDispatches[key] = (quota.renewalDispatches[key] or 0) + 1 end
   end
   return ticket, {
     allowed = true,

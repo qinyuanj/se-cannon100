@@ -131,6 +131,47 @@ describe("M2 样板船队", function()
     assert.is_true(batch:cleared())
   end)
 
+  it("首批机器人恢复丢回包后停测，必须核对原租约，未决时不能报清场", function()
+    for _, unavailable in ipairs({ false, true }) do
+      local bus = prepare()
+      local bridge, batch = bus.profileBridge, assert(fleet.start(bus:new_runner(), 32))
+      batch:step(bus.now)
+      local store = bridge.store
+      local storage = store.storage
+      local update, get = storage.update, storage.get
+      local target, firstRead = nil, true
+      storage.update = function(key, transform)
+        storage.update = update
+        update(key, transform)
+        target = key
+        error("datastore_timeout_after_commit", 0)
+      end
+      storage.get = function(key, options)
+        if key == target and (firstRead or unavailable) then
+          firstRead = false
+          error("readback_failed", 0)
+        end
+        return get(key, options)
+      end
+      bridge.taskService.Wait = function(_, seconds)
+        if batch.phase ~= "stopped" then batch:stop() end
+        bus.now = bus.now + seconds
+      end
+      bus:flush_tasks()
+      assert.is_not_nil(target)
+      assert.equal(0, store:pending_acquire_count())
+      assert.equal(0, #store:list_pending_save_tasks())
+      assert.equal(unavailable and 1 or 0, #store:list_unresolved_saves())
+      assert.equal(not unavailable, batch:cleared())
+      assert.is_nil(next(bridge.saveCompletionListeners))
+      if not unavailable then
+        local record = get(target, { UseCache = false })
+        assert.is_nil(record.lease.ownerId)
+        assert.equal("guid-2", record.lease.releaseReceipt.ownerId)
+      end
+    end
+  end)
+
   it("读档中断释放席位，拒绝同轮重复启动与停止后的调度", function()
     local bus = prepare()
     local reg = bus.runtime.registry

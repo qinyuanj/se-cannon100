@@ -176,14 +176,18 @@ return function(engine, bridge, full, persistent)
     window.fixedBuckets[bucket] = fixed
     window.fixed60sPeakReads = math.max(window.fixed60sPeakReads, fixed)
     local times, head = window.eventTimes, window.eventHead
+    local reversed = #times > 0 and at < times[#times]
     times[#times + 1] = at
-    while head <= #times and times[head] <= at - READ_WINDOW_SECONDS do head = head + 1 end
-    window.eventHead = head
-    window.rolling60sPeakReads = math.max(window.rolling60sPeakReads, #times - head + 1)
-    if head > 512 then
-      window.eventTimes = table.move(times, head, #times, 1, {})
-      window.eventHead = 1
+    -- 世界时钟校正可能让已滑出窗口的派发重新落入窗口，回退时按本局实际时间复算。
+    if reversed then
+      table.sort(times)
+      head = 1
     end
+    for last = reversed and 1 or #times, #times do
+      while times[head] <= times[last] - READ_WINDOW_SECONDS do head = head + 1 end
+      window.rolling60sPeakReads = math.max(window.rolling60sPeakReads, last - head + 1)
+    end
+    window.eventHead = head
   end
 
   local function add_read_event(stage, at)
@@ -263,6 +267,11 @@ return function(engine, bridge, full, persistent)
     return "other"
   end
 
+  local function stale_completion(frame)
+    local key = frame.requestKey
+    return (frame.failedBy[key] or 0) > frame.callSeq or (frame.resolvedBy[key] or 0) > frame.callSeq
+  end
+
   function storage.get(key, options)
     local opts = type(options) == "table" and options or {}
     local frame = request_context()
@@ -277,25 +286,18 @@ return function(engine, bridge, full, persistent)
       record_retry(stage)
     end
     local ok, value, keyInfo = pcall(get, key, options)
-    if frame and frame.retryState and frame.requestKey then
+    if frame and frame.requestKey and not stale_completion(frame) then
       local current = frame.retryState[frame.requestKey]
-      local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
-      local resolvedSeq = frame.resolvedBy and frame.resolvedBy[frame.requestKey]
-      local staleCompletion = frame.callSeq ~= nil
-        and ((failedSeq ~= nil and failedSeq > frame.callSeq)
-          or (resolvedSeq ~= nil and resolvedSeq > frame.callSeq))
       if not ok then
         -- 写入失败后的核对读不替代原 Update；核对失败也不得抹掉写入待核对状态。
-        if not staleCompletion then
-          if current ~= "update" then frame.retryState[frame.requestKey] = "read" end
-          if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
-        end
-      elseif not staleCompletion and current ~= "update" then
+        if current ~= "update" then frame.retryState[frame.requestKey] = "read" end
+        frame.failedBy[frame.requestKey] = frame.callSeq
+      elseif current ~= "update" then
         if current == "read" then
           frame.retryState[frame.requestKey] = nil
-          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
+          frame.failedBy[frame.requestKey] = nil
         end
-        if frame.resolvedBy then frame.resolvedBy[frame.requestKey] = frame.callSeq end
+        frame.resolvedBy[frame.requestKey] = frame.callSeq
       end
     end
     if not ok then
@@ -332,22 +334,15 @@ return function(engine, bridge, full, persistent)
       return draft
     end)
     stats.writing = stats.writing - 1
-    if frame and frame.retryState and frame.requestKey then
-      local failedSeq = frame.failedBy and frame.failedBy[frame.requestKey]
-      local resolvedSeq = frame.resolvedBy and frame.resolvedBy[frame.requestKey]
-      local staleCompletion = frame.callSeq ~= nil
-        and ((failedSeq ~= nil and failedSeq > frame.callSeq)
-          or (resolvedSeq ~= nil and resolvedSeq > frame.callSeq))
+    if frame and frame.requestKey and not stale_completion(frame) then
       if ok and value ~= nil then
-        if not staleCompletion then
-          frame.retryState[frame.requestKey] = nil
-          if frame.failedBy then frame.failedBy[frame.requestKey] = nil end
-          if frame.resolvedBy then frame.resolvedBy[frame.requestKey] = frame.callSeq end
-        end
-      elseif not staleCompletion then
+        frame.retryState[frame.requestKey] = nil
+        frame.failedBy[frame.requestKey] = nil
+        frame.resolvedBy[frame.requestKey] = frame.callSeq
+      else
         -- 空回包也被存储层视为结果未知，后续真实派发属于重试。
         frame.retryState[frame.requestKey] = "update"
-        if frame.failedBy then frame.failedBy[frame.requestKey] = frame.callSeq end
+        frame.failedBy[frame.requestKey] = frame.callSeq
       end
     end
     if not ok then
@@ -408,9 +403,7 @@ return function(engine, bridge, full, persistent)
         and first.reason == schema.CANCEL_REASON.ABORTED_BY_MUTATOR
         and first.notDispatched ~= true
       -- 较早调用迟到返回时不得清掉之后已登记的新失败，只有本次或更早代的失败才随之结算。
-      local newerFailure = key ~= nil and failedBy[key] ~= nil and failedBy[key] > seq
-      local olderThanSuccess = key ~= nil and resolvedBy[key] ~= nil and resolvedBy[key] > seq
-      if key and not newerFailure and not olderThanSuccess
+      if key and not stale_completion(frame)
         and (not unsuccessful or confirmedByReadback or explicitlyCancelled) then
         failed[key] = nil
         failedBy[key] = nil
