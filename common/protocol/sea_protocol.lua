@@ -1,5 +1,6 @@
 local constants = require("common.core.constants")
 local bounty = require("common.domain.bounty_rules")
+local activity_catalog = require("common.domain.activity_catalog")
 local history = require("common.domain.history_rank_schema")
 
 local sea = {}
@@ -29,6 +30,12 @@ function sea.build_stats_request(snapshot, requestId, mode, tabId)
   return msg
 end
 
+function sea.build_activity_request(snapshot, requestId, action)
+  local msg = header(types.ACTIVITY_REQUEST, snapshot, requestId)
+  msg.action = action
+  return msg
+end
+
 local function history_tab(id)
   return id == history.CONTRIBUTION_BOARD_ID or history.is_valid_board_id(id)
 end
@@ -42,6 +49,10 @@ end
 
 function sea.valid_request(msg, session)
   if not current(msg, session) or not identifier(msg.requestId) then return false end
+  if msg.type == types.ACTIVITY_REQUEST then
+    return (msg.action == "refresh" or msg.action == "sign_in")
+      and matches_fields(msg, sea.build_activity_request(session, msg.requestId, msg.action))
+  end
   if msg.type ~= types.STATS_REQUEST then return false end
   local valid = ((msg.mode == "hud" or msg.mode == "close") and msg.tabId == nil)
     or (msg.mode == "realtime" and bounty.BOARD_META[msg.tabId] ~= nil)
@@ -73,6 +84,61 @@ end
 local integer = history.is_valid_integer
 local function count(value)
   return integer(value) and value >= 0
+end
+
+function sea.build_activity_sync(session, requestId, version, activity, ctx, today, reason)
+  local msg = header(types.ACTIVITY_SYNC, session, requestId)
+  local tasks, fan = activity.permanentTasks, activity.fanClub
+  local claimed, pending = tasks.claimed, tasks.pendingVerification.subscribe
+  local thresholds = {}
+  for _, tier in ipairs(activity_catalog.list_invite_tiers()) do
+    if activity.invite.claimedThresholds[tier.threshold] then thresholds[tier.threshold] = true end
+  end
+  msg.version, msg.reason = version, reason
+  msg.runtimeCtx = {
+    shareStatsReady = ctx.shareStatsReady, isInFanClub = ctx.isInFanClub, fanClubLevel = ctx.fanClubLevel,
+  }
+  -- 按北京时间投影当日结果，历史凭据、内部键和核实来源只留在主档。
+  msg.state = {
+    wallet = { diamonds = activity.wallet.diamonds, beri = activity.wallet.beri },
+    signIn = {
+      claimedDays = activity.signIn.claimedDays, claimedToday = activity.signIn.claimedByDayKey[today] == true,
+    },
+    dailyShare = {
+      claimedCount = activity.dailyShare.claimedCount, claimedToday = activity.dailyShare.claimedByDayKey[today] ~= nil,
+    },
+    permanentTasks = {
+      claimed = { like = claimed.like, favorite = claimed.favorite, subscribe = claimed.subscribe },
+      pendingVerification = { subscribe = pending and { status = pending.status } },
+    },
+    invite = { highestObservedCount = activity.invite.highestObservedCount, claimedThresholds = thresholds },
+    fanClub = {
+      claimedHighestLevel = fan.claimedHighestLevel, highestObservedLevel = fan.highestObservedLevel,
+      pendingVerification = fan.pendingVerification and { observedLevel = fan.pendingVerification.observedLevel },
+    },
+  }
+  return msg
+end
+
+local function valid_activity(msg)
+  local state, ctx = msg.state, msg.runtimeCtx
+  if not count(msg.version) or (msg.requestId ~= nil and not identifier(msg.requestId))
+    or (msg.reason ~= nil and not identifier(msg.reason)) or type(state) ~= "table" or type(ctx) ~= "table"
+    or type(ctx.shareStatsReady) ~= "boolean" or type(ctx.isInFanClub) ~= "boolean"
+    or not count(ctx.fanClubLevel) then return false end
+  local wallet, sign, share = state.wallet, state.signIn, state.dailyShare
+  local tasks, invite, fan = state.permanentTasks, state.invite, state.fanClub
+  if type(invite) ~= "table" or not count(invite.highestObservedCount)
+    or type(invite.claimedThresholds) ~= "table" then return false end
+  for tier, flag in pairs(invite.claimedThresholds) do
+    if not activity_catalog.get_invite_tier(tier) or flag ~= true then return false end
+  end
+  return type(wallet) == "table" and count(wallet.diamonds) and count(wallet.beri)
+    and type(sign) == "table" and count(sign.claimedDays) and sign.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS
+    and type(sign.claimedToday) == "boolean" and type(share) == "table"
+    and count(share.claimedCount) and type(share.claimedToday) == "boolean"
+    and type(tasks) == "table" and type(tasks.claimed) == "table" and type(tasks.pendingVerification) == "table"
+    and type(fan) == "table" and count(fan.claimedHighestLevel) and count(fan.highestObservedLevel)
 end
 
 local function valid_list(list, check)
@@ -196,6 +262,7 @@ end
 
 function sea.valid_message(msg, snapshot)
   if not current(msg, snapshot) then return false end
+  if msg.type == types.ACTIVITY_SYNC then return valid_activity(msg) end
   if msg.type == types.KILL_BROADCAST then return valid_broadcast(msg.events) end
   if msg.type ~= types.STATS_SYNC or not identifier(msg.selfPlayerId) or not identifier(msg.requestId) then
     return false
