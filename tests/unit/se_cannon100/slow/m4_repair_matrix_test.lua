@@ -40,31 +40,36 @@ local ISOLATION = {
   testAccountAlias = "m4_repair_matrix",
 }
 
-local function deep_equal(left, right)
-  if type(left) ~= type(right) then
-    return false
-  end
-  if type(left) ~= "table" then
-    return left == right
-  end
-  for k, v in pairs(left) do
-    if not deep_equal(v, right[k]) then
-      return false
-    end
-  end
-  for k in pairs(right) do
-    if left[k] == nil then
-      return false
-    end
-  end
-  return true
-end
-
 local function is_lease_rejection(reason)
   return reason == profile_schema.CANCEL_REASON.LEASE_LOST
     or reason == profile_schema.CANCEL_REASON.EPOCH_MISMATCH
     or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED
     or reason == profile_schema.CANCEL_REASON.LEASE_RENEW_FAILED
+end
+
+local function find_first_write_step(perm)
+  for idx = 1, #perm do
+    if perm[idx] ~= "stale_old_server_write" then
+      return idx
+    end
+  end
+  error("permutation must contain at least one mutating action")
+end
+
+local function count_backend_recovery_calls(calls, storageKey)
+  local unknownAfterCommit = 0
+  local uncachedReadbacks = 0
+  for index = 1, #calls do
+    local call = calls[index]
+    if call.storageKey == storageKey then
+      if call.op == "update" and call.outcome == "unknown_after_commit" then
+        unknownAfterCommit = unknownAfterCommit + 1
+      elseif call.op == "get" and call.useCache == false and call.withKeyInfo == true then
+        uncachedReadbacks = uncachedReadbacks + 1
+      end
+    end
+  end
+  return unknownAfterCommit, uncachedReadbacks
 end
 
 local function open_writer(backend, writerTag)
@@ -208,7 +213,7 @@ local function execute_action(action, ctx, phaseTag, stepNowSeconds)
       caseKey .. " 旧服晚写拒绝原因异常: " .. tostring(staleRes.reason)
     )
     local afterRaw = ctx.backend:peek_raw(DATASTORE_NAME, TEST_SCOPE, ctx.storageKey)
-    assert.is_true(deep_equal(beforeRaw, afterRaw), caseKey .. " 旧服晚写不得改变底层存储")
+    assert.are.same(beforeRaw, afterRaw, caseKey .. " 旧服晚写不得改变底层存储")
     ctx.staleRejections = ctx.staleRejections + 1
     return
   end
@@ -270,13 +275,22 @@ local function run_single_case(permIndex, perm, cutPoint)
     staleRejections = 0,
   }
 
+  local firstWriteIdx = find_first_write_step(perm)
+  local injectInPhase1 = cutPoint == 2
+  local injectInPhase2 = cutPoint == 0
+
   -- 阶段 1：在中断点 cutPoint 之前执行排列前 cutPoint 个动作。
+  -- cutPoint == 2 时，在首个必然产生落盘写入的动作步（firstWriteIdx <= 2）前注入过时缓存与 unknown_after_commit。
   for idx = 1, cutPoint do
+    if injectInPhase1 and idx == firstWriteIdx then
+      local staleSnapshot = backend:peek_raw(DATASTORE_NAME, TEST_SCOPE, storageKey)
+      backend:set_stale_cache(DATASTORE_NAME, TEST_SCOPE, storageKey, staleSnapshot)
+      backend:queue_update_fault(storageKey, { kind = "unknown_after_commit", message = "phase1_write_timeout" })
+    end
     execute_action(perm[idx], ctx, "A", 205 + idx)
   end
 
-  -- 确定性覆盖写后丢回包恢复：cutPoint == 2 或 4 时在重放首步注入过时读缓存 + 一次 unknown_after_commit。
-  if cutPoint == 2 or cutPoint == 4 then
+  if cutPoint == 4 then
     local staleSnapshot = backend:peek_raw(DATASTORE_NAME, TEST_SCOPE, storageKey)
     backend:set_stale_cache(DATASTORE_NAME, TEST_SCOPE, storageKey, staleSnapshot)
   end
@@ -291,18 +305,27 @@ local function run_single_case(permIndex, perm, cutPoint)
   }, 400)
   assert.is_true(acqB.ok, caseKey .. " writer-B 接管失败")
 
-  if cutPoint == 2 then
-    backend:queue_update_fault(storageKey, { kind = "unknown_after_commit", message = "mid_replay_timeout" })
-  end
-
   ctx.activeWriter = writerB
   ctx.activeEntryId = "entry-B"
   ctx.staleWriter = writerA
   ctx.staleEntryId = "entry-A"
 
-  -- 阶段 2：新服 writer-B 完整重放全部 5 个动作（manual_audit 换新 repairId，day1_sign_in 换新 opId）。
+  -- 阶段 2：新服 writer-B 完整重放全部 5 个动作；cutPoint == 0 时在首个必然落盘步注入过时缓存与 unknown_after_commit。
   for idx = 1, #perm do
+    if injectInPhase2 and idx == firstWriteIdx then
+      local staleSnapshot = backend:peek_raw(DATASTORE_NAME, TEST_SCOPE, storageKey)
+      backend:set_stale_cache(DATASTORE_NAME, TEST_SCOPE, storageKey, staleSnapshot)
+      backend:queue_update_fault(storageKey, { kind = "unknown_after_commit", message = "phase2_write_timeout" })
+    end
     execute_action(perm[idx], ctx, "B", 405 + idx)
+  end
+
+  local unknownTriggered, uncachedReads = count_backend_recovery_calls(backend.calls, storageKey)
+  if injectInPhase1 or injectInPhase2 then
+    assert.are.equal(1, unknownTriggered, caseKey .. " unknown_after_commit 必须真实触发且不被 noop 吞噬")
+    assert.is_true(uncachedReads >= 1, caseKey .. " 写后丢回包后必须发生无缓存回读")
+  else
+    assert.are.equal(0, unknownTriggered, caseKey .. " 未注入组不应触发 unknown_after_commit")
   end
 
   -- 终态无缓存回读与精确 300 钻石核验。
@@ -349,11 +372,13 @@ local function run_single_case(permIndex, perm, cutPoint)
   return {
     winningChannel = ctx.winningChannel,
     staleRejections = ctx.staleRejections,
+    unknownAfterCommitTriggered = unknownTriggered,
+    unknownAfterCommitAction = (injectInPhase1 or injectInPhase2) and perm[firstWriteIdx] or nil,
   }
 end
 
 describe("M4-A2 300 钻石 720 组补发重放离线矩阵", function()
-  it("5 动作 120 种排列 × 6 处中断点合计 720 组全绿，每组终值精确为 300 钻石", function()
+  it("5 动作 120 种排列 × 6 处中断点合计 720 组全绿，每组终值精确为 300 钻石且写后丢回包真实触发 240 次", function()
     local permutations = m3_test_helpers.generate_permutations(ACTIONS)
     assert.are.equal(120, #permutations)
 
@@ -364,7 +389,14 @@ describe("M4-A2 300 钻石 720 组补发重放离线矩阵", function()
       manual_audit = 0,
       late_notify = 0,
     }
+    local unknownByAction = {
+      auto_recover = 0,
+      manual_audit = 0,
+      late_notify = 0,
+      day1_sign_in = 0,
+    }
     local totalStaleRejections = 0
+    local unknownAfterCommitTriggered = 0
 
     for permIndex = 1, #permutations do
       local perm = permutations[permIndex]
@@ -375,6 +407,10 @@ describe("M4-A2 300 钻石 720 组补发重放离线矩阵", function()
         assert.is_not_nil(outcome.winningChannel, "必须由三路之一完成第 2 笔入账")
         byWinningChannel[outcome.winningChannel] = byWinningChannel[outcome.winningChannel] + 1
         totalStaleRejections = totalStaleRejections + outcome.staleRejections
+        unknownAfterCommitTriggered = unknownAfterCommitTriggered + outcome.unknownAfterCommitTriggered
+        if outcome.unknownAfterCommitAction ~= nil then
+          unknownByAction[outcome.unknownAfterCommitAction] = unknownByAction[outcome.unknownAfterCommitAction] + 1
+        end
       end
     end
 
@@ -388,5 +424,12 @@ describe("M4-A2 300 钻石 720 组补发重放离线矩阵", function()
       late_notify = 240,
     }, byWinningChannel)
     assert.are.equal(1080, totalStaleRejections)
+    assert.are.equal(240, unknownAfterCommitTriggered)
+    assert.are.same({
+      auto_recover = 60,
+      manual_audit = 60,
+      late_notify = 60,
+      day1_sign_in = 60,
+    }, unknownByAction)
   end)
 end)
