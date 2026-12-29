@@ -1,6 +1,6 @@
 # se-cannon100
 
-蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。工程环境、宿主绑定与命令见 `README.md`，当前里程碑、实测范围与待验项见 `docs/roadmap.md`，代码审查标准与阻断条件见 `CODING_STANDARD.md`。
+蛋仔派对世界版（SE）《百人海战大乱斗》的地图 Lua 仓库。工程环境、宿主绑定与命令见 `README.md`，当前里程碑、实测范围与待验项见 `docs/roadmap.md`，编写代码与测试、删改契约守卫或执行代码审查时读 `CODING_STANDARD.md`。
 
 ## 验证
 

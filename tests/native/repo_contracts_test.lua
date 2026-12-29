@@ -42,7 +42,7 @@ local SANDBOX_LIBS = { os = true, io = true, package = true, debug = true }
 local FORBIDDEN = { client = { server = true }, server = { client = true },
   common = { client = true, server = true, EggyAPI = true, EggyEditorAPI = true } }
 
--- 复用 tools.arch_policy.scan 唯一词法器（JUD-1），校验静态跨层依赖、pcall/xpcall 与沙箱库调用。
+-- 复用 tools.arch_policy.scan 唯一词法器，校验静态跨层依赖、pcall/xpcall 与沙箱库调用。
 local function dependency_violations(path, src, hits)
   local realm = path:match("^([^/]+)/")
   local runtime = FORBIDDEN[realm]
