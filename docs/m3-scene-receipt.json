@@ -1,0 +1,143 @@
+{
+  "issue": 75,
+  "date": "2026-12-29",
+  "scope": "绑定草稿，SE 空闲编辑态",
+  "rawDirectory": "75-scene/",
+  "initial": {
+    "roots": 9,
+    "objects": 511,
+    "prefabs": 92,
+    "dirty": false
+  },
+  "applied": {
+    "roots": 16,
+    "objects": 2126,
+    "prefabs": 92,
+    "originalObjectDiff": 0,
+    "originalPrefabDiff": 0,
+    "addedIslands": 4,
+    "addedHarbors": 3,
+    "temporaryRoots": 0,
+    "temporaryObjects": 0,
+    "spawnCount": 2,
+    "spawnCapacity": [1, 1],
+    "addedRoots": ["中央宝箱岛", "左上宝箱岛", "左下宝箱岛", "右下宝箱岛", "harbor_north", "harbor_south", "harbor_west"]
+  },
+  "repeatedApply": {
+    "island_center": {
+      "created": 0
+    },
+    "harbor_north": {
+      "created": 0
+    }
+  },
+  "save": {
+    "success": true,
+    "dirty": false
+  },
+  "reopen": {
+    "firstAttempt": "MAP_REOPEN_START_FAILED",
+    "recoveredBy": "确认原进程退出后，由已登录账号实例按同一草稿键重开，三次 MAP_CHILD_EXITED 后第四次就绪",
+    "newProcess": true,
+    "sameBinding": true,
+    "idle": true,
+    "editMode": true,
+    "inGameRuntime": false,
+    "dirty": false,
+    "roots": 16,
+    "objects": 2126,
+    "prefabs": 92,
+    "poses": 31,
+    "sampleChecks": 26,
+    "sceneChecks": 112,
+    "diff": {
+      "roots": 0,
+      "objects": 0,
+      "prefabs": 0,
+      "poses": 0,
+      "sampleChecks": 0,
+      "sceneChecks": 0
+    },
+    "codeDiff": {
+      "differs": 0,
+      "only-local": 0,
+      "only-on-map": 0
+    },
+    "evidence": ["Snapshot.json", "Verify-compared.json", "verify-4.log"]
+  },
+  "geometry": {
+    "source": "common/domain/sea_map.lua",
+    "islands": 5,
+    "harbors": 4,
+    "chestAnchors": 5,
+    "staticChests": 0,
+    "islandTrees": 40,
+    "harborTrees": 80,
+    "staticRocks": 49,
+    "staticTrunkSegments": 600,
+    "nonBlockingDecor": 355,
+    "wallCount": 16,
+    "wallKind": "RenderUnit",
+    "wallMesh": 50258,
+    "wallBodyFields": "BodyType、PhysicsMeshId、PhysicsActive、CanCollide、CanQuery 均为 nil",
+    "gate": {
+      "span": 25.455844,
+      "visualHeight": 6.4,
+      "minLeft": 5.03047,
+      "minRight": 5.03047,
+      "minWidth": 10.06093,
+      "shipTier": 7,
+      "streak": 10,
+      "rulerShipWidthApprox": 3,
+      "hullWidth": 3.663086,
+      "shoreBufferPerSide": 0.5,
+      "betweenShips": 0.2,
+      "twoHullWidthRequired": 8.526171,
+      "steeringRadius": 2.861786,
+      "twoSweepWidthRequired": 12.647142,
+      "twoSweepPassageVerified": false
+    },
+    "routes": {
+      "count": 20,
+      "straightCrossesHomeShore": 12,
+      "straightMissesGateOpening": 8,
+      "nonTargetIslandOrHarborIntersections": 0,
+      "waypoints": "港心、最近门心、法向外移 12、目标近侧半径 36",
+      "obstacles": 649,
+      "hullReach": 4.531105,
+      "minClearance": 0.49936,
+      "straightFarGateOffset": 9.790709,
+      "straightOtherIslandClearanceAfterHull": 47.62,
+      "straightOtherIslandExclusionRadius": 24,
+      "straightOtherHarborClearanceAfterHull": 62.329
+    },
+    "shots": {
+      "origins": 15,
+      "minClearanceByPoint": [0.444, 0.444, 3.754],
+      "samplesPerArc": 201,
+      "projectileRadius": 0.1,
+      "minTrunkGapByPoint": [1.513, 1.955, -0.447],
+      "clearArcs": 10,
+      "blockedControls": 5,
+      "control": "第七棵树的第三段",
+      "order": ["甲", "乙", "遮挡点"]
+    }
+  },
+  "editorScreenshots": {
+    "root": "75-scene/tmp/",
+    "ruler": {
+      "preset": 106301,
+      "unitSize": [1, 1, 1],
+      "countPerStation": 9
+    },
+    "views": ["front", "side", "top"],
+    "harborDetail": ["gate", "seam"],
+    "islands": ["island_center", "island_northwest", "island_northeast", "island_southwest", "island_southeast"],
+    "harbors": ["harbor_north", "harbor_south", "harbor_west", "harbor_east"],
+    "ship": "ship",
+    "overview": "final",
+    "additionalViews": ["center-clear", "east-wide", "overview"],
+    "count": 56
+  },
+  "followUp": "由 #79 实测 20 条航路、16 门双船交会、斜入、贴礁掉头、实弹与中央岛原大地板显示。"
+}
