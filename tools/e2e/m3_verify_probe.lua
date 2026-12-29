@@ -182,7 +182,7 @@ local function ready_ticket(parent, current)
   return "M3_READY parent=" .. parent .. " entry=" .. current.entryId .. " voyage=" .. current.voyageId
 end
 
-local function check_client(main, run, hull, log, listen, finish)
+local function check_client(main, run, hull, states, log, listen, finish)
   local sync = main.runtime.syncState
   local snapshot = sync.currentSnapshot
   assert(sync.recoveryStatus == "ready" and snapshot and snapshot.controllable
@@ -195,7 +195,6 @@ local function check_client(main, run, hull, log, listen, finish)
   log("CASE", "id=first_screen hud=" .. hud.Name .. " floor_visible=" .. tostring(floor.ModelVisible))
   assert(floor.ModelVisible == false, "floor_visible")
   local pending = load_images(listen, log, main.m3Verify)
-  local states = hull_cases()
   local index, idleSeconds = 1, 0
   listen(run.Heartbeat, function(dt)
     idleSeconds = idleSeconds + dt
@@ -214,7 +213,7 @@ local function check_client(main, run, hull, log, listen, finish)
   end)
 end
 
-function verify.start(side, scope, parent, hull)
+function verify.start(side, scope, parent, hull, hullFrom, hullTo)
   local run = game:GetService("RunService")
   assert(run:IsStudio() and ((side == "server" and run:IsServer()) or (side == "client" and run:IsClient())), "仅限 Studio 对应端")
   local main = require(side == "server" and "server.main" or "client.main")
@@ -258,7 +257,8 @@ function verify.start(side, scope, parent, hull)
   local ok, result = pcall(function()
     if side == "client" then
       state.stop = function() finish(false) end
-      check_client(main, run, hull, log, listen, finish)
+      local states = { table.unpack(hull_cases(), hullFrom, hullTo) }
+      check_client(main, run, hull, states, log, listen, finish)
       return state.status
     end
     local player = player_session(main, scope)
