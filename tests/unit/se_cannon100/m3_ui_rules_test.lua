@@ -99,6 +99,7 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
   end)
 
   it("#79 正常入口的赏格前五与货币条避开系统控件、默认商城和奖励区", function()
+    assert.is_true(hud_layout.compute_layout(1280, 720).topLevel.top5Bounty.bottom <= 720 / 2)
     -- 1185×889 首帧中的占用范围，坐标从左上角起算。
     local leftControls = { x = 0, y = 0, right = 244, bottom = 113 }
     local mall = { x = 29, y = 198, right = 82, bottom = 251 }

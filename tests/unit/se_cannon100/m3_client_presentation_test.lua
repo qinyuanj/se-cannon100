@@ -200,6 +200,30 @@ describe("M3 客户端表现", function()
     s.runtime:stop()
   end)
 
+  it("#79 统计模式避开系统日志，页签和活动按钮用浅底深字", function()
+    local s = scene.start(1280, 720)
+    node(s, "btn_entryStats").OnClicked:Fire()
+    local live = node(s, "btn_statsModeRealtime")
+    local history = node(s, "btn_statsModeHistory")
+    assert.is_true(scene.screen_position(live).x - live.Size.x / 2 > 232)
+    local gold, cyan = { 255, 210, 87, 255 }, { 110, 215, 255, 255 }
+    assert.are.same(gold, live.ButtonNormalColor)
+    assert.are.same(cyan, history.ButtonNormalColor)
+    history.OnClicked:Fire()
+    assert.are.same(cyan, live.ButtonNormalColor)
+    assert.are.same(gold, history.ButtonNormalColor)
+    node(s, "btn_statsClose").OnClicked:Fire()
+    node(s, "btn_entryActivity").OnClicked:Fire()
+    for _, name in ipairs({ "btn_statsModeRealtime", "btn_statsTab_1", "btn_statsClose",
+        "btn_activityRefresh", "btn_activityClose", "btn_dailyShare", "btn_signInDay_2" }) do
+      assert.are.same({ 8, 28, 46, 255 }, node(s, name).ButtonTextColor, name)
+    end
+    local day = node(s, "btn_signInDay_2")
+    assert.is_true(day.Disabled)
+    assert.are.same({ 169, 194, 220, 255 }, day.ButtonDisableColor)
+    s.runtime:stop()
+  end)
+
   it("三档主屏显示精确进位，五入口通往已有三类商店与十款皮肤", function()
     for _, width in ipairs({ 1280, 1920, 2560 }) do
       local s = scene.start(width, width * 9 / 16)

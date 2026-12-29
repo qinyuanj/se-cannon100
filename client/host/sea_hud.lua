@@ -81,8 +81,6 @@ local function build_entries(self, root)
     local entries = ui:rect(root, "EUILayout", rect)
     for _, entry in ipairs(ui.geometry.entries) do
         local button = ui:button_rect(entries, entry, rect, entry.label, function() self:enter(entry.id) end)
-        button.ButtonNormalColor = ui.hud.colors.cyan
-        button.ButtonTextColor = ui.colors.BG_SEA_DEEP
         if entry.id == "activity" then
             self.badge = ui:label(button, "label_activityBadge", 110, 0, 32, 28, "", 20, ui.colors.ACCENT_RED)
         end
@@ -127,7 +125,6 @@ local function build_actions(self, root)
         local current = shop_view.get_item_view(shop.viewState, catalog.BUSINESS_IDS.AUTO_AIM)
         shop:request_toggle_auto_aim(not current.autoAimEnabled)
     end)
-    self.aim.ButtonDisableColor = ui.colors.TXT_SECONDARY
     self.aimState = ui:label(self.aim, "label_autoAimState", 0, 0, 104, 56, "自瞄未解锁", 18, ui.colors.BG_SEA_DEEP)
     self.sprint = ui:button_rect(cluster, actions.sprint, frame, "", function()
         ui.hud:_interrupt_input()
