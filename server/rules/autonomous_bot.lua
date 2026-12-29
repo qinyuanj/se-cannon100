@@ -4,7 +4,7 @@ local constants = require("common.core.constants")
 local route_config = require("common.domain.route_config")
 local ballistics = require("common.domain.ballistics")
 local combat_protocol = require("common.protocol.combat_protocol")
-local harbor_geometry = require("common.domain.harbor_geometry")
+local geometry = require("server.rules.combat_geometry")
 local ship_stats = require("common.domain.ship_stats")
 local weapons = require("common.domain.weapons")
 local continuous_effects = require("server.rules.continuous_effects")
@@ -192,6 +192,17 @@ end
 
 function autonomous_bot.build_obstacles(scene)
   local obstacles = {}
+  if scene and scene.harbors and scene.islands then
+    for _, island in ipairs(scene.islands) do
+      obstacles[#obstacles + 1] = { name = island.id, x = island.center.x, z = island.center.z,
+        radius = autonomous_bot.LIMITS.ISLAND_NAV_RADIUS_METERS }
+    end
+    for _, harbor in ipairs(scene.harbors) do
+      obstacles[#obstacles + 1] = { name = harbor.id, x = harbor.center.x, z = harbor.center.z,
+        radius = autonomous_bot.LIMITS.HARBOR_NAV_RADIUS_METERS }
+    end
+    return obstacles
+  end
   local island = island_center(scene)
   if island then
     obstacles[#obstacles + 1] = {
@@ -569,12 +580,12 @@ local function nearest_object(items, origin, keepId)
 end
 
 local function enemy_list(snapshot)
-  local harbor = snapshot.scene and snapshot.scene.harbor or nil
+  local scene = snapshot.scene
   local function attackable(enemy)
     return type(enemy) == "table" and (not enemy.voyageId or enemy.voyageId ~= snapshot.voyageId)
       and (enemy.hp or 1) > 0 and point_valid(enemy.position)
       and not continuous_effects.is_shielded(enemy, snapshot.now)
-      and not (harbor and harbor_geometry.in_harbor(harbor, enemy.position))
+      and not (scene and geometry.in_harbor(scene, enemy.position))
   end
   if type(snapshot.enemies) == "table" then
     local list = {}
@@ -769,7 +780,14 @@ end
 
 local function step_chest(state, snapshot, chest, nowSeconds)
   local fields = target_fields("chest", chest.id)
-  local candidates = autonomous_bot.safe_shot_candidates(snapshot.scene, snapshot.combat, nowSeconds)
+  local scene = snapshot.scene
+  for _, island in ipairs(scene.islands or {}) do
+    if island.chest and distance_2d(island.chest, chest.object.position) <= EPSILON then
+      scene = { island = island, sea = scene.sea }
+      break
+    end
+  end
+  local candidates = autonomous_bot.safe_shot_candidates(scene, snapshot.combat, nowSeconds)
   local candidate = choose_chest_shot(candidates, snapshot.pose.position)
   if not candidate then
     fields.reason = "no_safe_shot"
@@ -886,8 +904,16 @@ local function step_bottle(state, snapshot, bottle)
   return base_plan(state, snapshot, autonomous_bot.PHASES.SAILING_BOTTLE, "stop", fields)
 end
 
+local function departure_route(port, position)
+  local center = port.center
+  local east, north = position.x > center.x, position.z > center.z
+  local gate = port.gates[east and (north and 2 or 3) or (north and 1 or 4)]
+  local middle = geometry.gate_center(gate)
+  return { middle, { x = 2 * middle.x - center.x, z = 2 * middle.z - center.z } }
+end
+
 local function step_departure(state, snapshot, nowSeconds)
-  local approach = route_config.get_approach()
+  local approach = state.departure or route_config.get_approach()
   local limit = math.min(autonomous_bot.LIMITS.DEPART_LEG_COUNT, #approach)
   if state.harborDetour then
     local waypoint = state.harborDetour
@@ -961,11 +987,12 @@ function autonomous_bot.step(state, snapshot, nowSeconds)
     local previousVoyage = state.voyageId
     local approach = route_config.get_approach()
     state.voyageId = snapshot.voyageId
-    state.harborLeg = harbor_geometry.in_harbor(scene.harbor, pose.position) and 1
-      or (autonomous_bot.LIMITS.DEPART_LEG_COUNT + 1)
+    local port = geometry.harbor_at(scene, pose.position)
+    state.departure = port and scene.harbors and departure_route(port, pose.position)
+    state.harborLeg = port and 1 or (autonomous_bot.LIMITS.DEPART_LEG_COUNT + 1)
     state.harborDetour = nil
     local harbor = harbor_center(scene.harbor)
-    if state.harborLeg == 1 and harbor
+    if not state.departure and state.harborLeg == 1 and harbor
       and pose.position.x >= harbor.x - EPSILON and point_valid(approach[2]) then
       -- 东侧泊位正西是另一泊位：先沿本侧北出到第二检查点纬度，再西行并入出港线。
       state.harborDetour = {

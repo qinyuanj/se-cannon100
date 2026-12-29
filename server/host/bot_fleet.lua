@@ -1,7 +1,7 @@
 local constants = require("common.core.constants")
 local combat = require("common.protocol.combat_protocol")
 local weapons = require("common.domain.weapons")
-local geometry = require("common.domain.harbor_geometry")
+local geometry = require("server.rules.combat_geometry")
 local registry = require("server.rules.session_registry")
 local local_bot = require("server.rules.local_bot")
 local datastore_governor = require("server.rules.datastore_governor")
@@ -18,10 +18,16 @@ local FIRST_CHOICE_TIMEOUT_SECONDS = 30
 
 -- 每道门外从远到近逐排停船，最内侧的转弯航道最后才占用。
 local function course(batch, position)
-  local harbor = batch.runner.runtime.registry.harbor
+  local reg = batch.runner.runtime.registry
+  local harbor = geometry.harbor_at(reg.scene or reg.harbor, position) or reg.harbor
+  local directions = batch.lanes[harbor]
+  if not directions then
+    directions = { west = { north = 1, south = 0 }, east = { north = 0, south = 0 } }
+    batch.lanes[harbor] = directions
+  end
   local center = harbor.center
   local east = position.x > center.x
-  local lanes = east and batch.east or batch.west
+  local lanes = east and directions.east or directions.west
   local north = lanes.north <= lanes.south
   local lane = north and "north" or "south"
   local index = lanes[lane]
@@ -33,7 +39,7 @@ local function course(batch, position)
   local row = OUTER_METERS - math.floor(index / GRID_SIDE) * SPACING_METERS
   local column = OUTER_METERS - index % GRID_SIDE * SPACING_METERS
   return {
-    { x = (gate.a.x + gate.b.x) / 2, z = (gate.a.z + gate.b.z) / 2 },
+    geometry.gate_center(gate),
     offset(INNER_METERS, INNER_METERS), offset(INNER_METERS, row), offset(column, row),
   }
 end
@@ -47,14 +53,14 @@ function fleet.start(runner, size)
   local sessions = registry.list_active_sessions(reg)
   local player = sessions[1]
   if #sessions ~= 1 or player.actorKind ~= constants.ACTOR_KINDS.PLAYER
-    or not player.shipPosition or geometry.in_harbor(reg.harbor, player.shipPosition) then
+    or not player.shipPosition or geometry.in_harbor(reg.scene or reg.harbor, player.shipPosition) then
     return nil, "player_not_outside"
   end
   local release = registry.open_bot_slots(reg, size)
   if not release then return nil, "capacity_unavailable" end
   return setmetatable({
     runner = runner, release = release, size = size, boats = {}, phase = "sailing",
-    west = { north = 1, south = 0 }, east = { north = 0, south = 0 },
+    lanes = {},
   }, fleet)
 end
 
@@ -92,7 +98,7 @@ function fleet:step(now)
     local session = reg.sessionsByAccount[boat.key]
     assert(session and session.recoveryStatus ~= constants.RECOVERY_STATUS.FAILED, boat.key)
     if not boat.arrived then
-      if not session.shipPosition or geometry.in_harbor(reg.harbor, session.shipPosition) then
+      if not session.shipPosition or geometry.in_harbor(reg.scene or reg.harbor, session.shipPosition) then
         canSpawn = false
       end
       if session.shipPosition then

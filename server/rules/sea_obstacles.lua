@@ -97,7 +97,7 @@ function sea_obstacles.in_any_harbor(obstacles, position, margin)
   end
   local clearance = margin or 0
   assert(is_non_negative(clearance), "margin must be a finite non-negative number")
-  local harbors = obstacles.harbors or {}
+  local harbors = obstacles.harbors or { obstacles.harbor }
   for index = 1, #harbors do
     local harbor = harbors[index]
     if inside_harbor_or_margin(harbor, position.x, position.z, clearance) then
@@ -144,11 +144,12 @@ function sea_obstacles.valid_bottle_position(obstacles, position, radius)
   return not sea_obstacles.in_any_harbor(obstacles, position, edge)
 end
 
-function sea_obstacles.valid_drift_position(obstacles, position, others)
+function sea_obstacles.valid_drift_position(obstacles, position, others, reach)
   if type(position) ~= "table" or not is_finite(position.x) or not is_finite(position.z) then
     return false
   end
-  local hull = sea_obstacles.HULL_RADIUS + (sea_obstacles.SHIP_BUFFER / 2)
+  reach = reach or sea_obstacles.HULL_RADIUS
+  local hull = reach + (sea_obstacles.SHIP_BUFFER / 2)
   if not within_sea(obstacles.sea, position.x, position.z, hull) then
     return false
   end
@@ -159,14 +160,13 @@ function sea_obstacles.valid_drift_position(obstacles, position, others)
   if sea_obstacles.in_any_harbor(obstacles, position, harborMargin) then
     return false
   end
-  local minimum = 2 * sea_obstacles.HULL_RADIUS + sea_obstacles.SHIP_BUFFER
-  local minimumSquared = minimum * minimum
   for index = 1, #(others or {}) do
     local other = others[index]
     if other and is_finite(other.x) and is_finite(other.z) then
       local dx = position.x - other.x
       local dz = position.z - other.z
-      if dx * dx + dz * dz < minimumSquared then
+      local minimum = reach + (other.reach or sea_obstacles.HULL_RADIUS) + sea_obstacles.SHIP_BUFFER
+      if dx * dx + dz * dz < minimum * minimum then
         return false
       end
     end

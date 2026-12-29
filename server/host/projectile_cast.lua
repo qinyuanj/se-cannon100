@@ -25,9 +25,14 @@ function projectile_cast.new(scene)
   local physics = game:GetService("PhysicsService")
   local params = RaycastParams.New()
   params.FilterType = Enums.RaycastFilterType.Include
-  local island = assert(world:FindFirstChild(scene.island.name), "缺少宝箱岛")
-  local harbor = assert(world:FindFirstChild("harbor_east"), "缺少东港")
-  local roots = { island, harbor }
+  local roots = {}
+  for _, island in ipairs(scene.islands or { scene.island }) do
+    roots[#roots + 1] = assert(world:FindFirstChild(island.name), "缺少宝箱岛 " .. island.name)
+  end
+  for _, harbor in ipairs(scene.harbors or { scene.harbor }) do
+    local id = harbor.id or "harbor_east"
+    roots[#roots + 1] = assert(world:FindFirstChild(id), "缺少避风港 " .. id)
+  end
   params.FilterDescendantsInstances = roots
 
   local function sweep(from, to, radius)
