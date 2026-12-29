@@ -156,7 +156,7 @@ datastore_bridge.open_se_datastore_handle = open_se_datastore_handle
 
 function datastore_bridge.new(config)
   local cfg = type(config) == "table" and config or {}
-  local context = boot_context.resolve(cfg.bootContext, cfg.game or game)
+  local context = boot_context.resolve(cfg.bootContext, cfg.game)
   local trusted = boot_context.trusted_identity(context)
   local contextHostIdentity = trusted and trusted.hostIdentity or "unknown"
   local contextIsStudio = nil
@@ -619,6 +619,9 @@ local function receipt_profile(result)
 end
 
 function BridgeMethods:_record_leave_save_receipt(accountKey, result)
+  if self.store == nil or self.store.persistent ~= true then
+    return
+  end
   if type(accountKey) ~= "string" or type(result) ~= "table" then
     return
   end
@@ -642,6 +645,9 @@ function BridgeMethods:_record_leave_save_receipt(accountKey, result)
 end
 
 function BridgeMethods:was_death_persisted(accountKey, deathId)
+  if self.store == nil or self.store.persistent ~= true then
+    return false
+  end
   if type(accountKey) ~= "string" or type(deathId) ~= "string" then
     return false
   end
@@ -903,7 +909,9 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
       local failure = priorFailure or finish(cleanup, beforeRelease)
       local result = release_with_retry(self, taskInfo, failure)
       if type(result) == "table" then
-        self.leaveSaveReceipts[taskInfo.taskKey] = result
+        if self.store ~= nil and self.store.persistent == true then
+          self.leaveSaveReceipts[taskInfo.taskKey] = result
+        end
         self:_record_leave_save_receipt(cleanup.accountKey, result)
       end
       self.inFlightSaveTasks[taskInfo.taskKey] = nil
@@ -1016,7 +1024,9 @@ function BridgeMethods:bind_to_close(runtimeInstance)
         if task.taskKey ~= self.store:leave_task_key(task.accountKey, task.entryId) then
           local result = self.store:run_leave_save_task(task.taskKey, self:_now())
           if type(result) == "table" then
-            self.leaveSaveReceipts[task.taskKey] = result
+            if self.store ~= nil and self.store.persistent == true then
+              self.leaveSaveReceipts[task.taskKey] = result
+            end
             self:_record_leave_save_receipt(task.accountKey, result)
           end
           return result

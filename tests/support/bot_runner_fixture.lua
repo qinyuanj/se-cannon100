@@ -17,9 +17,13 @@ local function load_map_modules(gameObject)
     print = function() end,
   }, { __index = _G })
   local utils = assert(loadfile("server/host/host_utils.lua", "t", env))()
+  local boot_context = assert(loadfile("server/host/boot_context.lua", "t", env))()
   env.require = function(name)
     if name == "server.host.host_utils" then
       return utils
+    end
+    if name == "server.host.boot_context" then
+      return boot_context
     end
     return require(name)
   end

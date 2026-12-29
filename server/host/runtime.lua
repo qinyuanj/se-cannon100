@@ -70,7 +70,7 @@ end
 
 function runtime.start(hooks, bootContextInput)
   local activeHooks = type(hooks) == "table" and hooks or {}
-  local context = boot_context.resolve(bootContextInput or activeHooks.bootContext, activeHooks.game or game)
+  local context = boot_context.resolve(bootContextInput or activeHooks.bootContext, activeHooks.game)
   local trustedIdentity = boot_context.trusted_identity(context)
   local world = context.world
   local playersService = context:get_service("Players")
@@ -135,28 +135,36 @@ function runtime.start(hooks, bootContextInput)
   local revival = progression and progression.revival
   local fighting = activeHooks.combat and battle.new(activeHooks.combat)
   local loot = progression and fighting and fighting.pickups and pickup_flow.new(progression)
-  local function pending_death_persisted(record, deathId)
+  local function pending_death_persistence(record, deathId)
     local bridge = progression and progression.bridge
-    if bridge ~= nil and type(bridge.was_death_persisted) == "function"
-      and record.accountKey and bridge:was_death_persisted(record.accountKey, deathId) then
-      return true
-    end
     local store = bridge and bridge.store
-    if store ~= nil and type(store.get_active_lease) == "function" and record.accountKey then
-      local lease = store:get_active_lease(record.accountKey)
-      local profile = lease and lease.profile
-      if type(profile) == "table" then
-        if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
-          return true
-        end
-        for _, death in ipairs(profile.deathHistory or {}) do
-          if type(death) == "table" and death.deathId == deathId then
-            return true
+    local persistentStore = store ~= nil and store.persistent == true
+    if persistentStore and bridge ~= nil and type(bridge.was_death_persisted) == "function"
+      and record.accountKey and bridge:was_death_persisted(record.accountKey, deathId) then
+      return true, "leave_receipt", "persistent"
+    end
+    if persistentStore and record.accountKey then
+      local leavePending = type(store.has_pending_leave_task) == "function"
+        and store:has_pending_leave_task(record.accountKey, record.entryId)
+      if not leavePending and type(store.get_active_lease) == "function" then
+        local lease = store:get_active_lease(record.accountKey)
+        local profile = lease and lease.profile
+        if type(profile) == "table" then
+          if type(profile.pendingDeath) == "table" and profile.pendingDeath.deathId == deathId then
+            return true, "active_lease", "persistent"
+          end
+          for _, death in ipairs(profile.deathHistory or {}) do
+            if type(death) == "table" and death.deathId == deathId then
+              return true, "active_lease", "persistent"
+            end
           end
         end
       end
     end
-    return false
+    if store ~= nil and store.persistent ~= true then
+      return false, "local_snapshot_not_persistent", "local_snapshot"
+    end
+    return false, "death_persistence_unconfirmed", persistentStore and "persistent" or "unknown"
   end
   if fighting then
     activeHooks.onWeaponIntent = function(_, session, intent, now)
@@ -1353,7 +1361,7 @@ function runtime.start(hooks, bootContextInput)
     table.sort(deathIds)
     for _, deathId in ipairs(deathIds) do
       local record = pendingDeathTasks[deathId]
-      local persisted = pending_death_persisted(record, deathId)
+      local persisted, evidence, persistence = pending_death_persistence(record, deathId)
       local task = {
         taskId = record.taskId,
         kind = "pending_death",
@@ -1362,10 +1370,16 @@ function runtime.start(hooks, bootContextInput)
         entryId = record.entryId,
         voyageId = record.voyageId,
         acceptedAtSeconds = record.acceptedAtSeconds,
+        persistence = persistence,
+        evidence = evidence,
       }
       if persisted then
         task.status = "succeeded"
         task.reason = "persisted"
+        task.finishedAtSeconds = now
+      elseif persistence == "local_snapshot" then
+        task.status = "pending_review"
+        task.reason = "local_snapshot_not_persistent"
         task.finishedAtSeconds = now
       else
         task.status = "in_flight"
@@ -1391,8 +1405,22 @@ function runtime.start(hooks, bootContextInput)
     if not ledger then return nil end
     local now = type(nowSeconds) == "number" and nowSeconds or server_now()
     for _, task in ipairs(ledger.tasks) do
-      if task.kind == "pending_death" and task.status == "in_flight" then
-        if pending_death_persisted(task, task.deathId) then
+      if task.kind == "pending_death" and task.persistence == "local_snapshot" then
+        task.status = "pending_review"
+        task.reason = "local_snapshot_not_persistent"
+        task.evidence = "local_snapshot_not_persistent"
+        if task.finishedAtSeconds == nil then
+          task.finishedAtSeconds = now
+        end
+      elseif task.kind == "pending_death" and task.status == "in_flight" then
+        local persisted, evidence, persistence = pending_death_persistence(task, task.deathId)
+        task.persistence = persistence
+        task.evidence = evidence
+        if persistence == "local_snapshot" then
+          task.status = "pending_review"
+          task.reason = "local_snapshot_not_persistent"
+          task.evidence = "local_snapshot_not_persistent"
+        elseif persisted then
           task.status = "succeeded"
           task.reason = "persisted"
         else

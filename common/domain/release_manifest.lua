@@ -74,6 +74,12 @@ local FNV_PRIME = 16777619
 local FNV_MASK = 0xFFFFFFFF
 local MULTI_LEVEL_PROBE_QUARTERS = 20000
 local MULTI_LEVEL_FRACTION_NUMERATOR = 10
+local QUARTER_EDGE_PROBES = { 500, 600, 650, 700 }
+local QUARTER_EDGE_LEVELS = { 2, 5, 10, 20 }
+local QUARTER_EDGE_FRACTION_PROBES = {
+  { numerator = 1, denominator = 1, quarters = 600 },
+  { numerator = 13, denominator = 12, quarters = 650 },
+}
 
 local function fnv1a(text, seed)
   local hash = seed or FNV_OFFSET_BASIS
@@ -637,6 +643,37 @@ function release_manifest.collect_design_snapshot(sources)
         state = replayState,
         delta = replayDelta,
       },
+    }
+  end
+  for _, level in ipairs(QUARTER_EDGE_LEVELS) do
+    for _, quarters in ipairs(QUARTER_EDGE_PROBES) do
+      local value = { level = level, xpQuarters = 0, skills = {}, choices = {} }
+      local replayState, replayDelta = growth_rules.replay_penalty_xp(value, quarters, nil)
+      snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
+        kind = "quarterEdge",
+        level = level,
+        quarters = quarters,
+        input = copy_value(value),
+        grantXp = growth_rules.grant_xp(value, quarters, fixed_rng),
+        replay = {
+          state = replayState,
+          delta = replayDelta,
+        },
+      }
+    end
+  end
+  for _, probe in ipairs(QUARTER_EDGE_FRACTION_PROBES) do
+    local value = { level = 2, xpQuarters = 0, skills = {}, choices = {} }
+    snapshot.growth_behavior[#snapshot.growth_behavior + 1] = {
+      kind = "quarterEdgeFraction",
+      level = 2,
+      numerator = probe.numerator,
+      denominator = probe.denominator,
+      quarters = probe.quarters,
+      input = copy_value(value),
+      grantXpFraction = growth_rules.grant_xp_fraction(
+        value, probe.numerator, probe.denominator, fixed_rng
+      ),
     }
   end
   for _, skills in ipairs({ {}, { 1 }, { 1, 10, 23 }, { 1, 10, 23, 19, 20, 27 } }) do

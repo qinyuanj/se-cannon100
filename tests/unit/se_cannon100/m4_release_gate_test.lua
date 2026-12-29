@@ -487,6 +487,85 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     )
   end)
 
+  it("design 行为指纹覆盖 500–700 quarters 经验档，600/650 定向跨级变异即变化且不依赖 20000 探针", function()
+    local function copy_module(module)
+      local copy = {}
+      for key, value in pairs(module) do
+        copy[key] = value
+      end
+      return copy
+    end
+    local baseSnapshot = release_manifest.collect_design_snapshot()
+    local baseVersion = release_manifest.compute_design_version(baseSnapshot)
+    assert.are.equal(release_manifest.get_versions().design, baseVersion)
+
+    local quarterEdges = {}
+    local fractionLevels = {}
+    for _, probe in ipairs(baseSnapshot.growth_behavior) do
+      if probe.kind == "quarterEdge" then
+        quarterEdges[probe.level] = quarterEdges[probe.level] or {}
+        quarterEdges[probe.level][probe.quarters] = probe
+      elseif probe.kind == "quarterEdgeFraction" then
+        fractionLevels[probe.quarters] = probe
+      end
+    end
+    for _, level in ipairs({ 2, 5, 10, 20 }) do
+      assert.is_table(quarterEdges[level])
+      for _, quarters in ipairs({ 500, 600, 650, 700 }) do
+        assert.is_table(quarterEdges[level][quarters])
+      end
+    end
+    assert.is_true(quarterEdges[2][600].grantXp.ok)
+    assert.are.equal(3, quarterEdges[2][600].grantXp.growth.level)
+    assert.is_true(quarterEdges[2][650].grantXp.ok)
+    assert.are.equal(3, quarterEdges[2][650].grantXp.growth.level)
+    assert.is_true(fractionLevels[600].grantXpFraction.ok)
+    assert.are.equal(3, fractionLevels[600].grantXpFraction.growth.level)
+    assert.is_true(fractionLevels[650].grantXpFraction.ok)
+    assert.are.equal(3, fractionLevels[650].grantXpFraction.growth.level)
+
+    local customGrowth = copy_module(growth_rules)
+    customGrowth.grant_xp = function(value, quarters, rng, maxLevel)
+      local result = growth_rules.grant_xp(value, quarters, rng, maxLevel)
+      if math.type(quarters) == "integer" and quarters >= 500 and quarters <= 700
+        and type(result) == "table" and result.ok and type(result.growth) == "table"
+        and result.growth.level > value.level then
+        local changed = deep_copy(result)
+        local cap = maxLevel or growth_rules.MAX_LEVEL
+        local bumped = math.min(cap, changed.growth.level + 1)
+        if bumped > changed.growth.level then
+          changed.growth.level = bumped
+          changed.levelsGained = (changed.levelsGained or 0) + 1
+        end
+        return changed
+      end
+      return result
+    end
+    local mutatedSnapshot = release_manifest.collect_design_snapshot({ growth = customGrowth })
+    local mutatedVersion = release_manifest.compute_design_version(mutatedSnapshot)
+    assert.are_not.equal(baseVersion, mutatedVersion)
+    assert.are.equal(#baseSnapshot.growth_behavior, #mutatedSnapshot.growth_behavior)
+
+    local changedProbeCount = 0
+    local saw600, saw650 = false, false
+    for index, baseProbe in ipairs(baseSnapshot.growth_behavior) do
+      local mutatedProbe = mutatedSnapshot.growth_behavior[index]
+      if baseProbe.kind == "quarterEdge" and baseProbe.level == 2
+        and baseProbe.quarters >= 600 and baseProbe.quarters <= 700 then
+        assert.are_not.same(baseProbe.grantXp, mutatedProbe.grantXp)
+        assert.are.equal(baseProbe.grantXp.growth.level + 1, mutatedProbe.grantXp.growth.level)
+        changedProbeCount = changedProbeCount + 1
+        if baseProbe.quarters == 600 then saw600 = true end
+        if baseProbe.quarters == 650 then saw650 = true end
+      else
+        assert.are.same(baseProbe, mutatedProbe)
+      end
+    end
+    assert.is_true(saw600)
+    assert.is_true(saw650)
+    assert.are.equal(3, changedProbeCount)
+  end)
+
   it("营销/玩法/资产文档与场景回执摘要冻结：离线重算一致，聚合基线与回执实际值一致且纳入 preset 与 design", function()
     local function offline_digest(text)
       local normalized = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")

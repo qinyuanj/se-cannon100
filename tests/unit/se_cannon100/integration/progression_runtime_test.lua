@@ -29,6 +29,11 @@ local function start(seed, config)
     },
     print = function() end,
   }, { __index = _G })
+  local boot_context = assert(loadfile("server/host/boot_context.lua", "t", env))()
+  env.require = function(name)
+    if name == "server.host.boot_context" then return boot_context end
+    return require(name)
+  end
   local datastore_bridge = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
   local bridge = datastore_bridge.new({
     storage = cfg.storage or backendFixture:open_handle("progression", "test", "world"),
