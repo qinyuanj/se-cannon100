@@ -559,4 +559,40 @@ describe("M3 客户端表现", function()
     bus.client:stop()
     s.runtime:stop()
   end)
+
+  it("自测仅在 Studio 客户端主动注入，复测前五、弹位和弹窗后恢复主屏，重名报错", function()
+    local path = "client/test/ui/m3_ui_playtest.lua"
+    local run = { IsStudio = function() return false end }
+    local isolated = { game = { GetService = function(_, name)
+      assert.are.equal("RunService", name)
+      return run
+    end } }
+    assert.is_nil((assert(loadfile(path, "t", isolated))()))
+    run.IsStudio, run.IsClient = function() return true end, function() return false end
+    assert.is_nil((assert(loadfile(path, "t", isolated))()))
+
+    local s = scene.start()
+    local probe = assert(loadfile(path, "t", s.env))
+    local list = node(s, "list_top5Rows")
+    assert.is_true(list.Visible)
+    for _, visible in ipairs({ true, false }) do
+      list.Visible = visible
+      local result = probe()
+      assert.matches("%[TEST:END%] m3_ui_hud .*failed=0$", result)
+      assert.are.equal(visible, list.Visible)
+      assert.is_false(node(s, "mask_modalBackdrop").Visible)
+      assert.is_false(node(s, "panel_statsModal").Visible)
+      assert.is_false(node(s, "panel_activityModal").Visible)
+      assert.are.equal("refresh", last_request(s, "refresh").action)
+      assert.are.equal("close", last_request(s, "close").mode)
+    end
+    for _, msg in ipairs(s.messages) do assert.are_not.equal("sign_in", msg.action) end
+    local root = node(s, "panel_m3HudRoot")
+    s.world:CreateUnit("EUILayout", { Parent = root, Name = "panel_ammoBar" })
+    assert.matches("failed=[1-9]", probe())
+    s.runtime:stop()
+    assert.is_nil(s.screen:FindFirstChild("panel_m3HudRoot", true))
+    assert.are.equal(0, s.remote.OnClientEvent:listener_count())
+    assert.are.equal(0, s.services.RunService.Heartbeat:listener_count())
+  end)
 end)
