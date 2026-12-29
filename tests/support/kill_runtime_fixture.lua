@@ -56,6 +56,7 @@ local function start_two(seedProfile, previous, now, options)
     requiresRecovery = function() return true end,
   }
   hooks.onControlInput = opts.onControlInput
+  if opts.configureHooks then opts.configureHooks(bridge, hooks) end
   if previous then hooks = datastore_bridge.create_runtime_hooks(bridge, hooks) end
   bus = fixture.start(hooks, {}, nil, run)
   bus.now = now or bus.now

@@ -1,9 +1,38 @@
 local harbor_geometry = require("common.domain.harbor_geometry")
 
-local geometry = {
-  harbor_interval = harbor_geometry.harbor_interval,
-  in_harbor = harbor_geometry.in_harbor,
-}
+local geometry = {}
+
+-- 物理步的航程短于两港之间的间隔。跨港重定位时取航段首次触及的港口。
+function geometry.harbor_interval(scene, from, to)
+  if not scene.harbors then return harbor_geometry.harbor_interval(scene.harbor or scene, from, to) end
+  local enter, leave
+  for _, harbor in ipairs(scene.harbors) do
+    local first, last = harbor_geometry.harbor_interval(harbor, from, to)
+    if first and (not enter or first < enter) then
+      enter, leave = first, last
+    end
+  end
+  return enter, leave
+end
+
+function geometry.harbor_at(scene, point)
+  if not scene.harbors then
+    local harbor = scene.harbor or scene
+    if harbor.boundary and harbor_geometry.in_harbor(harbor, point) then return harbor end
+    return nil
+  end
+  for _, harbor in ipairs(scene.harbors) do
+    if harbor_geometry.in_harbor(harbor, point) then return harbor end
+  end
+end
+
+function geometry.in_harbor(scene, point)
+  return geometry.harbor_at(scene, point) ~= nil
+end
+
+function geometry.gate_center(gate)
+  return { x = (gate.a.x + gate.b.x) / 2, z = (gate.a.z + gate.b.z) / 2 }
+end
 
 local EPSILON = 1e-9
 local MAX_TURN_DEGREES = 1

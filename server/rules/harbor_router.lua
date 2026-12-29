@@ -268,7 +268,8 @@ function harbor_router.new(scene, opts)
   }
 end
 
-local function try_allocate(router, request, extraShips)
+-- 同步出船直接以在场舰船为准，包含已离开原港又从别处进港的舰船。
+function harbor_router.choose_berth(router, request, extraShips)
   local shipRadius, halfX, halfZ = hull_radius_from_request(request)
   local headingDeg = is_finite(request.headingDeg) and request.headingDeg or 0
   local count = #router.harbors
@@ -280,6 +281,11 @@ local function try_allocate(router, request, extraShips)
     local index = ((router.nextCursor - 1 + offset) % count) + 1
     local harborState = router.harbors[index]
     local load = harbor_load(harborState)
+    for _, ship in ipairs(extraShips or {}) do
+      if ship.position and harbor_geometry.in_harbor(harborState.harbor, ship.position) then
+        load = load + 1
+      end
+    end
     if load < bestLoad then
       local position = find_free_berth(harborState, shipRadius, halfX, halfZ, headingDeg, extraShips)
       if position then
@@ -294,8 +300,14 @@ local function try_allocate(router, request, extraShips)
     return nil
   end
 
-  local chosen = router.harbors[bestIndex]
   router.nextCursor = (bestIndex % count) + 1
+  return bestPosition, bestIndex, shipRadius, headingDeg
+end
+
+local function try_allocate(router, request, extraShips)
+  local bestPosition, bestIndex, shipRadius, headingDeg = harbor_router.choose_berth(router, request, extraShips)
+  if not bestIndex then return nil end
+  local chosen = router.harbors[bestIndex]
   router.reservationSeq = router.reservationSeq + 1
   local record = {
     reservationId = router.reservationSeq,
