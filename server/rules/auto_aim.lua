@@ -10,7 +10,7 @@ local continuous_effects = require("server.rules.continuous_effects")
 local auto_aim = {
   WEAPONS = { "cannon", "torpedo" },
 }
-local CANDIDATE_CELL_SIZE = 32
+local CANDIDATE_CELL_METERS = 32
 
 local function horizontal_distance_squared(first, second)
   local dx, dz = first.x - second.x, first.z - second.z
@@ -21,7 +21,7 @@ local function finite_number(value)
   return type(value) == "number" and value == value and value > -math.huge and value < math.huge
 end
 
--- 每步按舰位重建一次网格，每个射手的粗筛只触及射程覆盖到的邻近格。
+-- 索引只在当前仿真步内有效，船位变化后必须重建。
 function auto_aim.build_index(sessions)
   local cells = {}
   for _, candidate in ipairs(sessions or {}) do
@@ -29,7 +29,7 @@ function auto_aim.build_index(sessions)
     local x = type(position) == "table" and position.x or nil
     local z = type(position) == "table" and position.z or nil
     if finite_number(x) and finite_number(z) then
-      local cx, cz = math.floor(x / CANDIDATE_CELL_SIZE), math.floor(z / CANDIDATE_CELL_SIZE)
+      local cx, cz = math.floor(x / CANDIDATE_CELL_METERS), math.floor(z / CANDIDATE_CELL_METERS)
       local column = cells[cx]
       if not column then
         column = {}
@@ -47,7 +47,7 @@ function auto_aim.build_index(sessions)
 end
 
 local function nearby_sessions(index, position, radius)
-  local size = CANDIDATE_CELL_SIZE
+  local size = CANDIDATE_CELL_METERS
   local minX, maxX = math.floor((position.x - radius) / size), math.floor((position.x + radius) / size)
   local minZ, maxZ = math.floor((position.z - radius) / size), math.floor((position.z + radius) / size)
   local result = {}

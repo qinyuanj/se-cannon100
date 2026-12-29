@@ -410,8 +410,12 @@ try {
   }
   if ($smokeOk) { $report.phase = "logs" }
   Save-Report
-  $traceRes = Invoke-CliJson -CliArgs @("log", "trace", "--play-session", $session)
-  $latest = Invoke-CliRaw -CliArgs @("log", "latest", "--play-session", $session, "--level", "error")
+  $logArgs = @("--play-session", $session)
+  if ($case.invoke -eq "Invoke-M2Load") {
+    $logArgs += @("--log-path", (Resolve-M2SessionLog $stNow.log_file $session))
+  }
+  $traceRes = Invoke-CliJson -CliArgs (@("log", "trace") + $logArgs)
+  $latest = Invoke-CliRaw -CliArgs (@("log", "latest", "--level", "error") + $logArgs)
   $errLines = @()
   if (-not [string]::IsNullOrWhiteSpace($latest.Raw)) {
     $errLines = @(($latest.Raw -split "`r?`n") | Where-Object { $_ -match "\[error/" })
@@ -456,8 +460,12 @@ try {
         Invoke-CliJson -CliArgs @("play", "stop", "--wait-idle") | Out-Null
         $idle = Wait-EditorState -Target "idle" -TimeoutSec $PlayTimeoutSec
         $report.editor_state = $idle.editor_state
-        if ($checkExit) { Confirm-PlaytestExit $idle $stNow.log_file }
-        if ($Scenario) { Save-M1Log $stNow.log_file }
+        $logPath = $stNow.log_file
+        if ($case.invoke -eq "Invoke-M2Load") {
+          $logPath = Resolve-M2SessionLog $logPath $report.play_session
+        }
+        if ($checkExit) { Confirm-PlaytestExit $idle $logPath }
+        if ($Scenario) { Save-M1Log $logPath }
       } elseif ($Scenario) {
         throw "退出前会话已结束，无法确认本次完整日志"
       }
@@ -469,6 +477,16 @@ try {
   }
 }
 
+if ($FullTier -and $case.invoke -eq "Invoke-M2Load" -and $report.c3.passed -and !$report.cleanup_error) {
+  try {
+    Confirm-M2StudioFrames
+  } catch {
+    $report.all_passed = $false
+    $report.c3.passed = $false
+    $report.frameError = [string]$_
+    Write-Warning $report.frameError
+  }
+}
 if ($report.all_passed) { $report.phase = "complete" }
 Save-Report
 Write-Host "[M0] summary=$summaryPath all_passed=$($report.all_passed)"

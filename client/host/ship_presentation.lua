@@ -194,23 +194,19 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       if not shipRootUnit or not shipRootUnit.GetPivot or type(presetUri) ~= "string" or #presetUri == 0 then
         return nil
       end
-      local assetService = game:GetService("AssetService")
-      if not assetService or not assetService.LoadUnitAssetByData then
-        return nil
+      local root = context and context.preparedRoot
+      if not root then
+        local assetService = game:GetService("AssetService")
+        if not assetService or not assetService.LoadUnitAssetByData then return nil end
+        -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
+        local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
+        root = type(units) == "table" and units[1] or nil
+        if not root or not root.PivotTo then
+          destroy_unit_safely(root)
+          return nil
+        end
+        prepare_visual(root, uniformScale)
       end
-
-      -- 普通加载保留制作场景的子件世界坐标，而 ModelUnit 的初始枢轴在原点。
-      local units = assetService:LoadUnitAssetByData(presetUri, { Position = Vector3.New(0, 0, 0) })
-      if type(units) ~= "table" or #units == 0 then
-        return nil
-      end
-
-      local root = units[1]
-      if not root or not root.PivotTo then
-        destroy_unit_safely(root)
-        return nil
-      end
-      prepare_visual(root, uniformScale)
 
       root.Parent = shipRootUnit
       local localPivot = CFrame.New(offset.x or 0, offset.y or 0, offset.z or 0)
@@ -243,14 +239,23 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
       handle.rootUnit:PivotTo(shipPivot * handle.localPivot)
       handle.shipPivot = shipPivot
     end,
-    detach = function(handle, shipRootUnit)
+    detach = function(handle, shipRootUnit, staging)
       if not handle then
         return
       end
-      destroy_unit_safely(handle.rootUnit)
+      local root = handle.rootUnit
       if shipRootUnit then
         shipRootUnit.ModelVisible = handle.hullVisible
       end
+      if staging and root.Parent == shipRootUnit then
+        -- #93 七阶 242 个后代脱离世界再挂入耗时约 50 ms，同一世界内换父与挪位约 1 ms。
+        root.Parent = staging.parent
+        root:PivotTo(staging.pivot)
+      else
+        destroy_unit_safely(root)
+        root = nil
+      end
+      return root
     end,
   }
 end

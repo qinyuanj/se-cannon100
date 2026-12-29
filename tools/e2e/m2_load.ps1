@@ -55,12 +55,16 @@ function Assert-M2SteadyReadBudget {
   throw "单实连稳态读峰值（固定窗 $($steady.fixed60sPeakReads)，滚动窗 $($steady.rolling60sPeakReads)）超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
 }
 
-function Get-M2FrameWindows($Sample, $View) {
-  $windows = [ordered]@{ clock = "Heartbeat"; duration_clock = "World.GetServerTime" }
+function Get-M2FrameWindows($Sample, $View, [string]$DurationClock = "World.GetServerTime") {
+  $windows = [ordered]@{ clock = "Heartbeat"; duration_clock = $DurationClock }
   foreach ($phase in "sailing", "volley", "autoAim") {
     $window = [ordered]@{ status = "missing_bounds"; sample_count = $null; duration_s = $null; real_fps = $null }
     $windows[$phase] = $window
     if ($Sample.frameBounds -cnotmatch "(^|,)${phase}:") { continue }
+    if ($View.error) {
+      $window.status = $View.error
+      continue
+    }
     $window.status = "missing_receipt"
     if (!$View -or !$View["${phase}_status"] -or $null -eq $View["${phase}_count"] -or
         $null -eq $View["${phase}_seconds"]) { continue }
@@ -73,6 +77,51 @@ function Get-M2FrameWindows($Sample, $View) {
     $window.status = $View["${phase}_status"]
   }
   return $windows
+}
+
+function Assert-M2FrameWindows {
+  if (!$FullTier) { return }
+  foreach ($phase in "sailing", "volley", "autoAim") {
+    $window = $report.loadFrameWindows[$phase]
+    if ($window.status -ne "ok" -or !($window.real_fps -gt 0)) {
+      $report.c3.passed = $false
+      throw "满阶 $phase 帧率缺证，采样状态 $($window.status)"
+    }
+  }
+}
+
+# Studio 在约 10 MiB 时轮转。只拼接同局起点后的原文，仍需 CLI 验证运行号与完整性。
+function Resolve-M2SessionLog([string]$LogPath, [string]$Session) {
+  if (!(Test-Path -LiteralPath "$LogPath.old")) { return $LogPath }
+  $stamp = '(?m)^\[\d\d:\d\d:\d\d\.\d{3}\] '
+  $id = [regex]::Escape($Session) + '\r?$'
+  $start = $stamp + '\[info/editor\] playtest start, id=' + $id
+  $current = Get-Content -LiteralPath $LogPath -Raw -Encoding utf8
+  if ($current -cmatch $start) { return $LogPath }
+  $previous = Get-Content -LiteralPath "$LogPath.old" -Raw -Encoding utf8
+  $match = [regex]::Match($previous, $start)
+  if (!$match.Success) { return $LogPath }
+  $text = $previous.Substring($match.Index) + $current
+  $stop = [regex]::Match($text, $stamp + '\[info/client\] playtest stop, id=' + $id)
+  if ($stop.Success) { $text = $text.Substring(0, $stop.Index + $stop.Length) }
+  if ([regex]::Matches($text, $stamp + '\[info/editor\] playtest start, id=').Count -ne 1) {
+    return $LogPath
+  }
+  $combined = Join-Path $OutDir "play-session-rotated.log"
+  [IO.File]::WriteAllText($combined, $text)
+  return $combined
+}
+
+# 满阶用 Studio 同一份双端日志复算，保留客户端世界时钟的独立结果供排查校时。
+function Confirm-M2StudioFrames {
+  $report.loadWorldFrameWindows = $report.loadFrameWindows
+  $sample = ($report.c3.steps | Where-Object name -eq "firing").data
+  $log = Join-Path $OutDir "play.log"
+  $line = & lua "$PSScriptRoot/m2_studio_frames.lua" $log $sample.frameBounds $report.loadView.loggedFrames
+  if ($LASTEXITCODE -ne 0) { throw "无法复算 Studio 双端帧窗" }
+  $view = Read-ProbeFields $line M2_LOG
+  $report.loadFrameWindows = Get-M2FrameWindows $sample $view "Studio.log"
+  Assert-M2FrameWindows
 }
 
 function Read-M2View([string]$Method = "read", $Sample) {
@@ -99,6 +148,50 @@ function Save-M2Checkpoint([string]$Stage) {
   Write-Host "[M2] $Stage $($report.loadStages[$Stage])"
 }
 
+function Confirm-M2VolleyHit([string]$Hit) {
+  if ($Hit -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "受击标识异常" }
+  $receipt = Read-M2Load "read('$Hit')"
+  if ($receipt.volleyMatched -ne "true") { throw "首轮齐射双端命中不符 $Hit" }
+  $report.c3.volleyHit = $Hit
+}
+
+function Invoke-M2Steering([ValidateSet("W", "S")][string]$Key, $Before) {
+  $holdMs = 350
+  $positionToleranceMeters = 0.1
+  $directionX = if ($Key -eq "W") { -1 } else { 1 }
+  if (!$Before.playerX -or $Before.playerX -eq "none") { throw "操船前缺少实连船" }
+  Send-ShipInput $Key $holdMs
+  Wait-Duel {
+    $after = Read-M2Load
+    if ($after.phase -ne "firing" -or $after.stopReason -or $after.playerX -eq "none") {
+      throw "操船期间停火或实连船已离场"
+    }
+    if (([double]$after.playerX - [double]$Before.playerX) * $directionX -le $positionToleranceMeters) { return }
+    $client = Read-ShipPose client
+    if ([Math]::Abs([double]$after.playerX - [double]$client.x) -gt $positionToleranceMeters -or
+        [Math]::Abs([double]$after.playerZ - [double]$client.z) -gt $positionToleranceMeters) { return }
+    return [ordered]@{
+      key = $Key; milliseconds = $holdMs; steadySeconds = [double]$Before.steadySeconds
+      beforeX = $Before.playerX; beforeZ = $Before.playerZ; afterX = $after.playerX; afterZ = $after.playerZ
+      clientX = $client.x; clientZ = $client.z; autoHits = [int]$after.autoHits
+    }
+  } "交火期间 $Key 操船未取得同向位移和双端一致的船位"
+}
+
+function Confirm-M2Steering([int]$ForwardSeconds, [int]$ReverseSeconds) {
+  $report.c3.steering = @()
+  foreach ($step in @{ seconds = $ForwardSeconds; key = "W" }, @{ seconds = $ReverseSeconds; key = "S" }) {
+    $before = Wait-Duel {
+      $sample = Read-M2Load "firing()"
+      if ($sample.stopReason) { throw "操船前已停火 $($sample.stopReason)" }
+      if ([double]$sample.steadySeconds -ge $step.seconds) { return $sample }
+      Start-Sleep -Milliseconds 500
+    } "交火未达到 $($step.seconds) 秒操船检查点" 90
+    $report.c3.steering += Invoke-M2Steering $step.key $before
+    Save-Report
+  }
+}
+
 function Invoke-M2Load {
   $size = [int]$Scenario.Substring(4)
   $stableSeconds = if ($FullTier) { 60 } else { 12 }
@@ -119,8 +212,9 @@ function Invoke-M2Load {
     Read-M2Load | Out-Null
     Read-DuelProbe client m2_load_client | Out-Null
     $clientProbeLoaded = $true
+    if ($FullTier) { Read-M2View startLog | Out-Null }
     $report.loadWindows.departure = Read-M1Metrics $metricsHandle -Split
-    $started = Read-M2Load "start($size)"
+    $started = Read-M2Load "start($size,$(([bool]$FullTier).ToString().ToLowerInvariant()))"
     $formed = Wait-Duel {
       $sample = Read-M2Load
       if ($sample.phase -eq "formed") { return $sample }
@@ -135,16 +229,7 @@ function Invoke-M2Load {
     $report.loadWindows.sailing = Read-M1Metrics $metricsHandle -Split
     $volley = Read-M2Load "fire(true)"
     if ($FullTier) {
-      Send-ShipInput W 350
-      $moved = Read-M2Load
-      $report.c3.keyboard = [ordered]@{
-        key = "W"; milliseconds = 350
-        beforeX = $volley.playerX; beforeZ = $volley.playerZ
-        afterX = $moved.playerX; afterZ = $moved.playerZ
-      }
-      if ($moved.playerX -eq "none" -or [double]$moved.playerX -ge [double]$volley.playerX) {
-        throw "齐射后 W 键未推动实连船前进"
-      }
+      $report.c3.keyboard = Invoke-M2Steering W $volley
     }
     Save-C3Step volley $volley
     if ([int]$volley.volleyShips -ne $size -or [int]$volley.volleyPlayers -ne 1 -or
@@ -163,15 +248,15 @@ function Invoke-M2Load {
     if ($FullTier) {
       Move-C3Ship A 120 67
       Save-M2Checkpoint steeringComplete
+      # 八船局实连船与最近的对手互射，约 12 秒后首批沉船。在拍照前完成同一航次的两次操船。
+      if ($size -eq 8) { Confirm-M2Steering 3 6 }
     }
     $impact = Wait-Duel {
       $view = Read-M2View -Sample $aim
       if ([int]$view.damageTexts -gt 0 -and $view.sample -ne "none") { return $view }
     } "客户端缺少有效受击与飘字" 60
     Save-M2Checkpoint impactReceived
-    if ($impact.sample -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "受击标识异常" }
-    $matchHit = Read-M2Load "read('$($impact.sample)')"
-    if ($matchHit.matched -ne "true") { throw "双端命中不符 $($impact.sample)" }
+    Confirm-M2VolleyHit $impact.sample
     Save-M2Checkpoint impactMatched
     Save-C3Step impact $impact
     $impactTimeout = 60 + [Math]::Ceiling([double]$aim.aimWaitSeconds)
@@ -179,10 +264,14 @@ function Invoke-M2Load {
       $view = Read-M2View
       if ($view.latest -cnotmatch '^[a-zA-Z0-9_:{}.-]+$') { throw "自瞄受击标识异常" }
       $matchHit = Read-M2Load "read('$($view.latest)')"
-      if ($matchHit.autoMatched -eq "true") { return $view }
+      if ($matchHit.autoMatched -eq "true") {
+        $report.c3.autoHit = $view.latest
+        return $view
+      }
     } "缺少双端一致的自瞄命中" $impactTimeout
     Save-M2Checkpoint autoMatched
     Save-C3Step autoImpact $autoImpact
+    if ($FullTier -and $size -gt 8) { Confirm-M2Steering 15 45 }
     $firing = Wait-Duel {
       $sample = Read-M2Load "firing()"
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }
@@ -200,6 +289,7 @@ function Invoke-M2Load {
     }
     $firing.view = Read-M2View -Sample $firing
     Save-C3Step firing $firing
+    if ($FullTier -and $report.c3.steering.Count -ne 2) { throw "持续交火操船回执不完整" }
     if ([double]$firing.steadySeconds -le 0) { throw "没有有效自瞄交火窗口" }
     $rate = [double]$firing.steadyWrites * 60 / [double]$firing.steadySeconds
     $report.writeRate = [ordered]@{
@@ -237,7 +327,10 @@ function Invoke-M2Load {
         $closed = Wait-Duel {
           $sample = Read-M2Load
           $view = Read-M2View -Sample $frameSample
-          if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0") { $report.waitingPool = $view }
+          if ($view.idleCannon -ne "0" -or $view.idleTorpedo -ne "0" -or
+              $view.idleShips -ne "0" -or $view.idleEffects -ne "0") {
+            $report.waitingPool = $view
+          }
           if ($sample.cleaned -eq "true" -and $view.cleaned -eq "true") { return $sample }
           Save-Report
           Start-Sleep -Milliseconds 500
@@ -256,7 +349,9 @@ function Invoke-M2Load {
             $hit = $closed.view[$field]
             if ($hit -and $hit -ne "none" -and $hit -cmatch '^[a-zA-Z0-9_:{}.-]+$') {
               $checked = Read-M2Load "read('$hit')"
-              $report.lateHits[$field] = @{ matched = $checked.matched; autoMatched = $checked.autoMatched }
+              $report.lateHits[$field] = @{
+                matched = $checked.matched; volleyMatched = $checked.volleyMatched; autoMatched = $checked.autoMatched
+              }
             }
           }
           $report.load = $closed

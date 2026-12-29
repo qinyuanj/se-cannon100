@@ -1,7 +1,7 @@
 local signal = require("tests.support.ordered_signal")
 local seam = require("tools.seam")
 
-local function client()
+local function client(sink)
   local heartbeat, serverTime, previousTime = signal(), 0, 0
   local services = {
     RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = heartbeat },
@@ -12,14 +12,15 @@ local function client()
     runtime = { banner = { runId = "client" }, hooks = {} },
     combatHud = { vfx = { get_debug = function()
       return {
-        activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0,
-        idleCannon = 0, idleTorpedo = 0, wakeEffectCount = 0, shieldEffectCount = 0,
+        activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0, pendingDestroy = 0,
+        idleCannon = 0, idleTorpedo = 0, idleShips = 0, idleEffects = 0, wakeEffectCount = 0, shieldEffectCount = 0,
         stats = { spawnedProjectiles = 0, removedProjectiles = 0, damageTexts = 0,
           impacts = 0, duplicateHitsIgnored = 0, sinkSounds = 0 },
       }
     end } },
   }
   local env = setmetatable({
+    print = sink or print,
     game = { GetService = function(_, name) return services[name] end },
     require = function() return main end,
   }, { __index = _G })
@@ -38,6 +39,70 @@ local function client()
 end
 
 describe("负载客户端真实帧率", function()
+  it("Studio 同机日志在世界时钟回退后仍逐帧编号，停探针后回执封口", function()
+    local lines = {}
+    local probe, frame = client(function(line) lines[#lines + 1] = line end)
+    frame(1)
+    probe.startLog()
+    frame(1.1)
+    frame(1.05)
+    frame(1.2)
+    assert.matches("clock_reversed", probe.read("volley:1:1.15"))
+    assert.matches("loggedFrames=3 ", probe.stop())
+    frame(1.4)
+    assert.same({ "M2_FRAME 1", "M2_FRAME 2", "M2_FRAME 3" }, lines)
+  end)
+
+  it("Studio 同机日志把帧号归入服务端有效窗，保留窗内停顿，排除空窗与清场", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = [[
+[01:00:00.000] [info/client] "M2_FRAME 1"
+[01:00:00.010] [info/server] "M2_BOUND 101.5"
+[01:00:00.020] [info/client] "M2_FRAME 2"
+[01:00:02.020] [info/client] "M2_FRAME 3"
+[01:00:02.050] [info/server] "M2_BOUND 103.5"
+[01:00:02.070] [info/client] "M2_FRAME 4"
+[01:00:02.080] [info/client] "M2_FRAME 5"
+[01:00:02.100] [info/server] "M2_BOUND 105"
+[01:00:02.130] [info/client] "M2_FRAME 6"
+[01:00:02.160] [info/server] "M2_BOUND 106"
+[01:00:02.170] [info/client] "M2_FRAME 7"
+[01:00:20.050] [info/client] "M2_FRAME 8"
+]]
+    local bounds = "autoAim:101.5:103.5,autoAim:105:106"
+    local result = assert(from_log(log:gmatch("[^\n]+"), bounds, 8))
+    assert.matches("autoAim_count=3 ", result)
+    assert.matches("autoAim_seconds=2.100000 ", result, 1, true)
+    assert.matches("autoAim_fps=1.428571 ", result, 1, true)
+    assert.matches("autoAim_status=ok", result)
+  end)
+
+  it("Studio 同机日志拒绝掉号、尾帧丢失、缺界、跨界停顿和时钟回退", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = [[
+[01:00:00.000] [info/client] "M2_FRAME 1"
+[01:00:00.010] [info/server] "M2_BOUND 10"
+[01:00:01.000] [info/client] "M2_FRAME 2"
+[01:00:01.050] [info/server] "M2_BOUND 11"
+[01:00:01.100] [info/client] "M2_FRAME 3"
+]]
+    local function missing(input, expected, reason)
+      local result, failure = from_log(input:gmatch("[^\n]+"), "volley:10:11", expected)
+      assert.is_nil(result)
+      assert.equal(reason, failure)
+    end
+    missing(log:gsub("FRAME 2", "FRAME 3"), 3, "missing_frames")
+    missing(log, 4, "missing_frames")
+    missing(log:gsub("BOUND 11", "BOUND 12"), 3, "missing_bounds")
+    local stall = assert(from_log(log:gmatch("[^\n]+"), "volley:10:11", 3))
+    assert.matches("volley_status=boundary_stall", stall)
+    assert.is_nil(stall:match("volley_fps="))
+    local regressed = log:gsub("01:00:01%.100", "01:00:00.800")
+    local reversed = assert(from_log(regressed:gmatch("[^\n]+"), "volley:10:11", 3))
+    assert.matches("volley_status=clock_reversed", reversed)
+    assert.is_nil(reversed:match("volley_fps="))
+  end)
+
   it("延迟到清场后读取仍按航行、齐射和有效自瞄窗计帧，剔除错峰、空窗与恢复等待", function()
     local probe, frame, heartbeat, metrics = client()
     for tick = 1, 12 do frame(tick / 4) end
@@ -378,6 +443,123 @@ describe("负载客户端真实帧率", function()
       $view = @{run='client'};
       Read-M2View -Sample $sample | Out-Null;
       if ($report.loadFrameWindows.autoAim.status -ne 'missing_bounds') { throw 'legacy' }
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("服务端只核对到自瞄命中时不能作为首轮齐射回执", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $report = @{c3 = @{}};
+      function Read-M2Load { return @{matched='true'; autoMatched='true'; volleyMatched='false'} }
+      $rejected = $false;
+      try { Confirm-M2VolleyHit 'salvo:1:shot:3' } catch { $rejected = $true }
+      if (!$rejected) { throw 'auto-only' }
+      function Read-M2Load { return @{matched='true'; autoMatched='false'; volleyMatched='true'} }
+      Confirm-M2VolleyHit 'salvo:2:shot:4';
+      if ($report.c3.volleyHit -ne 'salvo:2:shot:4') { throw 'missing volley receipt' }
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("Studio 同机日志轮转时只拼接目标会话，缺少该局起点交给 CLI 判缺证", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $OutDir = [IO.Directory]::CreateTempSubdirectory('m2-session-').FullName;
+      $path = Join-Path $OutDir 'editor.log';
+      $start = '[10:00:00.005] [info/editor] playtest start, id=test123';
+      $stop = '[10:00:02.905] [info/client] playtest stop, id=test123';
+      try {
+        $stop | Set-Content -LiteralPath $path;
+        if ((Resolve-M2SessionLog $path 'test123') -ne $path) { throw 'invented archive' }
+        @('previous', $start, 'first') | Set-Content -LiteralPath "$path.old";
+        if ((Resolve-M2SessionLog $path 'other') -ne $path) { throw 'wrong session' }
+        $target = Resolve-M2SessionLog $path 'test123';
+        $lines = Get-Content -LiteralPath $target;
+        if ($lines.Count -ne 3 -or $lines[0] -ne $start -or $lines[1] -ne 'first' -or $lines[2] -ne $stop) {
+          throw 'wrong bounds'
+        }
+        if ((Get-Content -LiteralPath $path) -ne $stop) { throw 'changed live log' }
+        @($stop, '[10:00:03.005] [info/editor] playtest start, id=next') | Set-Content -LiteralPath $path;
+        $target = Resolve-M2SessionLog $path 'test123';
+        if ((Get-Content -LiteralPath $target -Tail 1) -ne $stop) { throw 'mixed next session' }
+        @($start, $stop) | Set-Content -LiteralPath $path;
+        if ((Resolve-M2SessionLog $path 'test123') -ne $path) { throw 'duplicated start' }
+      } finally {
+        if ((Split-Path $OutDir -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('/','\') -and
+            (Split-Path $OutDir -Leaf) -like 'm2-session-*') {
+          Remove-Item -LiteralPath $OutDir -Recurse -Force
+        }
+      }
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("满阶压测任一阶段缺证时保留具体原因，不能报整局通过", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $report = @{c3 = @{passed = $true}; loadFrameWindows = Get-M2FrameWindows};
+      $FullTier = $false;
+      Assert-M2FrameWindows;
+      $FullTier = $true;
+      foreach ($phase in 'sailing','volley','autoAim') {
+        $window = $report.loadFrameWindows[$phase];
+        foreach ($reason in 'missing_bounds','uncovered','clock_reversed','boundary_stall','no_frames') {
+          $window.status = $reason;
+          $report.c3.passed = $true;
+          try { Assert-M2FrameWindows; throw 'unexpected pass' } catch {
+            if ($_.Exception.Message -notmatch $phase -or $_.Exception.Message -notmatch $reason -or
+                $report.c3.passed) { throw }
+          }
+        }
+        $window.status = 'ok';
+        $window.real_fps = 1.5;
+      }
+      $report.c3.passed = $true;
+      Assert-M2FrameWindows;
+      if (!$report.c3.passed) { throw 'valid' }
+      exit 0
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("持续交火操船只认按键方向正确、仍在交火且双端船位一致的回执", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $before = @{playerX = 120; playerZ = 67; steadySeconds = 15; autoHits = 123};
+      $after = @{playerX = 116; playerZ = 67; steadySeconds = 18; autoHits = 135; phase = 'firing'};
+      $client = @{x = 116; z = 67};
+      function Send-ShipInput($key, $millis) {
+        if ($key -ne 'W' -or $millis -ne 350) { throw 'input' }
+      }
+      function Read-M2Load { return $after }
+      function Read-ShipPose($platform) { if ($platform -ne 'client') { throw 'platform' } return $client }
+      function Wait-Duel($predicate, $reason) {
+        $sample = & $predicate;
+        if (!$sample) { throw $reason }
+        return $sample;
+      }
+      $result = Invoke-M2Steering W $before;
+      if ($result.beforeX -ne 120 -or $result.afterX -ne 116 -or $result.clientX -ne 116 -or
+          $result.steadySeconds -ne 15 -or $result.autoHits -ne 135) { throw 'incomplete receipt' }
+      foreach ($fault in 'position','direction','stopped') {
+        $after.playerX = $client.x = 116;
+        if ($fault -eq 'position') { $client.z = 68 } else { $client.z = 67 }
+        if ($fault -eq 'direction') { $after.playerX = $client.x = 124 }
+        if ($fault -eq 'stopped') { $after.phase = 'stopped' }
+        try { Invoke-M2Steering W $before; throw 'unexpected pass' } catch {
+          if ($_.Exception.Message -notmatch '操船') { throw }
+        }
+      }
+      exit 0
     ]]
     local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
     assert.equal(0, code, out)
