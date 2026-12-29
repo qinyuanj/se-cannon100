@@ -622,6 +622,18 @@ function revival.tick(ctx, params, nowSeconds)
   return lastResult
 end
 
+local function updated_pause_reasons(pending, params)
+  local reasons = active_pause_reasons(pending)
+  local specified = false
+  for field, reason in pairs(PAUSE_FIELD_TO_REASON) do
+    if params[field] ~= nil then
+      specified = true
+      reasons[reason] = params[field] == true or nil
+    end
+  end
+  if specified then return reasons end
+end
+
 function revival.set_pause(ctx, params, nowSeconds)
   assert(type(params) == "table", "pause params required")
   assert(is_non_empty_string(params.accountKey), "accountKey required")
@@ -642,26 +654,13 @@ function revival.set_pause(ctx, params, nowSeconds)
     return fail_without_write(store, params.accountKey, "death_mismatch", { pendingDeathId = pending.deathId })
   end
 
-  local oldReasons = active_pause_reasons(pending)
-  local newReasons = active_pause_reasons(pending)
-  local hasReasonInput = false
-  for field, reasonKey in pairs(PAUSE_FIELD_TO_REASON) do
-    if params[field] ~= nil then
-      hasReasonInput = true
-      if params[field] == true then
-        newReasons[reasonKey] = true
-      else
-        newReasons[reasonKey] = nil
-      end
-    end
-  end
-  if not hasReasonInput then
+  local requested = updated_pause_reasons(pending, params)
+  if not requested then
     return fail_without_write(store, params.accountKey, "invalid_pause_fields")
   end
-
-  local wasPaused = is_paused(pending)
-  local willPause = next(newReasons) ~= nil
-  if wasPaused == willPause and pause_reasons_equal(oldReasons, newReasons) then
+  local willPause = next(requested) ~= nil
+  if is_paused(pending) == willPause and pause_reasons_equal(active_pause_reasons(pending), requested)
+    and store:get_confirmed_lease(params.accountKey, nowSeconds) then
     local view = revival.timer_view(pending, nowSeconds)
     view.ok = true
     view.mutated = false
@@ -674,6 +673,9 @@ function revival.set_pause(ctx, params, nowSeconds)
   local rawResult = store:apply_account_mutation({
     accountKey = params.accountKey,
     entryId = params.entryId,
+    opId = params.pauseRequestId and table.concat({
+      "revival_pause", params.deathId, params.entryId, lease.epoch, params.pauseRequestId,
+    }, ":"),
     opType = "revival_pause",
     mutator = function(draft)
       local currentPending = draft.pendingDeath
@@ -683,8 +685,11 @@ function revival.set_pause(ctx, params, nowSeconds)
       if currentPending.deathId ~= params.deathId then
         return false, "death_mismatch"
       end
+      -- 恢复写可能已落盘而回包丢失，只在权威档案上合并本次指定的暂停原因。
+      local newReasons = updated_pause_reasons(currentPending, params)
+      local pauseNow = next(newReasons) ~= nil
       local remaining = revival.remaining_seconds(currentPending, nowSeconds)
-      if willPause then
+      if pauseNow then
         currentPending.remainingSeconds = math.max(revival.MIN_HOLD_SECONDS, remaining or revival.MIN_HOLD_SECONDS)
         currentPending.pausedAtSeconds = currentPending.pausedAtSeconds or nowSeconds
         currentPending.timerAnchorSeconds = currentPending.timerAnchorSeconds or currentPending.frozenAtSeconds or nowSeconds
@@ -698,10 +703,10 @@ function revival.set_pause(ctx, params, nowSeconds)
       currentPending.pauseReasons = deep_copy(newReasons)
       return true, {
         deathId = params.deathId,
-        paused = willPause,
+        paused = pauseNow,
         remainingSeconds = revival.remaining_seconds(currentPending, nowSeconds),
         pauseReasons = deep_copy(currentPending.pauseReasons),
-        reviveAtSeconds = willPause and (nowSeconds + currentPending.remainingSeconds) or currentPending.reviveAtSeconds,
+        reviveAtSeconds = pauseNow and (nowSeconds + currentPending.remainingSeconds) or currentPending.reviveAtSeconds,
       }
     end,
   }, nowSeconds)

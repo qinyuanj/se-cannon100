@@ -3,14 +3,79 @@ local registry = require("server.rules.session_registry")
 local controls = require("server.rules.ship_control")
 local harbor = require("common.domain.harbor_geometry")
 local fleet = require("server.host.bot_fleet")
+local profile_schema = require("server.rules.profile_schema")
+local constants = require("common.core.constants")
 
-local function prepare()
-  local bus = fixture.start_bus({ scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1] })
+local function prepare(windowSeconds)
+  local bus = fixture.start_bus({
+    scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
+    throttleWindowSeconds = windowSeconds,
+  })
   bus:register_player({ x = 123.5, y = 0, z = 64 })
   return bus
 end
 
 describe("M2 样板船队", function()
+  it("机器人首选收到跨窗重试时刻后，原 30 秒超时不打断仍在有效期的首选", function()
+    for _, at in ipairs({ 80, 119 }) do
+      local bus = prepare(60)
+      bus.now = at
+      local batch = assert(fleet.start(bus:new_runner(), 8))
+      batch:step(at)
+      local storage = bus.profileBridge.store.storage
+      local target = "bot_load_" .. #fixture.scene.harbor.berths
+      local key = profile_schema.build_storage_key(target, constants.ACTOR_KINDS.LOCAL_BOT)
+      local update, attempts, acquired = storage.update, {}, false
+      storage.update = function(accountKey, transform)
+        if accountKey == key and not acquired then
+          acquired = true
+          return update(accountKey, transform)
+        end
+        if accountKey == key then
+          attempts[#attempts + 1] = bus.now
+          if #attempts == 1 then error("311 NormalReadSpaceThrottle", 0) end
+        end
+        return update(accountKey, transform)
+      end
+      bus:flush_tasks()
+      local readyAt = math.max(120, at + 2)
+      for now = at, readyAt do
+        bus.now = now
+        batch:step(now)
+        bus:flush_tasks()
+      end
+      assert.same({ at, readyAt }, attempts)
+      local session = registry.get_session(bus.runtime.registry, target)
+      assert.equal(10, session.combat.growth.skills[1])
+      batch:stop()
+      bus:flush_tasks()
+    end
+  end)
+
+  it("机器人首次读档遇 311，固定窗起始、中段、末尾都等到合法时刻恢复", function()
+    for _, at in ipairs({ 61, 80, 119 }) do
+      local bus = prepare(60)
+      bus.now = at
+      local bridge = bus.profileBridge
+      bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+      local storage = bridge.store.storage
+      local get, reads = storage.get, {}
+      storage.get = function(...)
+        reads[#reads + 1] = bus.now
+        if #reads == 1 then error("311 NormalReadSpaceThrottle", 0) end
+        return get(...)
+      end
+      local runner = bus:new_runner()
+      local spawned = runner:spawn_bot("load_1")
+      assert.is_true(spawned.ok)
+      bus:flush_tasks()
+      assert.same({ at, math.max(120, at + 2) }, reads)
+      local session = registry.get_session(bus.runtime.registry, spawned.identity.accountKey)
+      assert.equal("ready", session.recoveryStatus)
+      assert.is_not_nil(session.shipPosition)
+    end
+  end)
+
   it("只接受 Studio 明示开关、独立负载档与四档总船数", function()
     local scope = "m1_contest_loadabc"
     local function rejected(options, config, count)

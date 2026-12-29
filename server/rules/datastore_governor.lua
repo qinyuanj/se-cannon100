@@ -15,7 +15,6 @@ local SCENE_QUOTA_PER_PLAYER = 40
 local DEFAULT_RESERVED_QUOTA_PER_LEASE = 2
 
 governor.PRIORITY = {
-  LOW = 10,
   BUSINESS = 20,
   RENEWAL = 30,
   RELEASE = 40,
@@ -130,6 +129,7 @@ function governor.new(config)
       notDispatched = 0,
       queued = 0,
       deniedCooldown = 0,
+      deniedDeadline = 0,
       deniedConcurrency = 0,
       deniedProbeInProgress = 0,
       deniedRenewInFlight = 0,
@@ -140,7 +140,7 @@ function governor.new(config)
   return self
 end
 
--- 配额按平台固定窗统计；新窗沿用当前实连人数作为峰值起点，窗内离开不追溯降低 S。
+-- 只有实际派发才会让平台观察到在线人数；快照与本地拒绝都不能推进峰值。
 function Methods:_ensure_quota_window(nowSeconds)
   local quota = self.quota
   if not quota then return nil end
@@ -149,7 +149,7 @@ function Methods:_ensure_quota_window(nowSeconds)
     quota.windowId = windowId
     quota.readsUsed = 0
     quota.writesUsed = 0
-    quota.peakScenePlayers = quota.liveScenePlayers
+    quota.peakScenePlayers = 0
   end
   return quota
 end
@@ -158,11 +158,7 @@ end
 function Methods:set_scene_player_count(count)
   local quota = self.quota
   if not quota or not quota.scenePlayerQuota then return end
-  local nowSeconds = resolve_now(self, nil)
-  local players = normalize_quota(count) or 0
-  quota.liveScenePlayers = players
-  self:_ensure_quota_window(nowSeconds)
-  if players > quota.peakScenePlayers then quota.peakScenePlayers = players end
+  quota.liveScenePlayers = normalize_quota(count) or 0
 end
 
 function Methods:set_quota_lease_count_provider(provider)
@@ -183,30 +179,33 @@ local function active_quota_lease_count(self)
   return 0
 end
 
-local function quota_limits(self, nowSeconds)
+local function quota_limits(self, nowSeconds, request)
   local quota = self:_ensure_quota_window(nowSeconds)
   if not quota then return nil end
   local readLimit = quota.readQuotaPerWindow or math.huge
   local writeLimit = quota.writeQuotaPerWindow or math.huge
   if quota.scenePlayerQuota then
-    local sceneLimit = governor.scene_quota(quota.peakScenePlayers)
+    local players = request and math.max(quota.peakScenePlayers, quota.liveScenePlayers) or quota.peakScenePlayers
+    local sceneLimit = governor.scene_quota(players)
     readLimit = math.min(readLimit, sceneLimit)
     writeLimit = math.min(writeLimit, sceneLimit)
   end
-  local reserved
+  local reserved, renewalFloor
   if quota.reservationProvider then
-    local ok, value = pcall(
+    local ok, value, protected = pcall(
       quota.reservationProvider,
       nowSeconds,
       (quota.windowId + 1) * quota.windowSeconds,
-      quota.reservedPerLease
+      quota.reservedPerLease,
+      request and request.renewalAccountKey
     )
     reserved = ok and normalize_quota(value)
       or active_quota_lease_count(self) * quota.reservedPerLease
+    renewalFloor = ok and normalize_quota(protected) or nil
   else
     reserved = active_quota_lease_count(self) * quota.reservedPerLease
   end
-  return quota, readLimit, writeLimit, reserved
+  return quota, readLimit, writeLimit, reserved, renewalFloor or 0
 end
 
 function Methods:_admission_limit(priority)
@@ -233,7 +232,9 @@ function Methods:_deny(reason, nowSeconds, kind, priority, queued, retryAfterSec
     stats.deniedReadQuota = stats.deniedReadQuota + 1
   elseif reason == "write_quota" then
     stats.deniedWriteQuota = stats.deniedWriteQuota + 1
-  else
+  elseif reason == "deadline" then
+    stats.deniedDeadline = stats.deniedDeadline + 1
+  elseif reason == "concurrency_limit" then
     stats.deniedConcurrency = stats.deniedConcurrency + 1
   end
   if queued then stats.queued = stats.queued + 1 end
@@ -272,16 +273,16 @@ function Methods:acquire(options)
     )
   end
   if self.quota then
-    local quota, readLimit, writeLimit, reserved = quota_limits(self, nowSeconds)
-    -- 动态保留量只给续租用；释放与普通业务共享其余额度，避免清场齐发把下一笔续租挤出本窗。
-    local usesRenewalReserve = priority == governor.PRIORITY.RENEWAL
-    local availableReads = usesRenewalReserve and readLimit or math.max(0, readLimit - reserved)
-    local availableWrites = usesRenewalReserve and writeLimit or math.max(0, writeLimit - reserved)
+    local quota, readLimit, writeLimit, reserved, renewalFloor = quota_limits(self, nowSeconds, opts)
+    local protected = priority == governor.PRIORITY.RENEWAL and renewalFloor or reserved
+    local availableReads = readLimit - protected
+    local availableWrites = writeLimit - protected
     local retryAfterSeconds = (quota.windowId + 1) * quota.windowSeconds - nowSeconds
     if quota.readsUsed + 1 > availableReads then
       return self:_deny("read_quota", nowSeconds, kind, priority, true, retryAfterSeconds)
     end
-    if kind == "update" and quota.writesUsed + 1 > availableWrites then
+    local writeCost = kind == "update" and 1 or 0
+    if (writeCost > 0 or opts.requiresWriteReserve) and quota.writesUsed + writeCost > availableWrites then
       return self:_deny("write_quota", nowSeconds, kind, priority, true, retryAfterSeconds)
     end
   end
@@ -313,6 +314,7 @@ function Methods:acquire(options)
   end
   if self.quota then
     local quota = self:_ensure_quota_window(nowSeconds)
+    quota.peakScenePlayers = math.max(quota.peakScenePlayers, quota.liveScenePlayers)
     quota.readsUsed = quota.readsUsed + 1
     if kind == "update" then quota.writesUsed = quota.writesUsed + 1 end
   end

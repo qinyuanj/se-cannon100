@@ -4,6 +4,7 @@ local weapons = require("common.domain.weapons")
 local geometry = require("common.domain.harbor_geometry")
 local registry = require("server.rules.session_registry")
 local local_bot = require("server.rules.local_bot")
+local datastore_governor = require("server.rules.datastore_governor")
 
 local fleet = {}
 fleet.__index = fleet
@@ -98,12 +99,20 @@ function fleet:step(now)
         if not combat.needs_first_choice(session.combat) then
           steer(self, boat, session.shipPosition, now)
         else
-          boat.firstChoiceDeadline = boat.firstChoiceDeadline or now + FIRST_CHOICE_TIMEOUT_SECONDS
+          if not boat.firstChoiceDeadline then
+            boat.firstChoiceDeadline = now + FIRST_CHOICE_TIMEOUT_SECONDS
+            local window = self.runner.profileBridge.store.governor.throttleWindowSeconds
+            boat.firstChoiceLimit = boat.firstChoiceDeadline + (window or datastore_governor.DEFAULT_THROTTLE_WINDOW_SECONDS)
+          end
           assert(now < boat.firstChoiceDeadline, "first_choice_timeout")
           if now >= (boat.firstChoicePollAt or now) then
             local result = self.runner:choose_first_skill(boat.key, now)
             assert(result.pending or result.accepted or result.retryAtSeconds, result.reason)
             boat.firstChoicePollAt = result.retryAtSeconds or now + constants.SYNC_RETRY_INTERVAL_SECONDS
+            if result.retryAtSeconds then
+              local afterRetry = result.retryAtSeconds + FIRST_CHOICE_TIMEOUT_SECONDS
+              boat.firstChoiceDeadline = math.max(boat.firstChoiceDeadline, math.min(boat.firstChoiceLimit, afterRetry))
+            end
           end
         end
       end

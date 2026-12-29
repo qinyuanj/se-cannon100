@@ -9,6 +9,42 @@ local registry = require("server.rules.session_registry")
 local signal = require("tests.support.ordered_signal")
 
 describe("样板负载 PC 探针", function()
+  it("阵亡离场暂停写遭 311 后只计一次实际再派发，释放后冷读保持暂停", function()
+    local backend = require("tests.support.datastore_fixture").new()
+    local scope = "m1_contest_loadleave"
+    local bus = fixture.start_bus({ scope = scope })
+    local bridge = bus.modules.datastore_bridge.new({
+      testScope = scope, storage = backend:open_handle("leave", scope, "world"),
+    })
+    bridge.taskService.Wait = function(_, seconds) bus.now = bus.now + seconds end
+    dofile("tools/e2e/m2_load_stage.lua")(bus.gameObject, bridge, false, true)
+    local service = require("server.host.progression").new(bridge)
+    local session = {
+      accountKey = "alpha", ownerId = "owner", entryId = "entry", combat = { death = { id = "sunk" } },
+    }
+    assert.is_true(bridge.store:acquire_entry(session, bus.now).ok)
+    local frozen = service.ledger:record_pending_death({
+      accountKey = "alpha", entryId = "entry", deathId = "sunk",
+      voyageId = "voyage", frozenBounty = 10, reviveAtSeconds = bus.now + 5,
+    }, bus.now)
+    assert.is_true(frozen.ok)
+    service.revival:recover(bus.runtime, session, frozen.profile)
+    backend:queue_update_fault("alpha", { kind = "before_transform_error", code = 311, retryAfterSeconds = 2 })
+    local saved
+    bridge:schedule_leave_save({
+      accountKey = "alpha", entryId = "entry", beforeRelease = service.revival:prepare_leave(session),
+    }, function(result) saved = result end)
+    bus:flush_tasks()
+    assert.is_true(saved.ok)
+    local stage = bridge.readLoadStats().byStage.leaveSave
+    assert.equal(2, stage.updateReads)
+    assert.equal(1, stage.throttle311)
+    assert.equal(1, stage.retries)
+    local cold = bridge.store:read_account_profile(session).record
+    assert.is_nil(cold.lease.ownerId)
+    assert.is_true(cold.pendingDeath.pauseReasons.offline)
+  end)
+
   it("分段帧率与长帧按客户端真实经过时间重置，全程指标继续累计", function()
     local heartbeat = signal()
     local at = 0
@@ -72,6 +108,12 @@ describe("样板负载 PC 探针", function()
     assert.equal(1, stats.releaseRetries)
     assert.equal(1, stats.releaseFailures)
     assert.equal(0, stats.writing)
+    request.expectedEpoch = acquired.epoch
+    local expired = bridge.store:release_entry(request, bus.now, { deadlineSeconds = bus.now })
+    assert.equal("deadline", expired.admissionReason)
+    local admission = bridge.readLoadStats().admission
+    assert.equal(1, admission.deniedDeadline)
+    assert.equal(0, admission.deniedConcurrency)
   end)
 
   it("持久档分阶段统计显式读、更新内读、回读、重试与 311，并给出固定窗和滚动 60 秒峰值", function()
@@ -823,6 +865,16 @@ describe("样板负载 PC 探针", function()
       scope = "m1_contest_loadabc", playerSpawn = fixture.scene.harbor.berths[1],
       profileService = { ProfileBegin = function() end, ProfileEnd = function() return 1.5 end },
     })
+    if nearLimit then
+      bus.now = 37
+      local bridge = bus.profileBridge
+      bridge.store = require("server.rules.profile_store").new({
+        isolation = bridge.isolation, nowClock = function() return bus.now end,
+        throttleWindowSeconds = 60, scenePlayerQuota = true,
+      })
+      bridge.store.governor:set_scene_player_count(1)
+      bus.runtime.hooks.progression.ledger = require("server.rules.growth_ledger").new({ profileStore = bridge.store })
+    end
     local player = bus:register_player({ x = 123.5, y = 0, z = 64 })
     local prepare = dofile("tools/e2e/m2_load_stage.lua")
     if full then
@@ -917,13 +969,14 @@ describe("样板负载 PC 探针", function()
       end
     end
     if nearLimit then
-      -- 复现 #94 的 29/32：首批派发前只剩 29 次普通读，8 秒后跨窗。
-      store.governor = datastore_governor.new({
-        throttleWindowSeconds = bus.now + 8,
-        readQuotaPerWindow = 100, writeQuotaPerWindow = 100,
-        nowClock = function() return bus.now end,
-      })
-      for _ = 1, 71 do assert.is_true(store:read_account_profile(player).ok) end
+      -- 集结后在完整固定窗内持续调度续租，余下 8 秒时恰好留出 32 次读。
+      while bus.now < 172 do bus:frame(math.min(1, 172 - bus.now)) end
+      local used = bus.profileBridge.readLoadStats().quota.readsUsed
+      for _ = used + 1, 68 do assert.is_true(store:read_account_profile(player).ok) end
+      local quota = bus.profileBridge.readLoadStats().quota
+      assert.equal(32, quota.activeLeaseCount)
+      assert.equal(32, quota.readLimit - quota.readsUsed)
+      assert.is_true(quota.readLimit - quota.readsUsed - quota.reserved < initialFleetSize)
     end
     probe.fire(full)
     if initialFleetSize then
@@ -1118,7 +1171,9 @@ describe("样板负载 PC 探针", function()
     assert.is_true(fired.steadySeconds >= 10 and fired.steadySeconds < 20)
     assert.is_true(fired.steadyWrites < fired.writes)
     assert.equal(fired.writes, fired.updateReads)
-    assert.is_true(fired.explicitReads >= 0 and fired.readbacks >= 0 and fired.retries >= 0)
+    assert.equal(8, fired.explicitReads)
+    assert.equal(0, fired.readbacks)
+    assert.equal(0, fired.retries)
     assert.is_true(fired.rolling60sPeakReads >= fired.fixed60sPeakReads)
     assert.is_nil(fired.formingUpdateReads)
     assert.equal(fired.steadyWrites, closed.steadyWrites)

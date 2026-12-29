@@ -73,6 +73,8 @@ end
 
 local function pause(self, runtime, session, entry, changes, complete)
   changes.deathId = session.combat.death.id
+  entry.pauseSequence = (entry.pauseSequence or 0) + 1
+  changes.pauseRequestId = entry.pauseSequence
   entry.pauses[#entry.pauses + 1] = { params = changes, complete = complete }
   if #entry.pauses == 1 and not entry.writing and not entry.pauseWriting
     and not entry.awaitingKillConfirm
@@ -134,8 +136,9 @@ function Methods:prepare_leave(session)
     end
     local result = ledger:set_revival_pause({
       accountKey = session.accountKey, entryId = session.entryId, deathId = entry.deathId, offline = true,
+      pauseRequestId = "leave",
     }, now)
-    if not result.ok then return profile_store.failure_receipt(entry.deathId, result) end
+    if not result.ok then return profile_store.failure_receipt(result.opId or entry.deathId, result) end
   end, prerequisite
 end
 

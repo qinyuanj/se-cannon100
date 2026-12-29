@@ -35,6 +35,7 @@ local function start(seed, config)
     leaseTtlSeconds = cfg.leaseTtlSeconds or 300,
     leaseRenewIntervalSeconds = 10,
     shutdownWaitTimeoutSeconds = cfg.shutdownWaitTimeoutSeconds,
+    scenePlayerQuota = cfg.scenePlayerQuota,
     -- 旧用例以纯指数退避为基线；固定窗语义由显式设置 throttleWindowSeconds 的用例覆盖。
     throttleWindowSeconds = cfg.throttleWindowSeconds or 0,
   })
@@ -479,7 +480,7 @@ describe("主档与战斗的双端入口", function()
   it("集中离场的 32 艘中 26 次拒写，退避后全部释放且无未决", function()
     local storage = backend.new()
     local handle = storage:open_handle("progression", "test", "fleet")
-    local bus, _, _, bridge, tasks = start(nil, { storage = handle })
+    local bus, _, _, bridge, tasks = start(nil, { storage = handle, scenePlayerQuota = false })
     local accounts = {}
     bridge.taskService.Wait = function(_, seconds) coroutine.yield(seconds) end
     for index = 1, 32 do
@@ -1833,6 +1834,64 @@ describe("阵亡后的同一入场", function()
 end)
 
 describe("宿主恢复、重连与离线暂停", function()
+  it("同一次阵亡多次断线的暂停写独立核对，丢回包后只回读已提交的暂停", function()
+    local bus, _, _, _, _, storage = start()
+    sink(bus)
+    for _ = 1, 2 do
+      local before = #storage.calls
+      storage:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+      bus.player.LoseClient:emit()
+      bus:drain()
+      assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+      assert.equal(before + 2, #storage.calls)
+      assert.equal("get", storage.calls[#storage.calls].op)
+      assert.is_false(storage.calls[#storage.calls].useCache)
+      bus.player.OnRelay:emit()
+      bus:drain()
+      assert.is_nil(bus:record().pendingDeath.pauseReasons.offline)
+    end
+  end)
+
+  it("解除暂停已提交却丢回包，立即离场后跨局冷读仍保持离线暂停", function()
+    local bus, _, service, bridge, _, storage = start(nil, { deferredRecovery = true })
+    local entry = bus:session()
+    local params = { accountKey = "alpha", entryId = entry.entryId, ownerId = "seed" }
+    assert.is_true(bridge.store:acquire_entry(params, bus.now).ok)
+    assert.is_true(service.ledger:record_pending_death({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "saved-death",
+      voyageId = "old-voyage", frozenBounty = 10, reviveAtSeconds = bus.now + 5,
+    }, bus.now).ok)
+    assert.is_true(service.ledger:set_revival_pause({
+      accountKey = "alpha", entryId = entry.entryId, deathId = "saved-death", offline = true, shopOpen = true,
+    }, bus.now).ok)
+    assert.is_true(bridge.store:release_entry(params, bus.now).ok)
+    local handle = bridge.store.storage
+    local update = handle.update
+    handle.update = function(...)
+      local record, info = update(...)
+      handle.update = update
+      storage:queue_update_fault("alpha", { kind = "unknown_after_commit" })
+      storage:queue_get_fault("alpha", { message = "resume_readback_failed" })
+      return record, info
+    end
+    bus:drain()
+    assert.is_true(bus:record().pendingDeath.pauseReasons.offline)
+    local resumed = bridge.store:read_account_profile(entry).record
+    assert.is_nil(resumed.pendingDeath.pausedAtSeconds)
+    bus.players.PlayerRemoving:emit(bus.player)
+    bus:drain()
+    assert.equal(0, #bridge.store:list_pending_save_tasks())
+    assert.equal(0, #bridge.store:list_unresolved_saves())
+    local _, _, _, nextBridge = start(nil, {
+      deferredRecovery = true, storage = storage:open_handle("progression", "test", "next"),
+    })
+    local saved = nextBridge.store:read_account_profile(entry).record
+    assert.is_nil(saved.lease.ownerId)
+    assert.same({ offline = true }, saved.pendingDeath.pauseReasons)
+    assert.equal(bus.now, saved.pendingDeath.pausedAtSeconds)
+    assert.equal(5, saved.pendingDeath.remainingSeconds)
+  end)
+
   it("恢复任务返回前掉线保持恢复态，真实重连后再完成并只出一次船", function()
     local bus, _, service, bridge = start(nil, { deferredRecovery = true })
     local entry = bus:session()
