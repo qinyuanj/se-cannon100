@@ -7,7 +7,10 @@ if main.m1Helm then return main.m1Helm.read() end
 local runtime = main.runtime
 local world = game:GetService("World")
 local helm = { points = {}, index = 1 }
-local harbor = require("common.domain.scene_config").get_scene().harbor
+local seaScene = require("common.domain.sea_map").get_scene()
+local harbor = seaScene.harbor
+local harborGeometry = require("common.domain.harbor_geometry")
+local GATE_EXIT_CLEARANCE_METERS = 12
 local disconnect
 
 function helm.read()
@@ -34,7 +37,14 @@ function helm.course(x, z, heading, delivery)
   else
     position = main.shipPresentation:get_bound_ship_unit():GetPivot().Position
   end
-  if require("common.domain.harbor_geometry").in_harbor(harbor, { x = position.x, z = position.z }) then
+  local currentHarbor
+  for _, candidate in ipairs(seaScene.harbors) do
+    if harborGeometry.in_harbor(candidate, { x = position.x, z = position.z }) then
+      currentHarbor = candidate
+      break
+    end
+  end
+  if currentHarbor == harbor then
     local approach = require("common.domain.route_config").get_approach()
     if position.x > harbor.center.x then
       points[1] = { x = position.x, z = 7 }
@@ -43,6 +53,26 @@ function helm.course(x, z, heading, delivery)
       points[1] = approach[1]
     end
     for i = 2, 6 do points[#points + 1] = approach[i] end
+  elseif currentHarbor then
+    -- 非东港按距目标最近的门先穿门心再外延离开环礁，避免直线驶向目标时触碰本港岩岸。
+    local bestGate, bestMiddle, bestDist = nil, nil, math.huge
+    for _, gate in ipairs(currentHarbor.gates) do
+      local mx, mz = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
+      local dist = (mx - x) ^ 2 + (mz - z) ^ 2
+      if dist < bestDist then
+        bestGate, bestMiddle, bestDist = gate, { x = mx, z = mz }, dist
+      end
+    end
+    if bestGate then
+      local nx = bestMiddle.x - currentHarbor.center.x
+      local nz = bestMiddle.z - currentHarbor.center.z
+      local nlen = math.sqrt(nx * nx + nz * nz)
+      points[#points + 1] = bestMiddle
+      points[#points + 1] = {
+        x = bestMiddle.x + nx * (GATE_EXIT_CLEARANCE_METERS / nlen),
+        z = bestMiddle.z + nz * (GATE_EXIT_CLEARANCE_METERS / nlen),
+      }
+    end
   end
   local finish = { x = x, z = z }
   if heading then

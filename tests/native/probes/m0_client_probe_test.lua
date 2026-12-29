@@ -170,4 +170,18 @@ describe("M0 客户端实机探针", function()
     local result = assert_failure(fixture, "sync_not_ready")
     assert_contains(result, "syncStatus=recovering")
   end)
+
+  it("M3 主屏接管商店入口时允许旧样品根默认收起，主屏未就绪仍报隐藏失败", function()
+    local fixture = make_fixture()
+    fixture.shop.rootNode.Visible = false
+    fixture.shop.onShopChanged = function() end
+    fixture.main.combatHud = {
+      uiBuilt = true,
+      rootNode = { Name = "panel_m3HudRoot", Visible = true },
+    }
+    assert_contains(run_probe(fixture), "M0_CLIENT ok=true")
+
+    fixture.main.combatHud.rootNode.Visible = false
+    assert_failure(fixture, "shop_hidden:root")
+  end)
 end)

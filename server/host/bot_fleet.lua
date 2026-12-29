@@ -15,18 +15,45 @@ local INNER_METERS = OUTER_METERS - (GRID_SIDE - 1) * SPACING_METERS
 local ARRIVAL_METERS = 0.35
 local BRAKING_METERS = constants.SHIP_BASE_SPEED * constants.SHIP_MAX_STEP_SECONDS
 local FIRST_CHOICE_TIMEOUT_SECONDS = 30
+local SMALL_FLEET_SIZE = 8
+local SMALL_EAST_NEAR_Z_METERS = INNER_METERS + 4
+-- 非东港双船南北相距 20m，确保落入满阶默认霰弹 25m 射程内持续交火且不触港界。
+local SMALL_PAIRED_GAP_METERS = 20
+local SMALL_PAIRED_OFFSET_X_METERS = 12
 
 -- 每道门外从远到近逐排停船，最内侧的转弯航道最后才占用。
 local function course(batch, position)
   local reg = batch.runner.runtime.registry
   local harbor = geometry.harbor_at(reg.scene or reg.harbor, position) or reg.harbor
+  local center = harbor.center
+  local east = position.x > center.x
+  local multiHarbor = reg.scene and type(reg.scene.harbors) == "table" and #reg.scene.harbors > 1
+  if multiHarbor and batch.size == SMALL_FLEET_SIZE then
+    local paired = batch.smallCounts[harbor] or 0
+    batch.smallCounts[harbor] = paired + 1
+    local gate = harbor.gates[east and 2 or 1]
+    local sideX = east and INNER_METERS or -INNER_METERS
+    if harbor == reg.harbor then
+      -- 东港与玩家保持 28m 南北对位，兼顾首轮齐射命中与玩家 6s 操船检查存活。
+      local column = OUTER_METERS - paired * SPACING_METERS
+      return {
+        geometry.gate_center(gate),
+        { x = center.x + sideX, z = center.z + INNER_METERS },
+        { x = center.x - column, z = center.z + SMALL_EAST_NEAR_Z_METERS },
+      }
+    end
+    local targetZ = paired % 2 == 0 and (OUTER_METERS - SMALL_PAIRED_GAP_METERS) or OUTER_METERS
+    return {
+      geometry.gate_center(gate),
+      { x = center.x + sideX, z = center.z + INNER_METERS },
+      { x = center.x - SMALL_PAIRED_OFFSET_X_METERS, z = center.z + targetZ },
+    }
+  end
   local directions = batch.lanes[harbor]
   if not directions then
     directions = { west = { north = 1, south = 0 }, east = { north = 0, south = 0 } }
     batch.lanes[harbor] = directions
   end
-  local center = harbor.center
-  local east = position.x > center.x
   local lanes = east and directions.east or directions.west
   local north = lanes.north <= lanes.south
   local lane = north and "north" or "south"
@@ -60,7 +87,7 @@ function fleet.start(runner, size)
   if not release then return nil, "capacity_unavailable" end
   return setmetatable({
     runner = runner, release = release, size = size, boats = {}, phase = "sailing",
-    lanes = {},
+    lanes = {}, smallCounts = {},
   }, fleet)
 end
 

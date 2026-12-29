@@ -1561,6 +1561,19 @@ local function settle_covered_renew_tokens(active, confirmedProfile, coveringTok
   end
 end
 
+function StoreMethods:has_pending_leave_task(accountKey, entryId)
+  return self.pendingSaveTasks[self:leave_task_key(accountKey, entryId)] ~= nil
+end
+
+local function should_clear_active_lease(self, accountKey, active, reason, sameRemoteLease)
+  if self.activeLeases[accountKey] ~= active then return false end
+  if (sameRemoteLease == true or reason == profile_schema.CANCEL_REASON.LEASE_EXPIRED)
+    and self:has_pending_leave_task(accountKey, active.entryId) then
+    return false
+  end
+  return true
+end
+
 function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   local active = self.activeLeases[accountKey]
   if not active or active.entryId ~= entryId then
@@ -1575,7 +1588,9 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   local currentNow = resolve_now(self, nowSeconds)
   local retry = active.renewRetry
   local function expire()
-    if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
+    if should_clear_active_lease(self, accountKey, active, profile_schema.CANCEL_REASON.LEASE_EXPIRED) then
+      self.activeLeases[accountKey] = nil
+    end
     return { ok = false, status = profile_schema.COMMIT_STATUS.CANCELLED,
       reason = profile_schema.CANCEL_REASON.LEASE_EXPIRED, transformRan = false }
   end
@@ -1660,7 +1675,9 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
           leaseUnconfirmed = true,
         }
       end
-      if self.activeLeases[accountKey] == active then self.activeLeases[accountKey] = nil end
+      if should_clear_active_lease(self, accountKey, active, profile_schema.CANCEL_REASON.LEASE_EXPIRED) then
+        self.activeLeases[accountKey] = nil
+      end
       return {
         ok = false,
         status = profile_schema.COMMIT_STATUS.CANCELLED,
@@ -2056,7 +2073,8 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   if outcome.status == profile_schema.COMMIT_STATUS.CANCELLED then
     local reason = outcome.decision and outcome.decision.reason or profile_schema.CANCEL_REASON.LEASE_LOST
     drop_renew_token(active, attemptToken)
-    if profile_store.is_lease_lost_reason(reason) and self.activeLeases[accountKey] == active then
+    if profile_store.is_lease_lost_reason(reason)
+      and should_clear_active_lease(self, accountKey, active, reason) then
       self.activeLeases[accountKey] = nil
     end
     return {
@@ -2092,6 +2110,12 @@ function StoreMethods:renew_lease(accountKey, entryId, nowSeconds)
   }
 end
 
+function StoreMethods:next_renewal_due_at(accountKey)
+  local active = self.activeLeases[accountKey]
+  if not active then return nil end
+  return renewal_due_at(self, active, 0)
+end
+
 function StoreMethods:tick_renewals(nowSeconds, schedule)
   local keys = {}
   for accountKey in pairs(self.activeLeases) do
@@ -2103,7 +2127,7 @@ function StoreMethods:tick_renewals(nowSeconds, schedule)
   local useInitialStagger = schedule ~= nil and #keys > 1
   for _, accountKey in ipairs(keys) do
     local active = self.activeLeases[accountKey]
-    if active and not active.renewQueued then
+    if active and not active.renewQueued and not self:has_pending_leave_task(accountKey, active.entryId) then
       local phaseDelay = renewal_phase_delay(self, active, useInitialStagger)
       local dueAt = renewal_due_at(self, active, phaseDelay)
       if nowSeconds + STAGGER_TIME_EPSILON_SECONDS >= dueAt then
@@ -2119,7 +2143,9 @@ function StoreMethods:tick_renewals(nowSeconds, schedule)
       active.renewQueued = true
       schedule(accountKey, active.entryId, function(now)
         local result
-        if now and self.activeLeases[accountKey] == active and now + STAGGER_TIME_EPSILON_SECONDS >= renewal_due_at(self, active, entry.phaseDelay) then
+        if now and self.activeLeases[accountKey] == active
+          and not self:has_pending_leave_task(accountKey, active.entryId)
+          and now + STAGGER_TIME_EPSILON_SECONDS >= renewal_due_at(self, active, entry.phaseDelay) then
           result = self:renew_lease(accountKey, active.entryId, now)
         end
         active.renewQueued = nil
@@ -2310,12 +2336,15 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
     if latestRecord and latestRecord.revision >= baseline.revision then baseline = latestRecord end
     local sameLease = same_active_lease(baseline.lease, active)
     if not sameLease or (not leaving and baseline.lease.expiresAtSeconds <= responseNow) then
-      self.activeLeases[params.accountKey] = nil
+      local lostReason = sameLease and not snapshotCommitsPending and profile_schema.CANCEL_REASON.LEASE_EXPIRED
+        or profile_schema.CANCEL_REASON.LEASE_LOST
+      if should_clear_active_lease(self, params.accountKey, active, lostReason, sameLease) then
+        self.activeLeases[params.accountKey] = nil
+      end
       return "lost", {
         ok = false,
         status = profile_schema.COMMIT_STATUS.CANCELLED,
-        reason = sameLease and not snapshotCommitsPending and profile_schema.CANCEL_REASON.LEASE_EXPIRED
-          or profile_schema.CANCEL_REASON.LEASE_LOST,
+        reason = lostReason,
         recoveredCommittedOp = snapshotCommitsPending,
         recoveredOpId = pending.opId,
         opId = params.opId,
@@ -2486,7 +2515,8 @@ function StoreMethods:apply_account_mutation(params, nowSeconds)
         sessionProfileData = profile_schema.to_session_profile_data(currentProfile),
       }
     end
-    if profile_store.is_lease_lost_reason(reason) and self.activeLeases[params.accountKey] == active then
+    if profile_store.is_lease_lost_reason(reason)
+      and should_clear_active_lease(self, params.accountKey, active, reason) then
       self.activeLeases[params.accountKey] = nil
     end
     return {

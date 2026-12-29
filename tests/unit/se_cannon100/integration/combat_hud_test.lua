@@ -1158,7 +1158,9 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
   it("远船池满后解绑的船模即使销毁失败也要脱离船体，停局回收所有实例", function()
     local s = make_scene()
     local ships, hulls, roots = {}, {}, {}
-    for i = 1, 17 do
+    local limit = 100
+    local overflow = limit + 1
+    for i = 1, overflow do
       local id = "remote" .. i
       hulls[i] = make_node("WorldUnit", {
         Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(60 + i, 0, 55), ModelVisible = true,
@@ -1168,9 +1170,9 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
     s.hooks.onAreaChanged(s.runtime, ships)
     for i, hull in ipairs(hulls) do roots[i] = assert(hull:FindFirstChild("prefab_root")) end
-    s.hooks.onAreaChanged(s.runtime, { remote17 = ships.remote17 })
-    assert.equal(16, s.combatHud:get_debug_snapshot().vfx.idleShips)
-    local root = roots[17]
+    s.hooks.onAreaChanged(s.runtime, { ["remote" .. overflow] = ships["remote" .. overflow] })
+    assert.equal(limit, s.combatHud:get_debug_snapshot().vfx.idleShips)
+    local root = roots[overflow]
     local destroy, failures = root.Destroy, 2
     function root:Destroy()
       if failures > 0 then
@@ -1180,8 +1182,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       destroy(self)
     end
     s.hooks.onAreaChanged(s.runtime, {})
-    assert.is_true(hulls[17].ModelVisible)
-    assert.is_false(root.Parent == hulls[17])
+    assert.is_true(hulls[overflow].ModelVisible)
+    assert.is_false(root.Parent == hulls[overflow])
     assert.equal(1, s.combatHud:get_debug_snapshot().vfx.pendingDestroy)
     s.hooks.onStop(s.runtime)
     for _, model in ipairs(roots) do assert.is_true(model._destroyed) end
@@ -1526,5 +1528,56 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     s.hooks.onCharacterRemoving(s.runtime)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+  end)
+
+  it("百舰集中阵亡复活时超过 16 艘同阶远船模型仍从闲置池复用，清场后全部归零", function()
+    local s = make_scene()
+    local assetService = s.combatHud.vfx.assetService
+    local shipLoads = 0
+    local origLoad = assetService.LoadUnitAssetByData
+    local ship7Uri = require("common.assets.migrated_manifest").get_entry("ship_lv7").prefabUri
+    function assetService:LoadUnitAssetByData(uri, props)
+      if uri == ship7Uri then shipLoads = shipLoads + 1 end
+      return origLoad(self, uri, props)
+    end
+    local area = {}
+    for index = 1, 32 do
+      local id = string.format("fleet-%02d", index)
+      local hull = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(index * 4, 0, 20), ModelVisible = true,
+      })
+      hull.Parent = s.worldRoot
+      area[id] = { kind = "ship", id = id, position = vec(index * 4, 0, 20), hp = 5000, maxHp = 5400, hullTier = 7 }
+    end
+    s.hooks.onAreaChanged(s.runtime, area, nil, true, true)
+    s.tick(0.1)
+    assert.are.equal(32, shipLoads)
+    assert.are.equal(32, s.combatHud:get_debug_snapshot().vfx.activeRemoteShips)
+
+    -- 32 艘远船同时阵亡离场进入闲置池，再以新航次复活重新挂载，不应重新加载资产。
+    s.hooks.onAreaChanged(s.runtime, {}, nil, true, true)
+    s.tick(0.1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeRemoteShips)
+    assert.are.equal(32, s.combatHud:get_debug_snapshot().vfx.idleShips)
+
+    local respawned = {}
+    for index = 1, 32 do
+      local id = string.format("respawn-%02d", index)
+      local hull = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(index * 4, 0, 40), ModelVisible = true,
+      })
+      hull.Parent = s.worldRoot
+      respawned[id] = { kind = "ship", id = id, position = vec(index * 4, 0, 40), hp = 5400, maxHp = 5400, hullTier = 7 }
+    end
+    s.hooks.onAreaChanged(s.runtime, respawned, nil, true, true)
+    s.tick(0.1)
+    assert.are.equal(32, shipLoads)
+    assert.are.equal(32, s.combatHud:get_debug_snapshot().vfx.activeRemoteShips)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.idleShips)
+
+    s.combatHud.vfx:clear_presentation()
+    local cleared = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(0, cleared.activeRemoteShips)
+    assert.are.equal(0, cleared.idleShips)
   end)
 end)
