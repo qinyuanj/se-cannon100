@@ -68,6 +68,18 @@ flowchart TD
 
 航行界面、购物车、三处商店和复活界面共用同一目录，服务端校验 `Price`、上架时间、可见性、道具内容与限购后，按 `RawId` 调用 `ShowGoodsPurchasePanel`。发布前修正缺项和冲突并保留历史绑定供已付交易补发，调整奖励内容时更换道具或维护发放版本。官方记录了默认商城入口图标无法隐藏的问题，须按玩家实测 `SetGoodsVisible` 在系统商城、自定义商城和直接开窗中的效果，重点核查钻石已购皮肤、复活项和达限购上限的商品。参见[商品结构](../EggyAPI.lua#L1118)、[道具结构](../EggyAPI.lua#L438)、[货币枚举](../EggyAPI.lua#L3119)、[商品状态](../EggyAPI.lua#L3513)、[运行时目录](../EggyAPI.lua#L4631)、[显隐接口](../EggyAPI.lua#L4684)、[购买窗口](../EggyAPI.lua#L4703)、[上架与调试](https://ugc.163.com/manual/se/sefaq/commodity_publish.html)和[默认商城已知问题](https://ugc.163.com/manual/se/sefaq/custom_shop.html#目前已知bug)。
 
+### 编辑态只读对账（#76）
+
+在 #75 交还宿主锁并获准回读后，核对绑定宿主、目标实例及空闲编辑态。用 `editor-cli --editor-instance <目标实例> --json exec --platform editor --expect-edit-mode --file tools/e2e/m3_commodity_audit.lua` 采集两份列表，保留完整同步回执为 `reply.json`。列表可能排除已下架项，空表、接口异常、异步或截断回执都无法确认绑定。
+
+离线登记凭据 `proof.json` 来自逐项配置记录，包含以下三个字段。两份 JSON 只保存在本次验收的私有证据目录。
+
+- `bindings` 按[业务编号](../common/domain/commerce_catalog.lua)逐项登记商品 `rawId` 和独立道具 `commodityId`。二者分别来自 `GoodsInfo.RawId` 和 `Commodity.Eid`，并与 `CommodityInfos` 中唯一的道具编号和每份 1 个交叉核对。禁止按名称、售价或列表顺序补配。
+- `coinIds` 按 `GOLD`、`GALLERY` 登记独立确认的 `BuyCoinId`。编辑态按实付价直接定价，`BuyCoinNum` 与道具 `Price` 均等于目录价，`Discount=1`。3,000 钻石直接填 88 金豆。运行时折后 `Price` 表仍待实测。
+- `permanentLimitType` 填经确认的永久限购周期整数。两种复活的总限购为 0，所有商品单次限购 1，独立道具关闭主动使用。十款皮肤的商品 `Icon` 逐键核对[图片清单](../common/assets/custom_image_manifest.lua)的 `icon_goods_skin_01` 至 `icon_goods_skin_10`。
+
+在仓库根运行 `lua tools/e2e/m3_commodity_audit.lua <reply.json> <proof.json>`。仅全量匹配才输出 `bindings` 候选表，`visibility` 另记 `Visible`、`ShowInMall` 和 `Status`。人工复核后按实际环境登记至 `common/domain/commerce_bindings.lua`，用该环境的业务编号表注入 `cfg.catalogBindings`。编辑态公开结构未列 `ProductId`，未确认时保留 `nil`。当前待绑定宿主回读，商城显隐和平台交付待另验。
+
 ## 永久权益、双渠道竞态与礼包弹窗
 
 10 款金豆皮肤、自瞄和 2 个礼包共 13 项永久道具，各配独立永久道具并设置平台永久限购 1、单次限购 1。服务端用 `HasCommodity` 核对持有状态，钻石购肤记录、当前装配、余额、自瞄开关偏好和礼包领取标记保存在主档中。入场核对完成前界面显示 **核对中**，查询异常时保留已有记录并暂停复购。由于道具消耗方式联动限购，发布前须回读 `PurchaseLimitType`、`PurchaseLimit` 和 `BatchLimit`，参见[消耗方式](../EggyAPI.lua#L3050)、[持有查询](../EggyAPI.lua#L4639)和[编辑时设置](https://ugc.163.com/manual/se/editor_api/service/CommodityService.html#setcommodityconsumptionmode)。
