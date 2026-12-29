@@ -53,23 +53,34 @@ local function changed(before, after)
   return false
 end
 
+local function cached_rows(self, sub, version)
+  local hud = sub.mode == "hud"
+  local key = hud and "hud" or sub.tabId
+  local cached = self.cache[key]
+  if cached and cached.version == version then return cached.rows end
+  local source = hud and self.board:get_top_bounty() or self.board:get_board(sub.tabId)
+  local rows = {}
+  for i, row in ipairs(source) do rows[i] = sea.stats_row(row, sub.mode) end
+  self.cache[key] = { version = version, rows = rows }
+  return rows
+end
+
+local function changed_rows(previous, rows)
+  if not previous then return rows end
+  local delta = {}
+  for i, row in ipairs(rows) do
+    if changed(previous[i], row) then delta[#delta + 1] = row end
+  end
+  if #delta > 0 or #previous ~= #rows then return delta end
+end
+
 local function publish(self, runtime, session, sub)
+  if not sub then return end
   local version = self.board:get_version()
   if version == sub.version then return end
-  local key = sub.mode == "hud" and "hud" or sub.tabId
-  local cached = self.cache[key]
-  if not cached or cached.version ~= version then
-    local rows = {}
-    local source = sub.mode == "hud" and self.board:get_top_bounty() or self.board:get_board(sub.tabId)
-    for i, row in ipairs(source) do rows[i] = sea.stats_row(row, sub.mode) end
-    cached = { version = version, rows = rows }
-    self.cache[key] = cached
-  end
-  local rows, delta = cached.rows, {}
-  for i, row in ipairs(rows) do
-    if changed(sub.rows and sub.rows[i], row) then delta[#delta + 1] = row end
-  end
-  if sub.rows and #delta == 0 and #sub.rows == #rows then return end
+  local rows = cached_rows(self, sub, version)
+  local delta = changed_rows(sub.rows, rows)
+  if not delta then return end
   local message = sea.build_stats_sync(session, sub, delta, #rows, version)
   sub.rows, sub.version = rows, version
   runtime:send_message(session.accountKey, message)
@@ -101,25 +112,27 @@ function rankings:refresh_overheads(runtime)
   end
 end
 
+local function broadcast(runtime, events)
+  if #events == 0 then return end
+  for key in pairs(runtime.playersByAccount) do
+    local session = runtime.registry.sessionsByAccount[key]
+    if session and session.state == constants.SESSION_STATE.ACTIVE then
+      runtime:send_message(key, sea.build_kill_broadcast(session, events))
+    end
+  end
+end
+
 function rankings:flush(runtime)
   local version = self.board:get_version()
   if self.version == version then return end
   self.version = version
   self:refresh_overheads(runtime)
-  local events = self.board:drain_broadcasts()
-  if #events > 0 then
-    for key in pairs(runtime.playersByAccount) do
-      local session = runtime.registry.sessionsByAccount[key]
-      if session and session.state == constants.SESSION_STATE.ACTIVE then
-        runtime:send_message(key, sea.build_kill_broadcast(session, events))
-      end
-    end
-  end
+  broadcast(runtime, self.board:drain_broadcasts())
   for key, subs in pairs(self.subscribers) do
     local session = runtime.registry.sessionsByAccount[key]
     if session and session.connectionEpoch == subs.epoch and session.state == constants.SESSION_STATE.ACTIVE then
-      if subs.hud then publish(self, runtime, session, subs.hud) end
-      if subs.realtime then publish(self, runtime, session, subs.realtime) end
+      publish(self, runtime, session, subs.hud)
+      publish(self, runtime, session, subs.realtime)
     end
   end
 end

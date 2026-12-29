@@ -17,11 +17,16 @@ local function header(kind, session, requestId)
   }
 end
 
+local integer = history.is_valid_integer
+
+local function positive(value)
+  return integer(value) and value > 0
+end
+
 local function current(msg, session)
   return type(msg) == "table" and type(session) == "table" and msg.protocolVersion == constants.PROTOCOL_VERSION
     and msg.buildTag == constants.BUILD_TAG and identifier(msg.entryId) and msg.entryId == session.entryId
-    and history.is_valid_integer(msg.connectionEpoch) and msg.connectionEpoch > 0
-    and msg.connectionEpoch == session.connectionEpoch
+    and positive(msg.connectionEpoch) and msg.connectionEpoch == session.connectionEpoch
 end
 
 function sea.build_stats_request(snapshot, requestId, mode, tabId)
@@ -47,17 +52,20 @@ local function matches_fields(msg, allowed)
   return true
 end
 
+local function valid_tab(mode, tab)
+  if mode == "hud" or mode == "close" then return tab == nil end
+  if mode == "realtime" then return bounty.BOARD_META[tab] ~= nil end
+  return mode == "history" and history_tab(tab)
+end
+
 function sea.valid_request(msg, session)
   if not current(msg, session) or not identifier(msg.requestId) then return false end
   if msg.type == types.ACTIVITY_REQUEST then
     return (msg.action == "refresh" or msg.action == "sign_in")
       and matches_fields(msg, sea.build_activity_request(session, msg.requestId, msg.action))
   end
-  if msg.type ~= types.STATS_REQUEST then return false end
-  local valid = ((msg.mode == "hud" or msg.mode == "close") and msg.tabId == nil)
-    or (msg.mode == "realtime" and bounty.BOARD_META[msg.tabId] ~= nil)
-    or (msg.mode == "history" and history_tab(msg.tabId))
-  return valid and matches_fields(msg, sea.build_stats_request(session, msg.requestId, msg.mode, msg.tabId))
+  return msg.type == types.STATS_REQUEST and valid_tab(msg.mode, msg.tabId)
+    and matches_fields(msg, sea.build_stats_request(session, msg.requestId, msg.mode, msg.tabId))
 end
 
 function sea.stats_row(source, mode)
@@ -81,9 +89,24 @@ function sea.build_stats_sync(session, subscription, rows, totalCount, version)
   return msg
 end
 
-local integer = history.is_valid_integer
 local function count(value)
   return integer(value) and value >= 0
+end
+
+local function boolean(value)
+  return type(value) == "boolean"
+end
+
+local function record(value)
+  return type(value) == "table"
+end
+
+local function valid_fields(row, columns)
+  if not record(row) then return false end
+  for field, check in pairs(columns) do
+    if not check(row[field]) then return false end
+  end
+  return true
 end
 
 function sea.build_activity_sync(session, requestId, version, activity, ctx, today, reason)
@@ -120,34 +143,35 @@ function sea.build_activity_sync(session, requestId, version, activity, ctx, tod
   return msg
 end
 
-local function valid_activity(msg)
-  local state, ctx = msg.state, msg.runtimeCtx
-  if not count(msg.version) or (msg.requestId ~= nil and not identifier(msg.requestId))
-    or (msg.reason ~= nil and not identifier(msg.reason)) or type(state) ~= "table" or type(ctx) ~= "table"
-    or type(ctx.shareStatsReady) ~= "boolean" or type(ctx.isInFanClub) ~= "boolean"
-    or not count(ctx.fanClubLevel) then return false end
-  local wallet, sign, share = state.wallet, state.signIn, state.dailyShare
-  local tasks, invite, fan = state.permanentTasks, state.invite, state.fanClub
-  if type(invite) ~= "table" or not count(invite.highestObservedCount)
-    or type(invite.claimedThresholds) ~= "table" then return false end
+local function valid_invite(invite)
+  if not valid_fields(invite, { highestObservedCount = count, claimedThresholds = record }) then return false end
   for tier, flag in pairs(invite.claimedThresholds) do
     if not activity_catalog.get_invite_tier(tier) or flag ~= true then return false end
   end
-  return type(wallet) == "table" and count(wallet.diamonds) and count(wallet.beri)
-    and type(sign) == "table" and count(sign.claimedDays) and sign.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS
-    and type(sign.claimedToday) == "boolean" and type(share) == "table"
-    and count(share.claimedCount) and type(share.claimedToday) == "boolean"
-    and type(tasks) == "table" and type(tasks.claimed) == "table" and type(tasks.pendingVerification) == "table"
-    and type(fan) == "table" and count(fan.claimedHighestLevel) and count(fan.highestObservedLevel)
+  return true
+end
+
+local function valid_progress(state)
+  return valid_fields(state.signIn, { claimedDays = count, claimedToday = boolean })
+    and state.signIn.claimedDays <= activity_catalog.SIGN_IN_MAX_DAYS
+    and valid_fields(state.dailyShare, { claimedCount = count, claimedToday = boolean })
+    and valid_fields(state.wallet, { diamonds = count, beri = count })
+    and valid_fields(state.permanentTasks, { claimed = record, pendingVerification = record })
+    and valid_fields(state.fanClub, { claimedHighestLevel = count, highestObservedLevel = count })
+    and valid_invite(state.invite)
+end
+
+local function valid_activity(msg)
+  return count(msg.version) and (msg.requestId == nil or identifier(msg.requestId))
+    and (msg.reason == nil or identifier(msg.reason)) and record(msg.state) and valid_progress(msg.state)
+    and valid_fields(msg.runtimeCtx, { shareStatsReady = boolean, isInFanClub = boolean, fanClubLevel = count })
 end
 
 local function valid_list(list, check)
-  if type(list) ~= "table" then return false end
+  if not record(list) then return false end
   local size = 0
   for index, item in pairs(list) do
-    if not integer(index) or index < 1 or index > #list or type(item) ~= "table" or not check(item, index) then
-      return false
-    end
+    if not positive(index) or index > #list or not check(item, index) then return false end
     size = size + 1
   end
   return size == #list
@@ -166,37 +190,50 @@ function sea.build_history_sync(session, request, rows)
   return msg
 end
 
-local function valid_history(msg)
-  if not history_tab(msg.requestedTabId) or msg.contributionVerified ~= false
-    or type(msg.entriesByBoard) ~= "table" then return false end
-  local id = sea.history_board(msg.requestedTabId)
-  local rows = msg.entriesByBoard[id]
-  if not matches_fields(msg.entriesByBoard, { [id] = true }) then return false end
-  if msg.reason ~= nil and (msg.reason ~= "history_unavailable" or type(rows) ~= "table" or next(rows)) then
-    return false
-  end
+local function valid_history_rows(rows, id, reason)
+  if reason ~= nil then return reason == "history_unavailable" and record(rows) and next(rows) == nil end
   return valid_list(rows, function(row, i)
-    return matches_fields(row, { rank = true, playerId = true, value = true })
+    return record(row) and matches_fields(row, { rank = true, playerId = true, value = true })
       and row.rank == i and identifier(row.playerId) and history.validate_board_value(id, row.value)
   end)
 end
 
-local function valid_live(msg)
+local function valid_history(msg)
+  if not history_tab(msg.requestedTabId) or msg.contributionVerified ~= false
+    or not record(msg.entriesByBoard) then return false end
+  local id = sea.history_board(msg.requestedTabId)
+  return matches_fields(msg.entriesByBoard, { [id] = true })
+    and valid_history_rows(msg.entriesByBoard[id], id, msg.reason)
+end
+
+local playerColumns = { playerId = identifier, displayName = identifier, alive = boolean }
+local realtimeColumns = {
+  level = positive, kills = count, netKills = integer, maxStreak = count, deaths = count, earnedBounty = count,
+}
+
+local function valid_live_row(row, mode)
+  if not valid_fields(row, playerColumns) or not matches_fields(row, sea.stats_row(row, mode)) then return false end
+  if row.alive then
+    if not count(row.currentBounty) then return false end
+  elseif row.currentBounty ~= nil then return false end
+  return mode == "hud" or valid_fields(row, realtimeColumns)
+end
+
+local function valid_live_header(msg)
   if not count(msg.version) or not count(msg.totalCount) then return false end
-  if msg.mode == "hud" then
-    if msg.tabId ~= bounty.BOARDS.BOUNTY or msg.totalCount > 5 then return false end
-  elseif msg.mode ~= "realtime" or not bounty.BOARD_META[msg.tabId] then return false end
   if msg.baseVersion ~= nil and (not count(msg.baseVersion) or msg.baseVersion >= msg.version) then return false end
+  if msg.mode == "hud" then return msg.tabId == bounty.BOARDS.BOUNTY and msg.totalCount <= 5 end
+  return msg.mode == "realtime" and bounty.BOARD_META[msg.tabId] ~= nil
+end
+
+local function valid_live(msg)
+  if not valid_live_header(msg) then return false end
   local seen = {}
   local valid = valid_list(msg.rows, function(row, index)
-    if not integer(row.rank) or row.rank < 1 or row.rank > msg.totalCount or seen[row.rank]
-      or (not msg.baseVersion and row.rank ~= index) or not identifier(row.playerId)
-      or not identifier(row.displayName) or type(row.alive) ~= "boolean"
-      or (row.alive and not count(row.currentBounty)) or (not row.alive and row.currentBounty ~= nil)
-      or not matches_fields(row, sea.stats_row(row, msg.mode)) then return false end
+    if not valid_live_row(row, msg.mode) or not positive(row.rank) or row.rank > msg.totalCount
+      or seen[row.rank] or (not msg.baseVersion and row.rank ~= index) then return false end
     seen[row.rank] = true
-    return msg.mode == "hud" or (integer(row.level) and row.level > 0 and count(row.kills)
-      and integer(row.netKills) and count(row.maxStreak) and count(row.deaths) and count(row.earnedBounty))
+    return true
   end)
   return valid and (msg.baseVersion ~= nil or #msg.rows == msg.totalCount)
 end
@@ -208,18 +245,17 @@ function sea.overhead(row)
   }
 end
 
+local titleColumns = { streak = count, hasTerminator = boolean }
+
 function sea.valid_overhead(row)
-  if type(row) ~= "table" or not identifier(row.playerId) or not identifier(row.displayName)
-    or not count(row.streak) or type(row.alive) ~= "boolean" or type(row.hasTerminator) ~= "boolean"
-    or type(row.leaderBoards) ~= "table" or not matches_fields(row, sea.overhead(row)) then return false end
-  local size, seen = 0, {}
-  for index, id in pairs(row.leaderBoards) do
-    if not integer(index) or index < 1 or index > #row.leaderBoards
-      or not bounty.BOARD_META[id] or seen[id] then return false end
+  if not valid_fields(row, playerColumns) or not valid_fields(row, titleColumns)
+    or not matches_fields(row, sea.overhead(row)) then return false end
+  local seen = {}
+  return valid_list(row.leaderBoards, function(id)
+    if not bounty.BOARD_META[id] or seen[id] then return false end
     seen[id] = true
-    size = size + 1
-  end
-  return size == #row.leaderBoards
+    return true
+  end)
 end
 
 local function broadcast_event(event)
@@ -243,20 +279,26 @@ function sea.build_kill_broadcast(session, events)
   return msg
 end
 
+local killerColumns = { seq = positive, killerPlayerId = identifier, killerDisplayName = identifier }
+local shutdownColumns = {
+  victimPlayerId = identifier, victimDisplayName = identifier, endedStreak = count, frozenBounty = count,
+}
+
+local function valid_event(event)
+  if not valid_fields(event, killerColumns) or not matches_fields(event, broadcast_event(event)) then return false end
+  if event.type == bounty.BROADCAST_TYPES.SHUTDOWN then
+    return valid_fields(event, shutdownColumns) and event.endedStreak >= bounty.RED_NAME_STREAK
+  end
+  return event.type == bounty.BROADCAST_TYPES.STREAK and count(event.streak)
+    and event.streak >= bounty.RED_NAME_STREAK and event.multiplier == bounty.bounty_multiplier(event.streak)
+end
+
 local function valid_broadcast(events)
   return valid_list(events, function(event, index)
-    if not matches_fields(event, broadcast_event(event)) or not count(event.seq) or event.seq < 1
-      or not identifier(event.killerPlayerId) or not identifier(event.killerDisplayName) then return false end
-    if index > 1 then
-      local prior = events[index - 1]
-      if type(prior) ~= "table" or not count(prior.seq) or prior.seq >= event.seq then return false end
-    end
-    if event.type == bounty.BROADCAST_TYPES.SHUTDOWN then
-      return identifier(event.victimPlayerId) and identifier(event.victimDisplayName)
-        and count(event.endedStreak) and event.endedStreak >= bounty.RED_NAME_STREAK and count(event.frozenBounty)
-    end
-    return event.type == bounty.BROADCAST_TYPES.STREAK and count(event.streak)
-      and event.streak >= bounty.RED_NAME_STREAK and event.multiplier == bounty.bounty_multiplier(event.streak)
+    if not valid_event(event) then return false end
+    if index == 1 then return true end
+    local prior = events[index - 1]
+    return record(prior) and positive(prior.seq) and prior.seq < event.seq
   end) and #events > 0
 end
 
