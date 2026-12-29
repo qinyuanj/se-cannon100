@@ -1,6 +1,7 @@
 local profile_schema = require("server.rules.profile_schema")
 local schema_compat = require("common.domain.schema_compat")
 local config_snapshot_guard = require("server.rules.config_snapshot_guard")
+local ordered_signal = require("tests.support.ordered_signal")
 
 local function make_valid_v2_profile()
   return {
@@ -319,7 +320,9 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
   it("缺字段 v2 主档安全补齐非关键子域并保留已有数据与未知字段，且 classify_profile 一致", function()
     local partial = make_valid_v2_profile()
     partial.reviveCounts = nil
-    partial.statistics = nil
+    partial.statistics = {
+      entry = { kills = 0, deaths = 0, bestStreak = 0, maxBounty = 0, bountyEarned = 0 },
+    }
     partial.wallet.beriBalance = nil
     partial.wallet.eventToken = 42
     partial.entitlements.packs = nil
@@ -473,7 +476,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     end
   end)
 
-  it("上一版本构建兼容读取契约：同版本带未知扩展字段透传保留且交付去重依据零丢失，更高版本回退拒绝覆写", function()
+  it("上一版本构建兼容读取契约：支持未知嵌套字段保留、单调补发写入验收与更高版本回退拒绝覆写", function()
     local upgradedV2 = make_valid_v2_profile()
     upgradedV2.activities = {
       schemaVersion = 1,
@@ -488,61 +491,153 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     upgradedV2.wallet.eventCurrency = 99
     upgradedV2.entitlements.vipMeta = { tier = 2, badge = "founder" }
     upgradedV2.lease.clusterTag = "cn_east_1"
+    upgradedV2.isolation.regionTag = "east"
+    upgradedV2.statistics.seasonTag = "s2"
+    upgradedV2.statistics.history.extraScore = 77
+    upgradedV2.pendingDeath = {
+      deathId = "pd_compat_1",
+      status = "pending",
+      level = 3,
+      xpQuarters = 80,
+      skills = { 1, 2, 27 },
+      choices = {},
+      frozenBounty = 120,
+      postDeathRewards = {},
+      pauseReasons = {},
+      customPendingTag = "keep_pending",
+    }
+    upgradedV2.revivalSpawn = {
+      deathId = "death_0",
+      voyageId = "voyage_2",
+      settlementMode = "normal",
+      spawnedConfirmed = true,
+      committedAtSeconds = 905,
+      shieldDurationSeconds = 5,
+      customSpawnTag = "keep_spawn",
+    }
+    upgradedV2.deathHistory[1].customHistoryTag = "keep_history"
+    upgradedV2.reconciliation.incomingKills = {
+      {
+        deathId = "d_rec_1",
+        status = "clue_pending",
+        victimAccountKey = "v_1",
+        killerAccountKey = "acc_player_1001",
+        hitOrder = 5,
+        beri = 120,
+        xpQuarters = 400,
+      },
+    }
+    upgradedV2.reconciliation.outgoingDeaths = {
+      {
+        deathId = "d_out_1",
+        status = "reward_pending",
+        victimAccountKey = "acc_player_1001",
+        killerAccountKey = "k_1",
+        hitOrder = 2,
+        beri = 90,
+        xpQuarters = 300,
+      },
+    }
 
-    -- 契约 A：上一版本构建（支持 v2）读入、变更核心字段并写回，未知字段与交易去重依据 100% 保留
-    local compatReport = schema_compat.check_previous_build_compatibility(upgradedV2, {
+    -- 契约 A：上一版本构建（支持 v2）纯读回透传，未知顶层与嵌套字段 100% 保留
+    local passthroughReport = schema_compat.check_previous_build_compatibility(upgradedV2, {
       previousSupportedVersion = 2,
-      probeCoreMutation = function(profile)
-        profile.revision = profile.revision + 1
-        profile.wallet.beriBalance = profile.wallet.beriBalance + 150
-      end,
     })
-    assert.is_true(compatReport.ok)
-    assert.are.equal("compatible_passthrough", compatReport.mode)
-    assert.is_true(compatReport.allowOverwrite)
-    assert.is_false(compatReport.recoveryProtected)
-    assert.is_true(compatReport.unknownFieldsPreserved)
-    assert.is_true(compatReport.deliveryBasisPreserved)
-    assert.are.equal(8, compatReport.profile.revision)
-    assert.are.equal(1350, compatReport.profile.wallet.beriBalance)
-    assert.are.same(upgradedV2.activities, compatReport.profile.activities)
-    assert.are.same(upgradedV2.historyStats, compatReport.profile.historyStats)
-    assert.are.equal(99, compatReport.profile.wallet.eventCurrency)
-    assert.are.same({ tier = 2, badge = "founder" }, compatReport.profile.entitlements.vipMeta)
-    assert.are.equal("cn_east_1", compatReport.profile.lease.clusterTag)
-    assert.are.same(upgradedV2.processedOps, compatReport.profile.processedOps)
-    assert.are.same(upgradedV2.entitlements.deliveryEvidence, compatReport.profile.entitlements.deliveryEvidence)
+    assert.is_true(passthroughReport.ok)
+    assert.are.equal("compatible_passthrough", passthroughReport.mode)
+    assert.is_true(passthroughReport.allowOverwrite)
+    assert.is_false(passthroughReport.recoveryProtected)
+    assert.is_true(passthroughReport.unknownFieldsPreserved)
+    assert.is_true(passthroughReport.deliveryBasisPreserved)
+    assert.are.same(upgradedV2.activities, passthroughReport.profile.activities)
+    assert.are.equal("east", passthroughReport.profile.isolation.regionTag)
+    assert.are.equal("s2", passthroughReport.profile.statistics.seasonTag)
+    assert.are.equal(77, passthroughReport.profile.statistics.history.extraScore)
+    assert.are.equal("keep_pending", passthroughReport.profile.pendingDeath.customPendingTag)
+    assert.are.equal("keep_spawn", passthroughReport.profile.revivalSpawn.customSpawnTag)
+    assert.are.equal("keep_history", passthroughReport.profile.deathHistory[1].customHistoryTag)
 
-    -- 契约 B：若探测变更破坏未知扩展字段或交付依据，契约检查必须可证伪地失败
-    local brokenUnknown = schema_compat.check_previous_build_compatibility(upgradedV2, {
+    -- 契约 A2：上一版本对已升级档执行合法补发写入（单调新增 creditedCounts / deliveryEvidence / incomingKills / outgoingDeaths）
+    local afterGrant = schema_compat.deep_copy(passthroughReport.profile, false)
+    afterGrant.revision = afterGrant.revision + 1
+    afterGrant.wallet.diamondBalance = afterGrant.wallet.diamondBalance + 100
+    afterGrant.processedOps["repair:pay:dlv_3"] = { opId = "repair:pay:dlv_3", status = "committed" }
+    afterGrant.entitlements.creditedCounts.diamond_100 = 3
+    afterGrant.entitlements.creditedCounts["diamond_100:10001"] = 3
+    afterGrant.entitlements.deliveryEvidence.diamond_100.deliveries.dlv_3 = { deliveryId = "dlv_3", units = 1 }
+    afterGrant.entitlements.deliveryEvidence.diamond_100.versions["10001"] = 3
+    afterGrant.reconciliation.incomingKills[1].status = "credited"
+    afterGrant.reconciliation.incomingKills[2] = {
+      deathId = "d_rec_2",
+      status = "credited",
+      victimAccountKey = "v_2",
+      killerAccountKey = "acc_player_1001",
+      hitOrder = 8,
+      beri = 150,
+      xpQuarters = 400,
+    }
+    afterGrant.reconciliation.outgoingDeaths[1].status = "confirmed"
+    local grantReport = schema_compat.check_previous_build_compatibility(upgradedV2, {
       previousSupportedVersion = 2,
-      probeCoreMutation = function(profile)
-        profile.activities = nil
-      end,
+      afterRecord = afterGrant,
     })
-    assert.is_false(brokenUnknown.ok)
-    assert.is_false(brokenUnknown.unknownFieldsPreserved)
-    assert.are.equal("unknown_fields_lost", brokenUnknown.reason)
+    assert.is_true(grantReport.ok, tostring(grantReport.reason))
+    assert.is_true(grantReport.unknownFieldsPreserved)
+    assert.is_true(grantReport.deliveryBasisPreserved)
+    assert.are.equal(600, grantReport.profile.wallet.diamondBalance)
+    assert.are.equal(3, grantReport.profile.entitlements.creditedCounts.diamond_100)
 
-    local brokenNestedUnknown = schema_compat.check_previous_build_compatibility(upgradedV2, {
+    -- 契约 B：若写入后丢失未知顶层/嵌套字段（含 isolation/statistics/pendingDeath/revivalSpawn/deathHistory[*]）或削减交付依据，必须可证伪地失败
+    local lostTop = schema_compat.deep_copy(passthroughReport.profile, false)
+    lostTop.activities = nil
+    local rLostTop = schema_compat.check_previous_build_compatibility(upgradedV2, {
       previousSupportedVersion = 2,
-      probeCoreMutation = function(profile)
-        profile.wallet.eventCurrency = nil
-      end,
+      afterRecord = lostTop,
     })
-    assert.is_false(brokenNestedUnknown.ok)
-    assert.is_false(brokenNestedUnknown.unknownFieldsPreserved)
-    assert.are.equal("unknown_fields_lost", brokenNestedUnknown.reason)
+    assert.is_false(rLostTop.ok)
+    assert.is_false(rLostTop.unknownFieldsPreserved)
+    assert.are.equal("unknown_fields_lost", rLostTop.reason)
 
-    local brokenDelivery = schema_compat.check_previous_build_compatibility(upgradedV2, {
+    local lostNestedCases = {
+      function(p) p.wallet.eventCurrency = nil end,
+      function(p) p.isolation.regionTag = nil end,
+      function(p) p.statistics.seasonTag = nil end,
+      function(p) p.statistics.history.extraScore = nil end,
+      function(p) p.pendingDeath.customPendingTag = nil end,
+      function(p) p.revivalSpawn.customSpawnTag = nil end,
+      function(p) p.deathHistory[1].customHistoryTag = nil end,
+    }
+    for idx, mutate in ipairs(lostNestedCases) do
+      local broken = schema_compat.deep_copy(passthroughReport.profile, false)
+      mutate(broken)
+      local rep = schema_compat.check_previous_build_compatibility(upgradedV2, {
+        previousSupportedVersion = 2,
+        afterRecord = broken,
+      })
+      assert.is_false(rep.ok, "nested unknown loss case #" .. tostring(idx))
+      assert.is_false(rep.unknownFieldsPreserved, "nested unknown loss case #" .. tostring(idx))
+      assert.are.equal("unknown_fields_lost", rep.reason, "nested unknown loss case #" .. tostring(idx))
+    end
+
+    local shrunkCounts = schema_compat.deep_copy(passthroughReport.profile, false)
+    shrunkCounts.entitlements.creditedCounts.diamond_100 = 1
+    local rShrunk = schema_compat.check_previous_build_compatibility(upgradedV2, {
       previousSupportedVersion = 2,
-      probeCoreMutation = function(profile)
-        profile.entitlements.deliveryEvidence = {}
-      end,
+      afterRecord = shrunkCounts,
     })
-    assert.is_false(brokenDelivery.ok)
-    assert.is_false(brokenDelivery.deliveryBasisPreserved)
-    assert.are.equal("delivery_basis_lost", brokenDelivery.reason)
+    assert.is_false(rShrunk.ok)
+    assert.is_false(rShrunk.deliveryBasisPreserved)
+    assert.are.equal("delivery_basis_lost", rShrunk.reason)
+
+    local droppedDelivery = schema_compat.deep_copy(passthroughReport.profile, false)
+    droppedDelivery.entitlements.deliveryEvidence.diamond_100.deliveries.dlv_1 = nil
+    local rDropped = schema_compat.check_previous_build_compatibility(upgradedV2, {
+      previousSupportedVersion = 2,
+      afterRecord = droppedDelivery,
+    })
+    assert.is_false(rDropped.ok)
+    assert.is_false(rDropped.deliveryBasisPreserved)
+    assert.are.equal("delivery_basis_lost", rDropped.reason)
 
     -- 契约 C：已升级至 schemaVersion=3 后构建回退至只支持 v2 的旧版，必须拒绝覆写并保护原档
     local upgradedV3 = schema_compat.deep_copy(upgradedV2, false)
@@ -573,7 +668,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     assert.is_true(corruptedReport.recoveryProtected)
   end)
 
-  it("迁移产出的 v2 主档（含标准新建档、v1 旧档、缺字段档）全部通过现有 server/rules/profile_schema 校验", function()
+  it("对齐 profile_schema 新建档语义：statistics==nil 为 CURRENT 且不改档，lease.entryId 与浮点整型归一严格一致", function()
     local created = profile_schema.create_new_profile({
       accountKey = "acc_align_3003",
       ownerId = "srv_align",
@@ -588,8 +683,63 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
     })
     local migratedCreated = schema_compat.migrate_profile(created)
     assert.is_true(migratedCreated.ok)
+    assert.are.equal(schema_compat.PROFILE_STATES.CURRENT, migratedCreated.state)
+    assert.is_false(migratedCreated.changed)
+    assert.are.same({}, migratedCreated.repairedFields)
+    assert.is_nil(migratedCreated.profile.statistics)
     local validCreated, errCreated = profile_schema.validate_profile(migratedCreated.profile)
     assert.is_true(validCreated, tostring(errCreated))
+
+    -- lease.entryId == "" 仅在 statistics ~= nil 时校验拒绝（与 profile_schema.lua:564-567 严格一致）
+    local emptyEntryNoStats = schema_compat.deep_copy(created, false)
+    emptyEntryNoStats.lease.entryId = ""
+    local psOkNoStats = profile_schema.validate_profile(emptyEntryNoStats)
+    local scNoStats = schema_compat.migrate_profile(emptyEntryNoStats)
+    assert.are.equal(psOkNoStats, scNoStats.ok)
+
+    local emptyEntryWithStats = make_valid_v2_profile()
+    emptyEntryWithStats.lease.entryId = ""
+    local psOkWithStats = profile_schema.validate_profile(emptyEntryWithStats)
+    local scWithStats = schema_compat.migrate_profile(emptyEntryWithStats)
+    assert.is_false(psOkWithStats)
+    assert.is_false(scWithStats.ok)
+
+    -- 补齐全部 deathHistory 与 reconciliation 浮点整型归一
+    local floatRecord = make_valid_v2_profile()
+    floatRecord.deathHistory = {
+      {
+        deathId = "d_float_1",
+        settlementMode = "revive_now",
+        hitOrder = 4.0,
+        receiveSeq = 12.0,
+        removedSkill = 10.0,
+        spentReviveCount = 1.0,
+        beforePenalty = {
+          level = 1.0,
+          xpQuarters = 40.0,
+          retainedSkill = 1.0,
+        },
+      },
+    }
+    floatRecord.reconciliation.incomingKills = {
+      {
+        deathId = "d_float_k",
+        status = "credited",
+        killerLevel = 5.0,
+        victimLevel = 4.0,
+        hitOrder = 7.0,
+        beri = 200.0,
+        xpQuarters = 300.0,
+      },
+    }
+    local normRes = schema_compat.migrate_profile(floatRecord)
+    assert.is_true(normRes.ok, tostring(normRes.reason))
+    local dh = normRes.profile.deathHistory[1]
+    assert.are.equal("integer", math.type(dh.receiveSeq))
+    assert.are.equal("integer", math.type(dh.removedSkill))
+    assert.are.equal("integer", math.type(dh.spentReviveCount))
+    assert.are.equal("integer", math.type(dh.beforePenalty.retainedSkill))
+    assert.are.equal("integer", math.type(normRes.profile.reconciliation.incomingKills[1].killerLevel))
 
     local legacyV1 = {
       schemaVersion = 1,
@@ -610,42 +760,7 @@ describe("common.domain.schema_compat (旧档四态兼容与保护)", function()
 end)
 
 local function make_signal()
-  local listeners = {}
-  local nextId = 0
-  return {
-    Connect = function(_self, fn)
-      nextId = nextId + 1
-      local id = nextId
-      listeners[id] = fn
-      return {
-        connected = true,
-        Disconnect = function(conn)
-          conn.connected = false
-          listeners[id] = nil
-        end,
-      }
-    end,
-    Fire = function(_self, ...)
-      local ids = {}
-      for id in pairs(listeners) do
-        ids[#ids + 1] = id
-      end
-      table.sort(ids)
-      for _, id in ipairs(ids) do
-        local fn = listeners[id]
-        if fn then
-          fn(...)
-        end
-      end
-    end,
-    listener_count = function(_self)
-      local n = 0
-      for _ in pairs(listeners) do
-        n = n + 1
-      end
-      return n
-    end,
-  }
+  return ordered_signal()
 end
 
 local function make_fake_config_service(initialPublished, options)
@@ -1325,5 +1440,194 @@ describe("server.rules.config_snapshot_guard (ConfigService 快照热更新守�
     assert.is_true(guard:refresh(310).ok)
     assert.are.equal(5, guard:get_value("tierWeights").high)
     assert.are.equal(3, guard:get_salvo_value("salvo_nested", "tierWeights").high)
+  end)
+
+  it("清除试玩覆盖先校验再落底层防状态撕裂，且同值覆盖清除同步更新快照 testingOverrideKeys", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 2.0,
+      reviveBaseSeconds = 10,
+    }, { isStudio = true })
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+      compatibilityValidator = function(candidate)
+        if candidate.cannonReloadSeconds * candidate.bountyMultiplier > 5.0 then
+          return false, "budget_exceeded"
+        end
+        return true
+      end,
+    })
+    assert.is_true(guard:load(10).ok)
+
+    -- 1. 先把 cannonReloadSeconds 压低到 1.0，再把 bountyMultiplier 拉高到 4.0（1.0 * 4.0 = 4.0 合法）
+    assert.is_true(guard:set_testing_value("cannonReloadSeconds", 1.0, 11).ok)
+    assert.is_true(guard:set_testing_value("bountyMultiplier", 4.0, 12).ok)
+    local clearCallsBefore = service._calls.clearTesting
+
+    -- 尝试单独清除 cannonReloadSeconds（恢复为 2.0 后 2.0 * 4.0 = 8.0 > 5.0 违反兼容校验）：
+    -- 必须先校验拒绝且绝不调用底层 ClearTestingValue，底层仍保留 1.0
+    local badClear = guard:clear_testing_value("cannonReloadSeconds", 13)
+    assert.is_false(badClear.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.COMPATIBILITY_FAILED, badClear.reason)
+    assert.are.equal(clearCallsBefore, service._calls.clearTesting)
+    assert.are.equal(1.0, service._testingOverrides.cannonReloadSeconds)
+    assert.are.equal(1.0, guard:get_value("cannonReloadSeconds"))
+
+    -- 2. 同值多覆盖清除：对 reviveBaseSeconds 设与发布值相同的覆盖 10，清除后快照 testingOverrideKeys 不得滞留脏键
+    assert.is_true(guard:set_testing_value("reviveBaseSeconds", 10, 14).ok)
+    assert.are.same(
+      { "bountyMultiplier", "cannonReloadSeconds", "reviveBaseSeconds" },
+      guard:get_active_snapshot().testingOverrideKeys
+    )
+    local clearedSame = guard:clear_testing_value("reviveBaseSeconds", 15)
+    assert.is_true(clearedSame.ok)
+    assert.are.same({ "bountyMultiplier", "cannonReloadSeconds" }, guard:get_stats().testingOverrideKeys)
+    assert.are.same({ "bountyMultiplier", "cannonReloadSeconds" }, guard:get_active_snapshot().testingOverrideKeys)
+
+    -- 3. 批量清除全部覆盖时恢复为纯净已发布基线（2.0 * 2.0 = 4.0 合法）
+    local clearedAll = guard:clear_all_testing_values(16)
+    assert.is_true(clearedAll.ok)
+    assert.are.same({}, guard:get_active_snapshot().testingOverrideKeys)
+    assert.are.same({}, guard:get_stats().testingOverrideKeys)
+  end)
+
+  it("DEFAULTS_FALLBACK 期间试玩覆盖后恢复正式配置不污染远端发布基线且保持快照自洽", function()
+    local service = make_fake_config_service({
+      configVersion = 5,
+      cannonReloadSeconds = 1.6,
+      bountyMultiplier = 1.4,
+      reviveBaseSeconds = 12,
+    }, { isStudio = true })
+    service._faults.failNextGetConfig = "boot_timeout"
+
+    local guard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+    })
+
+    local fallbackRes = guard:load(1)
+    assert.is_false(fallbackRes.ok)
+    assert.is_true(fallbackRes.usedDefaultsFallback)
+    assert.is_true(guard:set_testing_value("cannonReloadSeconds", 0.75, 2).ok)
+    assert.are.equal(0.75, guard:get_value("cannonReloadSeconds"))
+    assert.are.same({ "cannonReloadSeconds" }, guard:get_active_snapshot().testingOverrideKeys)
+
+    -- 服务恢复后通过 refresh() 拉取正式配置：未覆盖键切至远端发布值，覆盖键仍保持 0.75 且 testingOverrideKeys 一致
+    local recovered = guard:refresh(10)
+    assert.is_true(recovered.ok)
+    assert.are.equal(1.4, guard:get_value("bountyMultiplier"))
+    assert.are.equal(0.75, guard:get_value("cannonReloadSeconds"))
+    assert.are.same({ "cannonReloadSeconds" }, guard:get_active_snapshot().testingOverrideKeys)
+    assert.are.same({ "cannonReloadSeconds" }, guard:get_stats().testingOverrideKeys)
+
+    -- 清除覆盖后必须恢复到真正的远端发布值 1.6（绝不能被 fallback/覆盖值 0.75 污染）
+    local cleared = guard:clear_testing_value("cannonReloadSeconds", 12)
+    assert.is_true(cleared.ok)
+    assert.are.equal(1.6, guard:get_value("cannonReloadSeconds"))
+    assert.are.same({}, guard:get_active_snapshot().testingOverrideKeys)
+
+    -- 场景 2：DEFAULTS_FALLBACK 期间试玩覆盖了某键，服务恢复后的新远端值与旧测试覆盖组合违反兼容校验时，
+    -- 必须安全清除不兼容试玩覆盖并以纯净远端发布值恢复，保证 snapshot.values 与 testingOverrideKeys 100% 自洽
+    local service2 = make_fake_config_service({
+      configVersion = 6,
+      cannonReloadSeconds = 1.5,
+      bountyMultiplier = 3.0, -- 1.5 * 3.0 = 4.5 <= 5.0 合法，但若叠加旧覆盖 cannonReloadSeconds=2.5 则 7.5 > 5.0 冲突
+      reviveBaseSeconds = 12,
+    }, { isStudio = true })
+    service2._faults.failNextGetConfig = "boot_timeout_2"
+    local guard2 = config_snapshot_guard.new({
+      configService = service2,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+      compatibilityValidator = function(candidate)
+        if candidate.cannonReloadSeconds * candidate.bountyMultiplier > 5.0 then
+          return false, "budget_exceeded"
+        end
+        return true
+      end,
+    })
+    assert.is_true(guard2:load(1).usedDefaultsFallback)
+    assert.is_true(guard2:set_testing_value("cannonReloadSeconds", 2.5, 2).ok) -- 2.5 * 1.0 = 2.5 合法
+    local rec2 = guard2:load(10)
+    assert.is_true(rec2.ok)
+    assert.is_true(rec2.clearedIncompatibleOverrides)
+    assert.are.equal(1.5, guard2:get_value("cannonReloadSeconds"))
+    assert.are.equal(3.0, guard2:get_value("bountyMultiplier"))
+    assert.are.same({}, guard2:get_active_snapshot().testingOverrideKeys)
+    assert.are.same({}, guard2:get_stats().testingOverrideKeys)
+    assert.is_nil(service2._testingOverrides.cannonReloadSeconds)
+  end)
+
+  it("load_for_player 拒绝 nil 玩家且禁止同一实例混调全局与玩家加载；订阅 GetValueChangedSignal 并在 dispose 清理", function()
+    local service = make_fake_config_service({
+      configVersion = 1,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    }, {
+      isStudio = true,
+      playerBuckets = {
+        p_1 = { bountyMultiplier = 1.5 },
+        p_2 = { bountyMultiplier = 2.5 },
+      },
+    })
+
+    local playerGuard = config_snapshot_guard.new({
+      configService = service,
+      schema = make_combat_config_schema(),
+      isStudio = true,
+    })
+
+    local nilPlayer = playerGuard:load_for_player(nil, 10)
+    assert.is_false(nilPlayer.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.INVALID_PLAYER, nilPlayer.reason)
+    assert.are.equal(0, service._calls.getConfigForPlayer)
+
+    assert.is_true(playerGuard:load_for_player({ UserId = "p_1" }, 11).ok)
+    assert.are.equal(1.5, playerGuard:get_value("bountyMultiplier"))
+
+    -- 禁止混用全局 load() 或切换为其他玩家覆盖
+    local mixedGlobal = playerGuard:load(12)
+    assert.is_false(mixedGlobal.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.LOAD_MODE_MISMATCH, mixedGlobal.reason)
+    assert.are.equal(1.5, playerGuard:get_value("bountyMultiplier"))
+
+    local mixedOther = playerGuard:load_for_player({ UserId = "p_2" }, 13)
+    assert.is_false(mixedOther.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.LOAD_MODE_MISMATCH, mixedOther.reason)
+    assert.are.equal(1.5, playerGuard:get_value("bountyMultiplier"))
+
+    -- 订阅了受管键 GetValueChangedSignal：外部直接调用 service:SetTestingValue 时同步到活动冻结快照
+    local rawSnap = service._snapshots[1]
+    assert.are.equal(1, rawSnap._valueSignals.cannonReloadSeconds:listener_count())
+    service:SetTestingValue("cannonReloadSeconds", 0.9)
+    assert.are.equal(0.9, playerGuard:get_value("cannonReloadSeconds"))
+
+    -- dispose 清理所有 UpdateAvailable 与 GetValueChangedSignal 连接
+    playerGuard:dispose()
+    assert.are.equal(0, rawSnap.UpdateAvailable:listener_count())
+    assert.are.equal(0, rawSnap._valueSignals.cannonReloadSeconds:listener_count())
+
+    -- 超过 MAX_SAFE_INTEGER 的浮点大数在 integer 类型校验下被拒绝
+    local bigIntSchema = make_combat_config_schema()
+    bigIntSchema.configVersion = { type = "integer", required = true, min = 1, default = 1 }
+    local bigService = make_fake_config_service({
+      configVersion = 9007199254740992,
+      cannonReloadSeconds = 2.0,
+      bountyMultiplier = 1.0,
+      reviveBaseSeconds = 10,
+    })
+    local bigGuard = config_snapshot_guard.new({
+      configService = bigService,
+      schema = bigIntSchema,
+    })
+    local bigRes = bigGuard:load(20)
+    assert.is_false(bigRes.ok)
+    assert.are.equal(config_snapshot_guard.REASONS.VALIDATION_FAILED, bigRes.reason)
   end)
 end)

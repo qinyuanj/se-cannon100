@@ -3,7 +3,7 @@
 -- 1. EggyAPI.ConfigSnapshot:Refresh() 为原地刷新且无返回值；守卫每次成功读取后物化为不可变冻结快照。
 -- 2. 刷新失败、静默保持 Outdated 或新值校验不通过时，100% 保留上次可用快照。
 -- 3. 试玩覆盖接口在非 Studio 模式下为严格 noop，绝不绕过生产保护；已锁定在途齐射与未决阵亡绝不被后续刷新改写。
-local schema_compat = require("common.domain.schema_compat")
+local history_rank_schema = require("common.domain.history_rank_schema")
 
 local config_snapshot_guard = {
   SNAPSHOT_SOURCE = {
@@ -16,6 +16,8 @@ local config_snapshot_guard = {
   REASONS = {
     SERVICE_UNAVAILABLE = "service_unavailable",
     LOAD_ERROR = "load_error",
+    INVALID_PLAYER = "invalid_player",
+    LOAD_MODE_MISMATCH = "load_mode_mismatch",
     INVALID_SNAPSHOT_HANDLE = "invalid_snapshot_handle",
     REFRESH_ERROR = "refresh_error",
     REFRESH_IN_PROGRESS = "refresh_in_progress",
@@ -31,6 +33,42 @@ local config_snapshot_guard = {
     DEATH_ALREADY_LOCKED = "death_already_locked",
   },
 }
+
+---@param value any
+---@return any
+local function deep_copy(value)
+  if type(value) ~= "table" then
+    return value
+  end
+  local copy = {}
+  for k, v in pairs(value) do
+    copy[deep_copy(k)] = deep_copy(v)
+  end
+  return copy
+end
+
+---@param a any
+---@param b any
+---@return boolean
+local function deep_equals(a, b)
+  if type(a) ~= type(b) then
+    return false
+  end
+  if type(a) ~= "table" then
+    return a == b
+  end
+  for k, v in pairs(a) do
+    if not deep_equals(v, b[k]) then
+      return false
+    end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then
+      return false
+    end
+  end
+  return true
+end
 
 local PRIMITIVE_TYPES = {
   ["nil"] = true,
@@ -64,7 +102,7 @@ local function is_finite_number(value)
 end
 
 local function is_integer_number(value)
-  return is_finite_number(value) and value == math.floor(value)
+  return history_rank_schema.is_valid_integer(value)
 end
 
 local function is_non_empty_string(value)
@@ -104,16 +142,16 @@ local function normalize_schema(rawSchema, rawDefaults)
     for key, spec in pairs(rawSchema) do
       assert(is_non_empty_string(key), "schema key must be a non-empty string")
       assert(type(spec) == "table", "schema spec must be a table for key: " .. key)
-      schema[key] = schema_compat.deep_copy(spec, false)
+      schema[key] = deep_copy(spec)
     end
   end
   if type(rawDefaults) == "table" then
     for key, defaultValue in pairs(rawDefaults) do
       assert(is_non_empty_string(key), "default key must be a non-empty string")
       if not schema[key] then
-        schema[key] = { default = schema_compat.deep_copy(defaultValue, false) }
+        schema[key] = { default = deep_copy(defaultValue) }
       elseif schema[key].default == nil then
-        schema[key].default = schema_compat.deep_copy(defaultValue, false)
+        schema[key].default = deep_copy(defaultValue)
       end
     end
   end
@@ -128,7 +166,7 @@ end
 
 local function matches_allowed_values(value, allowedValues)
   for index = 1, #allowedValues do
-    if schema_compat.deep_equals(value, allowedValues[index]) then
+    if deep_equals(value, allowedValues[index]) then
       return true
     end
   end
@@ -190,11 +228,11 @@ local function validate_candidate_values(schema, orderedKeys, rawValues, previou
         return false, config_snapshot_guard.REASONS.VALIDATION_FAILED, "missing_required:" .. key, nil, nil
       end
       if spec.default ~= nil then
-        value = schema_compat.deep_copy(spec.default, false)
+        value = deep_copy(spec.default)
         fallbackKeys[#fallbackKeys + 1] = key
       end
     else
-      value = schema_compat.deep_copy(value, false)
+      value = deep_copy(value)
     end
     if value ~= nil and spec.type == "integer" and is_integer_number(value) then
       value = math.floor(value)
@@ -216,8 +254,8 @@ local function validate_candidate_values(schema, orderedKeys, rawValues, previou
   if type(compatValidator) == "function" then
     local okCall, okCompat, reason = pcall(
       compatValidator,
-      schema_compat.deep_copy(resolved, false),
-      previousValues and schema_compat.deep_copy(previousValues, false) or nil
+      deep_copy(resolved),
+      previousValues and deep_copy(previousValues) or nil
     )
     if not okCall then
       return false, config_snapshot_guard.REASONS.COMPATIBILITY_FAILED, tostring(okCompat), nil, nil
@@ -235,7 +273,7 @@ local function build_default_values(schema, orderedKeys)
   for index = 1, #orderedKeys do
     local key = orderedKeys[index]
     if schema[key].default ~= nil then
-      values[key] = schema_compat.deep_copy(schema[key].default, false)
+      values[key] = deep_copy(schema[key].default)
     end
   end
   return values
@@ -250,38 +288,106 @@ local function sorted_keys_of(map)
   return keys
 end
 
+local function resolve_player_identity(player)
+  if type(player) == "table" or type(player) == "userdata" then
+    local okUid, uid = safe_read_field(player, "UserId")
+    if okUid and uid ~= nil then
+      return "uid:" .. tostring(uid)
+    end
+    local okAcc, acc = safe_read_field(player, "accountKey")
+    if okAcc and acc ~= nil then
+      return "acc:" .. tostring(acc)
+    end
+    return tostring(player)
+  end
+  return tostring(player)
+end
+
+local function disconnect_connection(conn)
+  if conn == nil then
+    return
+  end
+  local okMethod, disconnect = safe_read_field(conn, "Disconnect")
+  if okMethod and type(disconnect) == "function" then
+    pcall(disconnect, conn)
+  end
+end
+
 local GuardMethods = {}
 GuardMethods.__index = GuardMethods
 
 function GuardMethods:_disconnect_signals()
-  if self._updateConnection ~= nil then
-    local okMethod, disconnect = safe_read_field(self._updateConnection, "Disconnect")
-    if okMethod and type(disconnect) == "function" then
-      pcall(disconnect, self._updateConnection)
-    end
-    self._updateConnection = nil
+  disconnect_connection(self._updateConnection)
+  self._updateConnection = nil
+  for index = 1, #self._valueConnections do
+    disconnect_connection(self._valueConnections[index])
   end
+  self._valueConnections = {}
 end
 
-function GuardMethods:_connect_update_signal(rawSnapshot)
+function GuardMethods:_on_external_value_changed(key)
+  if self._suppressValueChangedSignal or self._refreshing or self._rawSnapshot == nil then
+    return
+  end
+  self._valueChangedNotificationCount = self._valueChangedNotificationCount + 1
+  local okRead, _, rawValues = self:_read_raw_values(self._rawSnapshot)
+  if not okRead then
+    return
+  end
+  local okValid, _, _, validated = validate_candidate_values(
+    self._schema,
+    self._orderedKeys,
+    rawValues,
+    self._activeValues,
+    self._compatibilityValidator
+  )
+  if not okValid then
+    self:_record_refresh_failure(config_snapshot_guard.REASONS.VALIDATION_FAILED, "external_value_changed:" .. key)
+    return
+  end
+  local source = next(self._testingOverrides) ~= nil
+    and config_snapshot_guard.SNAPSHOT_SOURCE.TESTING_OVERRIDE
+    or config_snapshot_guard.SNAPSHOT_SOURCE.REFRESH
+  self:_commit_snapshot(validated, source, self._lastNowSeconds, false)
+end
+
+function GuardMethods:_connect_signals(rawSnapshot)
   self:_disconnect_signals()
   local okSig, updateSignal = safe_read_field(rawSnapshot, "UpdateAvailable")
-  if not okSig or not is_indexable_object(updateSignal) then
-    return
-  end
-  local okConnect, connectFn = safe_read_field(updateSignal, "Connect")
-  if not okConnect or type(connectFn) ~= "function" then
-    return
-  end
-  local okConn, conn = pcall(connectFn, updateSignal, function()
-    self._updateAvailable = true
-    self._updateNotificationCount = self._updateNotificationCount + 1
-    if self._autoRefreshOnUpdate and not self._refreshing then
-      self:refresh(self._lastNowSeconds)
+  if okSig and is_indexable_object(updateSignal) then
+    local okConnect, connectFn = safe_read_field(updateSignal, "Connect")
+    if okConnect and type(connectFn) == "function" then
+      local okConn, conn = pcall(connectFn, updateSignal, function()
+        self._updateAvailable = true
+        self._updateNotificationCount = self._updateNotificationCount + 1
+        if self._autoRefreshOnUpdate and not self._refreshing then
+          self:refresh(self._lastNowSeconds)
+        end
+      end)
+      if okConn and conn ~= nil then
+        self._updateConnection = conn
+      end
     end
-  end)
-  if okConn and conn ~= nil then
-    self._updateConnection = conn
+  end
+
+  local okChangedMethod, getChangedSignalFn = safe_read_field(rawSnapshot, "GetValueChangedSignal")
+  if not okChangedMethod or type(getChangedSignalFn) ~= "function" then
+    return
+  end
+  for index = 1, #self._orderedKeys do
+    local key = self._orderedKeys[index]
+    local okKeySig, keySignal = pcall(getChangedSignalFn, rawSnapshot, key)
+    if okKeySig and is_indexable_object(keySignal) then
+      local okKeyConn, keyConnectFn = safe_read_field(keySignal, "Connect")
+      if okKeyConn and type(keyConnectFn) == "function" then
+        local okConn, conn = pcall(keyConnectFn, keySignal, function()
+          self:_on_external_value_changed(key)
+        end)
+        if okConn and conn ~= nil then
+          self._valueConnections[#self._valueConnections + 1] = conn
+        end
+      end
+    end
   end
 end
 
@@ -302,15 +408,14 @@ function GuardMethods:_read_raw_values(rawSnapshot)
   return true, nil, values
 end
 
-function GuardMethods:_materialize_snapshot(version, values, source, nowSeconds)
-  local configVersion = values[self._versionKey]
+local function materialize_snapshot(version, values, source, nowSeconds, overrideKeys)
   local snap = freeze_value({
     version = version,
-    configVersion = configVersion,
+    configVersion = values.configVersion,
     source = source,
     refreshedAtSeconds = is_finite_number(nowSeconds) and nowSeconds or 0,
     values = values,
-    testingOverrideKeys = sorted_keys_of(self._testingOverrides),
+    testingOverrideKeys = overrideKeys,
   })
   return snap
 end
@@ -318,8 +423,11 @@ end
 function GuardMethods:_commit_snapshot(values, source, nowSeconds, forceVersionBump)
   local oldSnapshot = self._activeSnapshot
   local previousValues = self._activeValues
-  local changed = previousValues == nil or not schema_compat.deep_equals(previousValues, values)
-  if not changed and not forceVersionBump and oldSnapshot ~= nil and oldSnapshot.source == source then
+  local nextOverrideKeys = sorted_keys_of(self._testingOverrides)
+  local valuesChanged = previousValues == nil or not deep_equals(previousValues, values)
+  local overrideKeysChanged = oldSnapshot == nil or not deep_equals(oldSnapshot.testingOverrideKeys, nextOverrideKeys)
+  local sourceChanged = oldSnapshot == nil or oldSnapshot.source ~= source
+  if not valuesChanged and not overrideKeysChanged and not sourceChanged and not forceVersionBump then
     return oldSnapshot, false
   end
   local nextVersion
@@ -329,9 +437,9 @@ function GuardMethods:_commit_snapshot(values, source, nowSeconds, forceVersionB
     self._versionSeq = self._versionSeq + 1
     nextVersion = self._versionSeq
   end
-  local newSnapshot = self:_materialize_snapshot(nextVersion, values, source, nowSeconds)
+  local newSnapshot = materialize_snapshot(nextVersion, values, source, nowSeconds, nextOverrideKeys)
   self._activeSnapshot = newSnapshot
-  self._activeValues = schema_compat.deep_copy(values, false)
+  self._activeValues = deep_copy(values)
   if self._onSnapshotChanged then
     pcall(self._onSnapshotChanged, newSnapshot, oldSnapshot)
   end
@@ -340,7 +448,7 @@ end
 
 function GuardMethods:_apply_initial_defaults_fallback(reason, errMsg, nowSeconds)
   self._lastError = errMsg or reason
-  if not self._allowDefaultsFallback or self._activeSnapshot ~= nil then
+  if self._activeSnapshot ~= nil then
     return {
       ok = false,
       snapshot = self._activeSnapshot,
@@ -370,6 +478,7 @@ function GuardMethods:_apply_initial_defaults_fallback(reason, errMsg, nowSecond
       fallbackKeys = {},
     }
   end
+  self._publishedValues = deep_copy(validated)
   local snap = self:_commit_snapshot(
     validated,
     config_snapshot_guard.SNAPSHOT_SOURCE.DEFAULTS_FALLBACK,
@@ -388,8 +497,86 @@ function GuardMethods:_apply_initial_defaults_fallback(reason, errMsg, nowSecond
   }
 end
 
-function GuardMethods:_load_with(methodName, arg, nowSeconds)
+function GuardMethods:_read_clean_published_values(rawSnapshot, activeOverrides)
+  local overrideKeys = sorted_keys_of(activeOverrides)
+  if #overrideKeys == 0 or not self:_is_in_studio() then
+    return self:_read_raw_values(rawSnapshot)
+  end
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
+  for index = 1, #overrideKeys do
+    self:_invoke_service_optional("ClearTestingValue", overrideKeys[index])
+  end
+  local okRead, readReason, rawValues = self:_read_raw_values(rawSnapshot)
+  for index = 1, #overrideKeys do
+    local key = overrideKeys[index]
+    self:_invoke_service_optional("SetTestingValue", key, activeOverrides[key])
+  end
+  self._suppressValueChangedSignal = prevSuppress
+  return okRead, readReason, rawValues
+end
+
+function GuardMethods:_check_load_mode(mode, player)
+  if mode == "player" then
+    if player == nil then
+      return false, config_snapshot_guard.REASONS.INVALID_PLAYER, "player_required"
+    end
+    local identity = resolve_player_identity(player)
+    if self._loadMode ~= nil and (self._loadMode ~= "player" or self._playerIdentity ~= identity) then
+      return false, config_snapshot_guard.REASONS.LOAD_MODE_MISMATCH, "cannot_switch_load_mode_or_player"
+    end
+    self._loadMode = "player"
+    self._boundPlayer = player
+    self._playerIdentity = identity
+    return true, nil, nil
+  end
+  if self._loadMode ~= nil and self._loadMode ~= "global" then
+    return false, config_snapshot_guard.REASONS.LOAD_MODE_MISMATCH, "cannot_mix_global_and_player_load"
+  end
+  self._loadMode = "global"
+  return true, nil, nil
+end
+
+function GuardMethods:_resolve_loaded_values(validatedPublished)
+  if next(self._testingOverrides) == nil then
+    return validatedPublished, config_snapshot_guard.SNAPSHOT_SOURCE.INITIAL, false
+  end
+  local mergedCandidate = self:_rebuild_effective_values(validatedPublished, self._testingOverrides, nil, nil)
+  local okEff, _, _, effectiveValidated = validate_candidate_values(
+    self._schema,
+    self._orderedKeys,
+    mergedCandidate,
+    self._activeValues,
+    self._compatibilityValidator
+  )
+  if okEff then
+    return effectiveValidated, config_snapshot_guard.SNAPSHOT_SOURCE.TESTING_OVERRIDE, false
+  end
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
+  local overrideKeys = sorted_keys_of(self._testingOverrides)
+  for index = 1, #overrideKeys do
+    self:_invoke_service_optional("ClearTestingValue", overrideKeys[index])
+  end
+  self._suppressValueChangedSignal = prevSuppress
+  self._testingOverrides = {}
+  return validatedPublished, config_snapshot_guard.SNAPSHOT_SOURCE.INITIAL, true
+end
+
+function GuardMethods:_load_with(mode, methodName, arg, nowSeconds)
   self._lastNowSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds
+  local okMode, modeReason, modeErr = self:_check_load_mode(mode, arg)
+  if not okMode then
+    return {
+      ok = false,
+      snapshot = self._activeSnapshot,
+      changed = false,
+      usedDefaultsFallback = false,
+      reason = modeReason,
+      error = modeErr,
+      fallbackKeys = {},
+    }
+  end
   if not is_indexable_object(self._configService) then
     return self:_apply_initial_defaults_fallback(
       config_snapshot_guard.REASONS.SERVICE_UNAVAILABLE,
@@ -425,14 +612,15 @@ function GuardMethods:_load_with(methodName, arg, nowSeconds)
       self._lastNowSeconds
     )
   end
-  local okRead, readReason, rawValues = self:_read_raw_values(rawSnapshot)
+
+  local okRead, readReason, rawPublished = self:_read_clean_published_values(rawSnapshot, self._testingOverrides)
   if not okRead then
-    return self:_apply_initial_defaults_fallback(readReason, tostring(rawValues), self._lastNowSeconds)
+    return self:_apply_initial_defaults_fallback(readReason, tostring(rawPublished), self._lastNowSeconds)
   end
-  local okValid, validReason, validErr, validated, fallbackKeys = validate_candidate_values(
+  local okValid, validReason, validErr, validatedPublished, fallbackKeys = validate_candidate_values(
     self._schema,
     self._orderedKeys,
-    rawValues,
+    rawPublished,
     self._activeValues,
     self._compatibilityValidator
   )
@@ -440,17 +628,18 @@ function GuardMethods:_load_with(methodName, arg, nowSeconds)
     return self:_apply_initial_defaults_fallback(validReason, validErr, self._lastNowSeconds)
   end
 
+  local finalValues, commitSource, clearedIncompatibleOverrides = self:_resolve_loaded_values(validatedPublished)
   self._rawSnapshot = rawSnapshot
-  self:_connect_update_signal(rawSnapshot)
-  self._publishedValues = schema_compat.deep_copy(validated, false)
+  self:_connect_signals(rawSnapshot)
+  self._publishedValues = deep_copy(validatedPublished)
   self._updateAvailable = false
   self._usingDefaultsFallback = false
   self._usingLastKnownGood = false
   self._consecutiveFailures = 0
   self._lastError = nil
   local snap, changed = self:_commit_snapshot(
-    validated,
-    config_snapshot_guard.SNAPSHOT_SOURCE.INITIAL,
+    finalValues,
+    commitSource,
     self._lastNowSeconds,
     true
   )
@@ -459,6 +648,7 @@ function GuardMethods:_load_with(methodName, arg, nowSeconds)
     snapshot = snap,
     changed = changed,
     usedDefaultsFallback = false,
+    clearedIncompatibleOverrides = clearedIncompatibleOverrides,
     reason = nil,
     error = nil,
     fallbackKeys = fallbackKeys,
@@ -466,11 +656,11 @@ function GuardMethods:_load_with(methodName, arg, nowSeconds)
 end
 
 function GuardMethods:load(nowSeconds)
-  return self:_load_with("GetConfigAsync", nil, nowSeconds)
+  return self:_load_with("global", "GetConfigAsync", nil, nowSeconds)
 end
 
 function GuardMethods:load_for_player(player, nowSeconds)
-  return self:_load_with("GetConfigForPlayerAsync", player, nowSeconds)
+  return self:_load_with("player", "GetConfigForPlayerAsync", player, nowSeconds)
 end
 
 function GuardMethods:_record_refresh_failure(reason, errMsg)
@@ -492,9 +682,11 @@ function GuardMethods:_record_refresh_failure(reason, errMsg)
   }
 end
 
-function GuardMethods:_refresh_unlocked(opts)
+function GuardMethods:_refresh_unlocked()
   if self._rawSnapshot == nil then
-    local loaded = self:load(self._lastNowSeconds)
+    local loaded = self._loadMode == "player"
+      and self:load_for_player(self._boundPlayer, self._lastNowSeconds)
+      or self:load(self._lastNowSeconds)
     if loaded.ok then
       self._refreshSuccessCount = self._refreshSuccessCount + 1
     end
@@ -514,7 +706,10 @@ function GuardMethods:_refresh_unlocked(opts)
     return self:_record_refresh_failure(config_snapshot_guard.REASONS.INVALID_SNAPSHOT_HANDLE, "missing_Refresh")
   end
 
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
   local okCall, callErr = pcall(refreshFn, self._rawSnapshot)
+  self._suppressValueChangedSignal = prevSuppress
   if not okCall then
     return self:_record_refresh_failure(config_snapshot_guard.REASONS.REFRESH_ERROR, tostring(callErr))
   end
@@ -544,17 +739,17 @@ function GuardMethods:_refresh_unlocked(opts)
   end
 
   -- 覆盖期间底层 GetValue 对已覆盖键返回测试值，先在局部构造发布基线，待最终校验通过后再原子提交。
-  local nextPublished = self._publishedValues and schema_compat.deep_copy(self._publishedValues, false) or {}
+  local nextPublished = self._publishedValues and deep_copy(self._publishedValues) or {}
   for index = 1, #self._orderedKeys do
     local key = self._orderedKeys[index]
     if self._testingOverrides[key] == nil then
-      nextPublished[key] = schema_compat.deep_copy(validated[key], false)
+      nextPublished[key] = deep_copy(validated[key])
     end
   end
 
-  local effectiveRaw = schema_compat.deep_copy(validated, false)
+  local effectiveRaw = deep_copy(validated)
   for key, overrideValue in pairs(self._testingOverrides) do
-    effectiveRaw[key] = schema_compat.deep_copy(overrideValue, false)
+    effectiveRaw[key] = deep_copy(overrideValue)
   end
   local okEff, effReason, effErr, effectiveValidated = validate_candidate_values(
     self._schema,
@@ -574,11 +769,14 @@ function GuardMethods:_refresh_unlocked(opts)
   self._consecutiveFailures = 0
   self._lastError = nil
   self._refreshSuccessCount = self._refreshSuccessCount + 1
+  local source = next(self._testingOverrides) ~= nil
+    and config_snapshot_guard.SNAPSHOT_SOURCE.TESTING_OVERRIDE
+    or config_snapshot_guard.SNAPSHOT_SOURCE.REFRESH
   local snap, changed = self:_commit_snapshot(
     effectiveValidated,
-    config_snapshot_guard.SNAPSHOT_SOURCE.REFRESH,
+    source,
     self._lastNowSeconds,
-    opts.forceNewVersion == true
+    false
   )
   return {
     ok = true,
@@ -591,14 +789,13 @@ function GuardMethods:_refresh_unlocked(opts)
   }
 end
 
-function GuardMethods:refresh(nowSeconds, options)
-  local opts = type(options) == "table" and options or {}
+function GuardMethods:refresh(nowSeconds)
   self._lastNowSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds
   if self._refreshing then
     return self:_record_refresh_failure(config_snapshot_guard.REASONS.REFRESH_IN_PROGRESS, "reentrant_refresh")
   end
   self._refreshing = true
-  local ok, result = pcall(self._refresh_unlocked, self, opts)
+  local ok, result = pcall(self._refresh_unlocked, self)
   self._refreshing = false
   if not ok then
     return self:_record_refresh_failure(config_snapshot_guard.REASONS.REFRESH_ERROR, tostring(result))
@@ -626,12 +823,12 @@ end
 
 function GuardMethods:_rebuild_effective_values(publishedBase, overridesMap, overrideKey, overrideValue)
   local base = publishedBase or self._activeValues or build_default_values(self._schema, self._orderedKeys)
-  local merged = schema_compat.deep_copy(base, false)
+  local merged = deep_copy(base)
   for key, value in pairs(overridesMap) do
-    merged[key] = schema_compat.deep_copy(value, false)
+    merged[key] = deep_copy(value)
   end
   if overrideKey ~= nil then
-    merged[overrideKey] = schema_compat.deep_copy(overrideValue, false)
+    merged[overrideKey] = deep_copy(overrideValue)
   end
   return merged
 end
@@ -643,34 +840,34 @@ function GuardMethods:_read_published_key_candidate(key, currentPublished)
       local okGet, rawVal = pcall(getValueFn, self._rawSnapshot, key)
       if okGet then
         if rawVal ~= nil then
-          return schema_compat.deep_copy(rawVal, false)
+          return deep_copy(rawVal)
         end
         if self._schema[key] and self._schema[key].default ~= nil then
-          return schema_compat.deep_copy(self._schema[key].default, false)
+          return deep_copy(self._schema[key].default)
         end
       end
     end
   end
   if type(currentPublished) == "table" and currentPublished[key] ~= nil then
-    return schema_compat.deep_copy(currentPublished[key], false)
+    return deep_copy(currentPublished[key])
   end
   if self._schema[key] and self._schema[key].default ~= nil then
-    return schema_compat.deep_copy(self._schema[key].default, false)
+    return deep_copy(self._schema[key].default)
   end
   return nil
 end
 
-function GuardMethods:set_testing_value(key, value, nowSeconds)
+function GuardMethods:_check_testing_preconditions(key)
   if not self:_is_in_studio() then
-    return {
+    return false, {
       ok = false,
       applied = false,
       snapshot = self._activeSnapshot,
       reason = config_snapshot_guard.REASONS.NOT_IN_STUDIO,
     }
   end
-  if not is_non_empty_string(key) or self._schema[key] == nil then
-    return {
+  if key ~= nil and (not is_non_empty_string(key) or self._schema[key] == nil) then
+    return false, {
       ok = false,
       applied = false,
       snapshot = self._activeSnapshot,
@@ -678,12 +875,20 @@ function GuardMethods:set_testing_value(key, value, nowSeconds)
     }
   end
   if self._activeSnapshot == nil then
-    return {
+    return false, {
       ok = false,
       applied = false,
       snapshot = nil,
       reason = config_snapshot_guard.REASONS.NO_ACTIVE_SNAPSHOT,
     }
+  end
+  return true, nil
+end
+
+function GuardMethods:set_testing_value(key, value, nowSeconds)
+  local okPre, preFail = self:_check_testing_preconditions(key)
+  if not okPre then
+    return preFail
   end
 
   local candidate = self:_rebuild_effective_values(self._publishedValues, self._testingOverrides, key, value)
@@ -705,8 +910,11 @@ function GuardMethods:set_testing_value(key, value, nowSeconds)
   end
 
   self._lastNowSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
   self:_invoke_service_optional("SetTestingValue", key, validated[key])
-  self._testingOverrides[key] = schema_compat.deep_copy(validated[key], false)
+  self._suppressValueChangedSignal = prevSuppress
+  self._testingOverrides[key] = deep_copy(validated[key])
   local snap = self:_commit_snapshot(
     validated,
     config_snapshot_guard.SNAPSHOT_SOURCE.TESTING_OVERRIDE,
@@ -722,39 +930,44 @@ function GuardMethods:set_testing_value(key, value, nowSeconds)
 end
 
 function GuardMethods:clear_testing_value(key, nowSeconds)
-  if not self:_is_in_studio() then
+  local okPre, preFail = self:_check_testing_preconditions(key)
+  if not okPre then
+    return preFail
+  end
+
+  -- 先在内存中用已知发布基线模拟清除并校验，防止不合规清除提前污染底层 ConfigService。
+  local nextOverrides = deep_copy(self._testingOverrides)
+  local previousOverride = nextOverrides[key]
+  nextOverrides[key] = nil
+  local previewPublished = self._publishedValues and deep_copy(self._publishedValues) or {}
+  if previewPublished[key] == nil and self._schema[key] and self._schema[key].default ~= nil then
+    previewPublished[key] = deep_copy(self._schema[key].default)
+  end
+  local preCandidate = self:_rebuild_effective_values(previewPublished, nextOverrides, nil, nil)
+  local okPreValid, preReason, preErr = validate_candidate_values(
+    self._schema,
+    self._orderedKeys,
+    preCandidate,
+    self._activeValues,
+    self._compatibilityValidator
+  )
+  if not okPreValid then
     return {
       ok = false,
       applied = false,
       snapshot = self._activeSnapshot,
-      reason = config_snapshot_guard.REASONS.NOT_IN_STUDIO,
-    }
-  end
-  if not is_non_empty_string(key) or self._schema[key] == nil then
-    return {
-      ok = false,
-      applied = false,
-      snapshot = self._activeSnapshot,
-      reason = config_snapshot_guard.REASONS.INVALID_KEY,
-    }
-  end
-  if self._activeSnapshot == nil then
-    return {
-      ok = false,
-      applied = false,
-      snapshot = nil,
-      reason = config_snapshot_guard.REASONS.NO_ACTIVE_SNAPSHOT,
+      reason = preReason,
+      error = preErr,
     }
   end
 
   self._lastNowSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
   self:_invoke_service_optional("ClearTestingValue", key)
 
-  local nextOverrides = schema_compat.deep_copy(self._testingOverrides, false)
-  nextOverrides[key] = nil
-  local nextPublished = self._publishedValues and schema_compat.deep_copy(self._publishedValues, false) or {}
+  local nextPublished = self._publishedValues and deep_copy(self._publishedValues) or {}
   nextPublished[key] = self:_read_published_key_candidate(key, nextPublished)
-
   local candidate = self:_rebuild_effective_values(nextPublished, nextOverrides, nil, nil)
   local okValid, validReason, validErr, validated = validate_candidate_values(
     self._schema,
@@ -764,6 +977,10 @@ function GuardMethods:clear_testing_value(key, nowSeconds)
     self._compatibilityValidator
   )
   if not okValid then
+    if previousOverride ~= nil then
+      self:_invoke_service_optional("SetTestingValue", key, previousOverride)
+    end
+    self._suppressValueChangedSignal = prevSuppress
     return {
       ok = false,
       applied = false,
@@ -772,6 +989,7 @@ function GuardMethods:clear_testing_value(key, nowSeconds)
       error = validErr,
     }
   end
+  self._suppressValueChangedSignal = prevSuppress
 
   self._testingOverrides = nextOverrides
   self._publishedValues = nextPublished
@@ -808,8 +1026,31 @@ function GuardMethods:clear_all_testing_values(nowSeconds)
     }
   end
 
+  local previewPublished = self._publishedValues and deep_copy(self._publishedValues) or {}
+  local preCandidate = self:_rebuild_effective_values(previewPublished, {}, nil, nil)
+  local okPreValid, preReason, preErr = validate_candidate_values(
+    self._schema,
+    self._orderedKeys,
+    preCandidate,
+    self._activeValues,
+    self._compatibilityValidator
+  )
+  if not okPreValid then
+    return {
+      ok = false,
+      applied = false,
+      clearedKeys = {},
+      snapshot = self._activeSnapshot,
+      reason = preReason,
+      error = preErr,
+    }
+  end
+
   self._lastNowSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds
-  local nextPublished = self._publishedValues and schema_compat.deep_copy(self._publishedValues, false) or {}
+  local prevSuppress = self._suppressValueChangedSignal
+  self._suppressValueChangedSignal = true
+  local previousOverrides = deep_copy(self._testingOverrides)
+  local nextPublished = self._publishedValues and deep_copy(self._publishedValues) or {}
   for index = 1, #keys do
     local key = keys[index]
     self:_invoke_service_optional("ClearTestingValue", key)
@@ -825,6 +1066,11 @@ function GuardMethods:clear_all_testing_values(nowSeconds)
     self._compatibilityValidator
   )
   if not okValid then
+    for index = 1, #keys do
+      local key = keys[index]
+      self:_invoke_service_optional("SetTestingValue", key, previousOverrides[key])
+    end
+    self._suppressValueChangedSignal = prevSuppress
     return {
       ok = false,
       applied = false,
@@ -834,6 +1080,7 @@ function GuardMethods:clear_all_testing_values(nowSeconds)
       error = validErr,
     }
   end
+  self._suppressValueChangedSignal = prevSuppress
 
   self._testingOverrides = {}
   self._publishedValues = nextPublished
@@ -884,7 +1131,7 @@ function GuardMethods:_lock_entity(storeField, countField, kind, alreadyReason, 
     configVersion = snap.configVersion,
     lockedAtSeconds = is_finite_number(nowSeconds) and nowSeconds or self._lastNowSeconds,
     snapshot = snap,
-    context = type(context) == "table" and schema_compat.deep_copy(context, false) or nil,
+    context = type(context) == "table" and deep_copy(context) or nil,
   })
   store[entityId] = handle
   self[countField] = self[countField] + 1
@@ -900,7 +1147,7 @@ function GuardMethods:_get_locked_value(storeField, entityId, key)
   if handle == nil then
     return nil
   end
-  return schema_compat.deep_copy(handle.snapshot.values[key], false)
+  return deep_copy(handle.snapshot.values[key])
 end
 
 function GuardMethods:_release_entity(storeField, countField, entityId)
@@ -1041,23 +1288,16 @@ function GuardMethods:get_value(key, fallback)
   if value == nil then
     return fallback
   end
-  return schema_compat.deep_copy(value, false)
-end
-
-function GuardMethods:read_values()
-  if self._activeValues == nil then
-    return nil
-  end
-  return schema_compat.deep_copy(self._activeValues, false)
+  return deep_copy(value)
 end
 
 function GuardMethods:get_stats()
   local snap = self._activeSnapshot
   return {
     activeVersion = snap and snap.version or nil,
-    publishedConfigVersion = snap and snap.configVersion or nil,
     updateAvailable = self:has_update_available(),
     updateNotificationCount = self._updateNotificationCount,
+    valueChangedNotificationCount = self._valueChangedNotificationCount,
     refreshSuccessCount = self._refreshSuccessCount,
     refreshFailureCount = self._refreshFailureCount,
     consecutiveFailures = self._consecutiveFailures,
@@ -1081,14 +1321,17 @@ function config_snapshot_guard.new(options)
     _configService = opts.configService,
     _schema = schema,
     _orderedKeys = orderedKeys,
-    _versionKey = is_non_empty_string(opts.versionKey) and opts.versionKey or "configVersion",
     _compatibilityValidator = type(opts.compatibilityValidator) == "function" and opts.compatibilityValidator or nil,
     _isStudio = opts.isStudio ~= nil and opts.isStudio or false,
     _autoRefreshOnUpdate = opts.autoRefreshOnUpdate == true,
-    _allowDefaultsFallback = opts.allowDefaultsFallback ~= false,
     _onSnapshotChanged = type(opts.onSnapshotChanged) == "function" and opts.onSnapshotChanged or nil,
     _rawSnapshot = nil,
     _updateConnection = nil,
+    _valueConnections = {},
+    _suppressValueChangedSignal = false,
+    _loadMode = nil,
+    _boundPlayer = nil,
+    _playerIdentity = nil,
     _activeSnapshot = nil,
     _activeValues = nil,
     _publishedValues = nil,
@@ -1102,6 +1345,7 @@ function config_snapshot_guard.new(options)
     _refreshing = false,
     _updateAvailable = false,
     _updateNotificationCount = 0,
+    _valueChangedNotificationCount = 0,
     _refreshSuccessCount = 0,
     _refreshFailureCount = 0,
     _consecutiveFailures = 0,

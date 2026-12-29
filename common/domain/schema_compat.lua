@@ -8,16 +8,16 @@ local constants = require("common.core.constants")
 local growth_rules = require("common.domain.growth")
 local equipment_rules = require("common.domain.equipment")
 local ship_stats = require("common.domain.ship_stats")
+local bounty_rules = require("common.domain.bounty_rules")
+local weapons = require("common.domain.weapons")
+local history_rank_schema = require("common.domain.history_rank_schema")
 
 local schema_compat = {
   LEGACY_SCHEMA_VERSION = 1,
   CURRENT_SCHEMA_VERSION = 2,
-  MIN_SUPPORTED_SCHEMA_VERSION = 1,
-  MAX_SAFE_INTEGER = 9007199254740991,
+  MAX_SAFE_INTEGER = history_rank_schema.MAX_SAFE_INTEGER,
   MAX_IDENTIFIER_BYTES = 160,
   DEFAULT_SHIELD_DURATION_SECONDS = 5,
-  MIN_AMMO_ID = 1,
-  MAX_AMMO_ID = 5,
 
   PROFILE_STATES = {
     LEGACY = "legacy",
@@ -36,7 +36,6 @@ local schema_compat = {
     NOT_A_TABLE = "not_a_table",
     INVALID_PROFILE = "invalid_profile",
     UNSUPPORTED_SCHEMA_VERSION = "unsupported_schema_version",
-    UNSUPPORTED_LEGACY_VERSION = "unsupported_legacy_version",
     CORRUPTED_CORE_FIELD = "corrupted_core_field",
     CORRUPTED_DOMAIN_FIELD = "corrupted_domain_field",
   },
@@ -70,6 +69,7 @@ local RECONCILIATION_INT_FIELDS = {
   "beri",
   "victimEpoch",
   "killerEpoch",
+  "killerLevel",
   "victimLevel",
   "victimStreak",
   "frozenBounty",
@@ -91,9 +91,7 @@ local function is_finite_number(value)
 end
 
 local function is_integer_number(value)
-  return is_finite_number(value)
-    and math.abs(value) <= schema_compat.MAX_SAFE_INTEGER
-    and value == math.floor(value)
+  return history_rank_schema.is_valid_integer(value)
 end
 
 local function is_non_negative_integer(value)
@@ -267,23 +265,11 @@ local function empty_stats()
   return { kills = 0, deaths = 0, bestStreak = 0, maxBounty = 0, bountyEarned = 0 }
 end
 
-local function bounty_amount(base, streak)
-  local count = math.max(0, math.floor(tonumber(streak) or 0))
-  if count >= 10 then
-    return base * count
-  end
-  return base * math.max(2, count + 1) // 2
-end
-
-local function current_bounty(level, streak)
-  return bounty_amount(growth_rules.level_info(level).baseBounty, streak)
-end
-
 local function restore_statistics(draft)
   local history = empty_stats()
   local voyages = {}
   history.deaths = #draft.deathHistory + (draft.pendingDeath and 1 or 0)
-  history.maxBounty = current_bounty(draft.growth.level, 0)
+  history.maxBounty = bounty_rules.current_bounty(math.floor(draft.growth.level), 0)
   if draft.pendingDeath then
     history.maxBounty = math.max(history.maxBounty, math.floor(draft.pendingDeath.frozenBounty or 0))
   end
@@ -301,7 +287,7 @@ local function restore_statistics(draft)
       local rawLevel = type(result) == "table" and result.levelAfter or nil
       if is_positive_integer(rawLevel) and rawLevel <= growth_rules.MAX_LEVEL then
         local levelAfter = math.floor(rawLevel)
-        history.maxBounty = math.max(history.maxBounty, current_bounty(levelAfter, voyages[voyage]))
+        history.maxBounty = math.max(history.maxBounty, bounty_rules.current_bounty(levelAfter, voyages[voyage]))
       end
     end
   end
@@ -336,8 +322,7 @@ local function validate_equipment_fields(equipment)
     and is_unique_positive_integer_sequence(equipment.owned)
     and (equipment.skinKey == nil or is_valid_identifier(ship_stats.normalize_skin_key(equipment.skinKey)))
     and is_integer_number(equipment.ammoId)
-    and equipment.ammoId >= schema_compat.MIN_AMMO_ID
-    and equipment.ammoId <= schema_compat.MAX_AMMO_ID
+    and weapons.is_cannon_ammo(math.floor(equipment.ammoId))
 end
 
 local function validate_revive_counts(value)
@@ -547,9 +532,6 @@ local function validate_core_fields(draft)
   if draft.lease.ownerId ~= nil and not is_non_empty_string(draft.lease.ownerId) then
     return false
   end
-  if draft.lease.entryId ~= nil and not is_non_empty_string(draft.lease.entryId) then
-    return false
-  end
   if type(draft.processedOps) ~= "table" then
     return false
   end
@@ -602,10 +584,14 @@ local function validate_domain_fields(draft)
   if draft.revivalSpawn ~= nil and not validate_revival_spawn(draft.revivalSpawn) then
     return false
   end
-  if type(draft.statistics) ~= "table"
-    or not validate_stats_block(draft.statistics.entry)
-    or not validate_stats_block(draft.statistics.history) then
-    return false
+  -- 与 server/rules/profile_schema.lua:564-567 保持一致：statistics 为 nil 时合法，存在时联动校验 lease.entryId。
+  if draft.statistics ~= nil then
+    if type(draft.statistics) ~= "table"
+      or not validate_stats_block(draft.statistics.entry)
+      or not validate_stats_block(draft.statistics.history)
+      or (draft.lease.entryId ~= nil and not is_non_empty_string(draft.lease.entryId)) then
+      return false
+    end
   end
   return true
 end
@@ -661,7 +647,7 @@ local function repair_growth_defaults(draft, repaired)
     if type(g.skills) == "table" and #g.skills > 0 then
       g.choices = {}
     elseif g.level == 1 and type(g.skills) == "table" and #g.skills == 0 then
-      g.choices = { 1, 10, 23 }
+      g.choices = growth_rules.new().choices
     else
       g.choices = {}
     end
@@ -784,9 +770,21 @@ local function normalize_history_and_reconciliation_integers(draft)
     if death.beforePenalty then
       death.beforePenalty.level = math.floor(death.beforePenalty.level)
       death.beforePenalty.xpQuarters = math.floor(death.beforePenalty.xpQuarters)
+      if death.beforePenalty.retainedSkill ~= nil then
+        death.beforePenalty.retainedSkill = math.floor(death.beforePenalty.retainedSkill)
+      end
     end
     if death.hitOrder ~= nil then
       death.hitOrder = math.floor(death.hitOrder)
+    end
+    if death.receiveSeq ~= nil then
+      death.receiveSeq = math.floor(death.receiveSeq)
+    end
+    if death.removedSkill ~= nil then
+      death.removedSkill = math.floor(death.removedSkill)
+    end
+    if death.spentReviveCount ~= nil then
+      death.spentReviveCount = math.floor(death.spentReviveCount)
     end
   end
   for _, field in ipairs({ "incomingKills", "outgoingDeaths" }) do
@@ -824,23 +822,22 @@ local function normalize_integer_fields(draft)
     normalize_pending_death_integers(draft.pendingDeath)
   end
   normalize_history_and_reconciliation_integers(draft)
-  normalize_stats_block(draft.statistics.entry)
-  normalize_stats_block(draft.statistics.history)
+  if draft.statistics ~= nil then
+    normalize_stats_block(draft.statistics.entry)
+    normalize_stats_block(draft.statistics.history)
+  end
 end
 
 local function resolve_options(options)
   local opts = type(options) == "table" and options or {}
   local supported = opts.supportedSchemaVersion or schema_compat.CURRENT_SCHEMA_VERSION
   local target = opts.targetSchemaVersion or supported
-  local minSupported = opts.minSupportedSchemaVersion or schema_compat.MIN_SUPPORTED_SCHEMA_VERSION
-  assert(is_positive_integer(minSupported), "minSupportedSchemaVersion must be a positive integer")
   assert(is_positive_integer(supported), "supportedSchemaVersion must be a positive integer")
   assert(is_positive_integer(target), "targetSchemaVersion must be a positive integer")
-  assert(minSupported <= target and target <= supported, "schema version bounds must satisfy min <= target <= supported")
+  assert(target <= supported, "schema version bounds must satisfy target <= supported")
   return {
     supported = supported,
     target = target,
-    minSupported = minSupported,
     fromStorage = opts.fromStorage ~= false,
   }
 end
@@ -865,20 +862,61 @@ local function make_rejected_result(state, reason, opts, sourceVersion, original
   }
 end
 
-local function ensure_statistics_repaired(draft, repairedFields)
-  if draft.statistics ~= nil then
+local function can_derive_statistics(draft)
+  return validate_growth_fields(draft.growth)
+    and is_dense_sequence(draft.deathHistory, validate_death_history_entry)
+    and type(draft.reconciliation) == "table"
+    and validate_reconciliation_records(draft.reconciliation.incomingKills)
+    and validate_reconciliation_records(draft.reconciliation.outgoingDeaths)
+    and (draft.pendingDeath == nil or validate_pending_death(draft.pendingDeath))
+end
+
+local function ensure_statistics_repaired(draft, repairedFields, isLegacyUpgrade)
+  if draft.statistics == nil then
+    -- 标准 v2 新建档允许 statistics == nil；仅 v1 旧档升级时按既有规则派生统计基线。
+    if not isLegacyUpgrade then
+      return true
+    end
+    if not can_derive_statistics(draft) then
+      return false
+    end
+    draft.statistics = restore_statistics(draft)
+    repairedFields[#repairedFields + 1] = "statistics"
     return true
   end
-  if not validate_growth_fields(draft.growth)
-    or not is_dense_sequence(draft.deathHistory, validate_death_history_entry)
-    or type(draft.reconciliation) ~= "table"
-    or not validate_reconciliation_records(draft.reconciliation.incomingKills)
-    or not validate_reconciliation_records(draft.reconciliation.outgoingDeaths)
-    or (draft.pendingDeath ~= nil and not validate_pending_death(draft.pendingDeath)) then
+
+  if type(draft.statistics) ~= "table" then
     return false
   end
-  draft.statistics = restore_statistics(draft)
-  repairedFields[#repairedFields + 1] = "statistics"
+  if draft.statistics.entry == nil then
+    draft.statistics.entry = empty_stats()
+    repairedFields[#repairedFields + 1] = "statistics.entry"
+  elseif not fill_table_defaults(draft.statistics, "entry", empty_stats(), repairedFields) then
+    return false
+  end
+  if draft.statistics.history == nil then
+    if not can_derive_statistics(draft) then
+      return false
+    end
+    draft.statistics.history = restore_statistics(draft).history
+    repairedFields[#repairedFields + 1] = "statistics.history"
+  elseif type(draft.statistics.history) ~= "table" then
+    return false
+  else
+    local derived = nil
+    for _, key in ipairs({ "kills", "deaths", "bestStreak", "maxBounty", "bountyEarned" }) do
+      if draft.statistics.history[key] == nil then
+        if derived == nil then
+          if not can_derive_statistics(draft) then
+            return false
+          end
+          derived = restore_statistics(draft).history
+        end
+        draft.statistics.history[key] = derived[key]
+        repairedFields[#repairedFields + 1] = "statistics.history." .. key
+      end
+    end
+  end
   return true
 end
 
@@ -899,16 +937,6 @@ local function check_version_header(record, opts, unknownTopFields)
     return nil, make_rejected_result(
       schema_compat.PROFILE_STATES.UNKNOWN_FUTURE,
       schema_compat.REASONS.UNSUPPORTED_SCHEMA_VERSION,
-      opts,
-      sourceVersion,
-      record,
-      unknownTopFields
-    )
-  end
-  if sourceVersion < opts.minSupported then
-    return nil, make_rejected_result(
-      schema_compat.PROFILE_STATES.CORRUPTED,
-      schema_compat.REASONS.UNSUPPORTED_LEGACY_VERSION,
       opts,
       sourceVersion,
       record,
@@ -953,8 +981,9 @@ function schema_compat.migrate_profile(record, options)
     )
   end
 
+  local migrated = sourceVersion < opts.target
   local repairedOk, repairedFields = repair_missing_fields(draft)
-  if not repairedOk or not ensure_statistics_repaired(draft, repairedFields) then
+  if not repairedOk or not ensure_statistics_repaired(draft, repairedFields, migrated) then
     return make_rejected_result(
       schema_compat.PROFILE_STATES.CORRUPTED,
       schema_compat.REASONS.CORRUPTED_DOMAIN_FIELD,
@@ -965,7 +994,6 @@ function schema_compat.migrate_profile(record, options)
     )
   end
 
-  local migrated = sourceVersion < opts.target
   if migrated then
     draft.schemaVersion = opts.target
   end
@@ -1025,7 +1053,39 @@ function schema_compat.classify_profile(record, options)
   }
 end
 
+local KNOWN_STATS_BLOCK_FIELDS = {
+  kills = true,
+  deaths = true,
+  bestStreak = true,
+  maxBounty = true,
+  bountyEarned = true,
+}
+
+local KNOWN_DEATH_HISTORY_ENTRY_FIELDS = {
+  deathId = true,
+  settlementMode = true,
+  route = true,
+  requestId = true,
+  opId = true,
+  entryId = true,
+  newVoyageId = true,
+  previousVoyageId = true,
+  settledAtSeconds = true,
+  receiveSeq = true,
+  hitOrder = true,
+  beforePenalty = true,
+  removedSkill = true,
+  spentReviveCount = true,
+}
+
 local KNOWN_NESTED_FIELDS = {
+  isolation = {
+    mapId = true,
+    environment = true,
+    dataStoreName = true,
+    testScope = true,
+    testAccountAlias = true,
+  },
   lease = {
     ownerId = true,
     epoch = true,
@@ -1070,7 +1130,109 @@ local KNOWN_NESTED_FIELDS = {
     revocationRecords = true,
     pendingReconcile = true,
   },
+  statistics = {
+    entry = true,
+    history = true,
+  },
+  pendingDeath = {
+    deathId = true,
+    status = true,
+    level = true,
+    xpQuarters = true,
+    skills = true,
+    choices = true,
+    growthSnapshot = true,
+    postDeathRewards = true,
+    reviveAtSeconds = true,
+    frozenAtSeconds = true,
+    hitOrder = true,
+    voyageId = true,
+    entryId = true,
+    remainingSeconds = true,
+    timerAnchorSeconds = true,
+    pausedAtSeconds = true,
+    frozenBounty = true,
+    pauseReasons = true,
+  },
+  revivalSpawn = {
+    deathId = true,
+    voyageId = true,
+    settlementMode = true,
+    spawnedConfirmed = true,
+    voyageEnded = true,
+    committedAtSeconds = true,
+    shieldDurationSeconds = true,
+    firstSpawnAtSeconds = true,
+    shieldUntilSeconds = true,
+  },
 }
+
+local function unknown_keys_preserved_in_table(beforeSub, afterSub, knownKeys)
+  if type(beforeSub) ~= "table" then
+    return true
+  end
+  if type(afterSub) ~= "table" then
+    return false
+  end
+  for key, value in pairs(beforeSub) do
+    if not knownKeys[key] and not schema_compat.deep_equals(value, afterSub[key]) then
+      return false
+    end
+  end
+  return true
+end
+
+local function unknown_fields_preserved(beforeRecord, afterRecord)
+  if type(beforeRecord) ~= "table" or type(afterRecord) ~= "table" then
+    return false
+  end
+  if not unknown_keys_preserved_in_table(beforeRecord, afterRecord, KNOWN_TOP_FIELDS) then
+    return false
+  end
+  for containerName, knownKeys in pairs(KNOWN_NESTED_FIELDS) do
+    if not unknown_keys_preserved_in_table(beforeRecord[containerName], afterRecord[containerName], knownKeys) then
+      return false
+    end
+  end
+  if type(beforeRecord.statistics) == "table" then
+    if type(afterRecord.statistics) ~= "table" then
+      return false
+    end
+    for _, subKey in ipairs({ "entry", "history" }) do
+      if not unknown_keys_preserved_in_table(
+        beforeRecord.statistics[subKey],
+        afterRecord.statistics[subKey],
+        KNOWN_STATS_BLOCK_FIELDS
+      ) then
+        return false
+      end
+    end
+  end
+  if type(beforeRecord.deathHistory) == "table" then
+    if type(afterRecord.deathHistory) ~= "table" then
+      return false
+    end
+    local afterByDeathId = {}
+    for index = 1, #afterRecord.deathHistory do
+      local item = afterRecord.deathHistory[index]
+      if type(item) == "table" and is_non_empty_string(item.deathId) then
+        afterByDeathId[item.deathId] = item
+      end
+    end
+    for index = 1, #beforeRecord.deathHistory do
+      local beforeEntry = beforeRecord.deathHistory[index]
+      if type(beforeEntry) == "table" then
+        local afterEntry = is_non_empty_string(beforeEntry.deathId)
+          and afterByDeathId[beforeEntry.deathId]
+          or afterRecord.deathHistory[index]
+        if not unknown_keys_preserved_in_table(beforeEntry, afterEntry, KNOWN_DEATH_HISTORY_ENTRY_FIELDS) then
+          return false
+        end
+      end
+    end
+  end
+  return true
+end
 
 local function map_entries_preserved(beforeMap, afterMap)
   if type(beforeMap) ~= "table" then
@@ -1087,28 +1249,157 @@ local function map_entries_preserved(beforeMap, afterMap)
   return true
 end
 
-local function unknown_fields_preserved(beforeRecord, afterRecord)
-  if type(beforeRecord) ~= "table" or type(afterRecord) ~= "table" then
+local function credited_counts_monotonic_preserved(beforeCounts, afterCounts)
+  if type(beforeCounts) ~= "table" then
+    return true
+  end
+  if type(afterCounts) ~= "table" then
     return false
   end
-  for key, value in pairs(beforeRecord) do
-    if not KNOWN_TOP_FIELDS[key] then
-      if not schema_compat.deep_equals(value, afterRecord[key]) then
+  for key, beforeVal in pairs(beforeCounts) do
+    local afterVal = afterCounts[key]
+    if type(beforeVal) == "number" then
+      if not is_non_negative_integer(afterVal) or afterVal < beforeVal then
         return false
+      end
+    elseif not schema_compat.deep_equals(beforeVal, afterVal) then
+      return false
+    end
+  end
+  return true
+end
+
+local function version_evidence_monotonic_preserved(beforeVersions, afterVersions)
+  if type(beforeVersions) ~= "table" then
+    return true
+  end
+  if type(afterVersions) ~= "table" then
+    return false
+  end
+  for verKey, beforeVal in pairs(beforeVersions) do
+    local afterVal = afterVersions[verKey]
+    if type(beforeVal) == "number" then
+      if not is_non_negative_integer(afterVal) or afterVal < beforeVal then
+        return false
+      end
+    elseif type(beforeVal) == "table" then
+      if type(afterVal) ~= "table" then
+        return false
+      end
+      if type(beforeVal.lastCreditedCount) == "number"
+        and (type(afterVal.lastCreditedCount) ~= "number" or afterVal.lastCreditedCount < beforeVal.lastCreditedCount) then
+        return false
+      end
+      if type(beforeVal.highWaterObservedCount) == "number"
+        and (type(afterVal.highWaterObservedCount) ~= "number"
+          or afterVal.highWaterObservedCount < beforeVal.highWaterObservedCount) then
+        return false
+      end
+    elseif not schema_compat.deep_equals(beforeVal, afterVal) then
+      return false
+    end
+  end
+  return true
+end
+
+local function delivery_evidence_monotonic_preserved(beforeEvMap, afterEvMap)
+  if type(beforeEvMap) ~= "table" then
+    return true
+  end
+  if type(afterEvMap) ~= "table" then
+    return false
+  end
+  for businessId, beforeEv in pairs(beforeEvMap) do
+    local afterEv = afterEvMap[businessId]
+    if type(beforeEv) ~= "table" then
+      if not schema_compat.deep_equals(beforeEv, afterEv) then
+        return false
+      end
+    else
+      if type(afterEv) ~= "table" then
+        return false
+      end
+      if not map_entries_preserved(beforeEv.deliveries, afterEv.deliveries) then
+        return false
+      end
+      if type(beforeEv.bySource) == "table" then
+        if type(afterEv.bySource) ~= "table" then
+          return false
+        end
+        for srcKey, beforeSrc in pairs(beforeEv.bySource) do
+          local afterSrc = afterEv.bySource[srcKey]
+          if type(beforeSrc) == "table" then
+            if type(afterSrc) ~= "table" or afterSrc.basis ~= beforeSrc.basis then
+              return false
+            end
+          elseif type(beforeSrc) == "number" then
+            if type(afterSrc) ~= "number" or afterSrc < beforeSrc then
+              return false
+            end
+          elseif not schema_compat.deep_equals(beforeSrc, afterSrc) then
+            return false
+          end
+        end
+      end
+      if not version_evidence_monotonic_preserved(beforeEv.versions, afterEv.versions) then
+        return false
+      end
+      for k, v in pairs(beforeEv) do
+        if k ~= "deliveries" and k ~= "bySource" and k ~= "versions" then
+          if not schema_compat.deep_equals(v, afterEv[k]) then
+            return false
+          end
+        end
       end
     end
   end
-  for containerName, knownKeys in pairs(KNOWN_NESTED_FIELDS) do
-    local beforeSub = beforeRecord[containerName]
-    local afterSub = afterRecord[containerName]
-    if type(beforeSub) == "table" then
-      if type(afterSub) ~= "table" then
+  return true
+end
+
+local RECONCILIATION_IMMUTABLE_KEYS = {
+  "deathId",
+  "victimAccountKey",
+  "killerAccountKey",
+  "hitOrder",
+  "xpQuarters",
+  "beri",
+  "frozenBounty",
+}
+
+local TERMINAL_RECONCILIATION_STATUS = {
+  credited = true,
+  confirmed = true,
+  cancelled = true,
+}
+
+local function reconciliation_list_monotonic_preserved(beforeList, afterList)
+  if type(beforeList) ~= "table" then
+    return true
+  end
+  if type(afterList) ~= "table" then
+    return false
+  end
+  local afterByDeathId = {}
+  for index = 1, #afterList do
+    local item = afterList[index]
+    if type(item) == "table" and is_non_empty_string(item.deathId) then
+      afterByDeathId[item.deathId] = item
+    end
+  end
+  for index = 1, #beforeList do
+    local beforeItem = beforeList[index]
+    if type(beforeItem) == "table" and is_non_empty_string(beforeItem.deathId) then
+      local afterItem = afterByDeathId[beforeItem.deathId]
+      if type(afterItem) ~= "table" then
         return false
       end
-      for key, value in pairs(beforeSub) do
-        if not knownKeys[key] and not schema_compat.deep_equals(value, afterSub[key]) then
+      for _, key in ipairs(RECONCILIATION_IMMUTABLE_KEYS) do
+        if beforeItem[key] ~= nil and afterItem[key] ~= beforeItem[key] then
           return false
         end
+      end
+      if TERMINAL_RECONCILIATION_STATUS[beforeItem.status] and afterItem.status ~= beforeItem.status then
+        return false
       end
     end
   end
@@ -1121,18 +1412,18 @@ local function delivery_basis_preserved(beforeProfile, afterProfile)
   end
   local beforeEnt = beforeProfile.entitlements
   local afterEnt = afterProfile.entitlements
-  if not map_entries_preserved(beforeEnt.creditedCounts, afterEnt.creditedCounts) then
+  if not credited_counts_monotonic_preserved(beforeEnt.creditedCounts, afterEnt.creditedCounts) then
     return false
   end
-  if not map_entries_preserved(beforeEnt.deliveryEvidence, afterEnt.deliveryEvidence) then
+  if not delivery_evidence_monotonic_preserved(beforeEnt.deliveryEvidence, afterEnt.deliveryEvidence) then
     return false
   end
   local beforeRec = beforeProfile.reconciliation
   local afterRec = afterProfile.reconciliation
-  if not schema_compat.deep_equals(beforeRec.incomingKills, afterRec.incomingKills) then
+  if not reconciliation_list_monotonic_preserved(beforeRec.incomingKills, afterRec.incomingKills) then
     return false
   end
-  if not schema_compat.deep_equals(beforeRec.outgoingDeaths, afterRec.outgoingDeaths) then
+  if not reconciliation_list_monotonic_preserved(beforeRec.outgoingDeaths, afterRec.outgoingDeaths) then
     return false
   end
   return true
@@ -1144,7 +1435,6 @@ function schema_compat.check_previous_build_compatibility(upgradedRecord, option
   local prevOpts = {
     supportedSchemaVersion = previousVersion,
     targetSchemaVersion = previousVersion,
-    minSupportedSchemaVersion = opts.minSupportedSchemaVersion or schema_compat.MIN_SUPPORTED_SCHEMA_VERSION,
     fromStorage = opts.fromStorage ~= false,
   }
 
@@ -1185,26 +1475,8 @@ function schema_compat.check_previous_build_compatibility(upgradedRecord, option
     }
   end
 
-  local working = schema_compat.deep_copy(initial.profile, false)
-  if type(opts.probeCoreMutation) == "function" then
-    local okMutate, mutateErr = pcall(opts.probeCoreMutation, working)
-    if not okMutate then
-      return {
-        ok = false,
-        mode = "compatible_passthrough",
-        allowOverwrite = false,
-        recoveryProtected = true,
-        recoveryState = schema_compat.RECOVERY_STATES.RECOVERING,
-        reason = "probe_mutation_failed:" .. tostring(mutateErr),
-        profile = nil,
-        unknownFieldsPreserved = false,
-        deliveryBasisPreserved = false,
-        preservedUnknownFields = initial.preservedUnknownFields,
-      }
-    end
-  end
-
-  local roundTrip = schema_compat.migrate_profile(working, prevOpts)
+  local candidateRecord = type(opts.afterRecord) == "table" and opts.afterRecord or initial.profile
+  local roundTrip = schema_compat.migrate_profile(candidateRecord, prevOpts)
   if not roundTrip.ok then
     return {
       ok = false,
