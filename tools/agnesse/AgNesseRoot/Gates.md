@@ -1,13 +1,13 @@
 {
   "type": "suite",
   "tags": [],
-  "help": "pre-commit、CI 与 M1 验收共用的门禁",
+  "help": "pre-commit、CI 与里程碑验收共用的分级门禁",
   "prune": false,
   "parallel": true
 }
 # 仓库门禁
 
-每页一条命令。`inputs` 列出命令读取的全部仓库路径，内容与上次通过时一致则直接复用结果。`.` 表示整个仓库。带 `slow` 标签的页面只在 `-All`、`-Fresh` 或 `-Page` 时运行。
+每页一条命令。`inputs` 列出命令读取的全部仓库路径（支持 `:(exclude)<path>` 排除子目录），内容与上次通过时一致则直接复用结果。带 `slow` 标签的重型页面（`LoadProbes`、`Transport`、`Revive`、`Growth`）仅在 `-All`、`-Fresh`（PR CI）或 `-Page` 时运行。测试金字塔分级与触发规范见 `docs/testing-pyramid.md`。
 
 ```agnesse
 define COMMAND_PATTERN
