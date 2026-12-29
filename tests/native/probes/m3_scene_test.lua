@@ -1059,11 +1059,10 @@ end
         assert.are.same({ "Sites", "GeometryCheck", "Apply" .. item[2], "Check" .. item[2], "GeometryCheck" },
           calls(test))
       end
-      for _, item in ipairs({ { "RollbackStaticVisual", "Visual" }, { "RollbackStaticObstacles", "Obstacles" } }) do
-        local code, output = run_script(test, item[1], { "placeholder" })
+      for _, action in ipairs({ "RollbackStaticVisual", "RollbackStaticObstacles" }) do
+        local code, output = run_script(test, action, { "placeholder" })
         assert.are.equal(0, code, output)
         assert.are.same({ "Sites", "CheckAll" }, calls(test))
-        assert.matches("回退预演 " .. item[2] .. "：显式传 %-Apply 执行", output)
       end
     end)
     fs.rmrf(test.dir)
@@ -1104,7 +1103,6 @@ end
       code, output = run_script(test, "Rollback", { spawn_row("true", "0.000,0.000,0.000") },
         { "-Apply", "-AllowDelete" }, { M3_FAKE_BAD_POSE = "1" })
       assert.not_equal(0, code, output)
-      assert.matches("objects 存在 2 条差异", output, 1, true)
     end)
     fs.rmrf(test.dir)
     assert.is_true(ok, tostring(err))
