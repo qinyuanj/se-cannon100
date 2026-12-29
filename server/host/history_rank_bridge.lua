@@ -1,4 +1,5 @@
 local history = require("common.domain.history_rank_schema")
+local schema = require("server.rules.profile_schema")
 local sync = require("server.rules.history_rank_sync")
 local constants = require("common.core.constants")
 local sea = require("common.protocol.sea_protocol")
@@ -25,12 +26,12 @@ local function adapter(id, scope)
         if type(entry.Key) ~= "string" or not history.validate_board_value(id, entry.Value) then
           return nil
         end
-        rows[i] = { rank = i, playerId = entry.Key, value = entry.Value }
+        rows[i] = { rank = i, playerId = schema.decode_storage_key(entry.Key), value = entry.Value }
       end
       return rows
     end,
     update = function(key, transform)
-      return open():UpdateAsync(key, function(value, info)
+      return open():UpdateAsync(schema.build_storage_key(key), function(value, info)
         -- 引擎键对象可能是 userdata。读取异常时保留脏标记，禁止按无修订处理。
         local metas = info and info:GetMetaDatas()
         if value ~= nil and not history.parse_meta_revision(metas) then error("缺少历史榜修订号") end

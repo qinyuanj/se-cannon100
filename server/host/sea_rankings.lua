@@ -31,6 +31,7 @@ function rankings:sunk(runtime, event)
   end
   self.board:record_kill({
     deathId = deathId, killerAccountKey = killer.accountKey, victimAccountKey = victim.accountKey,
+    sameVoyage = not event.attackerVoyageId or event.attackerVoyageId == killer.voyageId,
     nowSeconds = event.time, xpQuarters = 0, deferCredit = true,
   })
 end

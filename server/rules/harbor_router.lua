@@ -330,28 +330,7 @@ local function try_allocate(router, request, extraShips)
   return record
 end
 
-function harbor_router.reserve(router, request, extraShips)
-  assert(type(router) == "table" and type(router.harbors) == "table", "router required")
-  assert(type(request) == "table", "request table required")
-  assert(is_non_empty_string(request.accountKey), "request.accountKey required")
-  assert(is_non_empty_string(request.voyageId), "request.voyageId required")
-
-  local existing = router.assignments[request.accountKey]
-  if existing then
-    if existing.voyageId == request.voyageId then
-      return {
-        status = existing.status,
-        reservation = copy_record(existing),
-        reused = true,
-      }
-    end
-    return {
-      status = "rejected",
-      reason = "already_assigned",
-      reservation = copy_record(existing),
-    }
-  end
-
+local function enqueue(router, request)
   for index = 1, #router.waitQueue do
     local queued = router.waitQueue[index]
     if queued.accountKey == request.accountKey then
@@ -377,14 +356,6 @@ function harbor_router.reserve(router, request, extraShips)
     end
   end
 
-  local record = try_allocate(router, request, extraShips)
-  if record then
-    return {
-      status = "reserved",
-      reservation = copy_record(record),
-    }
-  end
-
   router.queueSeq = router.queueSeq + 1
   local entry = {
     queueSeq = router.queueSeq,
@@ -402,6 +373,52 @@ function harbor_router.reserve(router, request, extraShips)
     queuePosition = #router.waitQueue,
     queueSeq = entry.queueSeq,
   }
+end
+
+function harbor_router.reserve(router, request, extraShips)
+  assert(type(router) == "table" and type(router.harbors) == "table", "router required")
+  assert(type(request) == "table", "request table required")
+  assert(is_non_empty_string(request.accountKey), "request.accountKey required")
+  assert(is_non_empty_string(request.voyageId), "request.voyageId required")
+
+  local existing = router.assignments[request.accountKey]
+  if existing then
+    if existing.voyageId == request.voyageId then
+      return {
+        status = existing.status,
+        reservation = copy_record(existing),
+        reused = true,
+      }
+    end
+    return {
+      status = "rejected",
+      reason = "already_assigned",
+      reservation = copy_record(existing),
+    }
+  end
+
+  if #router.waitQueue > 0 then return enqueue(router, request) end
+  local record = try_allocate(router, request, extraShips)
+  if record then
+    return {
+      status = "reserved",
+      reservation = copy_record(record),
+    }
+  end
+  return enqueue(router, request)
+end
+
+-- 同步建船时会话立即接管船位，和预留路径共用队列，重试时按当前海面选位。
+function harbor_router.take_berth(router, request, extraShips)
+  local head = router.waitQueue[1]
+  if not head or head.accountKey == request.accountKey then
+    local position = harbor_router.choose_berth(router, request, extraShips)
+    if position then
+      if head then table.remove(router.waitQueue, 1) end
+      return position
+    end
+  end
+  enqueue(router, request)
 end
 
 local function remove_entry_from_harbor(harborState, record)

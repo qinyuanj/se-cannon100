@@ -26,8 +26,8 @@ function fixture.player(id)
   }
 end
 
-function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix)
-  local player = fixture.player("alpha")
+function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
+  local player = fixture.player(playerId or "alpha")
   local bus = { player = player, now = 5, sent = {}, received = {} }
   local remote = { OnServerEvent = signal(), OnClientEvent = signal() }
   local players = { LocalPlayer = player, PlayerAdded = signal(), PlayerRemoving = signal() }

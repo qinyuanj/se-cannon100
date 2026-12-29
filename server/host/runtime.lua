@@ -857,7 +857,11 @@ function runtime.start(hooks)
     instance.serviceConnections[#instance.serviceConnections + 1] = runService.Heartbeat:Connect(function()
       local now = server_now()
       local due = now >= nextCheck
-      if due then nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS end
+      if due then
+        nextCheck = now + constants.SYNC_RETRY_INTERVAL_SECONDS
+        local waiting = session_registry.waiting_recovery(registry)
+        if waiting then instance:complete_recovery(waiting) end
+      end
       flush_personal()
       rankings:flush(instance)
       if activeHooks.history then activeHooks.history:step(instance, now) end

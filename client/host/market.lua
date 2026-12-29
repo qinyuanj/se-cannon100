@@ -79,6 +79,9 @@ function market.build(panel, parent)
   ui.default = button(root, "default", 20, 454, 140, "默认外观", function()
     panel:send_shop_action("equip_skin", "default")
   end)
+  ui.reconcile = button(root, "reconcile", 180, 454, 130, "核对", function()
+    panel:request_reconcile()
+  end)
   ui.previous = button(root, "previous", 330, 454, 118, "上一页", function()
     ui.page = ui.page - 1
     panel:render()
@@ -156,6 +159,7 @@ function market.render(panel)
   ui.title.Text = string.format("%s     %d万贝里    %d钻石", titles[ui.tab],
     panel.ammoShopState.balance or 0, state.diamondBalance)
   ui.default.Visible = ui.tab == "ships"
+  set_enabled(ui.reconcile, shop_view.get_status_summary(state).canReconcile)
   ui.pageLabel.Text = ui.page .. " / " .. count
   set_enabled(ui.previous, ui.page > 1)
   set_enabled(ui.next, ui.page < count)
