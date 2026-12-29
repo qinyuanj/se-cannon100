@@ -174,8 +174,8 @@ else
       helm.lastControl = result.message
       -- 重开地图后镜头可能朝向任意方位，操船验收用这次采样的水平前向。
       local keys = raw.keys
-      helm.key = nil
-      if keys and keys.forward ~= keys.backward and not keys.left and not keys.right then
+      helm.key, helm.forwardX, helm.forwardZ = nil, nil, nil
+      if result.inputSource == "keyboard" and keys.forward ~= keys.backward and not keys.left and not keys.right then
         helm.key = keys.forward and "W" or "S"
         helm.forwardX, helm.forwardZ = mapper.world_direction(raw, 0, 1)
       end

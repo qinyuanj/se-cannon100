@@ -40,18 +40,31 @@ function Read-M2LoadStats {
   $report.readStats = $readStats
 }
 
+function Test-M2ReadCount($Value) {
+  return ($Value -is [int] -or $Value -is [long] -or $Value -is [double]) -and
+    [double]::IsFinite($Value) -and $Value -ge 0 -and $Value % 1 -eq 0
+}
+
 function Assert-M2SteadyReadBudget {
   if (!$Persistent) { return }
   $steady = $report.readStats.periods.steady
-  if ($steady.withinLimit -eq $true) { return }
+  $limit = $report.readStats.budget.limit
+  $valid = (Test-M2ReadCount $limit) -and $limit -gt 0 -and
+    (Test-M2ReadCount $steady.fixed60sPeakReads) -and (Test-M2ReadCount $steady.rolling60sPeakReads) -and
+    $steady.withinLimit -is [bool]
+  $withinLimit = $valid -and $steady.fixed60sPeakReads -le $limit -and $steady.rolling60sPeakReads -le $limit
+  if ($withinLimit -and $steady.withinLimit) { return }
   $report.c3.passed = $false
   if (!$steady) {
     $report.readBudgetFailureCode = "missing_steady_receipt"
+  } elseif (!$valid -or $withinLimit -ne $steady.withinLimit) {
+    $report.readBudgetFailureCode = "invalid_steady_receipt"
   } else {
     $report.readBudgetFailureCode = "steady_read_limit_exceeded"
   }
   Save-Report
   if (!$steady) { throw "缺少稳态读预算回执 $($report.readStatsError)" }
+  if ($report.readBudgetFailureCode -eq "invalid_steady_receipt") { throw "稳态读峰值缺失、数值非法或与预算判定不符" }
   throw "单实连稳态读峰值（固定窗 $($steady.fixed60sPeakReads)，滚动窗 $($steady.rolling60sPeakReads)）超过每 $($report.readStats.budget.windowSeconds) 秒 $($report.readStats.budget.limit) 次预算"
 }
 
@@ -117,7 +130,8 @@ function Confirm-M2StudioFrames {
   $report.loadWorldFrameWindows = $report.loadFrameWindows
   $sample = ($report.c3.steps | Where-Object name -eq "firing").data
   $log = Join-Path $OutDir "play.log"
-  $line = & lua "$PSScriptRoot/m2_studio_frames.lua" $log $sample.frameBounds $report.loadView.loggedFrames
+  $line = & lua "$PSScriptRoot/m2_studio_frames.lua" $log $sample.frameBounds $report.loadView.loggedFrames `
+    $sample.windows $sample.steadySeconds
   if ($LASTEXITCODE -ne 0) { throw "无法复算 Studio 双端帧窗" }
   $view = Read-ProbeFields $line M2_LOG
   $report.loadFrameWindows = Get-M2FrameWindows $sample $view "Studio.log"
@@ -207,6 +221,12 @@ function Confirm-M2Steering([int]$ForwardSeconds, [int]$ReverseSeconds) {
 function Invoke-M2Load {
   $size = [int]$Scenario.Substring(4)
   $stableSeconds = if ($FullTier) { 60 } else { 12 }
+  $smallFleetShips = 8
+  $steering = if ($size -eq $smallFleetShips) {
+    @{ ForwardSeconds = 3; ReverseSeconds = 6 }
+  } else {
+    @{ ForwardSeconds = 15; ReverseSeconds = 45 }
+  }
   $cannon, $torpedo = if ($FullTier) { 18, 2 } else { 3, 1 }
   $report.loadWindows = [ordered]@{}
   $report.loadFrameWindows = Get-M2FrameWindows
@@ -261,7 +281,7 @@ function Invoke-M2Load {
       Move-C3Ship A 120 67
       Save-M2Checkpoint steeringComplete
       # 八船局实连船与最近的对手互射，约 12 秒后首批沉船。在拍照前完成同一航次的两次操船。
-      if ($size -eq 8) { Confirm-M2Steering 3 6 }
+      if ($size -eq $smallFleetShips) { Confirm-M2Steering @steering }
     }
     $impact = Wait-Duel {
       $view = Read-M2View -Sample $aim
@@ -283,7 +303,7 @@ function Invoke-M2Load {
     } "缺少双端一致的自瞄命中" $impactTimeout
     Save-M2Checkpoint autoMatched
     Save-C3Step autoImpact $autoImpact
-    if ($FullTier -and $size -gt 8) { Confirm-M2Steering 15 45 }
+    if ($FullTier -and $size -gt $smallFleetShips) { Confirm-M2Steering @steering }
     $firing = Wait-Duel {
       $sample = Read-M2Load "firing()"
       if ([int]$sample.enabled -eq $size -and [double]$sample.steadySeconds -ge $stableSeconds) { return $sample }

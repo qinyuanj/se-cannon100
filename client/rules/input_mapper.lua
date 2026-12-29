@@ -82,7 +82,7 @@ local function extract_local_stick(rawInput, deadzone)
     local rawLen = is_finite_number(rawInput.joystick.length) and rawInput.joystick.length or vecLen
     local mag = clamp(rawLen, constants.SHIP_MIN_THROTTLE, constants.SHIP_MAX_THROTTLE)
     if vecLen > EPSILON and mag > deadzone then
-      return nx, ny, mag
+      return nx, ny, mag, "joystick"
     end
   end
 
@@ -92,7 +92,7 @@ local function extract_local_stick(rawInput, deadzone)
     local forwardAxis = (keys.forward and 1 or 0) - (keys.backward and 1 or 0)
     local nx, ny, len = normalize_2d(rightAxis, forwardAxis)
     if len > EPSILON then
-      return nx, ny, constants.SHIP_MAX_THROTTLE
+      return nx, ny, constants.SHIP_MAX_THROTTLE, "keyboard"
     end
   end
 
@@ -200,7 +200,7 @@ function input_mapper.sample(state, rawInput, nowSeconds)
     return input_mapper.submit_stop(state, now)
   end
 
-  local localRight, localForward, throttle = extract_local_stick(input, state.deadzone)
+  local localRight, localForward, throttle, inputSource = extract_local_stick(input, state.deadzone)
   if throttle <= 0 then
     if state.lastSentMoving then
       return input_mapper.submit_stop(state, now)
@@ -236,6 +236,7 @@ function input_mapper.sample(state, rawInput, nowSeconds)
 
   return {
     action = "send_control_input",
+    inputSource = inputSource,
     message = protocol.build_control_input({
       entryId = state.entryId,
       voyageId = state.voyageId,

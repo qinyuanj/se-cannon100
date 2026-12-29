@@ -13,6 +13,7 @@ local function client(sink)
     combatHud = { vfx = { get_debug = function()
       return {
         activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0, pendingDestroy = 0,
+        activeRemoteShips = 0,
         idleCannon = 0, idleTorpedo = 0, idleShips = 0, idleEffects = 0, wakeEffectCount = 0, shieldEffectCount = 0,
         stats = { spawnedProjectiles = 0, removedProjectiles = 0, damageTexts = 0,
           impacts = 0, duplicateHitsIgnored = 0, sinkSounds = 0 },
@@ -58,6 +59,7 @@ describe("负载客户端真实帧率", function()
     local log = [[
 [01:00:00.000] [info/client] "M2_FRAME 1"
 [01:00:00.010] [info/server] "M2_BOUND 101.5"
+[01:00:00.010] [info/server] "M2_LOAD STEADY enabled=8 ramp=0"
 [01:00:00.020] [info/client] "M2_FRAME 2"
 [01:00:02.020] [info/client] "M2_FRAME 3"
 [01:00:02.050] [info/server] "M2_BOUND 103.5"
@@ -70,11 +72,44 @@ describe("负载客户端真实帧率", function()
 [01:00:20.050] [info/client] "M2_FRAME 8"
 ]]
     local bounds = "autoAim:101.5:103.5,autoAim:105:106"
-    local result = assert(from_log(log:gmatch("[^\n]+"), bounds, 8))
+    local windows = "2.000:8:7:15:on,1.500:1:0:0:off,1.000:3:2:8:on"
+    local result = assert(from_log(log:gmatch("[^\n]+"), bounds, 8, windows, 3))
     assert.matches("autoAim_count=3 ", result)
     assert.matches("autoAim_seconds=2.100000 ", result, 1, true)
     assert.matches("autoAim_fps=1.428571 ", result, 1, true)
     assert.matches("autoAim_status=ok", result)
+  end)
+
+  it("同机复算拒收合并、漏掉中段、截尾及与交火时长不符的自瞄窗", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = {
+      '[01:00:00.000] [info/client] "M2_FRAME 1"',
+      '[01:00:00.010] [info/server] "M2_BOUND 10"',
+      '[01:00:00.010] [info/server] "M2_LOAD STEADY enabled=8 ramp=0"',
+    }
+    for i = 1, 3 do
+      log[#log + 1] = string.format('[01:00:0%d.000] [info/client] "M2_FRAME %d"', i, i + 1)
+      log[#log + 1] = string.format('[01:00:0%d.000] [info/server] "M2_BOUND %d"', i, i + 10)
+    end
+    log[#log + 1] = '[01:00:03.050] [info/client] "M2_FRAME 5"'
+    local windows = "1.000:8:7:15:on,1.000:6:5:9:on,1.000:3:2:8:on"
+    local function read(bounds, seconds, rows)
+      return from_log(table.concat(log, "\n"):gmatch("[^\n]+"), bounds, 5, rows or windows, seconds)
+    end
+    local full = "autoAim:10:11,autoAim:11:12,autoAim:12:13"
+    local function reject(bounds, seconds, rows)
+      local result, reason = read(bounds, seconds, rows)
+      assert.is_nil(result)
+      assert.equal("window_mismatch", reason)
+    end
+    reject("autoAim:10:13", 3)
+    reject("autoAim:10:11,autoAim:12:13", 3)
+    reject("autoAim:10:11", 3)
+    reject("autoAim:10:11", 1, "1.000:8:7:15:on")
+    reject(full, 4)
+    reject(full, 3, "1.000:8:7:15:on,1.001:6:5:9:on,0.999:3:2:8:on")
+    reject(full, 3, "none")
+    assert.matches("autoAim_status=boundary_stall", assert(read(full, 3)))
   end)
 
   it("Studio 同机日志拒绝掉号、尾帧丢失、缺界、跨界停顿和时钟回退", function()
@@ -530,6 +565,48 @@ describe("负载客户端真实帧率", function()
     assert.equal(0, code, out)
   end)
 
+  it("操船来源按实际生效的输入区分摇杆与键盘，松手后仍可回读原序号", function()
+    local mapper = assert(loadfile("client/rules/input_mapper.lua"))()
+    local state = mapper.new()
+    mapper.bind_ship(state, "entry", "voyage", 1)
+    local main = { runtime = { syncState = {} }, shipPresentation = { state = { mapper = state } } }
+    local run = {
+      IsStudio = function() return true end, IsClient = function() return true end, IsServer = function() return false end,
+    }
+    local env = setmetatable({
+      game = { GetService = function(_, name) if name == "RunService" then return run end end },
+      require = function(name)
+        if name == "client.main" then return main end
+        if name == "client.rules.input_mapper" then return mapper end
+        return require(name)
+      end,
+    }, { __index = _G })
+    assert(loadfile("tools/e2e/m1_helm_probe.lua", "t", env))()
+    local raw = { cameraForward = { x = 0, z = 1 }, keys = { forward = true, backward = false } }
+    raw.joystick = { x = 0.8, y = 0.6, length = 1 }
+    local first = mapper.sample(state, raw, 1)
+    assert.near(-0.8, first.message.dirX, 0.000001)
+    assert.matches("inputSeq=1 key=none", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 1, length = 0.5 }
+    mapper.sample(state, raw, 2)
+    assert.matches("inputSeq=2 key=none", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 0, length = 0 }
+    mapper.sample(state, raw, 3)
+    raw.keys = {}
+    assert.is_true(mapper.sample(state, raw, 4).message.isStop)
+    assert.matches("inputSeq=3 key=W", main.m1Helm.read())
+    raw.keys = { backward = true, forward = false }
+    mapper.sample(state, raw, 5)
+    assert.matches("inputSeq=5 key=S", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 0, length = 1 }
+    mapper.sample(state, raw, 6)
+    assert.matches("inputSeq=6 key=S", main.m1Helm.read())
+    raw.joystick = { x = 0, y = -1 }
+    mapper.sample(state, raw, 7)
+    assert.matches("inputSeq=7 key=none", main.m1Helm.read())
+    main.m1Helm.stop()
+  end)
+
   it("持续交火操船只认按键方向正确、仍在交火且双端船位一致的回执", function()
     local script = [[
       $ErrorActionPreference = 'Stop';
@@ -597,11 +674,11 @@ describe("负载客户端真实帧率", function()
       $report = @{c3 = @{passed = $true}; readStats = @{
         budget = @{limit = 100; windowSeconds = 60; withinLimit = $false};
         periods = @{coldStart = @{rolling60sPeakReads = 160; withinLimit = $false};
-          steady = @{rolling60sPeakReads = 100; withinLimit = $true}}
+          steady = @{fixed60sPeakReads = 80; rolling60sPeakReads = 100; withinLimit = $true}}
       }};
       Assert-M2SteadyReadBudget;
       if (!$report.c3.passed) { throw 'cold start blocked' }
-      $report.readStats.periods.steady = @{rolling60sPeakReads = 101; withinLimit = $false};
+      $report.readStats.periods.steady = @{fixed60sPeakReads = 80; rolling60sPeakReads = 101; withinLimit = $false};
       $report.readBudgetFailureCode = $null;
       $threw = $false;
       $message = '';
@@ -612,6 +689,27 @@ describe("负载客户端真实帧率", function()
       if (!$threw -or $report.readBudgetFailureCode -ne 'steady_read_limit_exceeded' -or
           $message -notmatch '101.*100' -or $report.c3.passed -or !$report.saved) {
         throw 'steady gate result missing'
+      }
+      foreach ($fault in @(
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 101; withinLimit = $true},
+        @{fixed60sPeakReads = 101; rolling60sPeakReads = 100; withinLimit = $true},
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 99; withinLimit = $false},
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 99; withinLimit = 'true'},
+        @{fixed60sPeakReads = 0; withinLimit = $true},
+        @{rolling60sPeakReads = 0; withinLimit = $true},
+        @{fixed60sPeakReads = -1; rolling60sPeakReads = 80; withinLimit = $true},
+        @{fixed60sPeakReads = 1.5; rolling60sPeakReads = 80; withinLimit = $true},
+        @{fixed60sPeakReads = 0; rolling60sPeakReads = '80'; withinLimit = $true}
+      )) {
+        $report.readStats.periods.steady = $fault;
+        $report.c3.passed = $true;
+        $report.saved = $false;
+        $report.readBudgetFailureCode = $null;
+        $threw = $false;
+        try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+        if (!$threw -or $report.c3.passed -or !$report.saved -or !$report.readBudgetFailureCode) {
+          throw 'invalid receipt passed'
+        }
       }
       $report.readStats.periods.steady = $null;
       $report.readStatsError = 'receipt-sentinel';
