@@ -59,22 +59,10 @@ function EpochFrame.run(epoch, phase, body, arg)
   end
   local prev_frame_handle = epoch._frame_handle
   epoch._frame_handle = frame
+  local make_builder = epoch._make_tick_builder
   local builder
-  if phase == "Tick" then
-    local reuse_builder = depth == 1 and epoch._tick_builder or nil
-    local make_builder = epoch._make_tick_builder
-    if make_builder ~= nil then
-      builder = make_builder(epoch, frame, reuse_builder)
-    elseif reuse_builder then
-      builder = reuse_builder
-      builder._frame_handle = frame
-      builder._active = true
-    else
-      builder = EpochBuilder.new(epoch, frame)
-    end
-    if depth == 1 then
-      epoch._tick_builder = builder
-    end
+  if phase == "Tick" and make_builder ~= nil then
+    builder = make_builder(epoch, frame)
   else
     builder = EpochBuilder.new(epoch, frame)
   end

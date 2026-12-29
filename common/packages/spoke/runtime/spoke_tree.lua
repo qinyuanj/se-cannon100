@@ -11,6 +11,14 @@ local TreeFlush = require("common.packages.spoke.runtime.spoke_tree_flush")
 ---@class Spoke.SpokeTreeOptions
 ---@field rollback_on_error? boolean
 
+---@class Spoke.SpokeTreeConfig
+---@field name? string
+---@field root Spoke.Epoch
+---@field mode? Spoke.FlushMode
+---@field layer? integer
+---@field services? table<string, any>
+---@field options? Spoke.SpokeTreeOptions
+
 ---@class Spoke.SpokeTreeClass
 local SpokeTree = {}
 
@@ -100,11 +108,9 @@ local function create(name, root, mode, layer, services, options)
     services)
   local ok, error_value = run_bootstrap(tree, mode, services)
   if not ok then
+    pcall(tree._log_error, tree, "[SpokeTree] uncaught error in bootstrap", error_value)
     if rollback then
-      pcall(tree._log_error, tree, "[SpokeTree] uncaught error in bootstrap", error_value)
       tree:dispose()
-    else
-      tree:_log_error("[SpokeTree] uncaught error in bootstrap", error_value)
     end
   end
   if mode == "Auto" then
@@ -120,24 +126,25 @@ end
 ---@param first string | Spoke.Epoch
 ---@param second? any
 ---@param third? any
----@param fourth? Spoke.SpokeTreeOptions
 ---@return string name
 ---@return Spoke.Epoch root
 ---@return table<string, any>? services
----@return Spoke.SpokeTreeOptions? options
-local function named_args(default_name, first, second, third, fourth)
+local function named_args(default_name, first, second, third)
   if type(first) == "string" then
-    return first, second, third, fourth
+    return first, second, third
   end
-  return default_name, first, second, third
+  return default_name, first, second
 end
 
----@param options? Spoke.SpokeTreeOptions
-local function check_options(options)
-  if options ~= nil and type(options) ~= "table" then
-    error("options must be a table or nil, got " .. type(options), 3)
-  end
-end
+---@type table<any, boolean?>
+local CONFIG_KEYS = {
+  name = true,
+  root = true,
+  mode = true,
+  layer = true,
+  services = true,
+  options = true,
+}
 
 ---@param root Spoke.Epoch
 ---@param mode? Spoke.FlushMode
@@ -159,91 +166,100 @@ function internal:constructor(root, mode, layer, services)
   self._runtime_pending = false
 end
 
----@overload fun(
----  name: string, root: Spoke.Epoch, mode?: Spoke.FlushMode, layer?: integer,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
----@overload fun(
----  root: Spoke.Epoch, mode?: Spoke.FlushMode, layer?: integer,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
+---@overload fun(name: string, root: Spoke.Epoch, mode?: Spoke.FlushMode, layer?: integer, services?: table<string, any>): Spoke.SpokeTree
+---@overload fun(root: Spoke.Epoch, mode?: Spoke.FlushMode, layer?: integer, services?: table<string, any>): Spoke.SpokeTree
 ---@param first string | Spoke.Epoch
 ---@param second? any
 ---@param third? any
 ---@param fourth? any
 ---@param fifth? any
----@param sixth? any
 ---@return Spoke.SpokeTree
----@return Spoke.SpokeException? err
-function SpokeTree.new(first, second, third, fourth, fifth, sixth)
-  local name, root, mode, layer, services, options
+function SpokeTree.new(first, second, third, fourth, fifth)
+  local name, root, mode, layer, services
   if type(first) == "string" then
-    name, root, mode, layer, services, options = first, second, third, fourth, fifth, sixth
+    name, root, mode, layer, services = first, second, third, fourth, fifth
   else
-    name, root, mode, layer, services, options = "SpokeTree", first, second, third, fourth, fifth
+    name, root, mode, layer, services = "SpokeTree", first, second, third, fourth
   end
-  check_options(options)
-  return create(name, root, mode or "Auto", layer or 0, services, options)
+  local tree = create(name, root, mode or "Auto", layer or 0, services)
+  return tree
 end
 
----@overload fun(
----  name: string, root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
----@overload fun(
----  root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
+---@overload fun(name: string, root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
+---@overload fun(root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
 ---@param first string | Spoke.Epoch
 ---@param second? Spoke.Epoch | table<string, any>
 ---@param third? table<string, any>
----@param fourth? Spoke.SpokeTreeOptions
 ---@return Spoke.SpokeTree
----@return Spoke.SpokeException? err
-function SpokeTree.spawn(first, second, third, fourth)
-  local name, root, services, options = named_args("SpokeTree", first, second, third, fourth)
-  check_options(options)
-  return create(name, root, "Auto", 0, services, options)
+function SpokeTree.spawn(first, second, third)
+  local name, root, services = named_args("SpokeTree", first, second, third)
+  local tree = create(name, root, "Auto", 0, services)
+  return tree
 end
 
----@overload fun(
----  name: string, root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
----@overload fun(
----  root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
+---@overload fun(name: string, root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
+---@overload fun(root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
 ---@param first string | Spoke.Epoch
 ---@param second? Spoke.Epoch | table<string, any>
 ---@param third? table<string, any>
----@param fourth? Spoke.SpokeTreeOptions
 ---@return Spoke.SpokeTree
----@return Spoke.SpokeException? err
-function SpokeTree.spawn_eager(first, second, third, fourth)
-  local name, root, services, options = named_args("SpokeTree (Eager)", first, second, third, fourth)
-  check_options(options)
-  return create(name, root, "Auto", -1, services, options)
+function SpokeTree.spawn_eager(first, second, third)
+  local name, root, services = named_args("SpokeTree (Eager)", first, second, third)
+  local tree = create(name, root, "Auto", -1, services)
+  return tree
 end
 
----@overload fun(
----  name: string, root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
----@overload fun(
----  root: Spoke.Epoch,
----  services?: table<string, any>, options?: Spoke.SpokeTreeOptions
----): Spoke.SpokeTree, Spoke.SpokeException?
+---@overload fun(name: string, root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
+---@overload fun(root: Spoke.Epoch, services?: table<string, any>): Spoke.SpokeTree
 ---@param first string | Spoke.Epoch
 ---@param second? Spoke.Epoch | table<string, any>
 ---@param third? table<string, any>
----@param fourth? Spoke.SpokeTreeOptions
+---@return Spoke.SpokeTree
+function SpokeTree.spawn_manual(first, second, third)
+  local name, root, services = named_args("SpokeTree (Manual)", first, second, third)
+  local tree = create(name, root, "Manual", -math.maxinteger, services)
+  return tree
+end
+
+---@param config Spoke.SpokeTreeConfig
 ---@return Spoke.SpokeTree
 ---@return Spoke.SpokeException? err
-function SpokeTree.spawn_manual(first, second, third, fourth)
-  local name, root, services, options = named_args("SpokeTree (Manual)", first, second, third, fourth)
-  check_options(options)
-  return create(name, root, "Manual", -math.maxinteger, services, options)
+function SpokeTree.create(config)
+  if type(config) ~= "table" then
+    error("SpokeTree.create expects a config table, got " .. type(config), 2)
+  end
+  local raw = config --[[@as table<any, any>]]
+  for key in next, raw do
+    if not CONFIG_KEYS[key] then
+      error("SpokeTree.create: unknown config field '" .. tostring(key) .. "'", 2)
+    end
+  end
+  local name = raw.name
+  if name ~= nil and type(name) ~= "string" then
+    error("SpokeTree.create: name must be a string or nil, got " .. type(name), 2)
+  end
+  local mode = raw.mode
+  if mode ~= nil and mode ~= "Auto" and mode ~= "Manual" then
+    error("SpokeTree.create: mode must be \"Auto\" or \"Manual\", got " .. tostring(mode), 2)
+  end
+  local layer = raw.layer
+  if layer ~= nil and math.type(layer) ~= "integer" then
+    error("SpokeTree.create: layer must be an integer or nil, got " .. type(layer), 2)
+  end
+  local services = raw.services
+  if services ~= nil and type(services) ~= "table" then
+    error("SpokeTree.create: services must be a table or nil, got " .. type(services), 2)
+  end
+  local options = raw.options
+  if options ~= nil and type(options) ~= "table" then
+    error("options must be a table or nil, got " .. type(options), 2)
+  end
+  local root = raw.root
+  mode = mode or "Auto"
+  if layer == nil then
+    layer = mode == "Manual" and -math.maxinteger or 0
+  end
+  return create(name or "SpokeTree", root, mode --[[@as Spoke.FlushMode]], layer, services, options)
 end
 
 ---@param s Spoke.TickerBuilder
