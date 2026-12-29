@@ -615,7 +615,7 @@ function runtime.start(hooks)
     return cleanup
   end
 
-  local function handle_player_removing(player)
+  local function unbind_player(player)
     if not player then
       return
     end
@@ -628,6 +628,11 @@ function runtime.start(hooks)
     cleanup_session(accountKey, player)
   end
 
+  local function handle_player_removing(player)
+    safe_call(instance.hooks.onPlayerRemoving, instance, player)
+    unbind_player(player)
+  end
+
   function instance:retire_entry(accountKey, entryId)
     local session = session_registry.get_session(registry, accountKey)
     if not session or session.entryId ~= entryId or session.recoveryStatus ~= constants.RECOVERY_STATUS.READY then
@@ -636,7 +641,7 @@ function runtime.start(hooks)
     local player = self.playersByAccount[accountKey]
     if player then
       retiredPlayers[player] = true
-      handle_player_removing(player)
+      unbind_player(player)
     else
       cleanup_session(accountKey)
     end
