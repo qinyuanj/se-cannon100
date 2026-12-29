@@ -1,7 +1,7 @@
 local signal = require("tests.support.ordered_signal")
 local seam = require("tools.seam")
 
-local function client()
+local function client(sink)
   local heartbeat, serverTime, previousTime = signal(), 0, 0
   local services = {
     RunService = { IsStudio = function() return true end, IsClient = function() return true end, Heartbeat = heartbeat },
@@ -12,14 +12,16 @@ local function client()
     runtime = { banner = { runId = "client" }, hooks = {} },
     combatHud = { vfx = { get_debug = function()
       return {
-        activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0,
-        idleCannon = 0, idleTorpedo = 0, wakeEffectCount = 0, shieldEffectCount = 0,
+        activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0, pendingDestroy = 0,
+        activeRemoteShips = 0,
+        idleCannon = 0, idleTorpedo = 0, idleShips = 0, idleEffects = 0, wakeEffectCount = 0, shieldEffectCount = 0,
         stats = { spawnedProjectiles = 0, removedProjectiles = 0, damageTexts = 0,
           impacts = 0, duplicateHitsIgnored = 0, sinkSounds = 0 },
       }
     end } },
   }
   local env = setmetatable({
+    print = sink or print,
     game = { GetService = function(_, name) return services[name] end },
     require = function() return main end,
   }, { __index = _G })
@@ -38,6 +40,104 @@ local function client()
 end
 
 describe("负载客户端真实帧率", function()
+  it("Studio 同机日志在世界时钟回退后仍逐帧编号，停探针后回执封口", function()
+    local lines = {}
+    local probe, frame = client(function(line) lines[#lines + 1] = line end)
+    frame(1)
+    probe.startLog()
+    frame(1.1)
+    frame(1.05)
+    frame(1.2)
+    assert.matches("clock_reversed", probe.read("volley:1:1.15"))
+    assert.matches("loggedFrames=3 ", probe.stop())
+    frame(1.4)
+    assert.same({ "M2_FRAME 1", "M2_FRAME 2", "M2_FRAME 3" }, lines)
+  end)
+
+  it("Studio 同机日志把帧号归入服务端有效窗，保留窗内停顿，排除空窗与清场", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = [[
+[01:00:00.000] [info/client] "M2_FRAME 1"
+[01:00:00.010] [info/server] "M2_BOUND 101.5"
+[01:00:00.010] [info/server] "M2_LOAD STEADY enabled=8 ramp=0"
+[01:00:00.020] [info/client] "M2_FRAME 2"
+[01:00:02.020] [info/client] "M2_FRAME 3"
+[01:00:02.050] [info/server] "M2_BOUND 103.5"
+[01:00:02.070] [info/client] "M2_FRAME 4"
+[01:00:02.080] [info/client] "M2_FRAME 5"
+[01:00:02.100] [info/server] "M2_BOUND 105"
+[01:00:02.130] [info/client] "M2_FRAME 6"
+[01:00:02.160] [info/server] "M2_BOUND 106"
+[01:00:02.170] [info/client] "M2_FRAME 7"
+[01:00:20.050] [info/client] "M2_FRAME 8"
+]]
+    local bounds = "autoAim:101.5:103.5,autoAim:105:106"
+    local windows = "2.000:8:7:15:on,1.500:1:0:0:off,1.000:3:2:8:on"
+    local result = assert(from_log(log:gmatch("[^\n]+"), bounds, 8, windows, 3))
+    assert.matches("autoAim_count=3 ", result)
+    assert.matches("autoAim_seconds=2.100000 ", result, 1, true)
+    assert.matches("autoAim_fps=1.428571 ", result, 1, true)
+    assert.matches("autoAim_status=ok", result)
+  end)
+
+  it("同机复算拒收合并、漏掉中段、截尾及与交火时长不符的自瞄窗", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = {
+      '[01:00:00.000] [info/client] "M2_FRAME 1"',
+      '[01:00:00.010] [info/server] "M2_BOUND 10"',
+      '[01:00:00.010] [info/server] "M2_LOAD STEADY enabled=8 ramp=0"',
+    }
+    for i = 1, 3 do
+      log[#log + 1] = string.format('[01:00:0%d.000] [info/client] "M2_FRAME %d"', i, i + 1)
+      log[#log + 1] = string.format('[01:00:0%d.000] [info/server] "M2_BOUND %d"', i, i + 10)
+    end
+    log[#log + 1] = '[01:00:03.050] [info/client] "M2_FRAME 5"'
+    local windows = "1.000:8:7:15:on,1.000:6:5:9:on,1.000:3:2:8:on"
+    local function read(bounds, seconds, rows)
+      return from_log(table.concat(log, "\n"):gmatch("[^\n]+"), bounds, 5, rows or windows, seconds)
+    end
+    local full = "autoAim:10:11,autoAim:11:12,autoAim:12:13"
+    local function reject(bounds, seconds, rows)
+      local result, reason = read(bounds, seconds, rows)
+      assert.is_nil(result)
+      assert.equal("window_mismatch", reason)
+    end
+    reject("autoAim:10:13", 3)
+    reject("autoAim:10:11,autoAim:12:13", 3)
+    reject("autoAim:10:11", 3)
+    reject("autoAim:10:11", 1, "1.000:8:7:15:on")
+    reject(full, 4)
+    reject(full, 3, "1.000:8:7:15:on,1.001:6:5:9:on,0.999:3:2:8:on")
+    reject(full, 3, "none")
+    assert.matches("autoAim_status=boundary_stall", assert(read(full, 3)))
+  end)
+
+  it("Studio 同机日志拒绝掉号、尾帧丢失、缺界、跨界停顿和时钟回退", function()
+    local from_log = require("tools.e2e.m2_studio_frames")
+    local log = [[
+[01:00:00.000] [info/client] "M2_FRAME 1"
+[01:00:00.010] [info/server] "M2_BOUND 10"
+[01:00:01.000] [info/client] "M2_FRAME 2"
+[01:00:01.050] [info/server] "M2_BOUND 11"
+[01:00:01.100] [info/client] "M2_FRAME 3"
+]]
+    local function missing(input, expected, reason)
+      local result, failure = from_log(input:gmatch("[^\n]+"), "volley:10:11", expected)
+      assert.is_nil(result)
+      assert.equal(reason, failure)
+    end
+    missing(log:gsub("FRAME 2", "FRAME 3"), 3, "missing_frames")
+    missing(log, 4, "missing_frames")
+    missing(log:gsub("BOUND 11", "BOUND 12"), 3, "missing_bounds")
+    local stall = assert(from_log(log:gmatch("[^\n]+"), "volley:10:11", 3))
+    assert.matches("volley_status=boundary_stall", stall)
+    assert.is_nil(stall:match("volley_fps="))
+    local regressed = log:gsub("01:00:01%.100", "01:00:00.800")
+    local reversed = assert(from_log(regressed:gmatch("[^\n]+"), "volley:10:11", 3))
+    assert.matches("volley_status=clock_reversed", reversed)
+    assert.is_nil(reversed:match("volley_fps="))
+  end)
+
   it("延迟到清场后读取仍按航行、齐射和有效自瞄窗计帧，剔除错峰、空窗与恢复等待", function()
     local probe, frame, heartbeat, metrics = client()
     for tick = 1, 12 do frame(tick / 4) end
@@ -383,6 +483,188 @@ describe("负载客户端真实帧率", function()
     assert.equal(0, code, out)
   end)
 
+  it("服务端只核对到自瞄命中时不能作为首轮齐射回执", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $report = @{c3 = @{}};
+      function Read-M2Load { return @{matched='true'; autoMatched='true'; volleyMatched='false'} }
+      $rejected = $false;
+      try { Confirm-M2VolleyHit 'salvo:1:shot:3' } catch { $rejected = $true }
+      if (!$rejected) { throw 'auto-only' }
+      function Read-M2Load { return @{matched='true'; autoMatched='false'; volleyMatched='true'} }
+      Confirm-M2VolleyHit 'salvo:2:shot:4';
+      if ($report.c3.volleyHit -ne 'salvo:2:shot:4') { throw 'missing volley receipt' }
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("Studio 同机日志轮转时只拼接目标会话，缺少该局起点交给 CLI 判缺证", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $OutDir = [IO.Directory]::CreateTempSubdirectory('m2-session-').FullName;
+      $path = Join-Path $OutDir 'editor.log';
+      $start = '[10:00:00.005] [info/editor] playtest start, id=test123';
+      $stop = '[10:00:02.905] [info/client] playtest stop, id=test123';
+      try {
+        $stop | Set-Content -LiteralPath $path;
+        if ((Resolve-M2SessionLog $path 'test123') -ne $path) { throw 'invented archive' }
+        @('previous', $start, 'first') | Set-Content -LiteralPath "$path.old";
+        if ((Resolve-M2SessionLog $path 'other') -ne $path) { throw 'wrong session' }
+        $target = Resolve-M2SessionLog $path 'test123';
+        $lines = Get-Content -LiteralPath $target;
+        if ($lines.Count -ne 3 -or $lines[0] -ne $start -or $lines[1] -ne 'first' -or $lines[2] -ne $stop) {
+          throw 'wrong bounds'
+        }
+        if ((Get-Content -LiteralPath $path) -ne $stop) { throw 'changed live log' }
+        @($stop, '[10:00:03.005] [info/editor] playtest start, id=next') | Set-Content -LiteralPath $path;
+        $target = Resolve-M2SessionLog $path 'test123';
+        if ((Get-Content -LiteralPath $target -Tail 1) -ne $stop) { throw 'mixed next session' }
+        @($start, $stop) | Set-Content -LiteralPath $path;
+        if ((Resolve-M2SessionLog $path 'test123') -ne $path) { throw 'duplicated start' }
+      } finally {
+        if ((Split-Path $OutDir -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('/','\') -and
+            (Split-Path $OutDir -Leaf) -like 'm2-session-*') {
+          Remove-Item -LiteralPath $OutDir -Recurse -Force
+        }
+      }
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("满阶压测任一阶段缺证时保留具体原因，不能报整局通过", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $report = @{c3 = @{passed = $true}; loadFrameWindows = Get-M2FrameWindows};
+      $FullTier = $false;
+      Assert-M2FrameWindows;
+      $FullTier = $true;
+      foreach ($phase in 'sailing','volley','autoAim') {
+        $window = $report.loadFrameWindows[$phase];
+        foreach ($reason in 'missing_bounds','uncovered','clock_reversed','boundary_stall','no_frames') {
+          $window.status = $reason;
+          $report.c3.passed = $true;
+          try { Assert-M2FrameWindows; throw 'unexpected pass' } catch {
+            if ($_.Exception.Message -notmatch $phase -or $_.Exception.Message -notmatch $reason -or
+                $report.c3.passed) { throw }
+          }
+        }
+        $window.status = 'ok';
+        $window.real_fps = 1.5;
+      }
+      $report.c3.passed = $true;
+      Assert-M2FrameWindows;
+      if (!$report.c3.passed) { throw 'valid' }
+      exit 0
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
+  it("操船来源按实际生效的输入区分摇杆与键盘，松手后仍可回读原序号", function()
+    local mapper = assert(loadfile("client/rules/input_mapper.lua"))()
+    local state = mapper.new()
+    mapper.bind_ship(state, "entry", "voyage", 1)
+    local main = { runtime = { syncState = {} }, shipPresentation = { state = { mapper = state } } }
+    local run = {
+      IsStudio = function() return true end, IsClient = function() return true end, IsServer = function() return false end,
+    }
+    local env = setmetatable({
+      game = { GetService = function(_, name) if name == "RunService" then return run end end },
+      require = function(name)
+        if name == "client.main" then return main end
+        if name == "client.rules.input_mapper" then return mapper end
+        return require(name)
+      end,
+    }, { __index = _G })
+    assert(loadfile("tools/e2e/m1_helm_probe.lua", "t", env))()
+    local raw = { cameraForward = { x = 0, z = 1 }, keys = { forward = true, backward = false } }
+    raw.joystick = { x = 0.8, y = 0.6, length = 1 }
+    local first = mapper.sample(state, raw, 1)
+    assert.near(-0.8, first.message.dirX, 0.000001)
+    assert.matches("inputSeq=1 key=none", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 1, length = 0.5 }
+    mapper.sample(state, raw, 2)
+    assert.matches("inputSeq=2 key=none", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 0, length = 0 }
+    mapper.sample(state, raw, 3)
+    raw.keys = {}
+    assert.is_true(mapper.sample(state, raw, 4).message.isStop)
+    assert.matches("inputSeq=3 key=W", main.m1Helm.read())
+    raw.keys = { backward = true, forward = false }
+    mapper.sample(state, raw, 5)
+    assert.matches("inputSeq=5 key=S", main.m1Helm.read())
+    raw.joystick = { x = 0, y = 0, length = 1 }
+    mapper.sample(state, raw, 6)
+    assert.matches("inputSeq=6 key=S", main.m1Helm.read())
+    raw.joystick = { x = 0, y = -1 }
+    mapper.sample(state, raw, 7)
+    assert.matches("inputSeq=7 key=none", main.m1Helm.read())
+    main.m1Helm.stop()
+  end)
+
+  it("持续交火操船只认按键方向正确、仍在交火且双端船位一致的回执", function()
+    local script = [[
+      $ErrorActionPreference = 'Stop';
+      . ./tools/e2e/m2_load.ps1;
+      $before = @{playerX = 120; playerZ = 67; steadySeconds = 15; autoHits = 123};
+      $after = @{playerX = 116; playerZ = 67; steadySeconds = 18; autoHits = 135; phase = 'firing'};
+      $client = @{x = 116; z = 67};
+      $helm = @{inputSeq = 11; key = 'W'; forwardX = -1; forwardZ = 0};
+      $script:pressed = $false;
+      function Read-M2Helm {
+        if (!$script:pressed) { return @{inputSeq = 10} }
+        $script:pressed = $false;
+        return $helm;
+      }
+      function Send-ShipInput($key, $millis) {
+        if ($key -notin 'W','S' -or $millis -ne 350) { throw 'input' }
+        $script:pressed = $true;
+      }
+      function Read-M2Load { return $after }
+      function Read-ShipPose($platform) { if ($platform -ne 'client') { throw 'platform' } return $client }
+      function Wait-Duel($predicate, $reason) {
+        $sample = & $predicate;
+        if (!$sample) { throw $reason }
+        return $sample;
+      }
+      $result = Invoke-M2Steering W $before;
+      if ($result.beforeX -ne 120 -or $result.afterX -ne 116 -or $result.clientX -ne 116 -or
+          $result.steadySeconds -ne 15 -or $result.autoHits -ne 135) { throw 'incomplete receipt' }
+      $helm.forwardX = 0.6; $helm.forwardZ = 0.8;
+      $after.playerX = $client.x = 123; $after.playerZ = $client.z = 71;
+      $result = Invoke-M2Steering W $before;
+      if ($result.inputSeq -ne 11 -or $result.alongMeters -ne 5) { throw 'camera forward' }
+      $helm.key = 'S';
+      $after.playerX = $client.x = 117; $after.playerZ = $client.z = 63;
+      $result = Invoke-M2Steering S $before;
+      if ($result.alongMeters -ne 5) { throw 'camera reverse' }
+      $after.playerZ = 67; $helm.forwardX = -1; $helm.forwardZ = 0;
+      foreach ($fault in 'position','direction','lateral','stale','wrongKey','stopped') {
+        $helm.key = 'W'; $helm.inputSeq = 11;
+        $after.playerX = $client.x = 116;
+        if ($fault -eq 'position') { $client.z = 68 } else { $client.z = 67 }
+        if ($fault -eq 'direction') { $after.playerX = $client.x = 124 }
+        if ($fault -eq 'lateral') { $after.playerX = $client.x = 120; $after.playerZ = $client.z = 70 }
+        if ($fault -eq 'stale') { $helm.inputSeq = 10 }
+        if ($fault -eq 'wrongKey') { $helm.key = 'S' }
+        if ($fault -eq 'stopped') { $after.phase = 'stopped' }
+        try { Invoke-M2Steering W $before; throw 'unexpected pass' } catch {
+          if ($_.Exception.Message -notmatch '操船') { throw }
+        }
+        $after.playerZ = 67;
+        $script:pressed = $false;
+      }
+      exit 0
+    ]]
+    local code, out = seam.capture({ argv = { "pwsh", "-NoProfile", "-Command", (script:gsub("\n", " ")) } })
+    assert.equal(0, code, out)
+  end)
+
   it("持久负载门禁允许冷启动超额，拒绝稳态超额或缺少稳态回执", function()
     local script = [=[
       $ErrorActionPreference = 'Stop';
@@ -392,11 +674,11 @@ describe("负载客户端真实帧率", function()
       $report = @{c3 = @{passed = $true}; readStats = @{
         budget = @{limit = 100; windowSeconds = 60; withinLimit = $false};
         periods = @{coldStart = @{rolling60sPeakReads = 160; withinLimit = $false};
-          steady = @{rolling60sPeakReads = 100; withinLimit = $true}}
+          steady = @{fixed60sPeakReads = 80; rolling60sPeakReads = 100; withinLimit = $true}}
       }};
       Assert-M2SteadyReadBudget;
       if (!$report.c3.passed) { throw 'cold start blocked' }
-      $report.readStats.periods.steady = @{rolling60sPeakReads = 101; withinLimit = $false};
+      $report.readStats.periods.steady = @{fixed60sPeakReads = 80; rolling60sPeakReads = 101; withinLimit = $false};
       $report.readBudgetFailureCode = $null;
       $threw = $false;
       $message = '';
@@ -407,6 +689,27 @@ describe("负载客户端真实帧率", function()
       if (!$threw -or $report.readBudgetFailureCode -ne 'steady_read_limit_exceeded' -or
           $message -notmatch '101.*100' -or $report.c3.passed -or !$report.saved) {
         throw 'steady gate result missing'
+      }
+      foreach ($fault in @(
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 101; withinLimit = $true},
+        @{fixed60sPeakReads = 101; rolling60sPeakReads = 100; withinLimit = $true},
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 99; withinLimit = $false},
+        @{fixed60sPeakReads = 100; rolling60sPeakReads = 99; withinLimit = 'true'},
+        @{fixed60sPeakReads = 0; withinLimit = $true},
+        @{rolling60sPeakReads = 0; withinLimit = $true},
+        @{fixed60sPeakReads = -1; rolling60sPeakReads = 80; withinLimit = $true},
+        @{fixed60sPeakReads = 1.5; rolling60sPeakReads = 80; withinLimit = $true},
+        @{fixed60sPeakReads = 0; rolling60sPeakReads = '80'; withinLimit = $true}
+      )) {
+        $report.readStats.periods.steady = $fault;
+        $report.c3.passed = $true;
+        $report.saved = $false;
+        $report.readBudgetFailureCode = $null;
+        $threw = $false;
+        try { Assert-M2SteadyReadBudget } catch { $threw = $true }
+        if (!$threw -or $report.c3.passed -or !$report.saved -or !$report.readBudgetFailureCode) {
+          throw 'invalid receipt passed'
+        }
       }
       $report.readStats.periods.steady = $null;
       $report.readStatsError = 'receipt-sentinel';

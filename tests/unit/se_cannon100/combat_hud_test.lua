@@ -48,6 +48,17 @@ local function make_node(kind, props)
     end
     return list
   end
+  function methods.GetDescendants(target)
+    local list = {}
+    local function visit(parent)
+      for _, child in ipairs(parent:GetChildren()) do
+        list[#list + 1] = child
+        visit(child)
+      end
+    end
+    visit(target)
+    return list
+  end
   function methods.FindFirstChildWhichIsA(target, name)
     for _, child in ipairs(target:GetChildren()) do
       if child:IsA(name) then return child end
@@ -108,6 +119,10 @@ local function make_node(kind, props)
   function methods.Clone(target)
     return clone_tree(target)
   end
+  function methods.Restart(target)
+    assert(target.Kind == "EffectUnit" and not target._destroyed)
+    target.restarts = (target.restarts or 0) + 1
+  end
   function methods.Destroy(target)
     if target._destroyed then return end
     target.Parent = nil
@@ -124,14 +139,13 @@ local function make_node(kind, props)
     __newindex = function(target, key, value)
       if target.Kind == "ModelUnit" and key == "ModelVisible" then error("容器没有 ModelVisible") end
       if key == "Parent" then
-        local old = rawget(target, "_parent")
+        local old = methods.Parent
         if old and old._children then
           for index, child in ipairs(old._children) do
             if child == target then table.remove(old._children, index) break end
           end
         end
-        rawset(target, "_parent", value)
-        rawset(target, "Parent", value)
+        methods.Parent = value
         if value and value._children then
           value._children[#value._children + 1] = target
         end
@@ -190,17 +204,6 @@ local function make_scene()
     coreEnabled = { true, true, true, true, true },
   }
   local world = make_node("World", { Name = "World" })
-  function world:GetDescendants()
-    local list = {}
-    local function visit(parent)
-      for _, child in ipairs(parent:GetChildren()) do
-        list[#list + 1] = child
-        visit(child)
-      end
-    end
-    visit(self)
-    return list
-  end
   function world:GetServerTime() return state.serverNow end
   function world:CreateUnit(kind, props)
     local node = make_node(kind, props)
@@ -900,6 +903,108 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
   end)
 
+  it("两个位姿包之间的静止心跳沿用同一条尾迹，保持朝向，停船后及时移除", function()
+    local s = make_scene()
+    s.hull:PivotTo(ship_fixture.cframe(51, 0, 50, 0))
+    s.tick(0.1)
+    local wake = assert(s.combatHud.vfx.shipVisuals.v1.wakeFx)
+    for _ = 1, 3 do s.tick(1 / 60) end
+    assert.are.equal(wake, s.combatHud.vfx.shipVisuals.v1.wakeFx)
+    assert.is_near(48.4, wake.Position.x, 1e-6)
+    assert.is_near(50, wake.Position.z, 1e-6)
+    s.hull:PivotTo(ship_fixture.cframe(52, 0, 50, 0))
+    s.tick(1 / 60)
+    assert.are.equal(wake, s.combatHud.vfx.shipVisuals.v1.wakeFx)
+    assert.is_near(49.4, wake.Position.x, 1e-6)
+    s.tick(0.1)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
+    assert.is_true(wake._destroyed)
+  end)
+
+  it("远船离开视野后同款新船复用模型，旧船恢复可见，换本船时销毁闲置模型", function()
+    local s = make_scene()
+    local function enter(id, x)
+      local hull = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(x, 0, 55), ModelVisible = true,
+      })
+      hull.Parent = s.world
+      local remote = { kind = "ship", id = id, position = hull.Position, hullTier = 7, hp = 350, maxHp = 500 }
+      s.hooks.onAreaChanged(s.runtime, { [id] = remote }, nil)
+      return hull, assert(hull:FindFirstChild("prefab_root"))
+    end
+    local first, model = enter("a", 60)
+    local firstX, loads = model:GetPivot().Position.x, #s.state.loads
+    s.hooks.onAreaChanged(s.runtime, {}, nil)
+    assert.is_true(first.ModelVisible)
+    assert.is_nil(first:FindFirstChild("prefab_root"))
+    assert.is_true(model.Parent == s.world)
+    assert.is_near(-500, model:GetPivot().Position.y, 1e-6)
+    s.tick(20)
+    local second, attached = enter("b", 67)
+    assert.are.equal(loads, #s.state.loads)
+    assert.are.equal(model, attached)
+    assert.is_false(second.ModelVisible)
+    assert.is_near(firstX + 7, attached:GetPivot().Position.x, 1e-6)
+    assert.is_near(0, attached:GetPivot().Position.y, 1e-6)
+    s.hooks.onAreaChanged(s.runtime, {}, nil)
+    s.apply_combat({}, { voyageId = "next", connectionEpoch = 2 })
+    assert.is_true(model._destroyed)
+  end)
+
+  it("远船回收挪位失败时恢复旧船并销毁外观，避免留下无人绑定的可见船模", function()
+    local s = make_scene()
+    local hull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "remote", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    hull.Parent = s.world
+    s.hooks.onAreaChanged(s.runtime, { remote = { kind = "ship", id = "remote", hp = 500, hullTier = 7 } })
+    local model = assert(hull:FindFirstChild("prefab_root"))
+    function model:PivotTo() error("模型已失效") end
+    s.hooks.onAreaChanged(s.runtime, {})
+    assert.is_true(model._destroyed)
+    assert.is_true(hull.ModelVisible)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.idleShips)
+    assert.are.equal(0, hull.AncestryChanged:listener_count())
+  end)
+
+  it("远船先于离场包销毁仍可复用整船，换肤和十杀缩放各自隔离，闲置到期回收", function()
+    local s = make_scene()
+    local function ship(id)
+      local hull = make_node("WorldUnit", {
+        Name = constants.SHIP_UNIT_NAME_PREFIX .. id, Position = vec(65, 0, 55), ModelVisible = true,
+      })
+      hull.Parent = s.world
+      return hull
+    end
+    local function show(id, skin, scaled)
+      local remote = { kind = "ship", id = id, position = vec(65, 0, 55), hp = 350, maxHp = 500,
+        hullTier = 7, skin = skin, tenKillScaled = scaled }
+      s.hooks.onAreaChanged(s.runtime, { [id] = remote }, nil)
+    end
+    local original = ship("a")
+    show("a", "skin_01", false)
+    local normal = assert(original:FindFirstChild("prefab_root"))
+    original:Destroy()
+    assert.is_false(normal._destroyed)
+    assert.are.equal(0, original.AncestryChanged:listener_count())
+    local current = ship("b")
+    show("b", "skin_01", true)
+    local large = assert(current:FindFirstChild("prefab_root"))
+    assert.are_not.equal(normal, large)
+    show("b", "skin_02", false)
+    local other = assert(current:FindFirstChild("prefab_root"))
+    assert.are_not.equal(normal, other)
+    show("b", "skin_01", false)
+    assert.are.equal(normal, current:FindFirstChild("prefab_root"))
+    s.hooks.onAreaChanged(s.runtime, {}, nil)
+    assert.are.equal(0, current.AncestryChanged:listener_count())
+    s.tick(30.1)
+    assert.is_true(large._destroyed)
+    assert.is_true(other._destroyed)
+    assert.is_true(normal._destroyed)
+    assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.idleShips)
+  end)
+
   it("附近舰船头顶血条跟实体位置，护盾到期移除，换船重连与 stop 清理无残留和重复监听", function()
     local s = make_scene()
     local remoteHull = make_node("WorldUnit", {
@@ -1215,7 +1320,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
   end)
 
-  it("出视后炮弹和鱼雷按武器复用，闲置超时和停局均释放脱离场景的弹体", function()
+  it("出视后炮弹和鱼雷退出战场，按武器原地复用，闲置超时和停局均释放", function()
     local s = make_scene()
     local function fire(id, weapon, x)
       local salvo = make_area_salvo(id, s.state.serverNow, { 1 })
@@ -1229,10 +1334,20 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
     local cannon = fire("a", "cannon", 10)
     s.hooks.onAreaChanged(s.runtime, {})
-    assert.is_nil(cannon.Parent)
+    local function assert_parked(root, weapon)
+      assert.is_true(root.Parent == s.world)
+      assert.is_nil(s.world:FindFirstChild("弹体_" .. weapon .. "_1"))
+      local mesh = assert(root:FindFirstChildWhichIsA("WorldUnit"))
+      assert.is_near(-500, mesh:GetPivot().Position.y, 1e-6)
+      assert.is_false(mesh.CanCollide)
+      assert.is_false(mesh.CanTouch)
+      assert.is_false(mesh.CanQuery)
+      assert.is_false(mesh.PhysicsActive)
+    end
+    assert_parked(cannon, "cannon")
     local torpedo = fire("b", "torpedo", 20)
     s.tick(1.3)
-    assert.is_nil(torpedo.Parent)
+    assert_parked(torpedo, "torpedo")
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     assert.is_true(cannon == fire("c", "cannon", 30))
     s.hooks.onAreaChanged(s.runtime, {})
@@ -1253,6 +1368,86 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.same({ 6, 6, 0, 0 }, {
       view.stats.spawnedProjectiles, view.stats.removedProjectiles, view.activeProjectileCount, view.activeEffectCount,
     })
+  end)
+
+  it("弹体闲置到期或换船时销毁失败，清场须等下次心跳真正移除残留实例", function()
+    for _, recycle in ipairs({ "idle", "change" }) do
+      local s = make_scene()
+      local env = setmetatable({ require = function() return s end }, { __index = s.env })
+      assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+      s.hooks.onAreaChanged(s.runtime, { c = make_area_salvo("c", s.state.serverNow, { 1 }) })
+      local root = assert(s.world:FindFirstChild("弹体_cannon_1"))
+      local destroy = root.Destroy
+      function root:Destroy()
+        self.Destroy = destroy
+        error("暂时无法销毁")
+      end
+      if recycle == "idle" then
+        s.hooks.onAreaChanged(s.runtime, {})
+        s.tick(14)
+      else
+        s.hooks.onCharacterRemoving(s.runtime)
+      end
+      assert.is_true(root.Parent == s.world)
+      assert.matches("cleaned=false", s.loadView.read())
+      s.tick(0.1)
+      assert.is_true(root._destroyed)
+      assert.matches("cleaned=true", s.loadView.stop())
+    end
+  end)
+
+  it("小队仅有一艘远船在视野时也准备满阶双舰的首轮炮和雷，离场立即清空", function()
+    local s = make_scene()
+    s.apply_combat({ hullTier = 7 })
+    s.hooks.onAreaChanged(s.runtime, {
+      near = { kind = "ship", id = "near", position = vec(70, 0, 60), hp = 500, hullTier = 7 },
+    })
+    for _ = 1, 45 do s.tick(1 / 30) end
+    local ready = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 36, 4 }, { ready.idleCannon, ready.idleTorpedo })
+    s.hooks.onCharacterRemoving(s.runtime)
+    local cleared = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 0, 0 }, { cleared.idleCannon, cleared.idleTorpedo })
+    assert.is_nil(s.world:FindFirstChild("闲置弹体"))
+  end)
+
+  it("密集舰队航行期间按心跳预备一轮齐射，首发复用，散场后释放余量", function()
+    local s = make_scene()
+    s.apply_combat({ hullTier = 7 })
+    local area = {}
+    for i = 1, 3 do
+      local id = "near-" .. i
+      area[id] = { kind = "ship", id = id, position = vec(i, 0, 10), hullTier = 7, hp = 500 }
+    end
+    s.hooks.onAreaChanged(s.runtime, area)
+    s.tick(1 / 30)
+    local first = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(1, first.idleCannon + first.idleTorpedo)
+    for _ = 2, 80 do s.tick(1 / 30) end
+    s.tick(12)
+    local ready = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 72, 8, 0, 0 }, {
+      ready.idleCannon, ready.idleTorpedo, ready.activeProjectileCount, ready.stats.spawnedProjectiles,
+    })
+    local nearby = area["near-1"]
+    area["near-1"] = nil
+    s.hooks.onAreaChanged(s.runtime, area)
+    s.tick(1)
+    area["near-1"] = nearby
+    s.hooks.onAreaChanged(s.runtime, area)
+    s.tick(1)
+    assert.are.equal(80, s.combatHud:get_debug_snapshot().vfx.stats.createdProjectileRoots)
+    area.fire = make_area_salvo("fire", s.state.serverNow, { 1, 2, 3 })
+    s.hooks.onAreaChanged(s.runtime, area)
+    local fired = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 80, 3, 3 }, {
+      fired.stats.createdProjectileRoots, fired.stats.reusedProjectileRoots, fired.stats.spawnedProjectiles,
+    })
+    s.hooks.onAreaChanged(s.runtime, {})
+    s.tick(10.1)
+    local done = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 0, 0, 3 }, { done.idleCannon, done.idleTorpedo, done.stats.removedProjectiles })
+    assert.is_nil(s.world:FindFirstChild("闲置弹体"))
   end)
 
   it("百船同输入的客户端弹体走完创建、更新、复用、换船与清空", function()
@@ -1331,7 +1526,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.same({ 2, 1 }, { stats.shieldRipples, stats.impacts })
   end)
 
-  it("压测回收必须等闲置炮弹和鱼雷全部释放", function()
+  it("压测回收必须等闲置炮弹、鱼雷和远船全部释放", function()
     local s = make_scene()
     local env = setmetatable({ require = function() return s end }, { __index = s.env })
     assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
@@ -1344,9 +1539,21 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local waiting = s.loadView.read()
     assert.matches("cleaned=false", waiting)
     assert.matches("idleCannon=1 idleTorpedo=1", waiting)
+    local hull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "remote", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    hull.Parent = s.world
+    s.hooks.onAreaChanged(s.runtime, { remote = { kind = "ship", id = "remote", hp = 500, hullTier = 7 } })
+    local model = assert(hull:FindFirstChild("prefab_root"))
+    s.hooks.onAreaChanged(s.runtime, {})
     s.tick(8)
+    local idle = s.loadView.read()
+    assert.matches("idleCannon=0 idleTorpedo=0 idleShips=1", idle)
+    assert.matches("cleaned=false", idle)
+    s.tick(22.1)
     local closed = s.loadView.stop()
-    assert.matches("idleCannon=0 idleTorpedo=0", closed)
+    assert.is_true(model._destroyed)
+    assert.matches("idleCannon=0 idleTorpedo=0 idleShips=0", closed)
     assert.matches("cleaned=true", closed)
   end)
 
@@ -1580,6 +1787,62 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(2, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
     s.tick(1.2)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("密集命中同船最多叠两层爆炸，不遮挡其他受击船，逐弹记录仍完整", function()
+    local s = make_scene()
+    local function impact(target, index)
+      s.hooks.onAreaChanged(s.runtime, {}, {
+        salvoId = "barrage", shotIndex = index, targetVoyageId = target, position = vec(index, 0, 8),
+      })
+    end
+    for i = 1, 18 do impact("front", i) end
+    impact("wing", 19)
+    local vfx = s.combatHud:get_debug_snapshot().vfx
+    assert.are.same({ 19, 3 }, { vfx.stats.impacts, vfx.activeEffectCount })
+    local positions = {}
+    for _, node in ipairs(s.world:GetChildren()) do
+      if node.Name:match("^fx_vfx_hit_explosion") then positions[node.Position.x] = true end
+    end
+    assert.are.same({ [1] = true, [2] = true, [19] = true }, positions)
+    s.tick(0.9)
+    impact("front", 20)
+    assert.are.equal(1, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+    s.hooks.onCharacterRemoving(s.runtime)
+    impact("front", 21)
+    impact("front", 22)
+    assert.are.equal(2, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
+  end)
+
+  it("爆炸在新命中点重播，闲置时隐藏，清场回执等到实例销毁", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local function impact(id, x)
+      s.hooks.onAreaChanged(s.runtime, {}, {
+        salvoId = id, shotIndex = 1, targetVoyageId = "enemy", position = vec(x, 0, 8),
+      })
+    end
+    impact("one", 10)
+    local fx
+    for _, unit in ipairs(s.world:GetDescendants()) do
+      if unit.Name:match("^fx_vfx_hit_explosion") then fx = unit end
+    end
+    assert.is_not_nil(fx)
+    assert.are.equal(0, fx.Duration)
+    s.tick(1)
+    assert.is_false(fx.Visible)
+    assert.matches("idleEffects=1", s.loadView.read())
+    assert.matches("cleaned=false", s.loadView.read())
+    impact("two", 20)
+    assert.are.equal(1, fx.restarts)
+    assert.is_true(fx.Visible)
+    assert.are.equal(20, fx.Position.x)
+    assert.matches("idleEffects=0", s.loadView.read())
+    s.tick(1)
+    s.tick(1.9)
+    assert.is_true(fx._destroyed)
+    assert.matches("cleaned=true", s.loadView.stop())
   end)
 
   it("密集落水不挤占有效命中爆炸，特效到期后可再次显示并随离场清空", function()

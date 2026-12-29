@@ -1,26 +1,12 @@
--- 只在本轮负载期间旁听区域包，保留一条可与服务端逐弹核对的受击记录。
-local run = game:GetService("RunService")
-assert(run:IsStudio() and run:IsClient(), "仅限 Studio 客户端")
-local main = require("client.main")
-if main.loadView then return main.loadView.read() end
-
-local hud, hooks = main.combatHud, main.runtime.hooks
-local area, heartbeat = hooks.onAreaChanged, hooks.onHeartbeat
-local camera = game:GetService("CameraService")
-local packets, packetHits, maxPacketHits, victims = 0, 0, 0, 0
-local sample, visibleText, maxFloats = "none", "none", 0
-local probe = {}
-local latest = "none"
-local world = game:GetService("World")
+-- 世界时钟在线采样与同机日志离线复算共用帧窗判据，各自只接收同一时钟域的时间。
 local MAX_FRAMES = 131072
 -- 旧回执的 deltaTime 多次封顶 500 ms，跨界超过该间隔时保守标缺证。
 local MAX_BOUNDARY_GAP_SECONDS = 0.5
 local trustedFrames = {}
 local lastObserved
 local clockError
-local function observe_clock(recordFrame)
+local function observe_clock(at, recordFrame)
   if clockError then return end
-  local at = world:GetServerTime()
   if lastObserved ~= nil and at < lastObserved then
     clockError = "clock_reversed"
     return
@@ -30,7 +16,6 @@ local function observe_clock(recordFrame)
     trustedFrames[#trustedFrames + 1] = at
   end
 end
-local connection = run.Heartbeat:Connect(function() observe_clock(true) end)
 
 local VALID_PHASES = { sailing = true, volley = true, autoAim = true }
 local frozenWindows = {}
@@ -137,7 +122,6 @@ end
 
 -- 由服务端给出已结束的 (start, end]，延迟读取也只统计窗内心跳。
 local function frame_report(bounds)
-  observe_clock(false)
   local phases = {}
   for _, span in ipairs(parse_spans(bounds)) do
     local phase, startAt, endAt = span.phase, span.startAt, span.endAt
@@ -161,6 +145,38 @@ local function frame_report(bounds)
     end
   end
   return table.concat(fields, " ")
+end
+
+if not game then
+  return { observe = observe_clock, spans = parse_spans, report = frame_report }
+end
+
+-- 只在本轮负载期间旁听区域包，保留一条可与服务端逐弹核对的受击记录。
+local run = game:GetService("RunService")
+assert(run:IsStudio() and run:IsClient(), "仅限 Studio 客户端")
+local main = require("client.main")
+if main.loadView then return main.loadView.read() end
+
+local hud, hooks = main.combatHud, main.runtime.hooks
+local area, heartbeat = hooks.onAreaChanged, hooks.onHeartbeat
+local camera = game:GetService("CameraService")
+local packets, packetHits, maxPacketHits, victims = 0, 0, 0, 0
+local sample, visibleText, maxFloats = "none", "none", 0
+local probe = {}
+local latest = "none"
+local world = game:GetService("World")
+local loggedFrames
+local connection = run.Heartbeat:Connect(function()
+  if loggedFrames then
+    loggedFrames = loggedFrames + 1
+    print("M2_FRAME " .. loggedFrames)
+  end
+  observe_clock(world:GetServerTime(), true)
+end)
+
+function probe.startLog()
+  loggedFrames = loggedFrames or 0
+  return probe.read()
 end
 
 function hooks.onAreaChanged(instance, objects, hit, first, last)
@@ -197,7 +213,8 @@ function probe.read(bounds)
   local view = hud.vfx:get_debug()
   local stats = view.stats
   local cleaned = view.activeProjectileCount == 0 and view.activeEffectCount == 0
-    and view.idleCannon == 0 and view.idleTorpedo == 0
+    and view.pendingDestroy == 0
+    and view.idleCannon == 0 and view.idleTorpedo == 0 and view.idleShips == 0 and view.idleEffects == 0
     and view.activeFloatCount == 0 and view.nearbyHpBars == 0 and view.wakeEffectCount == 0
     and view.shieldEffectCount == 0 and stats.spawnedProjectiles == stats.removedProjectiles
   local line = table.concat({
@@ -206,12 +223,18 @@ function probe.read(bounds)
     "visibleText=" .. visibleText, "maxFloats=" .. maxFloats, "damageTexts=" .. stats.damageTexts,
     "impacts=" .. stats.impacts, "duplicates=" .. stats.duplicateHitsIgnored, "sinks=" .. stats.sinkSounds,
     "spawned=" .. stats.spawnedProjectiles, "removed=" .. stats.removedProjectiles,
-    "idleCannon=" .. view.idleCannon, "idleTorpedo=" .. view.idleTorpedo,
+    "idleCannon=" .. view.idleCannon, "idleTorpedo=" .. view.idleTorpedo, "idleShips=" .. view.idleShips,
+    "idleEffects=" .. view.idleEffects,
+    "pendingDestroy=" .. view.pendingDestroy,
+    "loggedFrames=" .. (loggedFrames or 0),
     "projectiles=" .. view.activeProjectileCount, "effects=" .. view.activeEffectCount,
     "floats=" .. view.activeFloatCount, "bars=" .. view.nearbyHpBars,
     "wakes=" .. view.wakeEffectCount, "shields=" .. view.shieldEffectCount, "cleaned=" .. tostring(cleaned),
   }, " ")
-  if bounds then return line .. " " .. frame_report(bounds) end
+  if bounds then
+    observe_clock(world:GetServerTime(), false)
+    return line .. " " .. frame_report(bounds)
+  end
   return line
 end
 

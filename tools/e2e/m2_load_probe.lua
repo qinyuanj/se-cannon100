@@ -38,9 +38,10 @@ local knownReasons = {
 for _, reason in pairs(schema.CANCEL_REASON) do knownReasons[reason] = true end
 local window, stopWrites
 local guard, firingSample, aimQueue, completedAt, nextCleanupCheck
-local finalSample, matched, autoMatched, read_sample
+local finalSample, matchedPhase, read_sample
 local VOLLEY_TIMEOUT, AIM_TIMEOUT, ACTIVE_SECONDS = 60, 90, 60
 local RAMP_SECONDS = 3
+local IMMEDIATE_AIM_FLEET_LIMIT = 8
 local rampStart
 local aimRetries = {}
 local windows = {}
@@ -54,6 +55,13 @@ local stats = {
 local probe = {}
 
 local function now() return world:GetServerTime() end
+
+local logBounds
+local function boundary_time()
+  local at = now()
+  if logBounds then print(string.format("M2_BOUND %.17g", at)) end
+  return at
+end
 
 -- windows 的毫秒舍入会累积漂移，保留双端可直接比较的世界时刻。
 local function record_bounds(phase, first, last)
@@ -159,7 +167,7 @@ local function resume_battle(boat, index, at)
 end
 
 local function measured_step(instance, dt)
-  if window and now() - window.start >= WINDOW_SECONDS then finish_window(now()) end
+  if window and now() - window.start >= WINDOW_SECONDS then finish_window(boundary_time()) end
   profile:ProfileBegin("M2.sailing")
   if batch.phase == "sailing" and not failure then
     local ok, reason = pcall(batch.step, batch, now())
@@ -215,7 +223,7 @@ local function in_flight()
   return count
 end
 
-function probe.start(size)
+function probe.start(size, recordBoundaries)
   assert(not batch and not stopped, "负载已启动")
   local bots = runner.new(main, { testEnabled = true, logRosterOnChange = false })
   local reason
@@ -224,8 +232,14 @@ function probe.start(size)
     bots:stop()
     error(reason)
   end
-  started = now()
-  runtime.hooks.onSimulationStep, battle.advance = measured_step, measured_battle
+  logBounds = recordBoundaries
+  started = boundary_time()
+  -- 首批满阶模型冷加载可阻塞心跳超过 1 秒。先让起始帧走完，整段阻塞计入航行窗。
+  runtime.hooks.onSimulationStep = function(instance, dt)
+    runtime.hooks.onSimulationStep = measured_step
+    simulate(instance, dt)
+  end
+  battle.advance = measured_battle
   runtime.submit_weapon_intent = observe_fire
   aim.select_target = observe_target
   print("M2_LOAD BEGIN run=" .. runtime.banner.runId .. " size=" .. size)
@@ -266,7 +280,7 @@ local function enable_aim(session)
     runtime:send_snapshot(session.accountKey)
     stats.enabled = stats.enabled + 1
     if stats.enabled == batch.size then
-      steady = now()
+      steady = boundary_time()
       bridge.setLoadReadPhase("steady")
       stats.rampSeconds = steady - aiming
       print("M2_LOAD STEADY enabled=" .. stats.enabled .. " ramp=" .. stats.rampSeconds)
@@ -299,14 +313,14 @@ end
 
 function probe.aim(redeploy)
   assert(firing and not aiming and not stopped and not failure)
-  aiming = now()
+  aiming = boundary_time()
   record_bounds("volley", firing, aiming)
   returnToBattle = redeploy
   stats.volleySteps, stats.volleyP95 = #battleMs, p95(battleMs)
   stats.volleyMax = battleMs[#battleMs] or 0
   print("M2_LOAD AIM volleyHits=" .. stats.volleyHits .. " inFlight=" .. in_flight())
   local sessions = registry.list_active_sessions(reg)
-  if batch.size > 8 then
+  if batch.size > IMMEDIATE_AIM_FLEET_LIMIT then
     aimQueue, stats.requested = sessions, 0
     rampStart = aiming
     -- #94 首艘解锁后就会交火。先为整队选定有足够余额的起始窗，避免击沉结算挤占尾批解锁。
@@ -327,7 +341,9 @@ function probe.aim(redeploy)
 end
 
 local function with_match(line)
-  return line .. " matched=" .. tostring(matched == true) .. " autoMatched=" .. tostring(autoMatched == true)
+  return line .. " matched=" .. tostring(matchedPhase ~= nil)
+    .. " volleyMatched=" .. tostring(matchedPhase == "volleyHits")
+    .. " autoMatched=" .. tostring(matchedPhase == "autoHits")
 end
 
 function probe.firing()
@@ -364,7 +380,7 @@ end
 function probe.fire(deferAim)
   assert(batch and batch.phase == "formed" and not failure)
   batch.runner:log_roster()
-  firing = now()
+  firing = boundary_time()
   record_bounds("sailing", started, firing)
   profile:ProfileBegin("M2.volley")
   local ok, totals = pcall(batch.fire, batch, firing)
@@ -467,8 +483,7 @@ end
 
 function probe.read(clientHit)
   if clientHit then
-    matched = hits[clientHit] ~= nil
-    autoMatched = hits[clientHit] == "autoHits"
+    matchedPhase = hits[clientHit]
   end
   return with_match(finalSample or read_sample())
 end

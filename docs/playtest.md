@@ -39,13 +39,13 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 停探针和试玩后，`closed-trace.json` 为 `FRESH_COMPLETE`，零错误、零警告。恢复原宿主源码后，`verified.json` 三类差异为零，`after.json` 显示地图干净。待集成验证连续升阶、换肤与过门长测、十杀复活后的双端尺寸复原，以及技能 28～32 正式图片发布并同步后的显示。本轮技能 30 使用官方回退图。
 
-## M2 满阶四档负载（#62，待集成实测）
+## M2 满阶四档负载（#62、#93、#94）
 
 集成 #60 后，在仓库根绑定一岛一港样板，保持 SE Studio PC 已保存、编辑态空闲、窗口前台，`$target` 取本图实例 PID。先用独立 DataStore 复跑 #61 的 32 艘初始舰，再按 8、32、64、100 艘跑满阶。每行可独立执行，去掉 `-Apply` 只列计划。
 
 ```powershell
 pwsh -NoProfile -File tools/e2e/m2_pressure.ps1 -EditorInstance $target -Size 32 -Initial -Persistent -Apply
-pwsh -NoProfile -File tools/e2e/m2_pressure.ps1 -EditorInstance $target -Persistent -Apply
+pwsh -NoProfile -File tools/e2e/m2_pressure.ps1 -EditorInstance $target -Apply
 ```
 
 [脚本](../tools/e2e/m2_pressure.ps1)逐局创建 `m1_contest_load<随机串>` 域，检查绑定和零删除计划，临时部署，退出后恢复默认入口。`-Size 32 -Persistent` 单测满阶 32 艘。省略 `-Persistent` 使用本局内存快照，适合单独测船弹负载。指定持久档时拒绝降级。每局实连 1 人，其余为本地机器人。满阶新档用正式经验和选卡规则生成 32 级七阶基础舰，标记新手礼包已展示，配件沿用初始配置。模拟权益仅用于开启自瞄。
@@ -53,13 +53,15 @@ pwsh -NoProfile -File tools/e2e/m2_pressure.ps1 -EditorInstance $target -Persist
 在 `tmp/m2-load/<船数>-lv<阶数>-<存储>-<随机串>/` 按 `summary.json` 的运行号对齐截图、`play.log` 与 `closed-trace.json`，失败保留原目录，复跑另建新域。
 
 - `c3.steps` 的 `formed` 查港外实船、实体与建档数。`volley` 查同一 `firedAt` 下逐航次受理、弹序和战场登记，含实连船。满阶每舰 18 炮、2 雷，百船须实收 1,800 炮、200 雷、在途 2,000。首轮收弹后再开自瞄。`fireMs` 为提交首轮耗时，`motion` 为调度与运动，`volley`、`battle`、`steady` 分别统计首轮、交火全程、全员开启自瞄后有效窗口内 `battle.advance` 的步数、P95 和最大毫秒数。
-- `loadWindows` 记录各段客户端 Heartbeat、长帧、渲染帧率、Lua 堆及编辑器进程私有内存，边界含命令和截图开销。`c3.sailing` 查满阶交火转向。`impact.sample` 与 `firing.matched` 按齐射号、弹序、目标航次、剩余生命对读。另用 `autoImpact.latest` 与 `firing.autoMatched` 核对自瞄命中。服务端 `hits` 按受害者累计，按自瞄齐射号拆分 `autoHits` 和首轮 `volleyHits`，客户端仅记录本机收到的命中、飘字和屏内采样。结合交火截图人工签核操船和命中可读性，截图错过飘字时另补画面。
+- `loadWindows` 记录各段客户端 Heartbeat、长帧、渲染帧率、Lua 堆及编辑器进程私有内存，边界含命令和截图开销。`c3.sailing` 查满阶转向，`c3.keyboard` 查齐射后 W 键，`c3.steering` 查稳定交火时 W、S 两次操船的位移与双端船位。8 艘在第 3、6 秒起检查，其他满阶档在第 15、45 秒起检查。每次按住 350 毫秒，要求客户端发出对应按键的新输入序号，服务端船位沿按键当帧的相机水平前向（S 取反）移动超过 0.1 米，双端横纵坐标偏差各不超过 0.1 米。
+- 按齐射号、弹序、目标航次、剩余生命对读客户端和服务端。首轮 `impact.sample` 和自瞄 `autoImpact.latest` 各自通过服务端 `volleyMatched` 和 `autoMatched` 检查后，分别记入 `c3.volleyHit` 和 `c3.autoHit`。服务端 `hits` 按受害者累计，按自瞄齐射号拆分 `autoHits` 和首轮 `volleyHits`，客户端仅记录本机收到的命中、飘字和屏内采样。结合交火截图人工签核操船和命中可读性，截图错过飘字时另补画面。
+- 满阶以退出后的 `loadFrameWindows` 为准。`duration_clock=Studio.log` 时，按同机 `play.log` 内的服务端 `M2_BOUND` 和客户端 `M2_FRAME` 毫秒戳复算，帧号必须从 1 连续到 `loadView.loggedFrames`。日志轮转时取旧文件中本局起点及新文件中本局余段，按同一会话复核完整性和双端运行号。航行、首轮、有效自瞄三段均需取得正帧率。客户端世界时钟的在线结果保留在 `loadWorldFrameWindows`。初始舰继续用世界时钟。
 - 客户端真实帧率按服务端 `(startAt,endAt]` 逐窗统计。每个 `(phase,startAt,endAt)` 首次观察先判定，仅当已检测到时钟回退或可信序列已出现严格大于 `endAt` 的帧时才冻结；未越过右端时只返回临时 `uncovered`，不写冻结且不发布 FPS，后续新帧可将其从不完整重判为完整或终局缺证。一旦发布 FPS 或形成终局缺证，后续重复读取、不同 bounds 组合、窗外新帧或时钟回退都不再改写。仅首次 `World:GetServerTime()` 回退前连续非递减的采样构成可信帧序列；每次读取 bounds 也采样当前 `GetServerTime()` 并按同一最后观察值检测回退，不追加伪 Heartbeat 帧。回退后尚未冻结的 span 一律为 `clock_reversed` 且 `real_fps` 留空，即使数值落在旧前缀范围内。未回退时，窗内无帧为 `no_frames`，左边界无包围帧或右端尚未被严格大于 `endAt` 的可信帧越过为 `uncovered`，包围帧间隔超过 0.5 秒为 `boundary_stall`，否则为 `ok`。`MAX_FRAMES` 满后不再追加可信帧，但继续读取 `GetServerTime()` 并与最后观察值比较以检测首次回退。每个服务端 span 独立判定，相邻同 phase 窗也不拼接；同 phase 的所有 span 均无误才发布 `real_fps`，任一 span 缺证即留空。累计计数只含可信序列中可确定的帧，时长保留供诊断；单窗及多 span 错误都按 `clock_reversed`、`no_frames`、`uncovered`、`boundary_stall` 的固定优先级报告。
 - 全员开启后按约 3 秒整窗采样，`windows` 每项依次为实秒、窗末存活舰数、窗内取得合法目标的舰数、自瞄实发增量、是否有效。窗末至少两舰存活且有索敌和发射才计入有效时间、战斗步与写入，其余整窗计入 `idleSeconds`。客户端指标覆盖整个阶段。取 `firing` 的 `steadyWrites × 60 / steadySeconds`。满阶从全员开启自瞄后采满至少 60 秒，初始舰复测至少 12 秒。`writeRate` 分列存储更新调用与非空返回速率，百船列出相对每分钟 1,100 次估算和 2,250 次额度的差值。建档 `created`、模拟解锁 `aimWrites`、停测后 `cleanupWrites` 另列。短窗、快照调用、单实连下的持久写入及百人线上额度分别解读，注明实际存活船数和击沉、复活频率差异。
 - 单实连持久负载退出时采集 `summary.json` 的 `readStats`，清场失败也尝试保留回执。`budget` 记录全程对照，`periods` 分列冷启动、稳态与清场的固定窗和滚动窗峰值，阶段切换只切换归属，不重置整局滚动窗。`dispatches` 记录实际派发（含失败），`admission` 单列明确未派发、准入拒绝原因与排队等待，`retries` 只计派发失败后的真实重试，`throttle311` 与 `unknown` 分别记录 311 和未知结果回读、未决保存；`byStage` 继续分列显式读、更新内读、未知结果回读、重试和 311。全员启用自瞄后至停火的读调用（含续租）超过滚动 60 秒 100 次时，判定持久负载未通过。冷启动和清场峰值单独留档；并发准入本身不放宽这项预算。
 - `stopRequested` 至 `cleared` 核对 `writeErrors`、`lastError`、日志 `M2_LOAD_WRITE` 及释放尝试、失败、重试。容量恢复 2、实连占 1，机器人租约、保存监听、待写、未决、在途弹归零。客户端弹体生成与移除配平，飘字、附近血条和特效回收。超时查看 `load` 和 `loadView` 末次采样。
 
-离线回归覆盖探针和脚本，四档 PC 实测、32 艘持久清场复测及人工签核待集成。线上同服百人、平台实际额度和移动端表现另验。
+各轮实测、缺证原因及覆盖范围见[满阶与持久档回执](m2-pressure.md)。线上同服百人、跨场景配额、移动端表现及人工手感签核另验。
 
 ## M2 初始舰四档负载（#61）
 

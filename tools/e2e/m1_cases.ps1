@@ -163,7 +163,10 @@ function Save-C3Step([string]$Name, $Data) {
 
 function Save-M1Log([string]$LogPath) {
   $session = $report.play_session
-  $log = (Invoke-CliJson @("log", "latest", "--play-session", $session, "--log-path", $LogPath)).Data
+  # 满阶压测的逐帧记录加上服务端采样会超过 CLI 缺省的 1 MiB。
+  $maxLogBytes = if ($FullTier) { 4MB } else { 1MB }
+  $log = (Invoke-CliJson @("log", "latest", "--play-session", $session, "--log-path", $LogPath,
+    "--max-bytes", "$maxLogBytes")).Data
   if ($log.freshness.status -cne "FRESH_COMPLETE" -or $log.playSession -cne $session -or $log.truncated) {
     throw "会话 $session 的双端日志不完整"
   }
