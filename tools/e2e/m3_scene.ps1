@@ -1,12 +1,14 @@
-# 在仓库根执行。缺省仅盘点；保存和重开由操作者在全图比对通过后分别执行。
+# 现图沿用同一 -OutDir：Repair 预演 → Before → Repair -Apply → Check → Snapshot → 保存重开 → Verify。
+# Rollback 预演后显式加 -Apply -AllowDelete，仅删除本批浅滩。旧样板仍走 Before → Place -Site ... -Apply。
 [CmdletBinding()]
 param(
-  [ValidateSet("Plan","Before","Place","Check","Snapshot","Verify")]
+  [ValidateSet("Plan","Before","Place","Repair","Rollback","Check","Snapshot","Verify")]
   [string]$Action = "Plan",
   [ValidatePattern('^[a-z_]+$')][string]$Site,
   [string]$OutDir = "tmp/m3-scene",
   [string]$CliPath = (Join-Path $env:USERPROFILE ".eggitor/cli/editor-cli.exe"),
-  [switch]$Apply
+  [switch]$Apply,
+  [switch]$AllowDelete
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,8 +50,9 @@ $plan = & lua -e '
 if ($LASTEXITCODE -ne 0) { throw "无法读取海图" }
 $script = Get-Content -Raw -LiteralPath "$PSScriptRoot/m3_scene.lua"
 
-function Invoke-Scene([string]$Mode) {
+function Invoke-Scene([string]$Mode, [string]$Batch, [int]$Group) {
   Assert-Target
+  $revision = if ($Batch) { '"{0:N}"' -f [guid]$Batch } else { 'nil' }
   $lua = @"
 local scene = (function()
 $script
@@ -60,7 +63,13 @@ local rows = {}
 if "$Mode" == "Check" then
   local selected = "$Site"
   if selected == "" then selected = nil end
-  return table.concat(scene.check(world, editor:GetService("DebugService"), Vector3.New, plan, selected), "~")
+  return table.concat(scene.check(world, editor:GetService("DebugService"), Vector3.New, plan, selected, $revision), "~")
+end
+if "$Mode" ~= "Sites" and "$Mode" ~= "Place" and "$Mode" ~= "Owned" then
+  local result = scene.repair(world, Vector3.New, plan, "$Mode", $revision, $Group)
+  if result then return table.concat(result, "~") end
+  editor:GetService("Selection"):Set({})
+  return "$Mode"
 end
 for _, site in ipairs(plan.sites) do
   if "$Site" == "" or "$Site" == site.id then
@@ -93,7 +102,8 @@ return table.concat(rows, "~")
 function Read-Inventory {
   & "$PSScriptRoot/m1_scene.ps1" -EditorInstance $target -Action Check -OutDir "$dir/inventory" -CliPath $CliPath | Out-Null
   $result = Get-Content -Raw -LiteralPath "$dir/inventory/Check.json" | ConvertFrom-Json
-  if ($result.prefabs.Count -ne 92 -or !$result.objects) { throw "场景或预设基线异常" }
+  # M1 迁入后有 92 个预设，现图已追加界面等资源。保存重开逐行比对本次盘点。
+  if ($result.prefabs.Count -lt 92 -or !$result.objects) { throw "场景或预设基线异常" }
   $result | Add-Member projectID $project.projectID
   return $result
 }
@@ -117,9 +127,38 @@ function Assert-Same($Old, $New, $Keys) {
 Assert-Target
 $dirty = (Read-Editor @("map","dirty")).dirty
 if ($null -eq $dirty) { throw "未取得地图保存状态" }
-$states = @(Invoke-Scene "Plan")
+if ($Site -and $Action -notin "Plan","Place","Check") { throw "全图操作请省略 Site" }
+$states = @(Invoke-Scene "Sites")
+$expanded = @($states -match '\|owned$').Count -eq 7
 if ($Action -eq "Plan" -or ($Action -eq "Place" -and !$Apply)) {
   $states
+  if ($expanded) { Invoke-Scene "Plan" }
+  return
+}
+if ($Action -in "Repair","Rollback") {
+  if (!$expanded) { throw "修订需要完整五岛四港" }
+  if ($Action -eq "Repair" -and !$Apply) {
+    Invoke-Scene "Plan"
+    return
+  }
+  $before = Read-Before
+  if (!$before.revision) { throw "请先从现图创建独立的 Before 回执" }
+  if ($Action -eq "Rollback") {
+    Invoke-Scene "UndoPlan" $before.revision
+    if (!$Apply) { return }
+    if (!$AllowDelete) { throw "回退删除本批浅滩须同时传 -Apply -AllowDelete" }
+    Invoke-Scene "Rollback" $before.revision
+    Invoke-Scene "Check"
+    Assert-Same $before (Read-Inventory) @("objects","prefabs","roots","poses","checks")
+    return
+  }
+  Invoke-Scene "Floor" $before.revision
+  foreach ($group in 1,2) {
+    Invoke-Scene "Shoals" $before.revision $group
+    Start-Sleep -Milliseconds 250
+  }
+  Invoke-Scene "Walls" $before.revision
+  Invoke-Scene "Check" $before.revision
   return
 }
 if ($Action -eq "Place") {
@@ -134,12 +173,19 @@ if ($Action -eq "Check") {
   Invoke-Scene "Check"
   return
 }
-if ($Site) { throw "全图盘点请省略 Site" }
 if ($Action -eq "Before") {
-  if ($dirty -or ($states -match '\|owned$') -or (Test-Path -LiteralPath $beforeFile)) {
-    throw "首次盘点须从已保存的空闲原图开始，复跑请复用原目录"
+  if ($dirty -or (!$expanded -and ($states -match '\|owned$')) -or (Test-Path -LiteralPath $beforeFile)) {
+    throw "首次盘点须从已保存的样板或完整五岛四港开始，复跑请复用原目录"
+  }
+  if ($expanded) {
+    $checks = @(Invoke-Scene "Check")
+    if ($checks -match '^revision=') { throw "现图已修订，请复用原目录" }
   }
   $before = Read-Inventory
+  if ($expanded) {
+    if ($before.roots.Count -ne 16 -or $before.objects.Count -ne 2126) { throw "五岛四港基线异常" }
+    $before | Add-Member revision ([guid]::NewGuid().ToString("N"))
+  }
   if ($before.dirty) { throw "盘点过程中场景发生变化" }
   $before | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $beforeFile
   "before objects=$($before.objects.Count) roots=$($before.roots.Count) prefabs=$($before.prefabs.Count)"
@@ -147,21 +193,46 @@ if ($Action -eq "Before") {
 }
 
 $before = Read-Before
-$checks = @(Invoke-Scene "Check")
+$checks = @(Invoke-Scene "Check" $before.revision)
 $now = Read-Inventory
 $now | Add-Member geometry $checks
 $now | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$dir/current.json"
-Assert-Same $before $now @("prefabs","poses","checks")
-# 逐行保留原场景，新增件只能位于海图指定的七棵子树。
-$added = @(Invoke-Scene "Owned" | ForEach-Object { [regex]::Escape($_) }) -join '|'
-$pattern = "^(?:[^/|]+\|(?:$added)(?:\||$)|(?:$added)/)"
-$original = @($now.objects -cnotmatch $pattern)
-Assert-Same $before @{ objects = $original } @("objects")
-$islandCount = 1 + @($before.objects -cmatch '^海岛2/').Count
-$portCount = 1 + @($before.objects -cmatch '^harbor_east/').Count
-$expected = $before.objects.Count + 4 * $islandCount + 3 * $portCount
-if ($now.roots.Count -ne $before.roots.Count + 7 -or $now.objects.Count -ne $expected) {
-  throw "岛港数量、子树结构或临时件异常"
+if ($before.revision) {
+  # 只在与修订前比对时略去 Check 已逐项核验的字段。快照与重开始终逐行全量比对。
+  function Get-BaselineObjects($Rows) {
+    :objects foreach ($row in $Rows) {
+      $fields = $row.Split('|')
+      switch -Regex -CaseSensitive ($row) {
+        '^sea_environment/RenderUnit\|shoal_(island_(center|northwest|southwest|southeast)|harbor_(north|south|west)_[1-4])\|' { continue objects }
+        '^WorldUnit\|大地板\|' {
+          $fields[2] = $fields[2] -replace ',[^,]+,',',Y,'
+          $fields[6] = $fields[7] = ''
+        }
+        '^harbor_(\w+)/RenderUnit\|harbor_\1_gate_[1-4]\|' { $fields[2] = $fields[4] = '' }
+        # #110 在几何修订之后关闭双出生点查询。
+        '^SpawnLocationUnit\|出生点\|' { $fields[9] = '' }
+      }
+      $fields -join '|'
+    }
+  }
+  Assert-Same $before $now @("prefabs","poses","roots")
+  $expectedChecks = $before.checks -creplace '^sea_env\|seabed=1 shoals=5$', 'sea_env|seabed=1 shoals=21'
+  Assert-Same @{ checks = $expectedChecks } $now @("checks")
+  Assert-Same @{ objects = @(Get-BaselineObjects $before.objects) } `
+    @{ objects = @(Get-BaselineObjects $now.objects) } @("objects")
+} else {
+  Assert-Same $before $now @("prefabs","poses","checks")
+  # 一岛一港首次扩建只允许新增海图指定的七棵子树。
+  $added = @(Invoke-Scene "Owned" | ForEach-Object { [regex]::Escape($_) }) -join '|'
+  $pattern = "^(?:[^/|]+\|(?:$added)(?:\||$)|(?:$added)/)"
+  $original = @($now.objects -cnotmatch $pattern)
+  Assert-Same $before @{ objects = $original } @("objects")
+  $islandCount = 1 + @($before.objects -cmatch '^海岛2/').Count
+  $portCount = 1 + @($before.objects -cmatch '^harbor_east/').Count
+  $expected = $before.objects.Count + 4 * $islandCount + 3 * $portCount
+  if ($now.roots.Count -ne $before.roots.Count + 7 -or $now.objects.Count -ne $expected) {
+    throw "岛港数量、子树结构或临时件异常"
+  }
 }
 
 $snapshot = Join-Path $dir "Snapshot.json"

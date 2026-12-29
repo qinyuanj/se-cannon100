@@ -3,7 +3,253 @@ local scene = require("tools.e2e.m3_scene")
 local function install_attributes(unit)
   function unit:AddAttribute(key, value) self.props[key] = value end
   function unit:GetAttribute(key) return self.props[key] end
+  function unit:RemoveAttribute(key) self.props[key] = nil end
 end
+
+local vector3 = require("tests.support.ship_probe_fixture").vector
+
+local function current_world()
+  local run, _, _, _, env = require("tests.support.scene_editor_fixture")()
+  run("berths")
+  local sea = env.world:FindFirstChild("sea_environment")
+  for _, source in ipairs(sea:GetChildren()) do
+    function source:Clone(position, rotation, scale)
+      local copy = env.world:CreateUnit("RenderUnit", { Name = self.Name })
+      install_attributes(copy)
+      function copy.SetName(obj, name) obj.Name = name end
+      for key, value in pairs(self.props) do copy:SetProperty(key, value) end
+      copy:SetPosition(position)
+      copy:SetRotation(rotation)
+      copy:SetScale(scale)
+      return copy
+    end
+  end
+  local floor = env.world:CreateUnit("WorldUnit", { Name = "大地板" })
+  install_attributes(floor)
+  floor:SetPosition(vector3(-10.5, -2, 0))
+  floor:SetProperty("ModelVisible", false)
+  floor:SetProperty("CanQuery", false)
+  for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanTouch", "CastShadow" }) do
+    floor:SetProperty(key, true)
+  end
+  for _, site in ipairs(scene.plan().sites) do
+    if site.gates then
+      local port = env.world:CreateUnit("Folder", { Name = site.id })
+      install_attributes(port)
+      if not site.sample then port:AddAttribute("M3SceneSite", site.id) end
+      for i, gate in ipairs(site.gates) do
+        local function place(kind, name, x, y, z)
+          local part = env.world:CreateUnit(kind, { Name = name })
+          part:SetParent(port)
+          part:SetPosition(vector3(site.center.x + x, y, site.center.z + z))
+          return part
+        end
+        local x, z = (i == 1 or i == 4) and -1 or 1, i <= 2 and 1 or -1
+        local reef = place("ModelUnit", (site.sample and "AH9_" or site.id .. "_reef_") .. i,
+          i % 2 == 0 and x * 27 or 0, 0, i % 2 == 1 and z * 27 or 0)
+        reef:SetProperty("Scale", 0.45)
+        reef:SetRotation(setmetatable({}, { __mul = function(_, v) return v * z end }))
+        local wall = place("RenderUnit", gate.name, x * 18, 3.2, z * 18)
+        wall:SetProperty("ModelVisible", true)
+        wall:SetProperty("RenderMeshId", "official://mesh/50258")
+        wall:SetScale(vector3(2.545584, 1, 0.32))
+        wall:SetRotation(setmetatable({}, { __mul = function(_, v)
+          return vector3(z * v.x / math.sqrt(2), v.z, -x * v.x / math.sqrt(2))
+        end }))
+      end
+    end
+  end
+  return env.world, floor, sea, run
+end
+
+local function repair(world)
+  local plan = scene.plan()
+  scene.repair(world, vector3, plan, "Floor", "本批")
+  for i = 1, 2 do scene.repair(world, vector3, plan, "Shoals", "本批", i) end
+  scene.repair(world, vector3, plan, "Walls", "本批")
+end
+
+describe("五岛四港现图修订", function()
+  it("M1 样板检查接受修订后的环境数量，仍逐件检查原浅滩", function()
+    local world, _, sea, run = current_world()
+    world:FindFirstChild("海岛2"):SetPosition(vector3(150, 0, 150))
+    repair(world)
+    sea:FindFirstChild("shoal_harbor_3"):SetProperty("CastShadow", true)
+    assert.has_error(function() run("check", nil, nil, scene) end, "浅滩配置异常 shoal_harbor_3")
+  end)
+
+  it("现图首次预演列出改动，半批中断重跑可继续，回退预演只列本批", function()
+    local world, floor, sea = current_world()
+    local plan = scene.plan()
+    local function preview(mode)
+      return table.concat(scene.repair(world, vector3, plan, mode, "本批"), "~")
+    end
+    assert.matches("shoals=+16 walls=16", preview("Plan"), 1, true)
+    scene.repair(world, vector3, plan, "Floor", "本批")
+    scene.repair(world, vector3, plan, "Shoals", "本批", 1)
+    assert.matches("shoals=-8 walls=0", preview("UndoPlan"), 1, true)
+    assert.are.equal(14, #sea:GetChildren())
+    assert.has_error(function() scene.repair(world, vector3, plan, "Rollback", "另批") end)
+    local wall = world:FindFirstChild("harbor_south"):FindFirstChild("harbor_south_gate_3")
+    wall.interrupt = true
+    assert.has_error(function() repair(world) end, "模拟中断")
+    wall.interrupt = false
+    repair(world)
+    assert.matches("shoals=+0 walls=0", preview("Plan"), 1, true)
+    assert.matches("shoals=-16 walls=16", preview("UndoPlan"), 1, true)
+    assert.are.equal(-10, floor:GetPosition().y)
+  end)
+
+  it("Check 以保存的批次重查全图，拒绝缺件、非纯渲染、地板复燃和墙礁偏移", function()
+    local world, floor, sea = current_world()
+    local function check()
+      return table.concat(scene.repair(world, vector3, scene.plan(), "Check", "本批"), "~")
+    end
+    assert.has_error(check)
+    repair(world)
+    assert.matches("shoals=21 walls=16", check(), 1, true)
+    local function changed(unit, key, value)
+      local old = unit:GetProperty(key)
+      unit:SetProperty(key, value)
+      assert.has_error(check)
+      unit:SetProperty(key, old)
+    end
+    changed(floor, "CastShadow", true)
+    changed(sea:FindFirstChild("seabed_deep"), "PhysicsActive", true)
+    changed(sea:FindFirstChild("shoal_harbor_4"), "BodyType", 1)
+    local copy = sea:FindFirstChild("shoal_harbor_west_1")
+    changed(copy, "CanTouch", true)
+    changed(copy, "SkinId", "异色")
+    changed(copy, "ModelColor1", { r = 0, g = 0, b = 0 })
+    changed(world:FindFirstChild("harbor_east"):FindFirstChild("AH9_3"), "Scale", 0.5)
+    changed(world:FindFirstChild("harbor_north"):FindFirstChild("harbor_north_gate_2"), "Scale", vector3(2.545584, 1, 0.32))
+    copy:Destroy()
+    assert.has_error(check)
+  end)
+
+  it("回退先核对全批归属与子树，仅删除本批浅滩并恢复原图开关和墙位", function()
+    local world, floor, sea = current_world()
+    local plan = scene.plan()
+    local east = world:FindFirstChild("harbor_east"):FindFirstChild("harbor_east_gate_1")
+    local function rollback() scene.repair(world, vector3, plan, "Rollback", "本批") end
+    repair(world)
+    local last = sea:FindFirstChild("shoal_harbor_west_4")
+    last:SetProperty("M3SceneShoal", "外来")
+    assert.has_error(rollback)
+    last:SetProperty("M3SceneShoal", "本批")
+    local foreign = world:CreateUnit("Folder", { Name = "外来子件" })
+    foreign:SetParent(last)
+    assert.has_error(rollback)
+    assert.are.equal(22, #sea:GetChildren())
+    assert.is_false(floor:GetProperty("CanTouch"))
+    assert.is_near(2.745584, east:GetScale().x, 1e-6)
+    foreign:Destroy()
+    rollback()
+    assert.are.equal(6, #sea:GetChildren())
+    assert.is_truthy(sea:FindFirstChild("shoal_island_ag5"))
+    assert.is_nil(floor:GetAttribute("M3SceneRevision"))
+    assert.are.same(vector3(-10.5, -2, 0), floor:GetPosition())
+    for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanTouch", "CastShadow" }) do
+      assert.is_true(floor:GetProperty(key), key)
+    end
+    assert.are.same(vector3(169.5, 3.2, 18), east:GetPosition())
+    assert.is_near(2.545584, east:GetScale().x, 1e-6)
+  end)
+
+  it("四港 16 扇墙只向单岩端延长 2，水线、另一端、旋转和环礁原位保留", function()
+    local world = current_world()
+    local plan = scene.plan()
+    local original = {}
+    for _, site in ipairs(plan.sites) do
+      if site.gates then
+        for _, u in ipairs(world:FindFirstChild(site.id):GetChildren()) do
+          original[u] = { u:GetPosition(), u:GetRotation(), u:GetProperty("Scale") }
+        end
+      end
+    end
+    repair(world)
+    repair(world)
+    local count = 0
+    for _, site in ipairs(plan.sites) do
+      if site.gates then
+        local port = world:FindFirstChild(site.id)
+        for i, gate in ipairs(site.gates) do
+          local wall = port:FindFirstChild(gate.name)
+          local p, s = wall:GetPosition(), wall:GetScale()
+          local axis = wall:GetRotation() * vector3(1, 0, 0)
+          assert.are.equal(original[wall][2], wall:GetRotation())
+          assert.is_near(27.455844, s.x * 10, 1e-5)
+          assert.is_near(6.4, s.z * 20, 1e-5)
+          assert.is_near(0, p.y - s.z * 10, 1e-5)
+          local endA, endB = p - axis * (s.x * 5), p + axis * (s.x * 5)
+          local extraA, extraB = i % 2 == 0 and 2 or 0, i % 2 == 1 and 2 or 0
+          for _, key in ipairs({ "x", "z" }) do
+            assert.is_near(gate.a[key] - extraA * axis[key], endA[key], 1e-5)
+            assert.is_near(gate.b[key] + extraB * axis[key], endB[key], 1e-5)
+          end
+          local reef = port:FindFirstChild((site.sample and "AH9_" or site.id .. "_reef_") .. i)
+          assert.are.same(original[reef], { reef:GetPosition(), reef:GetRotation(), reef:GetProperty("Scale") })
+          count = count + 1
+        end
+      end
+    end
+    assert.are.equal(16, count)
+  end)
+
+  it("按东北岛和东港浅滩规格补齐 4 岛 12 礁，分批重跑仍为 22 个纯渲染件", function()
+    local world, _, sea = current_world()
+    local plan = scene.plan()
+    scene.repair(world, vector3, plan, "Floor", "本批")
+    assert.are.equal(6, #sea:GetChildren())
+    for _ = 1, 2 do
+      scene.repair(world, vector3, plan, "Shoals", "本批", 1)
+      scene.repair(world, vector3, plan, "Shoals", "本批", 2)
+      assert.are.equal(22, #sea:GetChildren())
+      local function shoal(name, x, z, scale)
+        local u = assert(sea:FindFirstChild("shoal_" .. name))
+        assert.are.equal("RenderUnit", u:GetUnitType())
+        assert.are.equal("本批", u:GetAttribute("M3SceneShoal"))
+        assert.are.same(vector3(x, -3.9, z), u:GetPosition())
+        assert.are.same(scale, u:GetScale())
+        assert.are.equal("official://mesh/59275", u:GetProperty("RenderMeshId"))
+        assert.are.equal("official://skin/59275_0", u:GetProperty("SkinId"))
+        assert.is_false(u:GetProperty("CastShadow"))
+        assert.is_nil(u:GetProperty("PhysicsActive"))
+      end
+      local island = vector3(14.667, 2.067, 14.667)
+      shoal("island_center", 0, 0, island)
+      shoal("island_northwest", -150, 150, island)
+      shoal("island_southwest", -150, -150, island)
+      shoal("island_southeast", 150, -150, island)
+      local reef = vector3(10, 2.033, 10)
+      for _, port in ipairs({ { "north", 0, 187.5 }, { "south", 0, -187.5 }, { "west", -187.5, 0 } }) do
+        local prefix = "harbor_" .. port[1]
+        shoal(prefix .. "_1", port[2], port[3] + 27, reef)
+        shoal(prefix .. "_2", port[2] + 27, port[3], reef)
+        shoal(prefix .. "_3", port[2], port[3] - 27, reef)
+        shoal(prefix .. "_4", port[2] - 27, port[3], reef)
+      end
+    end
+  end)
+
+  it("预演保留原图，消雷仅下沉原地板并关闭阻挡、触碰和投影，重跑零漂移", function()
+    local world, floor = current_world()
+    local plan = scene.plan()
+    local roots = #world:GetChildren()
+    scene.repair(world, vector3, plan, "Plan")
+    assert.is_true(floor:GetProperty("PhysicsActive"))
+    assert.are.equal(-2, floor:GetPosition().y)
+    for _ = 1, 2 do
+      scene.repair(world, vector3, plan, "Floor", "本批")
+      assert.are.equal(roots, #world:GetChildren())
+      assert.are.equal(floor, world:FindFirstChild("大地板"))
+      assert.are.same(vector3(-10.5, -10, 0), floor:GetPosition())
+      for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanTouch", "CastShadow", "CanQuery", "ModelVisible" }) do
+        assert.is_false(floor:GetProperty(key), key)
+      end
+    end
+  end)
+end)
 
 describe("M3 编辑态布景", function()
   it("保留东港和海岛2，四岛三港各建一个独立根，朝门心驶向目标岛外水域", function()
@@ -107,6 +353,29 @@ describe("M3 编辑态布景", function()
     assert.is_true(scene.route_clearance(route, { box }, 2) > 33)
     box.x, box.z = 18, 169.5
     assert.is_true(scene.route_clearance(route, { box }, 2) < 0)
+  end)
+
+  it("16 门以实测扫球边界判断双船，另列 OBB 粗估和 g2/g4 偏移上限", function()
+    local plan = scene.plan()
+    local count = 0
+    for _, site in ipairs(plan.sites) do
+      for i, gate in ipairs(site.gates or {}) do
+        local left = { { x = gate.a.x, z = gate.a.z, halfX = 5.443, halfZ = 5.443 } }
+        local right = { { x = gate.b.x, z = gate.b.z, halfX = 5.443, halfZ = 5.443 } }
+        local row = scene.gate_report(gate, left, right, plan)
+        assert.matches("obb=10.06", row, 1, true)
+        assert.matches("required=12.647", row, 1, true)
+        if i == 2 or i == 4 then
+          assert.matches("physical=20.123..20.410 sweep=17.803 centers=12.079 left=4.655 right=7.424", row, 1, true)
+          assert.has_error(function() scene.gate_report(gate, left, right, { widthRequired = 8.526, sweepWidth = 17.804 }) end)
+        else
+          assert.matches("physical=22.800 sweep=19.944 centers=14.220", row, 1, true)
+          assert.has_error(function() scene.gate_report(gate, left, right, { widthRequired = 8.526, sweepWidth = 19.945 }) end)
+        end
+        count = count + 1
+      end
+    end
+    assert.are.equal(16, count)
   end)
 
   it("门洞分别核对左右岩岸和双船余量，偏向一侧的窄门不能由另一侧宽度补偿", function()

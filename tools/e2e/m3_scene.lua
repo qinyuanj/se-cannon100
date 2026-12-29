@@ -46,6 +46,7 @@ function scene.plan()
   for _, island in ipairs(map.islands) do
     island.root = island.name
     island.source = map.island.name
+    island.origin = map.island.center
     island.sample = island == map.island
     sites[#sites + 1] = island
   end
@@ -181,7 +182,7 @@ function scene.route_clearance(route, boxes, reach)
   return nearest, blocker
 end
 
-local MIN_GATE_SIDE = 4.5 -- AH9 复跑对两侧分别设下限。
+local MIN_GATE_SIDE = 4.5 -- AH9 原样板两侧投影下限，只筛查岸线走位。
 
 function scene.gate_clearance(gate, left, right, required)
   local center = midpoint(gate.a, gate.b)
@@ -199,6 +200,23 @@ function scene.gate_clearance(gate, left, right, required)
   local a, b = limit(left, -1), limit(right, 1)
   assert(math.min(a, b) >= MIN_GATE_SIDE and a + b >= required, "门洞净宽不足 " .. gate.name)
   return a, b
+end
+
+-- #106 的七阶十杀船实测，球半径 2.861786。偶数门左侧水下斜坡更紧。
+local WIDE = { physical = "22.800", sweep = 19.944, centers = 14.220 }
+local SLOPE = { physical = "20.123..20.410", sweep = 17.803, centers = 12.079, left = 4.655, right = 7.424 }
+
+function scene.gate_report(gate, left, right, plan)
+  local a, b = scene.gate_clearance(gate, left, right, plan.widthRequired)
+  local measured = gate.name:match("_[24]$") and SLOPE or WIDE
+  local row = string.format("%s|obb=%.5f physical=%s sweep=%.3f centers=%.3f",
+    gate.name, a + b, measured.physical, measured.sweep, measured.centers)
+  if measured.left then
+    row = row .. string.format(" left=%.3f right=%.3f", measured.left, measured.right)
+  end
+  row = row .. string.format(" required=%.3f", plan.sweepWidth)
+  assert(measured.sweep >= plan.sweepWidth, "双船扫球净宽不足 " .. row)
+  return row
 end
 
 function scene.collision(unit, service, vector)
@@ -261,9 +279,212 @@ function scene.shot_clearance(shot, chest, stems, plan)
   return nearest, blocker
 end
 
+local function matches(actual, expected)
+  return math.abs(actual.x - expected.x) < 0.003 and math.abs(actual.y - expected.y) < 0.003
+    and math.abs(actual.z - expected.z) < 0.003
+end
+
 local function near(actual, expected, name)
-  assert(math.abs(actual.x - expected.x) < 0.003 and math.abs(actual.y - expected.y) < 0.003
-    and math.abs(actual.z - expected.z) < 0.003, name .. " 位姿偏离海图")
+  assert(matches(actual, expected), name .. " 位姿偏离海图")
+end
+
+-- #106 现图原地板中心 Y=-2，海床中心 Y=-4.3。按绝对标高下沉，重试不累加。
+local FLOOR_MARK = "M3SceneRevision"
+local FLOOR_Y, SUNK_Y = -2, -10
+local FLOOR_SWITCHES = { "PhysicsActive", "CanCollide", "CanTouch", "CastShadow" }
+local SHOAL_MARK = "M3SceneShoal"
+local SHOALS_PER_BATCH = 8
+
+-- 50258 立起后局部 X 沿 a→b，局部 Z 向上。单岩 AH9_1/3 在奇数门 b 端、偶数门 a 端。
+local EXTENSION, WALL_HEIGHT = 2, 6.4
+local MESH_WIDTH, MESH_HEIGHT = 10, 20
+
+local function wall_pose(gate, i, vector, anchored)
+  local width = distance(gate.a, gate.b)
+  local axis = vector((gate.b.x - gate.a.x) / width, 0, (gate.b.z - gate.a.z) / width)
+  local extension = anchored and EXTENSION or 0
+  local offset = (i % 2 == 1 and 1 or -1) * extension / 2
+  local center = midpoint(gate.a, gate.b)
+  local position = vector(center.x, gate.a.y + WALL_HEIGHT / 2, center.z) + axis * offset
+  return position, vector((width + extension) / MESH_WIDTH, 1, WALL_HEIGHT / MESH_HEIGHT), axis
+end
+
+-- M1 样板检查也用于全图分页盘点，复用同一份修订标记和锚固几何。
+function scene.sample_layout(world)
+  if world:FindFirstChild("大地板"):GetAttribute(FLOOR_MARK) then
+    return { shoals = 21, wall_pose = wall_pose }
+  end
+end
+
+local function render(parent, name)
+  local u = assert(unique(parent, name, "RenderUnit"), name)
+  assert(u:GetProperty("ModelVisible"), name)
+  -- 纯渲染件没有刚体字段，调试服务的几何体积不能推断是否挡船。
+  for _, key in ipairs({ "BodyType", "PhysicsMeshId", "PhysicsActive", "CanCollide", "CanTouch", "CanQuery" }) do
+    assert(u:GetProperty(key) == nil, name .. " " .. key)
+  end
+  return u
+end
+
+local function inspect_port(port, site, vector, mesh, anchored, partial, changes)
+  assert(#port:GetChildren() == 8, site.id .. " 固定件数量异常")
+  for i, gate in ipairs(site.gates) do
+    local reef = assert(unique(port, reef_name(site, i), "ModelUnit"))
+    local center = midpoint(gate.b, site.gates[i % 4 + 1].a)
+    near(reef:GetPosition(), vector(center.x, site.center.y, center.z), reef.Name)
+    near(reef:GetRotation() * vector(0, 0, 1), vector(0, 0, i <= 2 and 1 or -1), reef.Name)
+    assert(math.abs(reef:GetProperty("Scale") - 0.45) < 0.001, reef.Name)
+
+    local wall = render(port, gate.name)
+    assert(wall:GetProperty("RenderMeshId") == mesh, gate.name)
+    local p, s, axis = wall_pose(gate, i, vector, anchored)
+    near(wall:GetRotation() * vector(1, 0, 0), axis, gate.name)
+    near(wall:GetRotation() * vector(0, 0, 1), vector(0, 1, 0), gate.name)
+    local position, scale = wall:GetPosition(), wall:GetScale()
+    if not matches(position, p) or not matches(scale, s) then
+      assert(partial, gate.name .. " 位姿偏离海图")
+      -- 中断时可能只写完长度；只接受两套已知几何值，禁止覆盖外来移动。
+      local otherP, otherS = wall_pose(gate, i, vector, not anchored)
+      if not matches(position, p) then near(position, otherP, gate.name) end
+      if not matches(scale, s) then near(scale, otherS, gate.name) end
+      changes[#changes + 1] = { wall = wall, position = p, scale = s }
+    end
+  end
+end
+
+local function move_walls(changes)
+  for _, change in ipairs(changes) do
+    change.wall:SetScale(change.scale)
+    change.wall:SetPosition(change.position)
+  end
+end
+
+local function check_copy(copy, source, position, batch)
+  local name = copy.Name
+  assert(batch and copy:GetAttribute(SHOAL_MARK) == batch and #copy:GetChildren() == 0,
+    "浅滩归属或子树不符 " .. name)
+  near(copy:GetPosition(), position, name)
+  near(copy:GetScale(), source:GetScale(), name)
+  local a, b = copy:GetRotation(), source:GetRotation()
+  assert(math.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) > 0.999999, name)
+  for _, key in ipairs({ "RenderMeshId", "SkinId", "ModelAlpha", "CastShadow" }) do
+    assert(copy:GetProperty(key) == source:GetProperty(key), name .. " " .. key)
+  end
+  local color, sample = copy:GetProperty("ModelColor1"), source:GetProperty("ModelColor1")
+  for _, channel in ipairs({ "r", "g", "b" }) do
+    assert(math.abs(color[channel] - sample[channel]) < 0.001, name .. " ModelColor1")
+  end
+end
+
+local function shoals(world, vector, plan, batch)
+  local sea = assert(unique(world, "sea_environment", "Folder"))
+  render(sea, "seabed_deep")
+  local entries = {}
+  local copies = 0
+  for _, site in ipairs(plan.sites) do
+    if not site.sample then
+      local center, origin = site.center, site.origin
+      local delta = vector(center.x - origin.x, center.y - origin.y, center.z - origin.z)
+      for i = 1, site.gates and #site.gates or 1 do
+        local suffix = site.gates and "_" .. i or ""
+        local name = "shoal_" .. site.id .. suffix
+        local sourceName = site.gates and "shoal_harbor" .. suffix or "shoal_island_ag5"
+        local source = render(sea, sourceName)
+        local position = source:GetPosition() + delta
+        local copy = sea:FindFirstChild(name)
+        if copy then
+          check_copy(render(sea, name), source, position, batch)
+          copies = copies + 1
+        end
+        entries[#entries + 1] = { source = source, copy = copy, name = name, position = position }
+      end
+    end
+  end
+  assert(#sea:GetChildren() == 6 + copies, "海底浅滩件数量异常")
+  return entries, sea, copies
+end
+
+local function set_floor(floor, vector, restore)
+  local position = floor:GetPosition()
+  local y = restore and FLOOR_Y or SUNK_Y
+  for _, key in ipairs(FLOOR_SWITCHES) do
+    if floor:GetProperty(key) ~= restore then floor:SetProperty(key, restore) end
+    assert(floor:GetProperty(key) == restore, "大地板 " .. key)
+  end
+  if position.y ~= y then floor:SetPosition(vector(position.x, y, position.z)) end
+end
+
+local function inspect_floor(world, strict)
+  local floor = assert(unique(world, "大地板", "WorldUnit"), "缺少大地板")
+  local owner = floor:GetAttribute(FLOOR_MARK)
+  local position = floor:GetPosition()
+  assert(floor:GetProperty("ModelVisible") == false and floor:GetProperty("CanQuery") == false, "地板可见或可查")
+  if not owner or strict then
+    assert(position.y == (owner and SUNK_Y or FLOOR_Y), "大地板标高异常")
+    for _, key in ipairs(FLOOR_SWITCHES) do
+      assert(floor:GetProperty(key) == (not owner), "大地板 " .. key)
+    end
+  else
+    assert(position.y == FLOOR_Y or position.y == SUNK_Y, "地板标高偏离原图")
+  end
+  return floor, owner, position.y
+end
+
+function scene.repair(world, vector, plan, mode, batch, group)
+  local checking = mode == "Check"
+  local undo = mode == "Rollback" or mode == "UndoPlan"
+  local floor, owner, y = inspect_floor(world, checking)
+  assert(not batch or not owner or owner == batch, "修订批次不符")
+  local entries, sea, copies = shoals(world, vector, plan, owner)
+  local anchored = not undo and (not checking or owner ~= nil)
+  local changes = {}
+  for _, site in ipairs(plan.sites) do
+    if site.gates then
+      local _, port = scene.inspect(world, site)
+      inspect_port(port, site, vector, plan.gateMesh, anchored, not checking, changes)
+    end
+  end
+  if checking then
+    assert(not batch or owner, "缺少修订批次")
+    assert(copies == (owner and #entries or 0), "浅滩不齐")
+    if not owner then return {} end
+    return { string.format("revision=%s floorY=%g shoals=%d walls=16", owner, y, 5 + copies) }
+  end
+  if mode == "Plan" or mode == "UndoPlan" then
+    return { string.format("大地板|Y=%.3f -> %g shoals=%+d walls=%d", y, undo and FLOOR_Y or SUNK_Y,
+      undo and -copies or #entries - copies, #changes) }
+  end
+  assert(batch, "缺少修订批次")
+  if mode == "Rollback" then
+    if not owner then return end
+    move_walls(changes)
+    for _, entry in ipairs(entries) do
+      if entry.copy then entry.copy:Destroy() end
+    end
+    set_floor(floor, vector, true)
+    floor:RemoveAttribute(FLOOR_MARK)
+    return
+  end
+  if mode == "Walls" then
+    assert(copies == #entries, "须先补齐浅滩")
+    return move_walls(changes)
+  end
+  if mode == "Shoals" then
+    assert(owner and y == SUNK_Y, "须先完成地板消雷")
+    for i, entry in ipairs(entries) do
+      if not entry.copy and math.ceil(i / SHOALS_PER_BATCH) == group then
+        local copy = copy_at(entry.source, sea, entry.name, entry.position, vector)
+        copy:AddAttribute(SHOAL_MARK, batch)
+      end
+    end
+    return
+  end
+  assert(mode == "Floor", "未知修订操作")
+  if not owner then
+    floor:AddAttribute(FLOOR_MARK, batch)
+    assert(floor:GetAttribute(FLOOR_MARK) == batch, "地板归属写入失败")
+  end
+  set_floor(floor, vector, false)
 end
 
 local function terrain(root, service, vector, rocks, trees, boxes)
@@ -348,50 +569,32 @@ local function check_island(root, site, service, vector, plan, boxes, rows)
   end
 end
 
-local function check_wall(root, gate, vector, mesh)
-  local wall = assert(unique(root, gate.name, "RenderUnit"), gate.name)
-  assert(wall:GetProperty("RenderMeshId") == mesh and wall:GetProperty("ModelVisible"), gate.name)
-  -- 纯渲染节点没有刚体属性；调试服务返回的几何体积不能用来推断是否挡船。
-  for _, key in ipairs({ "BodyType", "PhysicsMeshId", "PhysicsActive", "CanCollide", "CanQuery" }) do
-    assert(not wall:GetProperty(key), gate.name .. " " .. key)
-  end
-  local center = midpoint(gate.a, gate.b)
-  local width = distance(gate.a, gate.b)
-  local dx, dz = gate.b.x - gate.a.x, gate.b.z - gate.a.z
-  near(wall:GetPosition(), vector(center.x, 3.2, center.z), gate.name)
-  near(wall:GetScale(), vector(width / 10, 1, 0.32), gate.name)
-  near(wall:GetRotation() * vector(1, 0, 0), vector(dx / width, 0, dz / width), gate.name)
-  near(wall:GetRotation() * vector(0, 0, 1), vector(0, 1, 0), gate.name)
-end
-
 local function check_port(root, site, service, vector, plan, boxes, rows)
-  assert(#root:GetChildren() == 8, site.id .. " 固定件数量异常")
   local sides = {}
-  for i, gate in ipairs(site.gates) do
+  for i = 1, #site.gates do
     local reef = assert(unique(root, reef_name(site, i), "ModelUnit"))
-    local center = midpoint(gate.b, site.gates[i % 4 + 1].a)
-    near(reef:GetPosition(), vector(center.x, 0, center.z), reef.Name)
-    near(reef:GetRotation() * vector(0, 0, 1), vector(0, 0, i <= 2 and 1 or -1), reef.Name)
-    assert(math.abs(reef:GetProperty("Scale") - 0.45) < 0.001, reef.Name)
     sides[i] = {}
     local rocks = i % 2 == 1 and 1 or 2
     local _, _, decor = terrain(reef, service, vector, rocks, 5, sides[i])
     for _, box in ipairs(sides[i]) do boxes[#boxes + 1] = box end
     rows[#rows + 1] = string.format("%s|rocks=%d trunks=25 decor=%d", reef.Name, rocks, decor)
-    check_wall(root, gate, vector, plan.gateMesh)
   end
   for i, gate in ipairs(site.gates) do
-    local a, b = scene.gate_clearance(gate, sides[(i + 2) % 4 + 1], sides[i], plan.widthRequired)
-    rows[#rows + 1] = string.format("%s|left=%.5f right=%.5f width=%.5f", gate.name, a, b, a + b)
+    rows[#rows + 1] = scene.gate_report(gate, sides[(i + 2) % 4 + 1], sides[i], plan)
   end
 end
 
-function scene.check(world, service, vector, plan, selected)
-  local rows, boxes = {}, {}
+function scene.check(world, service, vector, plan, selected, batch)
+  local rows = selected and {} or scene.repair(world, vector, plan, "Check", batch)
+  local boxes = {}
   for _, site in ipairs(plan.sites) do
     if not selected or site.id == selected then
       local _, root = scene.inspect(world, site)
       assert(root, "缺少岛港 " .. site.id)
+      if selected and site.gates then
+        local floor = world:FindFirstChild("大地板")
+        inspect_port(root, site, vector, plan.gateMesh, floor:GetAttribute(FLOOR_MARK))
+      end
       local check = site.gates and check_port or check_island
       check(root, site, service, vector, plan, boxes, rows)
     end

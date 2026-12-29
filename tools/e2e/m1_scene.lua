@@ -1,6 +1,7 @@
 -- 由 m1_scene.ps1 向当前地图编辑态注入配置。每批重新按父级和名称查找，重开后无需沿用 UnitID。
-return function(editor, vector, quaternion, scene, assets, mode, restore, owned, color3, materialParam)
+return function(editor, vector, quaternion, scene, assets, mode, restore, owned, color3, materialParam, m3)
   local world = editor:GetService("World")
+  local layout = m3 and m3.sample_layout(world)
   local service = editor:GetService("PrefabService")
   local lighting = editor:GetService("Lighting")
   local island, harbor = scene.island, scene.harbor
@@ -444,7 +445,8 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
       tostring(water:GetProperty("CastShadow")), tostring(mp.MaterialEnableTiling)))
 
     assert(seaEnv, "缺少海底与浅滩容器 sea_environment")
-    assert(#seaEnv:GetChildren() == 1 + #SEA_ENV_SHOALS, "海底浅滩件数量异常")
+    local shoals = layout and layout.shoals or #SEA_ENV_SHOALS
+    assert(#seaEnv:GetChildren() == 1 + shoals, "海底浅滩件数量异常")
     local bed = assert(unique(seaEnv, SEA_ENV_SEABED.name, "RenderUnit"), "缺少深色海底底板")
     local bedPos, bedScale = seabed_pose()
     assert(bed:GetProperty("RenderMeshId") == SEA_ENV_SEABED.meshId and bed:GetProperty("CastShadow") == false
@@ -458,7 +460,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
         and near(u:GetScale(), vector(shoal.scale[1], shoal.scale[2], shoal.scale[3])),
         "浅滩配置异常 " .. shoal.name)
     end
-    record("sea_env|seabed=1 shoals=" .. #SEA_ENV_SHOALS)
+    record("sea_env|seabed=1 shoals=" .. shoals)
   end
 
   local function check_terrain(modelRoot, expectedRocks, expectedTrees)
@@ -522,7 +524,10 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
     local unit = assert(unique(port, gate.name, "RenderUnit"), gate.name)
     local p, q, s = gate_pose(gate)
     assert(unit:GetProperty("RenderMeshId") == assets.gate and unit:GetProperty("ModelVisible"), gate.name)
-    assert(near(unit:GetPosition(), p) and near(unit:GetScale(), s), gate.name)
+    -- 岸线投影仍以海图门心为准，延长的渲染端头只影响墙体校验。
+    local wallP, wallS = p, s
+    if layout then wallP, wallS = layout.wall_pose(gate, i, vector, true) end
+    assert(near(unit:GetPosition(), wallP) and near(unit:GetScale(), wallS), gate.name)
     local tangent = q * vector(1, 0, 0)
     assert(near(unit:GetRotation() * vector(1, 0, 0), tangent), gate.name)
     assert(near(unit:GetRotation() * vector(0, 0, 1), vector(0, 1, 0)), gate.name)
