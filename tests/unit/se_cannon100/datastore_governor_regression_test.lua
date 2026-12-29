@@ -336,6 +336,22 @@ describe("DataStore 共享准入回归", function()
     end
   end)
 
+  it("离场登记后仅余在场船的续租份额，迟到的续租不得挤占", function()
+    local clock = { now = 59 }
+    local store = new_bridge(datastore_fixture.new(), clock, { readQuotaPerWindow = 4 }).store
+    local leaving, sailing = account("alpha"), account("beta")
+    assert.is_true(store:acquire_entry(leaving, clock.now).ok)
+    assert.is_true(store:acquire_entry(sailing, clock.now).ok)
+    clock.now = 99
+    store:register_leave_save_task(leaving, clock.now)
+    for _ = 1, 3 do assert.is_true(store:read_account_profile(sailing).ok) end
+    assert.equal(1, store.governor:snapshot().quota.reserved)
+    local late = store:renew_lease("alpha", leaving.entryId, clock.now)
+    assert.equal("read_quota", late.admissionReason)
+    assert.is_true(store:renew_lease("beta", sailing.entryId, clock.now).ok)
+    assert.is_true(store:allows_session_actions("beta", sailing.entryId, 104))
+  end)
+
   local function full_renewal_window(fault)
     local backend, clock = datastore_fixture.new(), { now = 59 }
     local store = new_bridge(backend, clock, { scenePlayerQuota = true }).store

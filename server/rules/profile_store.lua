@@ -1043,11 +1043,12 @@ function profile_store.new(config)
       end
       return active.accountKey < renewingKey
     end
-    local reserved, protected = 0, 0
+    local reserved, protected, ownDue = 0, 0, 0
     for accountKey, active in pairs(store.activeLeases) do
       if nowSeconds < (active.renewUnconfirmedUntilSeconds or active.expiresAtSeconds)
         and not store.pendingSaveTasks[store:leave_task_key(accountKey, active.entryId)] then
         local due = due_count(active, renewal_phase_delay(store, active, stagger))
+        if accountKey == renewingKey then ownDue = due end
         -- 普通请求保留全部需求。续租只为排在本次之前的船留位，重试和核对读也计入本窗派发。
         local claimDue = pending[accountKey] or 0
         reserved = reserved + math.max(due, claimDue)
@@ -1059,7 +1060,7 @@ function profile_store.new(config)
       reserved = reserved + due
       protected = protected + due
     end
-    return reserved, protected
+    return reserved, ownDue > 0 and protected or reserved
   end)
 
   return setmetatable(store, StoreMethods)
