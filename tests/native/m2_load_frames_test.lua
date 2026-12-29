@@ -13,7 +13,7 @@ local function client(sink)
     combatHud = { vfx = { get_debug = function()
       return {
         activeProjectileCount = 0, activeEffectCount = 0, activeFloatCount = 0, nearbyHpBars = 0, pendingDestroy = 0,
-        activeRemoteShips = 0,
+        activeRemoteShips = 0, idleFloats = 0,
         idleCannon = 0, idleTorpedo = 0, idleShips = 0, idleEffects = 0, wakeEffectCount = 0, shieldEffectCount = 0,
         stats = { spawnedProjectiles = 0, removedProjectiles = 0, damageTexts = 0,
           impacts = 0, duplicateHitsIgnored = 0, sinkSounds = 0 },

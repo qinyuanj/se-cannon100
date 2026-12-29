@@ -20,6 +20,9 @@ local FLOAT_DURATION = 1.1
 local FLOAT_WIDTH, FLOAT_HEIGHT = 80, 32
 local INDIVIDUAL_FLOAT_LIMIT = 20
 local FLOAT_MERGE_SECONDS = FLOAT_DURATION / 2
+-- #93 百舰交火曾同时显示 32 条飘字。按首次显示计时，长帧也不延后清场。
+local MAX_IDLE_FLOATS = 32
+local FLOAT_RETENTION_SECONDS = 3
 -- #93 保留双雷的两次反馈，避免满舷 18 发在一艘船上叠出整片不透明火光。
 local MAX_EXPLOSIONS_PER_TARGET = 2
 local EFFECT_LIMITS = {
@@ -82,7 +85,7 @@ local function release_root(instance, root)
     end
 end
 
-local function destroy_scene_node(node)
+local function destroy_scene_node(instance, node)
     if not node then
         return
     end
@@ -100,7 +103,7 @@ local function destroy_scene_node(node)
     safe_call(function()
         node:RemoveFromParent()
     end)
-    destroy_unit(node)
+    release_root(instance, node)
 end
 
 local function detach_ship(instance, visual)
@@ -235,6 +238,7 @@ end
 function combat_vfx.new(deps)
     local up = Vector3.New(0, 1, 0)
     local explosionsByTarget = {}
+    local idleFloats = {}
     local idle = { cannon = { head = 1, tail = 0 }, torpedo = { head = 1, tail = 0 } }
     for group in pairs(EFFECT_LIMITS) do
         idle[group] = { head = 1, tail = 0 }
@@ -470,7 +474,7 @@ function combat_vfx.new(deps)
             node, 116, Color.New(95, 210, 125, 255)
         )
         if not fill or not shieldLabel or not hpLabel then
-            destroy_scene_node(node)
+            destroy_scene_node(instance, node)
             return false
         end
         visual.barNode = node
@@ -482,7 +486,7 @@ function combat_vfx.new(deps)
 
     local function remove_ship_bar(visual)
         if visual.barNode then
-            destroy_scene_node(visual.barNode)
+            destroy_scene_node(instance, visual.barNode)
         end
         visual.barNode = nil
         visual.hpBar = nil
@@ -673,6 +677,12 @@ function combat_vfx.new(deps)
     end
 
     local function release_idle(now)
+        for i = #idleFloats, 1, -1 do
+            local item = idleFloats[i]
+            if now >= item.startAt + FLOAT_RETENTION_SECONDS or now < item.startAt then
+                destroy_scene_node(instance, table.remove(idleFloats, i).node)
+            end
+        end
         for i = #instance.idleShips, 1, -1 do
             if instance.idleShips[i].expiresAt <= now then
                 release_root(instance, table.remove(instance.idleShips, i).root)
@@ -738,6 +748,47 @@ function combat_vfx.new(deps)
         end
     end
 
+    local function restore_float(item, anchor, text)
+        if item.label.Parent ~= item.node then return false end
+        item.node.Position = vector3(anchor)
+        item.label.Text = text
+        item.label.Position = Vector2.New(FLOAT_WIDTH / 2, FLOAT_HEIGHT / 2)
+        item.node.Opacity = 1
+        item.label.Visible = true
+        item.node.Visible = true
+        return true
+    end
+
+    local function acquire_float(anchor, text)
+        local item = table.remove(idleFloats)
+        if item then
+            if safe_call(restore_float, item, anchor, text) then return item end
+            destroy_scene_node(instance, item.node)
+        end
+        local node = create_scene_node(
+            anchor, next_name("float_damage"), SCENE_NODE_WIDTH + 2 * FLOAT_WIDTH, FLOAT_HEIGHT
+        )
+        if not node then
+            return
+        end
+        local label = create_eui(instance.world, "EUITextLabel", {
+            Name = "label_伤害飘字",
+            Text = text,
+            FontSize = 24,
+            TextColor = Color.New(255, 220, 90, 255),
+            OutlineEnabled = true, OutlineWidth = 2, OutlineColor = Color.New(8, 16, 28, 230),
+            Anchor = Vector2.New(0.5, 0.5),
+            Size = Vector2.New(FLOAT_WIDTH, FLOAT_HEIGHT),
+            TouchEnabled = false,
+        })
+        if not label then
+            destroy_scene_node(instance, node)
+            return
+        end
+        label.Parent = node
+        return { node = node, label = label }
+    end
+
     function instance:_show_damage(hit, damage, previous)
         local visual = self.shipVisuals[hit.targetVoyageId]
         local position = visual and visual.lastPos or hit.position
@@ -750,34 +801,10 @@ function combat_vfx.new(deps)
             previous.node.Position = vector3(anchor)
             return
         end
-        local node = create_scene_node(
-            anchor, next_name("float_damage"), SCENE_NODE_WIDTH + 2 * FLOAT_WIDTH, FLOAT_HEIGHT
-        )
-        if not node then
-            return
-        end
-        local label = create_eui(self.world, "EUITextLabel", {
-            Name = "label_伤害飘字",
-            Text = text,
-            FontSize = 24,
-            TextColor = Color.New(255, 220, 90, 255),
-            OutlineEnabled = true, OutlineWidth = 2, OutlineColor = Color.New(8, 16, 28, 230),
-            Anchor = Vector2.New(0.5, 0.5),
-            Size = Vector2.New(FLOAT_WIDTH, FLOAT_HEIGHT),
-            TouchEnabled = false,
-        })
-        if not label then
-            destroy_scene_node(node)
-            return
-        end
-        label.Parent = node
-        self.floats[#self.floats + 1] = {
-            node = node,
-            label = label,
-            targetId = hit.targetVoyageId,
-            damage = total,
-            startAt = self.currentNow or 0,
-        }
+        local item = acquire_float(anchor, text)
+        if not item then return end
+        item.targetId, item.damage, item.startAt = hit.targetVoyageId, total, self.currentNow
+        self.floats[#self.floats + 1] = item
         self.stats.damageTexts = self.stats.damageTexts + 1
     end
 
@@ -1025,19 +1052,35 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function update_damage_texts(serverNow)
+    local function hide_float(item)
+        item.label.Visible = false
+        item.node.Visible = false
+    end
+
+    local function retire_floats(serverNow)
         if #instance.floats == 0 then return end
-        local alive, counts = {}, {}
+        local alive = {}
         for _, item in ipairs(instance.floats) do
             local age = serverNow - item.startAt
-            if age >= FLOAT_DURATION or age < 0 then
-                destroy_scene_node(item.node)
-            else
+            if age >= 0 and age < FLOAT_DURATION then
                 alive[#alive + 1] = item
-                counts[item.targetId] = (counts[item.targetId] or 0) + 1
+            elseif age >= FLOAT_DURATION and age < FLOAT_RETENTION_SECONDS
+                and #idleFloats < MAX_IDLE_FLOATS and pcall(hide_float, item) then
+                idleFloats[#idleFloats + 1] = item
+            else
+                destroy_scene_node(instance, item.node)
             end
         end
-        for _, item in ipairs(alive) do
+        instance.floats = alive
+    end
+
+    local function update_damage_texts(serverNow)
+        if #instance.floats == 0 then return end
+        local counts = {}
+        for _, item in ipairs(instance.floats) do
+            counts[item.targetId] = (counts[item.targetId] or 0) + 1
+        end
+        for _, item in ipairs(instance.floats) do
             local slot = counts[item.targetId] - 1
             counts[item.targetId] = slot
             local progress = (serverNow - item.startAt) / FLOAT_DURATION
@@ -1046,20 +1089,17 @@ function combat_vfx.new(deps)
             item.label.Position = Vector2.New(x, y)
             item.node.Opacity = 1 - progress
         end
-        instance.floats = alive
     end
 
     local function flush_damage(self, serverNow)
         if #self.pendingDamage == 0 then return end
-        local recent, liveCount = {}, 0
-        for _, item in ipairs(self.floats) do
-            local age = serverNow - item.startAt
-            if age >= 0 and age < FLOAT_DURATION then
-                liveCount = liveCount + 1
-                if age < FLOAT_MERGE_SECONDS then recent[item.targetId] = item end
+        local crowded = #self.pendingDamage + #self.floats > INDIVIDUAL_FLOAT_LIMIT
+        local recent = {}
+        if crowded then
+            for _, item in ipairs(self.floats) do
+                if serverNow - item.startAt < FLOAT_MERGE_SECONDS then recent[item.targetId] = item end
             end
         end
-        local crowded = #self.pendingDamage + liveCount > INDIVIDUAL_FLOAT_LIMIT
         local totals, targets = {}, {}
         for _, hit in ipairs(self.pendingDamage) do
             local targetId = hit.targetVoyageId
@@ -1102,6 +1142,7 @@ function combat_vfx.new(deps)
         for root in pairs(self.pendingDestroy) do release_root(self, root) end
         release_idle(serverNow)
         if not next(self.projectiles) and not prepare_one("cannon") then prepare_one("torpedo") end
+        retire_floats(serverNow)
         flush_damage(self, serverNow)
         apply_actions(self.replay:tick(serverNow))
         local samples = {}
@@ -1149,7 +1190,7 @@ function combat_vfx.new(deps)
             remove_effect(unit)
         end
         for _, item in ipairs(self.floats) do
-            destroy_scene_node(item.node)
+            destroy_scene_node(self, item.node)
         end
         self.floats = {}
         self.pendingDamage = {}
@@ -1217,6 +1258,7 @@ function combat_vfx.new(deps)
             idleCannon = idle.cannon.tail - idle.cannon.head + 1,
             idleTorpedo = idle.torpedo.tail - idle.torpedo.head + 1,
             idleShips = #self.idleShips,
+            idleFloats = #idleFloats,
             activeRemoteShips = activeRemoteShips,
             idleEffects = idleEffects,
             pendingDestroy = pendingDestroy,

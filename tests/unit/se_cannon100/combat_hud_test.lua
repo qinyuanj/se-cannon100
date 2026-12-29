@@ -1876,7 +1876,9 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
     assert.are.equal("-720", damage[1])
     for index = 2, 32 do assert.are.equal("-900", damage[index]) end
+    local created = #s.state.sceneNodes
     s.state.serverNow = s.state.serverNow + 1.2
+    objects.ship1.position = vec(44, 2, 9)
     for index = 1, 2 do
       objects.ship1.hp = objects.ship1.hp - 40
       s.hooks.onAreaChanged(s.runtime, objects, {
@@ -1886,8 +1888,135 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     end
     s.tick(0)
     assert.are.equal(2, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+    assert.are.equal(created, #s.state.sceneNodes)
+    local visible = {}
+    for _, label in ipairs(damage_labels(s.state)) do
+      local node = label.Parent
+      if node.Visible then
+        assert.is_true(label.Visible)
+        assert.are.equal("-40", label.Text)
+        assert.is_near(0, (node.Position - vec(44, 5.1, 9)).Magnitude, 1e-6)
+        assert.are.equal(1, node.Opacity)
+        assert.are.equal(16, label.Position.y)
+        visible[#visible + 1] = label
+      else
+        assert.is_false(label.Visible)
+      end
+    end
+    assert.are.equal(2, #visible)
+    assert.is_false(rects_overlap(visible[1], visible[2]))
     s.tick(1.2)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeFloatCount)
+  end)
+
+  it("成片飘字逐舰显示，闲置最多保留 32 组，清场等到最后一组销毁", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local ships = {}
+    for i = 1, 33 do
+      local id = "ship" .. i
+      ships[id] = { kind = "ship", id = id, position = vec(i, 0, 8), hp = 500 }
+    end
+    s.hooks.onAreaChanged(s.runtime, ships)
+    for i = 1, 33 do
+      local ship = ships["ship" .. i]
+      s.hooks.onAreaChanged(s.runtime, {}, {
+        salvoId = "last" .. i, shotIndex = 1, targetVoyageId = ship.id, position = ship.position, hp = 460,
+      }, i == 1, i == 33)
+    end
+    s.tick(0)
+    assert.matches("floats=33", s.loadView.read())
+    s.tick(1.2)
+    assert.are.equal(32, #damage_labels(s.state))
+    s.tick(1.65)
+    local waiting = s.loadView.read()
+    assert.matches("idleEffects=0", waiting)
+    assert.matches("floats=0 bars=0", waiting)
+    assert.matches("cleaned=false", waiting)
+    assert.matches("idleFloats=32", waiting)
+    s.tick(0.2)
+    assert.are.equal(0, #damage_labels(s.state))
+    assert.matches("cleaned=true", s.loadView.stop())
+  end)
+
+  local function hit_ship(s, ship, salvoId, hp)
+    ship.hp = hp
+    s.hooks.onAreaChanged(s.runtime, { [ship.id] = ship }, {
+      salvoId = salvoId, shotIndex = 1, targetVoyageId = ship.id, position = ship.position, hp = hp,
+    }, true, true)
+    s.tick(0)
+  end
+
+  it("闲置飘字恢复透明度失败时销毁旧节点，同一心跳补建新目标的扣血", function()
+    local s = make_scene()
+    local first = { kind = "ship", id = "first", position = vec(1, 0, 8), hp = 500 }
+    s.hooks.onAreaChanged(s.runtime, { first = first })
+    hit_ship(s, first, "one", 460)
+    local old = assert(damage_labels(s.state)[1]).Parent
+    s.tick(1.2)
+    assert.is_false(old.Visible)
+    fail_setter_once(old, "Opacity")
+    local nextShip = { kind = "ship", id = "next", position = vec(6, 0, 9), hp = 500 }
+    s.hooks.onAreaChanged(s.runtime, { next = nextShip })
+    hit_ship(s, nextShip, "two", 400)
+    assert.is_true(old._destroyed)
+    local labels = damage_labels(s.state)
+    assert.are.equal(1, #labels)
+    assert.are.equal("-100", labels[1].Text)
+    assert.is_true(labels[1].Parent.Visible)
+    assert.are.equal(6, labels[1].Parent.Position.x)
+    assert.are.equal(1, labels[1].Parent.Opacity)
+  end)
+
+  it("到期隐藏失败的飘字立即销毁，同帧命中仍显示新伤害", function()
+    local s = make_scene()
+    local ship = { kind = "ship", id = "enemy", position = vec(5, 0, 8), hp = 500 }
+    s.hooks.onAreaChanged(s.runtime, { enemy = ship })
+    hit_ship(s, ship, "one", 460)
+    local old = assert(damage_labels(s.state)[1]).Parent
+    fail_setter_once(old, "Visible")
+    s.state.serverNow = s.state.serverNow + 1.2
+    hit_ship(s, ship, "two", 420)
+    assert.is_true(old._destroyed)
+    local labels = damage_labels(s.state)
+    assert.are.equal(1, #labels)
+    assert.are.equal("-40", labels[1].Text)
+  end)
+
+  it("换船清空闲置飘字，销毁失败由心跳重试，新航次的闲置飘字由停局收回", function()
+    local s = make_scene()
+    local env = setmetatable({ require = function() return s end }, { __index = s.env })
+    assert(loadfile("tools/e2e/m2_load_client.lua", "t", env))()
+    local ship = { kind = "ship", id = "enemy", position = vec(5, 0, 8), hp = 500 }
+    s.hooks.onAreaChanged(s.runtime, { enemy = ship })
+    hit_ship(s, ship, "before", 460)
+    local old = assert(damage_labels(s.state)[1]).Parent
+    s.tick(1.2)
+    assert.matches("idleFloats=1", s.loadView.read())
+    local destroy = old.Destroy
+    function old:Destroy()
+      self.Destroy = destroy
+      error("暂时无法销毁")
+    end
+    s.snapshot.voyageId = "next"
+    s.hooks.onAreaChanged(s.runtime, {})
+    local waiting = s.loadView.read()
+    assert.matches("idleFloats=0", waiting)
+    assert.matches("pendingDestroy=1", waiting)
+    assert.matches("cleaned=false", waiting)
+    s.tick(0.05)
+    assert.is_true(old._destroyed)
+    assert.matches("cleaned=true", s.loadView.read())
+    s.hooks.onAreaChanged(s.runtime, { enemy = ship })
+    hit_ship(s, ship, "after", 400)
+    local label = assert(damage_labels(s.state)[1])
+    assert.are.equal("-60", label.Text)
+    s.tick(1.2)
+    assert.matches("idleFloats=1", s.loadView.read())
+    s.hooks.onStop(s.runtime)
+    assert.is_true(label._destroyed)
+    assert.matches("cleaned=true", s.loadView.stop())
   end)
 
   it("密集命中同船最多叠两层爆炸，不遮挡其他受击船，逐弹记录仍完整", function()
