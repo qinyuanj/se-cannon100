@@ -4,6 +4,7 @@ local official_catalog = require("common.assets.official_catalog")
 local schema_compat = require("common.domain.schema_compat")
 local protocol = require("common.protocol.protocol")
 local release_manifest = require("common.domain.release_manifest")
+local profile_schema = require("server.rules.profile_schema")
 
 local function kinds_of(versions)
   local kinds = {}
@@ -160,5 +161,109 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal("build", tamperedCheck.mismatches[1].kind)
     local verdict = release_manifest.verify(serverBanner, tamperedBanner)
     assert.is_true(verdict.ok)
+  end)
+end)
+
+describe("server.rules.profile_schema (M4-B1 关测开关与正式存档作用域)", function()
+  it("主档格式版本直接引用发布清单，不再维护第二份数值", function()
+    assert.are.equal(release_manifest.get_versions().profileSchema, profile_schema.SCHEMA_VERSION)
+    assert.are.equal(3, profile_schema.SCHEMA_VERSION)
+    assert.are.equal("production", profile_schema.DEFAULT_TEST_GATE_MODE)
+  end)
+
+  it("默认、正式发布与未知模式下三类测试入口全部强制关闭", function()
+    for _, mode in ipairs({ nil, "production", "release", "unknown_mode" }) do
+      for _, isStudio in ipairs({ false, true }) do
+        local gates = profile_schema.resolve_test_gates({
+          mode = mode,
+          isStudio = isStudio,
+          environment = "studio_test",
+          testScope = "m0_test",
+        })
+        assert.is_false(gates.testEntriesEnabled, tostring(mode))
+        assert.is_false(gates.localBotEnabled, tostring(mode))
+        assert.is_false(gates.faultInjectionEnabled, tostring(mode))
+        assert.is_false(gates.observerModeEnabled, tostring(mode))
+        assert.are.equal(profile_schema.TEST_GATE_REASONS.TEST_MODE_DISABLED, gates.reason)
+      end
+    end
+    local productionMode = profile_schema.resolve_test_gates({ mode = "release", isStudio = true })
+    assert.are.equal(profile_schema.TEST_GATE_MODES.RELEASE, productionMode.mode)
+    local unknownMode = profile_schema.resolve_test_gates({ mode = "whatever", isStudio = true })
+    assert.are.equal(profile_schema.TEST_GATE_MODES.PRODUCTION, unknownMode.mode)
+  end)
+
+  it("测试模式仅在 Studio 且非正式存档作用域下开放全部入口", function()
+    local open = profile_schema.resolve_test_gates({
+      mode = "test",
+      isStudio = true,
+      environment = "studio_test",
+      testScope = "m0_test",
+    })
+    assert.is_true(open.testEntriesEnabled)
+    assert.is_true(open.localBotEnabled)
+    assert.is_true(open.faultInjectionEnabled)
+    assert.is_true(open.observerModeEnabled)
+    assert.is_false(open.productionScope)
+    assert.is_nil(open.reason)
+
+    local notStudio = profile_schema.resolve_test_gates({
+      mode = "test",
+      isStudio = false,
+      environment = "server_test",
+      testScope = "m0_test",
+    })
+    assert.is_false(notStudio.testEntriesEnabled)
+    assert.are.equal(profile_schema.TEST_GATE_REASONS.NOT_STUDIO, notStudio.reason)
+
+    for _, scope in ipairs({
+      { environment = "production", testScope = "m0_test" },
+      { environment = "release", testScope = "m0_test" },
+      { environment = "studio_test", testScope = "production" },
+      { environment = "studio_test", testScope = "global" },
+    }) do
+      local blocked = profile_schema.resolve_test_gates({
+        mode = "test",
+        isStudio = true,
+        environment = scope.environment,
+        testScope = scope.testScope,
+      })
+      assert.is_false(blocked.testEntriesEnabled, scope.environment .. "/" .. scope.testScope)
+      assert.is_false(blocked.localBotEnabled)
+      assert.is_false(blocked.faultInjectionEnabled)
+      assert.is_false(blocked.observerModeEnabled)
+      assert.is_true(blocked.productionScope)
+      assert.are.equal(profile_schema.TEST_GATE_REASONS.PRODUCTION_SCOPE, blocked.reason)
+    end
+  end)
+
+  it("正式服务器使用 production 存档作用域，Studio 试玩始终保持隔离测试作用域", function()
+    local formal = profile_schema.resolve_storage_scope({ mode = "production", isStudio = false })
+    assert.is_true(formal.production)
+    assert.are.equal("production", formal.environment)
+    assert.are.equal("production", formal.testScope)
+    local defaultScope = profile_schema.resolve_storage_scope({ isStudio = false })
+    assert.is_true(defaultScope.production)
+    assert.are.equal("production", defaultScope.environment)
+    local releaseScope = profile_schema.resolve_storage_scope({ mode = "release", isStudio = false })
+    assert.is_true(releaseScope.production)
+
+    local studio = profile_schema.resolve_storage_scope({ mode = "production", isStudio = true })
+    assert.is_false(studio.production)
+    assert.are.equal(profile_schema.DEFAULT_ENVIRONMENT, studio.environment)
+    assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, studio.testScope)
+    local releaseStudio = profile_schema.resolve_storage_scope({ mode = "release", isStudio = true })
+    assert.is_false(releaseStudio.production)
+    assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, releaseStudio.testScope)
+
+    local serverTest = profile_schema.resolve_storage_scope({ mode = "test", isStudio = false })
+    assert.is_false(serverTest.production)
+    assert.are.equal("server_test", serverTest.environment)
+    assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, serverTest.testScope)
+
+    local studioTest = profile_schema.resolve_storage_scope({ mode = "test", isStudio = true })
+    assert.is_false(studioTest.production)
+    assert.are.equal(profile_schema.DEFAULT_ENVIRONMENT, studioTest.environment)
+    assert.are.equal(profile_schema.DEFAULT_TEST_SCOPE, studioTest.testScope)
   end)
 end)
