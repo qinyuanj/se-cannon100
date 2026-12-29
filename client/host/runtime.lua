@@ -85,10 +85,12 @@ function runtime.start(hooks)
     connections = {},
   }
 
-  local function send_message(message)
-    if instance.remoteEvent and message then
-      instance.remoteEvent:FireServer(message)
+  -- 首个快照可在 FireServer 内同步回送，订阅入口必须先于首包就绪。
+  function instance:send_message(message)
+    if self.remoteEvent and message then
+      self.remoteEvent:FireServer(message)
     end
+    return message
   end
 
   local function dispatch_presentation_if_needed(bindInfo)
@@ -122,7 +124,7 @@ function runtime.start(hooks)
       end
       if res.action == "applied" then
         if res.shouldRequestArea then
-          send_message(sync_client.request_area(syncState, instance.elapsedSeconds).message)
+          instance:send_message(sync_client.request_area(syncState, instance.elapsedSeconds).message)
         end
         safe_call(instance.hooks.onSnapshotApplied, instance, res.snapshot)
         safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, res.snapshot)
@@ -148,7 +150,7 @@ function runtime.start(hooks)
           safe_call(instance.hooks.onPickupClaim, instance, claim)
         end
       elseif res.message then
-        send_message(res.message)
+        instance:send_message(res.message)
       elseif res.action == "rejected" then
         print(string.format(
           "[%s] client sync_rejected reason=%s",
@@ -164,7 +166,7 @@ function runtime.start(hooks)
     sync_client.set_network_ready(syncState, true)
     local started = sync_client.start_sync(syncState, instance.elapsedSeconds)
     if started.action == "send_sync_request" then
-      send_message(started.message)
+      instance:send_message(started.message)
       safe_call(instance.hooks.onSyncStatusChanged, instance, syncState.recoveryStatus, started)
     end
   end
@@ -208,7 +210,7 @@ function runtime.start(hooks)
       instance.elapsedSeconds = instance.elapsedSeconds + (tonumber(deltaTime) or 0)
       local step = sync_client.tick(syncState, instance.elapsedSeconds)
       if step.message then
-        send_message(step.message)
+        instance:send_message(step.message)
       elseif step.action == "weapon_timed_out" then
         safe_call(instance.hooks.onWeaponTimeout, instance, step.operationId)
       elseif step.action == "area_timed_out" then
@@ -229,7 +231,7 @@ function runtime.start(hooks)
   function instance:retry_sync()
     local res = sync_client.retry_sync(self.syncState, self.elapsedSeconds)
     if res.action == "send_sync_request" then
-      send_message(res.message)
+      instance:send_message(res.message)
       safe_call(self.hooks.onSyncStatusChanged, self, self.syncState.recoveryStatus, res)
     end
     return res
@@ -238,30 +240,20 @@ function runtime.start(hooks)
   function instance:send_weapon_intent(intent)
     local result = sync_client.weapon_intent(self.syncState, intent, self.elapsedSeconds)
     if result.message then safe_call(self.hooks.onPlayInput, self) end
-    send_message(result.message)
+    instance:send_message(result.message)
     return result.message, result.reason
   end
 
   function instance:send_ship_action(intent)
     local result = sync_client.ship_action(self.syncState, intent, self.elapsedSeconds)
-    send_message(result.message)
+    instance:send_message(result.message)
     return result.message, result.reason
   end
 
   function instance:send_control_input(inputFields)
     local msg = protocol.build_control_input(inputFields)
     if not msg.isStop and msg.throttle > 0 then safe_call(self.hooks.onPlayInput, self) end
-    if self.remoteEvent then
-      self.remoteEvent:FireServer(msg)
-    end
-    return msg
-  end
-
-  function instance:send_message(message)
-    if self.remoteEvent and message then
-      self.remoteEvent:FireServer(message)
-    end
-    return message
+    return self:send_message(msg)
   end
 
   function instance:stop()

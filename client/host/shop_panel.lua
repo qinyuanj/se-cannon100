@@ -410,6 +410,12 @@ function PanelMethods:render()
   end
   self:_render_ammo_shop()
   market.render(self)
+  if self.onShopChanged then
+    self.rootNode.Visible = summary.canRetrySync or summary.recoveryStatus == constants.RECOVERY_STATUS.FAILED
+    for _, button in ipairs(self.market.entries) do button.Visible = false end
+    if self.ammoShopWidgets then self.ammoShopWidgets.entryButton.Visible = false end
+    self.onShopChanged(self)
+  end
   self:_sync_death_shop_notice()
 end
 
@@ -785,6 +791,7 @@ function shop_panel.compose_runtime_hooks(panel, baseHooks)
   local base = type(baseHooks) == "table" and baseHooks or {}
   local composed = shallow_copy_hooks(base)
 
+  panel.onShopChanged = base.onShopChanged
   panel.interruptInput = function()
     safe_call(base.onInputInterrupted, panel.runtimeInstance)
   end
