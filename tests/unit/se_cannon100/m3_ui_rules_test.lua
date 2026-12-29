@@ -319,6 +319,7 @@ end)
 
 describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/粉丝团）", function()
   local activity_view = require("client.rules.activity_panel_view")
+  local images = require("common.assets.custom_image_manifest")
 
   it("七日签到、赞藏订与邀新五档奖励数值与策划真源完全一致", function()
     assert.are.same({ 100, 200, 300, 500, 700, 1000, 1500 }, activity_view.SIGN_IN_REWARDS)
@@ -355,7 +356,7 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
       },
     })
 
-    -- 七日签到：第 1-2 天已领，第 3 天今日可领，第 4-7 天锁定；图标带 gap fallback 标注
+    -- 七日签到：第 1-2 天已领，第 3 天今日可领，第 4-7 天锁定
     assert.are.equal(7, #view.signIn.days)
     assert.are.equal("claimed", view.signIn.days[1].status)
     assert.are.equal("claimed", view.signIn.days[2].status)
@@ -363,14 +364,16 @@ describe("M3-D1 免费活动面板视图模型（签到/分享/赞藏订/邀新/
     assert.are.equal(300, view.signIn.days[3].rewardDiamonds)
     assert.are.equal("locked", view.signIn.days[4].status)
     assert.is_true(view.signIn.canClaimToday)
-    assert.is_true(view.signIn.isFallbackIcon)
+    assert.is_false(view.signIn.isFallbackIcon)
+    assert.are.equal(images.icon_activity_sign_in_7d, view.signIn.iconUri)
 
     -- 永久任务：点赞/收藏已领，订阅保留待核实态
     assert.are.equal("claimed", view.permanentTasks[1].status)
     assert.are.equal("claimed", view.permanentTasks[2].status)
     assert.are.equal("pending_verification", view.permanentTasks[3].status)
     assert.are.equal("待核实", view.permanentTasks[3].statusLabel)
-    assert.is_true(view.permanentTasks[3].isFallbackIcon)
+    assert.is_false(view.permanentTasks[3].isFallbackIcon)
+    assert.are.equal(images.icon_activity_subscribe, view.permanentTasks[3].iconUri)
 
     -- 邀新未就绪时返回的 0 不得清空已保存的 1 人/3 人已领进度
     assert.is_false(view.invite.shareStatsReady)
