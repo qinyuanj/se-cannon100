@@ -11,8 +11,8 @@ local root = manager:GetRootNode()
 local presentation = main.shipPresentation
 local state = presentation.state
 local panel = assert(root:FindFirstChild("panel_武器", true), "请等本次出船可操控后再注入")
-local cannon = assert(root:FindFirstChild("btn_火炮", true))
-local torpedo = assert(root:FindFirstChild("btn_鱼雷", true))
+local cannon = assert(root:FindFirstChild("btn_fireCannon", true) or root:FindFirstChild("btn_火炮", true))
+local torpedo = assert(root:FindFirstChild("btn_fireTorpedo", true) or root:FindFirstChild("btn_鱼雷", true))
 local cancel = assert(root:FindFirstChild("btn_取消瞄准", true))
 local prefix = string.format("M1_A3 run=%s entry=%s voyage=%s",
   main.runtime.banner.runId, state.boundEntryId, state.boundVoyageId)
@@ -29,9 +29,9 @@ local centers = table.concat({
 local hud = main.combatHud
 if hud then
   centers = table.concat({
-    centers, coordinates("sprint", assert(root:FindFirstChild("btn_冲刺", true))),
-    coordinates("grape", assert(root:FindFirstChild("btn_弹位_1", true))),
-    coordinates("solid", assert(root:FindFirstChild("btn_弹位_2", true))),
+    centers, coordinates("sprint", assert(root:FindFirstChild("btn_sprint", true))),
+    coordinates("grape", assert(root:FindFirstChild("btn_ammoSlot_2", true))),
+    coordinates("solid", assert(root:FindFirstChild("btn_ammoSlot_1", true))),
   }, " ")
 end
 local counts = { began = 0, moved = 0, ended = 0, intents = 0, cancelEnds = 0 }

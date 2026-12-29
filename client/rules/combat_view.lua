@@ -4,10 +4,13 @@ local ship_stats = require("common.domain.ship_stats")
 local weapons = require("common.domain.weapons")
 local catalog = require("common.assets.official_catalog")
 
-local combat_view = {}
+local hud_layout = require("client.rules.hud_layout")
 
-combat_view.AMMO_ORDER = { 2, 1, 3, 4, 5 }
-combat_view.DEFAULT_AMMO_ID = 1
+local combat_view = {}
+local SPRINT_COOLDOWN = ship_stats.resolve().sprint.cooldown
+
+combat_view.AMMO_ORDER = hud_layout.AMMO_SLOT_ORDER
+combat_view.DEFAULT_AMMO_ID = hud_layout.DEFAULT_AMMO_ID
 
 function combat_view.accessory(id, customImages)
     local key = string.format("icon_accessory_%02d", id)
@@ -192,10 +195,14 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
     end
 
     local pos = overrides.shipPosition or snapshot.shipPosition or combat.position
-    local harbor = sceneConfig and sceneConfig.harbor or nil
     local inHarbor = false
-    if harbor and pos then
-        inHarbor = combat_view.point_in_harbor(pos, harbor)
+    if sceneConfig and pos then
+        for _, harbor in ipairs(sceneConfig.harbors or { sceneConfig.harbor }) do
+            if combat_view.point_in_harbor(pos, harbor) then
+                inHarbor = true
+                break
+            end
+        end
     end
 
     local sealed = sealedUntil > serverNow
@@ -217,6 +224,7 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
         hp = math.max(0, math.min(maxHp, hp)),
         maxHp = maxHp,
         hpRatio = clamp01(hp / maxHp),
+        xpRatio = levelInfo.xpToNext == 0 and 1 or clamp01((growth.experience or 0) / levelInfo.xpToNext),
         growthText = string.format("%d 级   %s", level, experience),
         effectsText = table.concat(effects, "   "),
         shieldRemaining = math.max(0, shieldUntil - serverNow),
@@ -239,6 +247,7 @@ function combat_view.build(snapshot, serverNow, overrides, sceneConfig)
         torpedoCooldownUntil = torpedoCooldownUntil,
         torpedoTotal = weapons.cooldown("torpedo", level, learned),
         sprintCooldown = sprintRemaining,
+        sprintTotal = SPRINT_COOLDOWN,
         sprintCooldownUntil = sprintCooldownUntil,
         sprintActive = sprintUntil > serverNow,
         sprintUntil = sprintUntil,

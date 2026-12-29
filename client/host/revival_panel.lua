@@ -30,7 +30,7 @@ function Methods:build()
   local world = game:GetService("World")
   local root = world:CreateUnit("EUILayout", {
     Parent = parent, Name = "revival_root", Anchor = Vector2.New(0, 0), Size = screen,
-    Position = Vector2.New(0, 0), LocalZOrder = 90, TouchEnabled = false,
+    Position = Vector2.New(0, 0), LocalZOrder = 90, TouchEnabled = false, Visible = true,
   })
   world:CreateUnit("EUIImage", {
     Parent = root, Name = "revival_shade", Image = "official://image/11017",
