@@ -11,7 +11,7 @@
 - **L4（宿主壳层）**：`client.host`、`server.host`（SE 引擎适配、UI 呈现、存储、物理与外部依赖适配；`:common.packages.spoke` 与 `:data` 锚定于本层）。
 - **L5（组合根）**：`client.main`、`server.main`（极薄入口，只装配宿主壳层与共享配置，不直连端内纯规则层）。
 
-层序与边界由 `tools/arch_policy/levels.edn` 与 `tools/arch_policy/policy.json` 作为单一真源，经编译校验驱动 `policy.edn` 投影防漂移、全父命名空间视图投影环检测（Tarjan SCC）、R1 至 R6 显式禁向规则、沙箱与引擎全局守卫，以及全覆盖负向合成图测试（`tests/native/arch_policy_test.lua`）。本地可通过 `lua tools/cli.lua arch-parity` 复核纯 Lua 扫描器与 `uml-viewer ir` 的逐项集合等价性。
+层序与边界由 `tools/arch_policy/levels.edn` 与 `tools/arch_policy/policy.json` 作为单一真源，经编译校验驱动 `policy.edn` 投影防漂移、全父命名空间视图投影环检测（Tarjan SCC）、R1 至 R6 显式禁向规则、沙箱与引擎全局守卫，以及全覆盖负向合成图测试（`tests/native/cli/arch_policy_test.lua`）。本地可通过 `lua tools/cli.lua arch-parity` 复核纯 Lua 扫描器与 `uml-viewer ir` 的逐项集合等价性。
 
 ## Considered Options
 

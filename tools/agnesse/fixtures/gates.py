@@ -20,7 +20,11 @@ class Gate:
 
     def inputs(self, paths: str):
         self.paths = shlex.split(paths)
-        missing = [path for path in self.paths if not (REPO / path).exists()]
+        missing = []
+        for path in self.paths:
+            target = path[len(":(exclude)"):] if path.startswith(":(exclude)") else path
+            if not (REPO / target).exists():
+                missing.append(path)
         if missing:
             raise RuntimeError("inputs 路径不存在 " + " ".join(missing))
 

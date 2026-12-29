@@ -4,19 +4,6 @@ local vec = ship.vector
 
 local signal = require("tests.support.ordered_signal")
 
-local function probe_session(scene)
-  local main = { runtime = scene.runtime, shipPresentation = scene.presentation }
-  local logs = {}
-  local env = setmetatable({
-    require = function(name)
-      if name == "client.main" then return main end
-      return require(name)
-    end,
-    print = function(line) logs[#logs + 1] = line end,
-  }, { __index = scene.env })
-  return assert(loadfile("tools/e2e/m1_weapon_probe.lua", "t", env)), main, logs
-end
-
 return function(failOnce, coreEnabled, focusMode)
   local nodes, shots, controls = {}, {}, {}
   local screen = { Size = vec(1920, 1080) }
@@ -120,7 +107,6 @@ return function(failOnce, coreEnabled, focusMode)
   local hooks = shop_panel.compose_runtime_hooks(shop_panel.create(), instance.hooks)
   runtime.hooks = hooks
   local scene = {
-    probe = probe_session,
     env = env, hull = hull, run = services.RunService, coreWrites = coreWrites,
     nodes = nodes, input = input, camera = camera, presentation = instance,
     runtime = runtime, hooks = hooks, shots = shots, controls = controls,

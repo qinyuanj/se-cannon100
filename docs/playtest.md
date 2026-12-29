@@ -17,7 +17,7 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 2026-12-29，SE Studio PC，双端构建 `m1-c3-r2`，协议 6。后台 `editor-cli play start` 启动正常游戏入口。默认档核对双端入场、航次、画面和 `GetGoods()`。模拟交付、甲乙对局和实船用独立 Studio 持久档。部署前检查地图、空闲状态、代码差异和零删除计划，经 `lua tools/cli.lua deploy --apply` 复核 `editor_verified=true`。
 
-原始回执在本机按提交与批次归档。用各局 `summary.json` 的会话、双端运行号及各探针批次号对齐 `play.log` 的 `BEGIN`、逐项 `CASE`、`RESULT`，退出另查 `closed-trace.json`。以下按实测版本记录。
+原始回执在本机按提交与批次归档。用各局 `summary.json` 的会话、双端运行号及各探针批次号对齐 `play.log` 的 `BEGIN`、逐项 `CASE`、`RESULT`，退出另查 `closed-trace.json`。1920×1080 原图与 20 条航线沿途画面由 #104 跟踪。
 
 ### 海域、交火与拾取物
 
@@ -468,7 +468,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -FirstSkill
 
 以上 9 局退出均为 `FRESH_COMPLETE`，错误和警告均为 0，地图 `dirty=false`，三类代码差异均为 0。恢复默认档并部署 `r6` 后，PC 冒烟会话 `e27dea1` 通过。`m1_sync.ps1` 的回执 `default-r6/sync/fa57a6be61834f629bee5f820039b7d2.json` 显示双端各一个监听，港内开火返回 `in_harbor`，同号补发各收一次，版本由 3 升至 4。该局退出同样通过。
 
-丢包与写入中断使用隔离域内的临时注入，具体调用见本机 `gap-leave-r6/steps.jsonl`。离线用 [区域同步用例](../tests/unit/se_cannon100/combat_sync_test.lua) 复跑同号补发、超时和换船，用 [主档入口用例](../tests/unit/se_cannon100/progression_runtime_test.lua) 复跑离场、关服与写后丢回包。补发只覆盖同一连接和航次最近 10 秒的可见领取，最多 64 条。离场补写耗尽关服等待时间后，主档服务按原操作号记录未决项。
+丢包与写入中断使用隔离域内的临时注入，具体调用见本机 `gap-leave-r6/steps.jsonl`。离线用 [区域同步用例](../tests/unit/se_cannon100/combat_sync_test.lua) 复跑同号补发、超时和换船，用 [主档入口用例](../tests/unit/se_cannon100/integration/progression_runtime_test.lua) 复跑离场、关服与写后丢回包。补发只覆盖同一连接和航次最近 10 秒的可见领取，最多 64 条。离场补写耗尽关服等待时间后，主档服务按原操作号记录未决项。
 
 两池 1～100 的全部取值与同刻争夺轮换见[拾取规则用例](../tests/unit/se_cannon100/m1_pickup_rules_test.lua)和[战斗用例](../tests/unit/se_cannon100/m1_pickup_battle_test.lua)。[击沉回归](../tests/unit/se_cannon100/m1_kill_coordinator_test.lua)覆盖断点和迟到补账。M2 三路复活重放 720 组全过，逐组记录在本机 `tmp/swarm-b3-b6-6c0b5ba/revival-720.csv`。
 
@@ -558,7 +558,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance "百人海战大乱
 | `shop` · `fd2d186`、`shop-back` · `05e3727` | 旧入场、旧代次及无代次包携带版本 2048，商店仍跟随本人入场，接回后版本 6、钻石 0。阵亡买弹 150 → 50 万贝里，重发只扣一次。[店内接回](m1-playtest/c2-relay-shop.png)仍为实心弹和 50 万贝里，重进读到同一装配及一条阵亡史。 |
 | `default` · `8e173f9` | 恢复默认主档并关闭测试开关。正常入口双端入场、航次一致，首屏可见 500/500 生命与绕岛进度 10。 |
 
-`duel` 的接回复测中，原连接最后序号 7，新连接从 1 起步，同船移动 4.67 米。重交旧控制包后船位与序号均保持。角色晚到与重建见[战斗 HUD 回归](../tests/unit/se_cannon100/combat_hud_test.lua)，乱序、漏包与视距见[区域同步回归](../tests/unit/se_cannon100/combat_sync_test.lua)，双档八处断点见[互杀回归](../tests/unit/se_cannon100/m1_mutual_runtime_test.lua)。[三路复活](#720-组离线重放)重放 720 组全部通过，逐组记录在本机 `tmp/swarm-b7-c2-40766e3/c2-revival-720.csv`。
+`duel` 的接回复测中，原连接最后序号 7，新连接从 1 起步，同船移动 4.67 米。重交旧控制包后船位与序号均保持。角色晚到与重建见[战斗 HUD 回归](../tests/unit/se_cannon100/integration/combat_hud_test.lua)，乱序、漏包与视距见[区域同步回归](../tests/unit/se_cannon100/combat_sync_test.lua)，双档八处断点见[互杀回归](../tests/unit/se_cannon100/m1_mutual_runtime_test.lua)。[三路复活](#720-组离线重放)重放 720 组全部通过，逐组记录在本机 `tmp/swarm-b7-c2-40766e3/c2-revival-720.csv`。
 
 ## M1-A5、A6 实弹与航行实测
 

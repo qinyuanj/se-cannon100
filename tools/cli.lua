@@ -25,7 +25,7 @@ M.commands = {
   { name = "screenshot", mod = "tools.screenshot", summary = "抓画面存 PNG（缺省后台 PrintWindow，窗口被遮挡也能取当前帧）；--info 只报显示路径与选中的窗口" },
   { name = "emmylua", mod = "tools.emmylua", summary = "EmmyLua 诊断门禁：emmylua [--update-baseline]（基线外诊断失败）" },
   { name = "arch-parity", mod = "tools.arch_parity", summary = "核验纯 Lua 架构扫描器与 uml-viewer ir 的图口径一致性（--uml-viewer / --policy / --root）" },
-  { name = "git-hook-init", mod = "tools.git_hooks", summary = "安装本地 pre-commit（提交前依次运行 test fast --compact 与 emmylua 门禁；幂等且不覆盖其他 hook）" },
+  { name = "git-hook-init", mod = "tools.git_hooks", summary = "安装本地 pre-commit（提交前运行 tools/check.ps1 增量门禁；幂等且不覆盖其他 hook）" },
   { name = "worktree-init", mod = "tools.worktree_init", summary = "把新 worktree 补齐到能跑 test full（安装 pre-commit；幂等）" },
 }
 

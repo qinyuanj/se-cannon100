@@ -78,10 +78,14 @@ if ($VerifyOnly) {
   }
   # #78 的主动自测由后台单独注入。截图请求只证明采集时点，实际画面另核。
   $ui = @(Read-M3Messages client '[TEST:')
-  $passed = @($ui -cmatch '^\[TEST:PASS\] .+$' | Sort-Object -Unique)
-  if ($ui.Count -ne 19 -or $ui[0] -cne '[TEST:BEGIN] m3_ui_hud' -or
-      $ui[-1] -cne '[TEST:END] m3_ui_hud | passed=16 failed=0' -or
-      $passed.Count -ne 16 -or $ui -cnotcontains '[TEST:SCREENSHOT_REQUEST] m3_hud') {
+  $checks = @(
+    '五个入口', '固定五个弹位', '第1格实心弹', '第2格霰弹', '第3格链弹', '第4格爆破弹', '第5格燃烧弹',
+    '切换前五', '恢复前五', '打开统计', '实时九列', '历史三列', '关闭统计', '打开活动', '七日签到', '关闭活动'
+  )
+  $missing = $checks.Where({ $ui -cnotcontains "[TEST:PASS] $_" })
+  if ($ui.Count -ne $checks.Count + 3 -or $ui[0] -cne '[TEST:BEGIN] m3_ui_hud' -or
+      $ui[-1] -cne "[TEST:END] m3_ui_hud | passed=$($checks.Count) failed=0" -or
+      $missing.Count -or $ui -cnotcontains '[TEST:SCREENSHOT_REQUEST] m3_hud') {
     throw "本局 M3 主屏自测缺项或失败"
   }
   return (@{
