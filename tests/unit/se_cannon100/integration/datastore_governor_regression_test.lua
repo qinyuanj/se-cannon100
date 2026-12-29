@@ -3362,10 +3362,8 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(0, snapshot.quota.liveScenePlayers)
   end)
 
-  it("I #98 单实连 31 机器人清场遇 312 跨窗恢复：实连计数、写后丢回包回读、补写幂等、旧写隔离与关服截止", function()
-    -- 构造支持多协程让出与按可控时钟推进唤醒的调度器，模拟 31 艘机器人并发离场。
-    local backend = datastore_fixture.new()
-    local clock = { now = 60 }
+  -- 单文件共享的多协程可控时钟桥接构造器，使用单调时钟与自增 timerSeq 保证同刻唤醒顺序确定。
+  local function new_async_bridge(backend, clock, opts)
     local timers = {}
     local timerSeq = 0
     local services = {
@@ -3380,13 +3378,39 @@ describe("DataStore 共享准入回归", function()
         Wait = function(_, seconds)
           local co = coroutine.running()
           timerSeq = timerSeq + 1
-          timers[#timers + 1] = { at = clock.now + seconds, seq = timerSeq, co = co }
+          timers[#timers + 1] = { at = clock.now + (seconds or 0), seq = timerSeq, co = co }
           coroutine.yield()
         end,
       },
     }
-    local function drain_until(limitNow)
+    local env = setmetatable({
+      game = {
+        GetService = function(_, name) return services[name] end,
+        BindToClose = function(_, fn) services.closeFn = fn end,
+      },
+      print = function() end,
+    }, { __index = _G })
+    local bridgeModule = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
+    local cfg = {
+      storage = backend:open_handle(
+        opts.dataStoreName or "se_cannon100_governor_test",
+        opts.testScope or "governor_scope",
+        opts.writerTag or "async"
+      ),
+      testScope = opts.testScope or "governor_scope",
+      dataStoreName = opts.dataStoreName or "se_cannon100_governor_test",
+      environment = "studio_test",
+      nowClock = function() return clock.now end,
+    }
+    for k, v in pairs(opts) do
+      if k ~= "writerTag" then cfg[k] = v end
+    end
+    local bridge = bridgeModule.new(cfg)
+    local function drain_until(limitNow, maxSteps)
+      local steps = 0
       while #timers > 0 do
+        steps = steps + 1
+        assert.is_true(steps <= (maxSteps or 400), "async timer loop guard exceeded")
         table.sort(timers, function(a, b)
           if a.at ~= b.at then return a.at < b.at end
           return a.seq < b.seq
@@ -3398,19 +3422,14 @@ describe("DataStore 共享准入回归", function()
         if not ok then error(err, 0) end
       end
     end
-    local env = setmetatable({
-      game = {
-        GetService = function(_, name) return services[name] end,
-        BindToClose = function(_, fn) services.closeFn = fn end,
-      },
-      print = function() end,
-    }, { __index = _G })
-    local bridgeModule = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
-    local bridge = bridgeModule.new({
-      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "m2-312"),
-      testScope = "governor_scope",
-      dataStoreName = "se_cannon100_governor_test",
-      environment = "studio_test",
+    return bridge, bridgeModule, services, timers, drain_until
+  end
+
+  it("I-1 #98 单实连 31 机器人离场释放遇 312 跨窗恢复：实连计数、读写准入、续租保留、丢回包回读、补写幂等、旧写隔离与关服截止", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 60 }
+    local bridge, bridgeModule, _, _, drain_until = new_async_bridge(backend, clock, {
+      writerTag = "m2-312",
       leaseTtlSeconds = 45,
       leaseRenewIntervalSeconds = 32,
       throttleWindowSeconds = 60,
@@ -3422,12 +3441,17 @@ describe("DataStore 共享准入回归", function()
     local realPlayer = { UserId = "real_player" }
     hooks.onPlayerJoined(runtimeInstance, realPlayer, nil)
 
-    -- 单实连与 31 艘机器人依次建档，期间推进到下一个固定窗 [120, 180) 并消耗至接近限额。
+    -- 单实连与 31 艘机器人依次建档，期间推进到下一个固定窗 [120, 180) 并为实连玩家续租保活。
     local realAccount = account("real_player", "entry:1")
     assert.is_true(store:acquire_entry(realAccount, clock.now).ok)
+    clock.now = 95
+    assert.is_true(store:renew_lease(realAccount.accountKey, realAccount.entryId, clock.now).ok)
     local bots = {}
     for i = 1, 31 do
-      if i == 16 then clock.now = 120 end
+      if i == 16 then
+        clock.now = 120
+        assert.is_true(store:renew_lease(realAccount.accountKey, realAccount.entryId, clock.now).ok)
+      end
       local bot = {
         accountKey = "bot_load_" .. i,
         entryId = "entry:" .. (i + 1),
@@ -3437,12 +3461,11 @@ describe("DataStore 共享准入回归", function()
       bots[i] = bot
       assert.is_true(store:acquire_entry(bot, clock.now).ok)
     end
-    -- 在 [120, 180) 内推高已用写额，并检查在场租约续租保留量。
     clock.now = 139
     assert.is_true(store.governor:snapshot(clock.now).quota.reserved > 0)
 
-    -- 注入故障：bot 14 释放触发 312（无 retry-after，冷却至 180s）；bot 15 跨窗后补写丢回包需无缓存回读；
-    -- bot 31 在冷却期间被新写者接管，验证旧写者隔离。
+    -- 注入故障：bot 14（无离场补写，直走释放）在 release_entry 触发 312 冷却至 180s；
+    -- bot 15 跨窗补写丢回包触发无缓存回读；bot 31 冷却期间被新写者接管验证旧写隔离。
     local bot14Key = profile_schema.build_storage_key(bots[14].accountKey, constants.ACTOR_KINDS.LOCAL_BOT)
     local bot15Key = profile_schema.build_storage_key(bots[15].accountKey, constants.ACTOR_KINDS.LOCAL_BOT)
     backend:queue_update_fault(bot14Key, {
@@ -3456,7 +3479,7 @@ describe("DataStore 共享准入回归", function()
     local settled = {}
     for i = 1, 31 do
       local bot = bots[i]
-      local needsPause = i <= 24
+      local needsPause = i <= 24 and i ~= 14
       local pauseOpId = "leave_pause:" .. bot.entryId
       bridge:schedule_leave_save({
         accountKey = bot.accountKey,
@@ -3482,9 +3505,25 @@ describe("DataStore 共享准入回归", function()
       end)
     end
 
-    -- 312 已触发冷却至 180s；模拟实连玩家在冷却期间因失权触发 onSessionCleanup（但平台未 PlayerRemoving）。
+    -- 312 已由 bot 14 释放阶段触发并冷却至 180s；验证冷却期内普通读/写均被本地准入拒绝且实连计数不因失权清场归零。
     assert.is_true(store.governor:is_cooling_down(clock.now))
     assert.are.equal(180, store.governor:snapshot(clock.now).cooldownUntilSeconds)
+    local deniedRead = store:read_account_profile({
+      accountKey = realAccount.accountKey,
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+      nowSeconds = clock.now,
+    })
+    assert.is_false(deniedRead.ok)
+    assert.is_true(deniedRead.notDispatched)
+    local deniedWrite = store:apply_account_mutation({
+      accountKey = realAccount.accountKey,
+      entryId = realAccount.entryId,
+      opId = "cooldown-blocked-write",
+      opType = "shop_purchase",
+      mutator = progress(99),
+    }, clock.now)
+    assert.is_false(deniedWrite.ok)
+    assert.is_true(deniedWrite.notDispatched)
     hooks.onSessionCleanup(runtimeInstance, nil, nil)
     assert.are.equal(1, store.governor:snapshot(clock.now).quota.liveScenePlayers)
 
@@ -3516,7 +3555,7 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(0, #store:list_pending_save_tasks())
     assert.are.equal(0, #store:list_unresolved_saves())
 
-    -- 核对 1..30 份冷读释放回执与补写幂等；bot 10 经无缓存回读收敛；bot 31 旧写者被隔离、新租约未受损。
+    -- 核对 1..30 份冷读释放回执与补写幂等；bot 15 经无缓存回读收敛；bot 31 旧写者被隔离、新租约未受损。
     local coldStore = profile_store.new({
       storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "cold-reader"),
       isolation = isolation(),
@@ -3533,7 +3572,7 @@ describe("DataStore 共享准入回归", function()
       assert.is_true(cold.ok and cold.found)
       assert.is_nil(cold.record.lease.ownerId)
       assert.are.equal(bot.entryId, cold.record.lease.releaseReceipt.entryId)
-      if i <= 24 then
+      if i <= 24 and i ~= 14 then
         assert.are.equal(1, cold.record.testProgress)
         assert.are.equal(1, pauseAppliedCount[bot.accountKey])
       end
@@ -3559,7 +3598,6 @@ describe("DataStore 共享准入回归", function()
         end
       end
     end
-    -- 1 次认领预读 + 1 次丢回包后无缓存回读；1 次认领写 + 1 次补写（丢回包但已落盘）+ 1 次释放写。
     assert.are.equal(2, bot15Readbacks)
     assert.are.equal(3, bot15Updates)
 
@@ -3588,36 +3626,11 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal("gamma", closeBridge.store:list_unresolved_saves()[1].accountKey)
   end)
 
-  it("I #98 跨窗等待离场期间租约到期，队列中残存的普通写或在途续租不得破坏离场补写与释放", function()
+  it("I-2 #98 跨窗等待离场期间租约到期，残存普通写（含丢回包回读）与在途续租不得破坏离场补写与释放", function()
     local backend = datastore_fixture.new()
     local clock = { now = 60 }
-    local timers = {}
-    local services = {
-      World = { GetServerTime = function() return clock.now end },
-      RunService = { IsStudio = function() return true end },
-      Task = {
-        Spawn = function(_, fn)
-          local co = coroutine.create(fn)
-          local ok, err = coroutine.resume(co)
-          if not ok then error(err, 0) end
-        end,
-        Wait = function(_, seconds)
-          local co = coroutine.running()
-          timers[#timers + 1] = { at = clock.now + seconds, co = co }
-          coroutine.yield()
-        end,
-      },
-    }
-    local env = setmetatable({
-      game = { GetService = function(_, name) return services[name] end },
-      print = function() end,
-    }, { __index = _G })
-    local bridgeModule = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
-    local bridge = bridgeModule.new({
-      storage = backend:open_handle("se_cannon100_governor_test", "governor_scope", "leave-race"),
-      testScope = "governor_scope",
-      dataStoreName = "se_cannon100_governor_test",
-      environment = "studio_test",
+    local bridge, _, _, _, drain_until = new_async_bridge(backend, clock, {
+      writerTag = "leave-race",
       leaseTtlSeconds = 45,
       throttleWindowSeconds = 60,
     })
@@ -3668,14 +3681,7 @@ describe("DataStore 共享准入回归", function()
       end,
     }, function(res) leaveSettled = res end)
 
-    -- 唤醒 blocker 至 t=120（已超 expiresAt=105），排空队列。
-    while #timers > 0 do
-      table.sort(timers, function(a, b) return a.at < b.at end)
-      local nextT = table.remove(timers, 1)
-      clock.now = nextT.at
-      local ok, err = coroutine.resume(nextT.co)
-      if not ok then error(err, 0) end
-    end
+    drain_until(200)
 
     assert.is_false(staleResult.ok)
     assert.is_true(leaveSettled and leaveSettled.ok, tostring(leaveSettled and leaveSettled.reason))
@@ -3690,8 +3696,8 @@ describe("DataStore 共享准入回归", function()
     assert.are.equal(bot21.entryId, cold.record.lease.releaseReceipt.entryId)
     assert.are.equal(10, cold.record.testProgress)
 
-    -- 另验：离场任务登记后，若一笔在途续租返回 LEASE_EXPIRED，也不得清除 activeLeases 阻断释放；
-    -- 但若远端已被新写者接管（LEASE_LOST），仍须立即清掉本地租约并拒绝旧写者释放。
+    -- 另验：离场任务登记后，在途续租返回 LEASE_EXPIRED 或残存普通写丢回包后回读发现“同租约已过期但已提交”，
+    -- 均不得清除 activeLeases 阻断释放；只有远端易主才清掉本地租约。
     local bot22 = {
       accountKey = "bot_load_22",
       entryId = "entry:23",
@@ -3700,8 +3706,30 @@ describe("DataStore 共享准入回归", function()
     }
     clock.now = 120
     assert.is_true(store:acquire_entry(bot22, clock.now).ok)
+    local key22 = profile_schema.build_storage_key(bot22.accountKey, constants.ACTOR_KINDS.LOCAL_BOT)
     local task22 = store:register_leave_save_task(bot22, clock.now)
-    clock.now = 170
+    -- 模拟 t=125 普通写已提交但丢回包且首轮回读遇 311 推迟，到 t=170（已过期但远端同租约）触发二次回读核对。
+    clock.now = 125
+    backend:queue_update_fault(key22, { kind = "unknown_after_commit", message = "reply_lost" })
+    backend:queue_get_fault(key22, { kind = "error", code = 311, message = "[DataStore.GetAsync] error code=311 msg=" })
+    local lostReply = store:apply_account_mutation({
+      accountKey = bot22.accountKey,
+      entryId = bot22.entryId,
+      opId = "ordinary-commit-lost",
+      opType = "shop_purchase",
+      mutator = progress(7),
+    }, clock.now)
+    assert.are.equal(profile_schema.COMMIT_STATUS.UNKNOWN, lostReply.status)
+    clock.now = 180
+    local reconcileRes = store:apply_account_mutation({
+      accountKey = bot22.accountKey,
+      entryId = bot22.entryId,
+      opId = "ordinary-second-write",
+      opType = "shop_purchase",
+      mutator = progress(8),
+    }, clock.now)
+    assert.is_false(reconcileRes.ok)
+    assert.is_not_nil(store:get_active_lease(bot22.accountKey))
     local expiredRenew = store:renew_lease(bot22.accountKey, bot22.entryId, clock.now)
     assert.are.equal(profile_schema.CANCEL_REASON.LEASE_EXPIRED, expiredRenew.reason)
     assert.is_not_nil(store:get_active_lease(bot22.accountKey))
@@ -3709,37 +3737,12 @@ describe("DataStore 共享准入回归", function()
     assert.is_nil(store:get_active_lease(bot22.accountKey))
   end)
 
-  it("J #98 离场前置写入借用在线击杀方队列跨窗等待时，不得阻塞击杀方自身续租", function()
+  it("I-3 #98 离场前置写入借用在线击杀方队列跨窗等待时，不得阻塞击杀方自身续租且区间末段续租失败不误早退", function()
     local backend = datastore_fixture.new()
     local clock = { now = 60 }
-    local timers = {}
-    local services = {
-      World = { GetServerTime = function() return clock.now end },
-      RunService = { IsStudio = function() return true end },
-      Task = {
-        Spawn = function(_, fn)
-          local co = coroutine.create(fn)
-          local ok, err = coroutine.resume(co)
-          if not ok then error(err, 0) end
-        end,
-        Wait = function(_, seconds)
-          local co = coroutine.running()
-          timers[#timers + 1] = { at = clock.now + (seconds or 0), co = co }
-          coroutine.yield()
-        end,
-      },
-    }
-    local env = setmetatable({
-      game = { GetService = function(_, name) return services[name] end },
-      print = function() end,
-    }, { __index = _G })
-    local bridgeModule = assert(loadfile("server/host/datastore_bridge.lua", "t", env))()
-    local bridge = bridgeModule.new({
-      storage = backend:open_handle("se_cannon100_governor_test", "m1_prereq_renew_race", "prereq"),
+    local bridge, _, _, _, drain_until = new_async_bridge(backend, clock, {
       testScope = "m1_prereq_renew_race",
-      dataStoreName = "se_cannon100_governor_test",
-      environment = "studio_test",
-      nowClock = function() return clock.now end,
+      writerTag = "prereq",
       throttleWindowSeconds = 60,
       readQuotaPerWindow = 10,
       writeQuotaPerWindow = 10,
@@ -3776,8 +3779,7 @@ describe("DataStore 共享准入回归", function()
     assert.is_true(store:renew_lease(killer.accountKey, killer.entryId, clock.now).ok)
     assert.is_true(store:renew_lease(v1.accountKey, v1.entryId, clock.now).ok)
     assert.is_true(store:renew_lease(v2.accountKey, v2.entryId, clock.now).ok)
-    local quotaBefore = store.governor:snapshot(clock.now).quota
-    assert.are.equal(9, quotaBefore.readsUsed)
+    assert.are.equal(9, store.governor:snapshot(clock.now).quota.readsUsed)
 
     -- t=101 两名被击沉 bot 离场，均带对在线击杀方的 prerequisite；距新窗 t=120 还有 19 秒，击杀方将于 t=120 过期。
     clock.now = 101
@@ -3820,17 +3822,7 @@ describe("DataStore 共享准入回归", function()
 
     leave_victim(v1, "v1")
     leave_victim(v2, "v2")
-
-    local guardSteps = 0
-    while #timers > 0 do
-      guardSteps = guardSteps + 1
-      assert.is_true(guardSteps <= 200, "timer loop guard exceeded")
-      table.sort(timers, function(a, b) return a.at < b.at end)
-      local nextT = table.remove(timers, 1)
-      clock.now = nextT.at
-      local ok, err = coroutine.resume(nextT.co)
-      if not ok then error(err, 0) end
-    end
+    drain_until(200)
 
     assert.is_true(settled.v1 and settled.v1.ok, tostring(settled.v1 and settled.v1.reason))
     assert.is_true(settled.v2 and settled.v2.ok, tostring(settled.v2 and settled.v2.reason))
@@ -3848,5 +3840,53 @@ describe("DataStore 共享准入回归", function()
       assert.is_nil(cold.record.lease.ownerId)
       assert.are.equal(victim.entryId, cold.record.lease.releaseReceipt.entryId)
     end
+
+    -- 回归 Spec #6：区间末段（dueAt 恰落于等待结束点）续租遇临时故障时，wait_for_retry 不得返回 false 中断跨窗重试。
+    local clock2 = { now = 300 }
+    local bridge2, _, _, _, drain2 = new_async_bridge(backend, clock2, {
+      testScope = "m1_prereq_edge",
+      writerTag = "prereq-edge",
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 6,
+      writeQuotaPerWindow = 6,
+      reservedQuotaPerLease = 1,
+      leaseTtlSeconds = 45,
+      leaseRenewIntervalSeconds = 16,
+    })
+    local store2 = bridge2.store
+    local k2 = { accountKey = "edge_killer", entryId = "entry:k2", ownerId = "ok2", actorKind = constants.ACTOR_KINDS.PLAYER }
+    local v3 = { accountKey = "edge_v3", entryId = "entry:v3", ownerId = "ov3", actorKind = constants.ACTOR_KINDS.LOCAL_BOT }
+    assert.is_true(store2:acquire_entry(k2, 300).ok)
+    assert.is_true(store2:acquire_entry(v3, 300).ok)
+    clock2.now = 344
+    assert.is_true(store2:renew_lease(k2.accountKey, k2.entryId, 344).ok)
+    assert.is_true(store2:renew_lease(v3.accountKey, v3.entryId, 344).ok)
+    -- readsUsed=6/6，k2 的 nextDue=360（恰等于窗边界 360）；t=346 触发 v3 离场，prerequisite 须等 14s 到 360。
+    clock2.now = 346
+    local k2Key = profile_schema.build_storage_key(k2.accountKey, constants.ACTOR_KINDS.PLAYER)
+    backend:queue_update_fault(k2Key, { kind = "before_transform_error", message = "transient_edge_error" })
+    local settled3
+    bridge2:schedule_leave_save({
+      accountKey = v3.accountKey,
+      entryId = v3.entryId,
+      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+      prerequisite = {
+        accountKey = k2.accountKey,
+        entryId = k2.entryId,
+        write = function(now)
+          local r = store2:apply_account_mutation({
+            accountKey = k2.accountKey,
+            entryId = k2.entryId,
+            opId = "clue-v3",
+            opType = "register_kill_clue",
+            mutator = progress(1),
+          }, now)
+          if not r.ok then return profile_store.failure_receipt("clue-v3", r) end
+        end,
+      },
+    }, function(res) settled3 = res end)
+    drain2(420)
+    assert.is_true(settled3 and settled3.ok, tostring(settled3 and settled3.reason))
+    assert.are.equal(0, #store2:list_unresolved_saves())
   end)
 end)

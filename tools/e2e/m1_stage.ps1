@@ -83,7 +83,8 @@ end
 }
 
 function Install-M1Build([string]$Source, [switch]$Restore) {
-  $map = Confirm-M1Editor -AllowDirty:$Restore
+  $isRestore = $Restore -or ([IO.Path]::GetFullPath($Source).TrimEnd('\', '/') -ieq [IO.Path]::GetFullPath($repo).TrimEnd('\', '/'))
+  $map = Confirm-M1Editor -AllowDirty:$isRestore
   if ($map -cne $suite.map) { throw "地图切换为 $map" }
   Push-Location -LiteralPath $Source
   try {
@@ -101,6 +102,6 @@ function Install-M1Build([string]$Source, [switch]$Restore) {
   } finally {
     Pop-Location
   }
-  if ((Confirm-M1Editor -AllowDirty:(-not $Restore)) -cne $map) { throw "部署后地图编号变化" }
+  if ((Confirm-M1Editor -AllowDirty:(-not $isRestore)) -cne $map) { throw "部署后地图编号变化" }
   return [ordered]@{ map = $map; plan = $changes; editor_verified = $true }
 }

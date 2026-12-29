@@ -1317,6 +1317,7 @@ describe("样板负载 PC 探针", function()
       if state.redepartures > 0 and nonEastRespawned then break end
     end
     local after = read()
+    assert.is_true(nonEastRespawned, "四港测试应真实覆盖非东港船复活过程")
     assert.is_true(after.redepartures > 0, "四港复活机器人应按各自所在港口出港")
     probe.stop()
     bus:flush_tasks()

@@ -147,7 +147,7 @@ local function resume_battle(boat, index, at)
     local east = position.x > harbor.center.x
     local north = position.z > harbor.center.z or position.z == harbor.center.z and index % 2 == 0
     local gate = harbor.gates[east and (north and 2 or 3) or (north and 1 or 4)]
-    boat.gate = { x = (gate.a.x + gate.b.x) / 2, z = (gate.a.z + gate.b.z) / 2 }
+    boat.gate = geometry.gate_center(gate)
   end
   if not boat.gate or at < boat.refresh then return end
   local harbor = boat.harbor or reg.harbor
