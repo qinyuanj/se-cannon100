@@ -150,8 +150,12 @@ function Methods:request_activity(action)
 end
 
 function Methods:receive_activity(msg)
-    if msg.requestId and msg.requestId ~= self.activityId then return end
-    if msg.requestId then self.claiming, self.activityId = false, nil end
+    if msg.requestId then
+        if msg.requestId ~= self.activityId then return end
+        self.claiming, self.activityId = false, nil
+    elseif self.activityVersion and msg.version <= self.activityVersion then
+        return
+    end
     if not self.activityVersion or msg.version > self.activityVersion then
         self.activityVersion = msg.version
         self.activityModel = activity_view.build(msg.state, msg.runtimeCtx)
@@ -180,57 +184,82 @@ function Methods:show_top(rows, playerId)
     end
 end
 
+function Methods:reset_scope(snapshot)
+    self.entryId, self.epoch = snapshot.entryId, snapshot.connectionEpoch
+    self.requests = {}
+    self.banner:reset()
+    self.claiming, self.activityId, self.activityModel, self.activityVersion = false, nil, nil, nil
+    self.activity:render()
+    self:show_top({})
+end
+
 function Methods:sync(runtime, snapshot)
     if not snapshot then return end
     self.runtime, self.snapshot = runtime, snapshot
     if self.entryId ~= snapshot.entryId or self.epoch ~= snapshot.connectionEpoch then
-        self.entryId, self.epoch = snapshot.entryId, snapshot.connectionEpoch
-        self.requests = {}
-        self.banner:reset()
-        self.claiming, self.activityId, self.activityModel, self.activityVersion = false, nil, nil, nil
-        self.activity:render()
-        self:show_top({})
+        self:reset_scope(snapshot)
     end
     self.ready = self.protocol and self.entryId and self.epoch
         and snapshot.recoveryStatus == constants.RECOVERY_STATUS.READY
-    if self.ready and not self.requests.hud then self:request("hud") end
+    if not self.ready or self.requests.hud then return end
+    self:request("hud")
+    if self.stats.root.Visible then
+        local model = self.stats.model
+        self.stats:select(model.mode, model.requestedTabId or model.tabId)
+    elseif self.activity.root.Visible then
+        self:request_activity("refresh")
+    end
+end
+
+local function apply_rows(current, msg)
+    local rows = {}
+    if msg.baseVersion then
+        for i = 1, msg.totalCount do rows[i] = current.rows[i] end
+    end
+    for _, row in ipairs(msg.rows) do rows[row.rank] = row end
+    current.version, current.rows = msg.version, rows
+    return rows
+end
+
+local function matches_request(current, msg)
+    return current and current.id == msg.requestId and current.tabId == (msg.requestedTabId or msg.tabId)
+end
+
+local function apply_live(self, current, msg)
+    if current.version and current.version >= msg.version then return end
+    if msg.baseVersion and msg.baseVersion ~= current.version then
+        self:request(msg.mode, msg.mode == "realtime" and msg.tabId or nil)
+        return
+    end
+    local rows = apply_rows(current, msg)
+    if msg.mode == "hud" then
+        self:show_top(rows, msg.selfPlayerId)
+    else
+        self.stats:render(stats_view.build_realtime({ tabId = msg.tabId, rows = rows, selfPlayerId = msg.selfPlayerId }))
+    end
+end
+
+function Methods:receive_stats(msg)
+    local current = self.requests[msg.mode]
+    if not matches_request(current, msg) then return end
+    if msg.mode == "history" then
+        self.requests.history = nil
+        self.stats:render(stats_view.build_history(msg), msg.reason and "历史榜暂不可用，请重试" or nil)
+        return
+    end
+    apply_live(self, current, msg)
 end
 
 function Methods:receive(msg)
     if not self.ready or not self.protocol.valid_message(msg, self.snapshot) then return false end
     if msg.type == "kill_broadcast" then
         self.banner:receive(msg.events)
-        return true
-    end
-    if msg.type == "activity_sync" then
+    elseif msg.type == "activity_sync" then
         self:receive_activity(msg)
-        return true
-    end
-    if msg.type ~= "stats_sync" then return false end
-    local current = self.requests[msg.mode]
-    if not current or current.id ~= msg.requestId or current.tabId ~= (msg.requestedTabId or msg.tabId) then
-        return true
-    end
-    if msg.mode == "history" then
-        self.requests.history = nil
-        self.stats:render(stats_view.build_history(msg), msg.reason and "历史榜暂不可用，请重试" or nil)
-        return true
-    end
-    if current.version and current.version >= msg.version then return true end
-    local rows = {}
-    if msg.baseVersion then
-        if msg.baseVersion ~= current.version then
-            self:request(msg.mode, msg.mode == "realtime" and msg.tabId or nil)
-            return true
-        end
-        for i = 1, msg.totalCount do rows[i] = current.rows[i] end
-    end
-    for _, row in ipairs(msg.rows) do rows[row.rank] = row end
-    current.version, current.rows = msg.version, rows
-    if msg.mode == "hud" then
-        self:show_top(rows, msg.selfPlayerId)
+    elseif msg.type == "stats_sync" then
+        self:receive_stats(msg)
     else
-        self.stats:render(stats_view.build_realtime({ tabId = msg.tabId, rows = rows, selfPlayerId = msg.selfPlayerId }))
+        return false
     end
     return true
 end

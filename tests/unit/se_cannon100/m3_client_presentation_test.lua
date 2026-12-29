@@ -595,4 +595,90 @@ describe("M3 客户端表现", function()
     assert.are.equal(0, s.remote.OnClientEvent:listener_count())
     assert.are.equal(0, s.services.RunService.Heartbeat:listener_count())
   end)
+
+  it("重连只重订一次已打开的统计页，缺增量基线重请，同代迟到包不能抹掉失败提示", function()
+    local s = scene.start()
+    node(s, "btn_entryStats").OnClicked:Fire()
+    node(s, "btn_statsTab_3").OnClicked:Fire()
+    local before = last_request(s, "realtime")
+    assert.are.equal("kills", before.tabId)
+    s.snapshot.connectionEpoch = 2
+    s:apply()
+    local after = last_request(s, "realtime")
+    assert.are.equal(2, after.connectionEpoch)
+    assert.are.equal("kills", after.tabId)
+    assert.are_not.equal(before.requestId, after.requestId)
+    local count = #s.messages
+    s:apply()
+    assert.are.equal(count, #s.messages)
+    deliver(s, {
+      type = "stats_sync", mode = "realtime", requestId = after.requestId, tabId = "kills",
+      selfPlayerId = "one", version = 5, baseVersion = 3, totalCount = 0, rows = {},
+    })
+    local retry = last_request(s, "realtime")
+    assert.are_not.equal(after.requestId, retry.requestId)
+    assert.are.equal("kills", retry.tabId)
+    node(s, "btn_statsModeHistory").OnClicked:Fire()
+    node(s, "btn_statsTab_2").OnClicked:Fire()
+    s.snapshot.connectionEpoch = 3
+    s:apply()
+    local query = last_request(s, "history")
+    assert.are.equal(3, query.connectionEpoch)
+    assert.are.equal("net_kills", query.tabId)
+    local msg = {
+      type = "stats_sync", mode = "history", requestId = query.requestId, requestedTabId = query.tabId,
+      selfPlayerId = "one", contributionVerified = false,
+      entriesByBoard = { net_kills = {} }, reason = "history_unavailable",
+    }
+    deliver(s, msg)
+    msg.reason = nil
+    deliver(s, msg)
+    assert.matches("暂不可用", node(s, "label_statsFallbackNotice").Text)
+    s.runtime:stop()
+  end)
+
+  it("活动推送与领取回执分别按版本和请求号核对，旧包不能解锁或清掉失败提示，重连清进度再查", function()
+    local s = scene.start()
+    node(s, "btn_entryActivity").OnClicked:Fire()
+    local first = node(s, "btn_signInDay_1")
+    local notice = node(s, "label_activityNotice")
+    local function update(version, id, reason)
+      deliver(s, {
+        type = "activity_sync", version = version, requestId = id, reason = reason,
+        state = {
+          wallet = { diamonds = 6800, beri = 0 }, signIn = { claimedDays = 0, claimedToday = false },
+          dailyShare = { claimedCount = 0, claimedToday = false },
+          permanentTasks = { claimed = {}, pendingVerification = {} },
+          invite = { highestObservedCount = 0, claimedThresholds = {} },
+          fanClub = { claimedHighestLevel = 0, highestObservedLevel = 0 },
+        },
+        runtimeCtx = { shareStatsReady = true, isInFanClub = false, fanClubLevel = 0 },
+      })
+    end
+    update(1, last_request(s, "refresh").requestId)
+    assert.matches("已够", node(s, "label_skinGoalHint").Text)
+    assert.is_true(first.TouchEnabled)
+    first.OnClicked:Fire()
+    local claim = last_request(s, "sign_in")
+    update(2)
+    update(3, "过期请求")
+    assert.are.equal("领取中", first.ButtonText)
+    assert.is_false(first.TouchEnabled)
+    update(2, claim.requestId, "retry")
+    assert.is_true(first.TouchEnabled)
+    assert.matches("失败", notice.Text)
+    update(1)
+    assert.matches("失败", notice.Text)
+    node(s, "btn_activityRefresh").OnClicked:Fire()
+    update(2, last_request(s, "refresh").requestId)
+    assert.are.equal("", notice.Text)
+    s.snapshot.connectionEpoch = 2
+    s:apply()
+    assert.are.equal(2, last_request(s, "refresh").connectionEpoch)
+    assert.are.equal("同步中", first.ButtonText)
+    assert.is_false(first.TouchEnabled)
+    update(1)
+    assert.is_true(first.TouchEnabled)
+    s.runtime:stop()
+  end)
 end)

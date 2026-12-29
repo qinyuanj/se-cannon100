@@ -28,59 +28,80 @@ local function fill(labels, row)
     end
 end
 
-function Methods:render(model, notice)
-    ---@type HudWidgets
-    local ui = self.ui
-    self.model = model
+local function tab_label(tab)
+    if tab.badgeText then return tab.label .. " · " .. tab.badgeText end
+    return tab.label
+end
+
+local function render_tabs(self, model)
+    local colors = self.ui.colors
+    local active, other = colors.ACCENT_BLUE, colors.BORDER_STEEL
     local history = model.mode == "history"
-    local active, other = ui.colors.ACCENT_BLUE, ui.colors.BORDER_STEEL
     self.live.ButtonNormalColor = history and other or active
     self.history.ButtonNormalColor = history and active or other
     for i, button in ipairs(self.tabs) do
         local tab = model.tabs[i]
         button.Visible = tab ~= nil
         if tab then
-            button.ButtonText = tab.label .. (tab.badgeText and " · " .. tab.badgeText or "")
+            button.ButtonText = tab_label(tab)
             button.ButtonNormalColor = tab.active and active or other
         end
     end
-    self.notice.Text = notice or model.fallbackNotice or ""
-    self.notice.Visible = self.notice.Text ~= ""
+end
 
-    local columns = model.columns or {
+local function trim_rows(rows, count)
+    for index = #rows, count + 1, -1 do
+        remove(rows[index].root)
+        rows[index] = nil
+    end
+end
+
+local function prepare_columns(self, model)
+    if self.mode == model.mode then return end
+    ---@type HudWidgets
+    local ui = self.ui
+    trim_rows(self.rows, 0)
+    if self.header then
+        remove(self.header)
+        remove(self.pinned)
+    end
+    self.mode = model.mode
+    self.columns = model.columns or {
         { key = "rank", label = "排名" }, { key = "playerId", label = "玩家ID" },
         { key = "value", label = model.effectiveTabLabel },
     }
-    local widths = history and HISTORY_WIDTHS or REALTIME_WIDTHS
-    if self.mode ~= model.mode then
-        for _, row in ipairs(self.rows) do remove(row.root) end
-        self.rows = {}
-        if self.header then
-            remove(self.header)
-            remove(self.pinned)
-        end
-        self.header = ui:node(self.root, "EUILayout", "panel_statsHeader", 40, 174, ROW_WIDTH, ROW_HEIGHT)
-        self.headings = cells(ui, self.header, "statsHeader", columns, widths, ui.colors.TXT_SECONDARY)
-        self.pinned = ui:node(self.root, "EUILayout", "panel_statsPinnedSelf", 40, 744, ROW_WIDTH, ROW_HEIGHT)
-        self.selfLabels = cells(ui, self.pinned, "statsSelf", columns, widths, ui.colors.ACCENT_GOLD)
-        self.mode = model.mode
-    end
-    if history then self.headings.value.Text = model.effectiveTabLabel end
-    for index = #self.rows, #model.scrollRows + 1, -1 do
-        remove(self.rows[index].root)
-        self.rows[index] = nil
-    end
+    self.widths = model.mode == "history" and HISTORY_WIDTHS or REALTIME_WIDTHS
+    self.header = ui:node(self.root, "EUILayout", "panel_statsHeader", 40, 174, ROW_WIDTH, ROW_HEIGHT)
+    self.headings = cells(ui, self.header, "statsHeader", self.columns, self.widths, ui.colors.TXT_SECONDARY)
+    self.pinned = ui:node(self.root, "EUILayout", "panel_statsPinnedSelf", 40, 744, ROW_WIDTH, ROW_HEIGHT)
+    self.selfLabels = cells(ui, self.pinned, "statsSelf", self.columns, self.widths, ui.colors.ACCENT_GOLD)
+end
+
+local function render_rows(self, model)
+    ---@type HudWidgets
+    local ui = self.ui
+    trim_rows(self.rows, #model.scrollRows)
     for i, row in ipairs(model.scrollRows) do
         if not self.rows[i] then
             local root = ui:node(self.list, "EUIImage", "panel_statsRow_" .. i, 0, 0, ROW_WIDTH, ROW_HEIGHT, {
                 Color = i % 2 == 0 and ui.colors.BG_CARD or ui.colors.BG_PANEL,
             })
-            self.rows[i] = { root = root, labels = cells(ui, root, "statsRow_" .. i, columns, widths) }
+            self.rows[i] = { root = root, labels = cells(ui, root, "statsRow_" .. i, self.columns, self.widths) }
         end
         fill(self.rows[i].labels, row)
     end
     self.divider.Visible, self.pinned.Visible = model.hasSeparator, model.hasSeparator
     if model.pinnedSelfRow then fill(self.selfLabels, model.pinnedSelfRow) end
+end
+
+function Methods:render(model, notice)
+    self.model = model
+    render_tabs(self, model)
+    self.notice.Text = notice or model.fallbackNotice or ""
+    self.notice.Visible = self.notice.Text ~= ""
+    prepare_columns(self, model)
+    if model.mode == "history" then self.headings.value.Text = model.effectiveTabLabel end
+    render_rows(self, model)
 end
 
 function Methods:select(mode, tabId)

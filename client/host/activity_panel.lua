@@ -13,25 +13,31 @@ local function icon(ui, parent, item, x, y)
     return ui:node(parent, "EUIImage", "img_task_" .. item.id, x, y, 46, 46, { Image = uri })
 end
 
-function Methods:render(model, pending, reason)
-    local ready = model ~= nil
-    model = model or activity.build()
-    self.badge.Visible = ready and model.claimableCount > 0
-    self.badge.Text = tostring(model.claimableCount)
-    self.notice.Text = reason and "活动同步失败，请刷新重试" or (ready and "" or "正在同步活动")
-    self.claimDay = ready and not pending and model.signIn.nextDay or nil
-    for i, day in ipairs(model.signIn.days) do
+local function day_text(day, ready, pending)
+    if not ready then return "同步中" end
+    if pending and day.status == "claimable" then return "领取中" end
+    return day.statusLabel
+end
+
+local function render_days(self, signIn, ready, pending)
+    self.claimDay = ready and not pending and signIn.nextDay or nil
+    for i, day in ipairs(signIn.days) do
         local button = self.days[i]
         local available = i == self.claimDay
-        button.ButtonText = available and "可领取" or (ready and day.statusLabel or "同步中")
-        if pending and day.status == "claimable" then button.ButtonText = "领取中" end
+        button.ButtonText = day_text(day, ready, pending)
         button.ButtonNormalColor = available and self.ui.colors.ACCENT_BLUE or self.ui.colors.BORDER_STEEL
         set_enabled(button, available)
     end
+end
+
+local function render_tasks(self, model)
     self.share.ButtonText = model.dailyShare.statusLabel
     for i, task in ipairs(model.permanentTasks) do
         self.tasks[i].Text = task.statusLabel .. "  ·  " .. task.rewardText
     end
+end
+
+local function render_rewards(self, model)
     local invite, fan = model.invite, model.fanClub
     self.inviteNotice.Visible = not invite.shareStatsReady
     self.inviteNotice.Text = invite.syncNotice or ""
@@ -45,6 +51,17 @@ function Methods:render(model, pending, reason)
     local goal = model.skinGoal
     self.goal.Text = goal.canAfford and "钻石已够购买入门皮肤"
         or "距入门皮肤还差 " .. currency.format_diamond(goal.shortfallDiamonds)
+end
+
+function Methods:render(model, pending, reason)
+    local ready = model ~= nil
+    model = model or activity.build()
+    self.badge.Visible = ready and model.claimableCount > 0
+    self.badge.Text = tostring(model.claimableCount)
+    self.notice.Text = reason and "活动同步失败，请刷新重试" or (ready and "" or "正在同步活动")
+    render_days(self, model.signIn, ready, pending)
+    render_tasks(self, model)
+    render_rewards(self, model)
 end
 
 function activity_panel.Init(ui, parent, badge, request, close)
