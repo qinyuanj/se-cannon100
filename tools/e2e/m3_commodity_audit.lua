@@ -27,11 +27,32 @@ if _ENV.editor then
   snapshot.commodities = read("GetCommodityList", {
     "Eid", "Price", "CurrencyType", "PurchaseLimit", "ConsumptionMode", "ActiveUse",
   })
-  return snapshot
+  -- 编辑器同步求值只稳定传回标量。把裁剪后的字符串、数字、布尔和列表编码为 JSON。
+  local function encode(value)
+    if type(value) == "string" then
+      return '"' .. value:gsub('[%c\\"]', function(c)
+        return string.format("\\u%04x", string.byte(c))
+      end) .. '"'
+    end
+    if type(value) ~= "table" then return tostring(value) end
+
+    local parts = {}
+    if #value > 0 then
+      for i, item in ipairs(value) do parts[i] = encode(item) end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+    for key, item in pairs(value) do
+      parts[#parts + 1] = encode(key) .. ":" .. encode(item)
+    end
+    if #parts == 0 then return "[]" end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return encode(snapshot)
 end
 
 local catalog = require("common.domain.commerce_catalog")
 local images = require("common.assets.custom_image_manifest")
+local json = require("dkjson")
 local audit = {}
 local COIN_PURCHASE = 1 -- EggyAPI 的 Enums.GoodsGetType.Coin
 
@@ -96,7 +117,7 @@ local function check_item(errors, item, product, commodity, proof)
   expect("BuyCoinId", product.BuyCoinId == proof.coinIds[item.currency])
   expect("BuyCoinNum", product.BuyCoinNum == item.price)
   expect("Discount", product.Discount == 1)
-  expect("CurrencyType", commodity.CurrencyType == item.currencyCode)
+  expect("CurrencyType", commodity.CurrencyType == proof.commodityCurrencies[item.currency])
   expect("Price", commodity.Price == item.price)
   expect("Goods.PurchaseLimit", product.PurchaseLimit == item.permanentLimit)
   expect("Commodity.PurchaseLimit", commodity.PurchaseLimit == item.permanentLimit)
@@ -115,13 +136,21 @@ local function check_item(errors, item, product, commodity, proof)
   if #errors == before then return info end
 end
 
+local function decode(text)
+  local data, pos, err = json.decode(text, 1, json.null)
+  if err or text:find("%S", pos) then return nil end
+  return data
+end
+
 function audit.check(reply, proof)
   if type(reply) ~= "table" or reply.success ~= true or reply.execution_mode ~= "sync_eval"
-    or reply.result_truncated or type(reply.result) ~= "table" or reply.result.errors then
+    or reply.result_truncated then
     return blocked("receipt")
   end
 
   local snapshot = reply.result
+  if type(snapshot) == "string" then snapshot = decode(snapshot) end
+  if type(snapshot) ~= "table" or snapshot.errors then return blocked("receipt") end
   local goods = index_by(snapshot.goods, "RawId")
   if not goods then return blocked("goods") end
   local commodities = index_by(snapshot.commodities, "Eid")
@@ -130,11 +159,13 @@ function audit.check(reply, proof)
     return blocked("bindings")
   end
 
-  -- 编辑态 BuyCoinId 是支付货币 ID，公开合同未声明它与 CurrencyType 枚举同值。
-  local coins = proof.coinIds
-  if type(coins) ~= "table" or math.type(coins.GOLD) ~= "integer"
-    or math.type(coins.GALLERY) ~= "integer" or coins.GOLD == coins.GALLERY then
-    return blocked("coinIds")
+  -- 同一 Eid 切换币种后读到的是编辑态货币 ID，两份列表分别按已核实的凭据校验。
+  for _, field in ipairs({ "coinIds", "commodityCurrencies" }) do
+    local coins = proof[field]
+    if type(coins) ~= "table" or math.type(coins.GOLD) ~= "integer"
+      or math.type(coins.GALLERY) ~= "integer" or coins.GOLD == coins.GALLERY then
+      return blocked(field)
+    end
   end
 
   if math.type(proof.permanentLimitType) ~= "integer" then return blocked("permanentLimitType") end
@@ -166,16 +197,12 @@ end
 
 if ... == "tools.e2e.m3_commodity_audit" then return audit end
 
-local json = require("dkjson")
 local seam = require("tools.seam")
 
 local function read_json(path)
   local content = seam.read_file(path)
   if not content then return nil end
-  local text = seam.strip_utf8_bom(content)
-  local data, pos, err = json.decode(text, 1, json.null)
-  if err or text:find("%S", pos) then return nil end
-  return data
+  return decode(seam.strip_utf8_bom(content))
 end
 
 if #arg ~= 2 then

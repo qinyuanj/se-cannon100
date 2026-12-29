@@ -1,14 +1,23 @@
 local script = "tools/e2e/m3_commodity_audit.lua"
 
-local function read_editor(service)
+local json = require("dkjson")
+
+local function editor_result(service)
   local editor = {
     GetService = function(_, name)
       assert.are.equal("CommodityService", name)
       return service
     end,
   }
-  local env = { editor = editor, pcall = pcall, type = type, pairs = pairs, ipairs = ipairs }
+  local env = { editor = editor, pcall = pcall, type = type, pairs = pairs, ipairs = ipairs,
+    string = string, table = table, tostring = tostring, error = error }
   return assert(loadfile(script, "t", env))()
+end
+
+local function read_editor(service)
+  local text = editor_result(service)
+  assert.is_string(text)
+  return (json.decode(text))
 end
 
 describe("M3 商业化编辑态回读", function()
@@ -39,7 +48,10 @@ local fixture = require("tests.support.commodity_fixture")
 local function full_receipt()
   -- 用旧目录的独立夹具构建编辑态返回值。币种 ID 和限购周期仅为本用例的对照数据。
   local source, runtime = fixture.shop_catalog()
-  local proof = { bindings = {}, coinIds = { GOLD = 81, GALLERY = 82 }, permanentLimitType = 7 }
+  local proof = {
+    bindings = {}, coinIds = { GOLD = 81, GALLERY = 82 },
+    commodityCurrencies = { GOLD = 91, GALLERY = 92 }, permanentLimitType = 7,
+  }
   local goods, commodities, rows = {}, {}, {}
   for _, id in ipairs(core.ORDERED_BUSINESS_IDS) do
     local item = core.get_default_item(id)
@@ -55,7 +67,7 @@ local function full_receipt()
       Icon = icon and icon.assetUri, Visible = true, ShowInMall = false, Status = 0,
     }
     table.insert(commodities, 1, {
-      Eid = binding.commodityId, Price = item.price, CurrencyType = item.currencyCode,
+      Eid = binding.commodityId, Price = item.price, CurrencyType = proof.commodityCurrencies[item.currency],
       PurchaseLimit = item.permanentLimit, ConsumptionMode = item.consumptionMode, ActiveUse = false,
     })
     rows[id] = { goods = goods[#goods], commodity = commodities[1] }
@@ -164,7 +176,8 @@ describe("M3 商品绑定候选表", function()
       { pack.goods, "Discount", 0.58 },
       { pack.goods, "BuyCoinId", proof.coinIds.GALLERY },
       { pack.goods, "GetType", 2 },
-      { pack.commodity, "CurrencyType", 0 },
+      { pack.commodity, "CurrencyType", proof.coinIds.GOLD },
+      { pack.commodity, "CurrencyType", catalog.CURRENCY_TYPES.GOLD },
       { pack.commodity, "Price", 87 },
     }) do
       local row, field, bad = table.unpack(mismatch)
@@ -173,6 +186,12 @@ describe("M3 商品绑定候选表", function()
       rejected(reply, proof, "diamond_3000." .. field)
       row[field] = original
     end
+    local currencies = proof.commodityCurrencies
+    proof.commodityCurrencies = nil
+    rejected(reply, proof, "commodityCurrencies")
+    proof.commodityCurrencies = { GOLD = currencies.GOLD, GALLERY = currencies.GOLD }
+    rejected(reply, proof, "commodityCurrencies")
+    proof.commodityCurrencies = currencies
     proof.coinIds.GOLD = proof.coinIds.GALLERY
     rejected(reply, proof, "coinIds")
     proof.coinIds = nil
@@ -222,17 +241,17 @@ describe("M3 商品绑定候选表", function()
   end)
 
   it("命令行从两份离线 JSON 输出审计报告，截断时非零退出且无绑定", function()
-    local json = require("dkjson")
     local fs = require("tests.support.fs_fixture")
     local seam = require("tools.seam")
     local interpreter = require("tests.support.interpreter")
     local reply, proof = full_receipt()
     local snapshot = reply.result
-    reply.result = read_editor({
+    reply.result = editor_result({
       GetGoodsList = function() return snapshot.goods end,
       GetCommodityList = function() return snapshot.commodities end,
     })
-    assert.is_nil(reply.result.goods[1].Name)
+    assert.is_string(reply.result)
+    assert.is_nil(json.decode(reply.result).goods[1].Name)
     assert.are.equal("同名", snapshot.goods[1].Name)
     local dir = fs.temp_dir()
     local ok, err = pcall(function()
