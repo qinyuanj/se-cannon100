@@ -2,6 +2,9 @@ local sea_map = require("common.domain.sea_map")
 local route_config = require("common.domain.route_config")
 local verify = {}
 local GATE_HALF_SWEEP_METERS = 12
+local GODLIKE_STREAK = require("common.domain.bounty_rules").GODLIKE_STREAK
+local CLIENT_TIMEOUT_SECONDS = 120
+local HULL_INTERVAL_SECONDS = 0.2
 
 local function offset(origin, toward, meters)
   local dx, dz = toward.x - origin.x, toward.z - origin.z
@@ -29,15 +32,210 @@ local function approach(route, harbor)
   }
 end
 
-function verify.plan()
-  local scene = sea_map.get_scene()
-  local routes, gates = {}, {}
+local function hull_cases()
+  local states = {}
+  for _, scaled in ipairs({ false, true }) do
+    for tier = 1, 7 do
+      for index = 0, 10 do
+        local skin = index == 0 and "" or ("skin_%02d"):format(index)
+        local id = ("t%d_%s_%s"):format(tier, skin == "" and "base" or skin, scaled and "tenkill" or "normal")
+        states[#states + 1] = { id = id, tier = tier, skin = skin, scaled = scaled }
+      end
+    end
+  end
+  return states
+end
+
+local function image_keys()
+  local names = {}
+  for key in pairs(require("common.assets.custom_image_manifest")) do names[#names + 1] = key end
+  table.sort(names)
+  assert(#names == 32, "image_count")
+  return names
+end
+
+local function routes_for(scene)
+  local routes = {}
   for index, route in ipairs(scene.routes) do
     routes[index] = approach(route, scene.harborByDir[route.harborDir])
   end
+  assert(#routes == 20 and #scene.gates == 16, "五岛四港航线或门缺失")
+  return routes
+end
+
+function verify.plan()
+  local scene = sea_map.get_scene()
+  local gates = {}
   for index, gate in ipairs(scene.gates) do gates[index] = gate.name end
-  assert(#routes == 20 and #gates == 16, "五岛四港航线或门缺失")
-  return { phase = "plan", all_passed = false, routes = routes, gates = gates }
+  return {
+    phase = "plan", all_passed = false, routes = routes_for(scene), gates = gates,
+    hulls = hull_cases(), images = image_keys(),
+  }
+end
+
+local function sweep(emit)
+  local scene = sea_map.get_scene()
+  local routes = routes_for(scene)
+  local physics = game:GetService("PhysicsService")
+  local world = game:GetService("World")
+  local radius = require("common.domain.ship_stats").hull(7, GODLIKE_STREAK).radius
+  local params = RaycastParams.New()
+  params.FilterType = Enums.RaycastFilterType.Include
+  local terrain = {}
+  local function point(p) return Vector3.New(p.x, scene.sea.y, p.z) end
+  for _, island in ipairs(scene.islands) do
+    terrain[#terrain + 1] = assert(world:FindFirstChild(island.name), island.name)
+  end
+  for _, harbor in ipairs(scene.harbors) do
+    local root = assert(world:FindFirstChild(harbor.id), harbor.id)
+    terrain[#terrain + 1] = root
+    params.FilterDescendantsInstances = { root }
+    local center = point(harbor.center)
+    local reef = Vector3.New(0, 0, sea_map.HARBOR_HALF_EXTENT)
+    assert(physics:Spherecast(center, radius, reef, params), "reef_" .. harbor.id)
+    for _, gate in ipairs(harbor.gates) do
+      assert(root:FindFirstChild(gate.name), gate.name)
+      local a, b = point(gate.a), point(gate.b)
+      local middle, edge = (a + b) * 0.5, b - a
+      local normal = middle - center
+      local half = normal * (GATE_HALF_SWEEP_METERS / normal.Magnitude)
+      local function lane(distance)
+        local start = middle - half + edge * (distance / edge.Magnitude)
+        return physics:Spherecast(start, radius, half * 2, params) and "hit" or "clear"
+      end
+      assert(lane(0) == "clear", gate.name)
+      -- #75 门洞的投影介于双受击盒和双扫球宽度之间，偏移道留给双船实过裁定。
+      emit(gate.name .. " left=" .. lane(-radius) .. " right=" .. lane(radius))
+    end
+  end
+  params.FilterDescendantsInstances = terrain
+  for _, route in ipairs(routes) do
+    for index = 2, #route.points do
+      local start = point(route.points[index - 1])
+      local delta = point(route.points[index]) - start
+      assert(not physics:Spherecast(start, radius, delta, params), route.id .. "_" .. index)
+    end
+    emit(route.id)
+  end
+end
+
+local function player_session(main, scope)
+  assert(scope:match("^m1_contest_m3[a-z0-9]+$") and main.profileBridge.isolation.testScope == scope, "scope")
+  local player
+  for _, actor in pairs(main.runtime.registry.sessionsByAccount) do
+    if actor.actorKind == "player" then
+      assert(not player, "multiple_players")
+      player = actor
+    end
+  end
+  assert(player and player.state == "active" and player.recoveryStatus == "ready", "player_not_ready")
+  return player
+end
+
+local function check_hull(hull, spec)
+  local manifest = require("common.assets.migrated_manifest")
+  local stats = require("common.domain.ship_stats")
+  local base = "ship_lv" .. spec.tier
+  local key = spec.skin == "" and base or spec.skin
+  local from = key == base and "skin_01" or base
+  local receipt = hull(spec.tier, spec.skin, spec.scaled, spec.scaled and "down" or "up",
+    from, manifest.get_entry(key).prefabUri, stats.cannon_count(spec.tier), stats.torpedo_count(spec.tier), spec.id)
+  assert(receipt:match("^M2_HULL ok=true case=(%S+)") == spec.id and receipt:match(" residual=0 cleanup=ok$"), receipt)
+end
+
+local function load_images(listen, log)
+  local catalog = require("common.assets.official_catalog")
+  local images = require("common.assets.custom_image_manifest")
+  local aliases = require("data.CustomAsset").image
+  local assets = game:GetService("AssetService")
+  local pending, uris = {}, {}
+  for _, key in ipairs(image_keys()) do
+    local uri = catalog.icon_uri(key, aliases)
+    assert(uri == images[key] and uri:match("^custom://.+") and not pending[uri], key)
+    pending[uri] = key
+    uris[#uris + 1] = uri
+  end
+  listen(assets.AssetLoaded, function(uri)
+    if pending[uri] then
+      log("CASE", "id=" .. pending[uri])
+      pending[uri] = nil
+    end
+  end)
+  listen(assets.AssetFetchFailed, function(uri)
+    assert(not pending[uri], pending[uri])
+  end)
+  -- PreloadAsync 未约定各平台的 status 取值，成功证据只认逐 URI 的 AssetLoaded。
+  assets:PreloadAsync(uris, function() end)
+  return pending
+end
+
+local function check_client(main, run, hull, log, listen, finish)
+  local sync = main.runtime.syncState
+  local snapshot = sync.currentSnapshot
+  assert(sync.recoveryStatus == "ready" and snapshot, "sync_not_ready")
+  log("CASE", "id=ready entry=" .. snapshot.entryId .. " voyage=" .. snapshot.voyageId)
+  local pending = load_images(listen, log)
+  local states = hull_cases()
+  local index, elapsed, nextHullAt = 1, 0, 0
+  listen(run.Heartbeat, function(dt)
+    elapsed = elapsed + dt
+    assert(elapsed <= CLIENT_TIMEOUT_SECONDS, "client_timeout")
+    local current = sync.currentSnapshot
+    assert(sync.recoveryStatus == "ready" and current
+      and current.entryId == snapshot.entryId and current.voyageId == snapshot.voyageId, "voyage_changed")
+    local spec = states[index]
+    if spec and elapsed >= nextHullAt then
+      nextHullAt = elapsed + HULL_INTERVAL_SECONDS
+      check_hull(hull, spec)
+      log("CASE", "id=" .. spec.id)
+      index = index + 1
+    end
+    if index > #states and not next(pending) then finish(true) end
+  end)
+end
+
+function verify.start(side, scope, parent, hull)
+  local run = game:GetService("RunService")
+  assert(run:IsStudio() and ((side == "server" and run:IsServer()) or (side == "client" and run:IsClient())), "仅限 Studio 对应端")
+  local main = require(side == "server" and "server.main" or "client.main")
+  local banner = main.runtime.banner
+  assert(banner.side == side and type(banner.runId) == "string" and banner.runId:match("^%S+$"), "runtime_banner")
+  local function log(event, detail)
+    print(("[TEST][E2E] %s suite=m3_preflight parent=%s realm=%s run=%s %s"):format(
+      event, parent, side, banner.runId, detail))
+  end
+  local connections, done = {}, false
+  local function finish(ok)
+    if done then return end
+    done = true
+    for _, connection in ipairs(connections) do
+      if not pcall(connection.Disconnect, connection) then ok = false end
+    end
+    log("RESULT", ok and "status=PASS" or "status=FAIL")
+  end
+  local function listen(signal, callback)
+    if done then return end
+    connections[#connections + 1] = signal:Connect(function(...)
+      if done then return end
+      local ok, reason = pcall(callback, ...)
+      if not ok then
+        finish(false)
+        error(reason)
+      end
+    end)
+  end
+  log("BEGIN", "build=" .. banner.buildTag .. " protocol=" .. banner.protocolVersion)
+  local ok, reason = pcall(function()
+    if side == "client" then return check_client(main, run, hull, log, listen, finish) end
+    local player = player_session(main, scope)
+    log("CASE", "id=ready entry=" .. player.entryId .. " voyage=" .. player.voyageId)
+    sweep(function(id) log("CASE", "id=" .. id) end)
+    finish(true)
+  end)
+  if not ok then
+    finish(false)
+    error(reason)
+  end
 end
 
 return verify
