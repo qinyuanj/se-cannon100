@@ -10,7 +10,6 @@ local EffectBuilder = {}
 ---@class Spoke.EffectBuilder
 ---@field package _add_dynamic fun(signal: Spoke.Subscribable<any>)
 ---@field package _s Spoke.EpochBuilderInternal
----@field package _tracker Spoke.DependencyTracker?
 local methods = EffectBuilder --[[@as table]]
 methods.__index = methods
 
@@ -39,7 +38,7 @@ end
 
 local collect_triggers = Computation._collect_triggers
 
----@param add_dynamic? fun(signal: Spoke.Subscribable<any>)
+---@param add_dynamic fun(signal: Spoke.Subscribable<any>)
 ---@param epoch_builder Spoke.EpochBuilder
 ---@param tracker? Spoke.DependencyTracker
 ---@return Spoke.EffectBuilder
@@ -51,23 +50,14 @@ function EffectBuilder.new(add_dynamic, epoch_builder, tracker)
   }, methods)
 end
 
----@param owner Spoke.Computation
----@param tick Spoke.EpochBuilder
+---@param epoch_builder Spoke.EpochBuilder
+---@param tracker Spoke.DependencyTracker
 ---@return Spoke.EffectBuilder
-function EffectBuilder.for_tick(owner, tick)
-  local epoch = owner --[[@as Spoke.EpochInternal]]
-  if epoch._tick_builder ~= tick then
-    return EffectBuilder.new(nil, tick, owner._tracker)
-  end
-  local builder = owner._effect_builder
-  if builder == nil then
-    builder = EffectBuilder.new(nil, tick, owner._tracker)
-    owner._effect_builder = builder
-  else
-    builder._s = tick --[[@as Spoke.EpochBuilderInternal]]
-    builder._tracker = owner._tracker
-  end
-  return builder
+function EffectBuilder.for_tick(epoch_builder, tracker)
+  return setmetatable({
+    _s = epoch_builder,
+    _tracker = tracker,
+  }, methods)
 end
 
 ---@generic T
@@ -259,15 +249,8 @@ end
 ---@param owner Spoke.EpochInternal
 ---@param frame Spoke.FrameHandle
 ---@param tracker Spoke.DependencyTracker
----@param reuse? table
 ---@return Spoke.MemoBuilder
-function MemoBuilder.for_tick(owner, frame, tracker, reuse)
-  if reuse ~= nil then
-    reuse._frame_handle = frame
-    reuse._active = true
-    reuse._tracker = tracker
-    return reuse
-  end
+function MemoBuilder.for_tick(owner, frame, tracker)
   return setmetatable({
     _owner = owner,
     _frame_handle = frame,

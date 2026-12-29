@@ -153,7 +153,7 @@ lua tools/cli.lua worktree-init
 ## 目录
 
 - `client/`、`server/`：客户端与服务端入口及分层代码——`rules/` 存放扁平组织的零引擎依赖纯 Lua 规则与视图投影，`host/` 与 `main.lua` 为轻薄的 SE 引擎适配与组合根。
-- `common/`：三端共享纯 Lua，按单向依赖分为 `common/assets/` 与 `common/core/`（L0 零出度基座）、`common/domain/`（L1 领域模型与海域几何）、`common/protocol/`（L2 双端消息契约）；`common/packages/spoke/` 是上游 `spoke` 提交 `0538aeb09c608bc9944808d8cfb98fcfc32ec4a1`（短写 `0538aeb`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
+- `common/`：三端共享纯 Lua，按单向依赖分为 `common/assets/` 与 `common/core/`（L0 零出度基座）、`common/domain/`（L1 领域模型与海域几何）、`common/protocol/`（L2 双端消息契约）；`common/packages/spoke/` 是上游 `spoke` 提交 `dacaae8c5143f763a03af85d22b4f9c4df1f3a01`（短写 `dacaae8`）的只读镜像，共 35 个文件，逐文件校验见 `docs/spoke_vendor_manifest.json`。只经 `common.packages.spoke.api` 导入，不深层引用内部模块。
 - `tools/arch_policy/`：可执行架构契约单一真源（`levels.edn` 与 `policy.json`），驱动仓库根 `policy.edn` 投影校验、单向依赖、显式禁向与全父视图投影环守卫（决策见 `docs/adr/0008-clean-architecture-layering.md`）。
 - `data/`、`EggyAPI.lua`：本图绑定宿主回同步的数据与 API 存根；`EggyEditorAPI.lua` 可选且被 gitignore。
 - `tools/`：CLI 与工具；`tests/`：busted 测试；`docs/`：文档与 manifest；`.github/workflows/test.yml`：只读 CI。

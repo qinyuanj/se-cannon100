@@ -4,7 +4,7 @@ local EpochScheduling = require("common.packages.spoke.runtime.epoch_scheduling"
 ---@class Spoke.DependencyTracker: Spoke.DisposableTable
 ---@field private _schedule fun()
 ---@field private _static_handles table<integer, Spoke.SpokeHandle?>
----@field package _dyn_triggers table<integer, Spoke.Subscribable<any>?>
+---@field private _dyn_triggers table<integer, Spoke.Subscribable<any>?>
 ---@field private _dyn_handles table<integer, Spoke.SpokeHandle?>
 ---@field private _dyn_count integer
 ---@field private _slot_callbacks (fun())[]
@@ -190,8 +190,7 @@ end
 
 ---@class Spoke.Computation: Spoke.Epoch
 ---@field package _triggers Spoke.Subscribable<any>[]
----@field package _tracker Spoke.DependencyTracker
----@field package _effect_builder Spoke.EffectBuilder?
+---@field _tracker Spoke.DependencyTracker
 ---@field constructor fun(self: Spoke.Computation, triggers?: Spoke.TriggerList)
 ---@field on_run fun(self: Spoke.Computation, s: Spoke.EpochBuilder)
 ---@field protected _add_static_trigger fun(self: Spoke.Computation, trigger: Spoke.Subscribable<any>)
