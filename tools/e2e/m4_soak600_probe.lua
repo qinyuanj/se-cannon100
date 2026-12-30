@@ -704,6 +704,7 @@ local function tick(at)
       local session = reg.sessionsByAccount[boat.key]
       drive_boat(boat, session, at, 1)
     end
+    process_revive_queue(at)
     note_milestone(at)
     local allOut = stats.spawnedMain == ROBOT_COUNT and stats.departedMain == ROBOT_COUNT
     local allArrived = true
@@ -727,6 +728,7 @@ local function tick(at)
       local session = reg.sessionsByAccount[boat.key]
       drive_boat(boat, session, at, 1)
     end
+    process_revive_queue(at)
     if stats.enabled >= ROBOT_COUNT then
       batch.phase = "ready"
       readyAt = at
@@ -743,6 +745,7 @@ local function tick(at)
       local session = reg.sessionsByAccount[boat.key]
       drive_boat(boat, session, at, 1)
     end
+    process_revive_queue(at)
   elseif batch.phase == "soaking" then
     spawn_reserves(at)
     local elapsed = at - windowStart

@@ -730,25 +730,49 @@ try {
 
   Write-Host "[M4] 部署 M4 隔离档 scope=$scope"
   Set-M1Stage $script:stage $scope $false -FullTier -Persistent:$Persistent
-  # 宿主机兼容垫片（仅临时 stage）：当前 integration HEAD 的 boot_context.lua 使用全局 rawequal，
-  # 而 SE 服务端沙箱不暴露该全局，导致 server.main 加载即失败。这里只在临时 stage 副本中提供
-  # 等价的原始相等比较，不改动仓库文件，并在 summary.host_compat 中如实记录。
+  # 宿主机兼容垫片（仅临时 stage）：当前 integration HEAD 的 boot_context.lua 有两处 SE 宿主不兼容：
+  # 1) 使用全局 rawequal，而 Studio 服务端沙箱不暴露该全局，server.main 加载即失败；
+  # 2) safe_get_service / probe_host_identity / read_server_time 用 Lua 原生 type() 判断
+  #    table/userdata/function，而 SE 的 game/World/RunService 是自定义类型，导致 World 被判空、
+  #    spawn_points=0。
+  # 这里只在临时 stage 副本中补齐等价行为（原始相等比较 + 仅判 nil，后续调用仍在 pcall 内），
+  # 不改动仓库文件，并在 summary.host_compat 中如实记录。
   $bootContextPath = Join-Path $script:stage "server/host/boot_context.lua"
   if (Test-Path -LiteralPath $bootContextPath) {
     $bootContext = [IO.File]::ReadAllText($bootContextPath)
+    $shimFlags = [ordered]@{ rawequal_shim = $false; host_type_guard_shim = $false; scope = "temporary_stage_only" }
     if ($bootContext -match '\brawequal\(' -and $bootContext -notmatch 'M4_SOAK_HOST_COMPAT_RAWEQUAL') {
       $shim = "-- M4_SOAK_HOST_COMPAT_RAWEQUAL`nlocal rawequal = rawequal or function(first, second) return first == second end`n"
-      [IO.File]::WriteAllText($bootContextPath, $shim + $bootContext, [Text.UTF8Encoding]::new($false))
-      $script:report.host_compat = [ordered]@{
-        rawequal_shim = $true
-        scope = "temporary_stage_only"
-        reason = "SE Studio server sandbox lacks global rawequal used by server/host/boot_context.lua at HEAD"
-      }
-    } else {
-      $script:report.host_compat = [ordered]@{
-        rawequal_shim = $false
-      }
+      $bootContext = $shim + $bootContext
+      $shimFlags.rawequal_shim = $true
     }
+    $guardOne = "  if type(gameObject) ~= `"table`" and type(gameObject) ~= `"userdata`" then`n    return nil`n  end"
+    if ($bootContext.Contains($guardOne)) {
+      $bootContext = $bootContext.Replace($guardOne, "  if gameObject == nil then return nil end")
+      $shimFlags.host_type_guard_shim = $true
+    }
+    $bootContext = $bootContext.Replace(
+      'if runService == nil or type(runService.IsStudio) ~= "function" then',
+      'if runService == nil then')
+    $bootContext = $bootContext.Replace(
+      'if world == nil or type(world.GetServerTime) ~= "function" then',
+      'if world == nil then')
+    [IO.File]::WriteAllText($bootContextPath, $bootContext, [Text.UTF8Encoding]::new($false))
+    $shimFlags.reason = "SE Studio host lacks global rawequal and exposes custom userdata types that fail Lua type() guards in boot_context.lua at HEAD"
+    $script:report.host_compat = $shimFlags
+  }
+  # 关测开关兼容（仅临时 stage）：HEAD 起 DEFAULT_TEST_GATE_MODE 为 production，m3 时期的
+  # Set-M1Stage(..., $false) 不再打开 TEST_GATE_MODE，runtime:register_bot 会以 test_mode_disabled 拒绝。
+  # 这里与 Set-M1Stage 的 Join 分支一致地设为 "test"，但不注入 Join 分支的拦人等待机器人逻辑。
+  $stagedMainPath = Join-Path $script:stage "server/main.lua"
+  $stagedMain = [IO.File]::ReadAllText($stagedMainPath)
+  $defaultModeLine = 'local TEST_GATE_MODE = runtime.DEFAULT_TEST_GATE_MODE'
+  if ($stagedMain.Contains($defaultModeLine)) {
+    $stagedMain = $stagedMain.Replace($defaultModeLine, 'local TEST_GATE_MODE = "test"')
+    [IO.File]::WriteAllText($stagedMainPath, $stagedMain, [Text.UTF8Encoding]::new($false))
+    $script:report.host_compat.test_gate_shim = $true
+  } else {
+    $script:report.host_compat.test_gate_shim = $false
   }
   $idleDeadline = [DateTime]::UtcNow.AddSeconds(40)
   while ($true) {
@@ -790,6 +814,30 @@ try {
 
   Confirm-M4Runtime
   Save-Report
+  try {
+    $diagSource = @'
+local main = require('server.main')
+local world = game:GetService('World')
+local ctx = main.runtime.hooks and main.runtime.hooks.bootContext
+local desc = world:GetDescendants() or {}
+local spawns = 0
+for i = 1, #desc do
+  local unit = desc[i]
+  local ok, isSpawn = pcall(function() return unit:IsA('SpawnLocationUnit') end)
+  if ok and isSpawn then spawns = spawns + 1 end
+end
+local gates = main.testGates or {}
+return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s isStudio=%s host=%s localBot=%s gateReason=%s',
+  #main.runtime.registry.spawnPoints, #desc, spawns, tostring(ctx and ctx.world ~= nil),
+  tostring(ctx and ctx.isStudio), tostring(ctx and ctx.hostIdentity),
+  tostring(gates.localBotEnabled), tostring(gates.reason))
+'@
+    $script:report.boot_diag = Invoke-DuelCode server $diagSource
+    Save-Report
+  } catch {
+    $script:report.boot_diag = "error: " + [string]$_
+    Save-Report
+  }
   Confirm-FirstSkill
   Wait-M4PlayerReady | Out-Null
   $script:report.anchors = Get-M4Anchors
