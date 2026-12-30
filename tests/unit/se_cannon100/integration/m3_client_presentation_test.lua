@@ -1096,4 +1096,39 @@ describe("M3 客户端表现", function()
     assert.are.equal(0, count_world("RenderUnit", "fx_漂流瓶水圈_"))
     assert.are.equal(0, count_world("SkinUnit", "skin_漂流瓶水圈"))
   end)
+
+  it("客户端启动壳层执行大气雾幂等兜底：缺失 LightingService 时安全跳过，有 LightingService 时补建定案 Fog", function()
+    local skippedScene = scene.start()
+    assert.is_table(skippedScene.main.seaFog)
+    assert.are.equal("skipped", skippedScene.main.seaFog.status)
+    skippedScene.runtime:stop()
+
+    local c = scene.create()
+    local lighting = scene.make_node("LightingService", { Name = "LightingService" })
+    local sky = scene.make_node("Sky", { Name = "Sky", Parent = lighting, AffectedByFog = false })
+    function sky:IsA(className)
+      return className == "Sky" or className == "BaseSky" or className == "Unit"
+    end
+    c.services.LightingService = lighting
+    local player = c.services.Players.LocalPlayer
+    player.CharacterAdded = require("tests.support.ordered_signal")()
+    player.CharacterRemoving = require("tests.support.ordered_signal")()
+    player.Character = {}
+    c.env.game.GenerateGUID = function() return "fog-test" end
+    c.env.game.IsLoaded = function() return true end
+    c.env.print = function() end
+    local remote = {
+      OnClientEvent = require("tests.support.ordered_signal")(),
+      FireServer = function() end,
+    }
+    c.services.ReplicatedStorage = { FindFirstChild = function() return remote end }
+    local main = assert(loadfile("client/main.lua", "t", c.env))()
+    assert.are.equal("created", main.seaFog.status)
+    assert.is_true(main.seaFog.fog.Enabled)
+    assert.are.same({ 182, 212, 234, 255 }, main.seaFog.fog.AtmosphericColor)
+    assert.is_near(150.0, main.seaFog.fog.AtmosphericStartDistance, 1e-6)
+    assert.is_near(480.0, main.seaFog.fog.AtmosphericEndDistance, 1e-6)
+    assert.is_true(sky.AffectedByFog)
+    main.runtime:stop()
+  end)
 end)
