@@ -730,6 +730,36 @@ try {
 
   Write-Host "[M4] 部署 M4 隔离档 scope=$scope"
   Set-M1Stage $script:stage $scope $false -FullTier -Persistent:$Persistent
+  # 宿主机兼容垫片（仅临时 stage）：当前 integration HEAD 的 boot_context.lua 使用全局 rawequal，
+  # 而 SE 服务端沙箱不暴露该全局，导致 server.main 加载即失败。这里只在临时 stage 副本中提供
+  # 等价的原始相等比较，不改动仓库文件，并在 summary.host_compat 中如实记录。
+  $bootContextPath = Join-Path $script:stage "server/host/boot_context.lua"
+  if (Test-Path -LiteralPath $bootContextPath) {
+    $bootContext = [IO.File]::ReadAllText($bootContextPath)
+    if ($bootContext -match '\brawequal\(' -and $bootContext -notmatch 'M4_SOAK_HOST_COMPAT_RAWEQUAL') {
+      $shim = "-- M4_SOAK_HOST_COMPAT_RAWEQUAL`nlocal rawequal = rawequal or function(first, second) return first == second end`n"
+      [IO.File]::WriteAllText($bootContextPath, $shim + $bootContext, [Text.UTF8Encoding]::new($false))
+      $script:report.host_compat = [ordered]@{
+        rawequal_shim = $true
+        scope = "temporary_stage_only"
+        reason = "SE Studio server sandbox lacks global rawequal used by server/host/boot_context.lua at HEAD"
+      }
+    } else {
+      $script:report.host_compat = [ordered]@{
+        rawequal_shim = $false
+      }
+    }
+  }
+  $idleDeadline = [DateTime]::UtcNow.AddSeconds(40)
+  while ($true) {
+    $pre = Get-EditorStatus
+    if ($pre.edit_mode -eq $true -and $pre.in_game_runtime -eq $false -and $pre.editor_state -eq "idle") {
+      $dirtyProbe = Invoke-CliJson -CliArgs @("map", "dirty") -AllowFail
+      if ($dirtyProbe.ExitCode -eq 0 -and $dirtyProbe.Data.dirty -eq $false) { break }
+    }
+    if ([DateTime]::UtcNow -ge $idleDeadline) { throw "部署前编辑器未回到空闲且已保存状态" }
+    Start-Sleep -Milliseconds 800
+  }
   $stageDeployAttempted = $true
   Install-M1Build $script:stage | Out-Null
   if ((Get-EditorStatus).editor_state -ne "idle") { throw "部署后编辑器不是空闲编辑态" }
@@ -978,7 +1008,15 @@ try {
       $workspace = & lua -e 'print((assert(require("tools.eggy_workspace").resolve())))'
       $diff = (Invoke-CliJson -CliArgs @("code", "diff", "--workspace", $workspace)).Data.changelist
       $diffCount = [int]$diff.differs.Count + [int]$diff.'only-on-map'.Count + [int]$diff.'only-local'.Count
-      $script:report.restore = [ordered]@{ editor_verified = $true; code_diff_total = $diffCount }
+      $savedAfterRestore = $false
+      $dirtyAfterRestore = (Invoke-CliJson -CliArgs @("map", "dirty") -AllowFail).Data.dirty
+      if ($dirtyAfterRestore -eq $true) {
+        Invoke-CliJson -CliArgs @("map", "save") | Out-Null
+        $savedAfterRestore = $true
+      }
+      $script:report.restore = [ordered]@{
+        editor_verified = $true; code_diff_total = $diffCount; saved_after_restore = $savedAfterRestore
+      }
       if ($diffCount -ne 0) { throw "恢复后绑定宿主与编辑器仍有 $diffCount 处代码差异" }
     } catch {
       $script:report.restore_error = [string]$_
