@@ -291,29 +291,35 @@ describe("M3 客户端表现", function()
     s.runtime:stop()
   end)
 
-  it("#79 首帧五入口、榜单标题与未解锁的自瞄用浅底深字", function()
+  it("#79/#129 首帧五入口采用 10104 牌匾、榜单用 16346 金书签、自瞄去套圈用 10008 且粗描边可读", function()
     local s = scene.start(1185, 889)
-    local ink = { 8, 28, 46, 255 }
     for _, button in ipairs(node(s, "panel_topEntries"):GetChildren()) do
-      assert.are.same(ink, button.ButtonTextColor, button.Name)
-      assert.are.same({ 110, 215, 255, 255 }, button.ButtonNormalColor, button.Name)
+      assert.are.equal("official://image/10104", button.NormalImage, button.Name)
+      local label = assert(button:FindFirstChild("label_" .. button.Name), button.Name)
+      assert.is_true(label.OutlineEnabled, button.Name)
+      assert.are.same({ 255, 248, 235, 255 }, label.TextColor, button.Name)
     end
-    assert.are.same(ink, node(s, "label_top5Title").TextColor)
-    assert.are.same({ 255, 210, 87, 255 }, node(s, "btn_toggleTop5").ButtonNormalColor)
-    assert.are.same(ink, node(s, "label_autoAimState").TextColor)
-    assert.are.same({ 169, 194, 220, 255 }, node(s, "btn_autoAimToggle").ButtonDisableColor)
+    assert.are.equal("official://image/16346", node(s, "btn_toggleTop5").NormalImage)
+    assert.is_true(node(s, "label_top5Title").OutlineEnabled)
+    assert.are.equal("official://image/10008", node(s, "img_autoAimIcon").Image)
+    assert.is_true(node(s, "label_autoAimState").OutlineEnabled)
+    -- 左下自制假摇杆已停用（原生摇杆承载）
+    assert.is_false(node(s, "panel_steerControl").Visible)
+    assert.is_nil(s.screen:FindFirstChild("img_steerBase", true))
     s.runtime:stop()
   end)
 
-  it("#79 统计模式避开系统日志，页签和活动按钮用浅底深字", function()
+  it("#79 统计模式避开系统日志，页签和活动按钮采用 11082 九宫格且浅底深字", function()
     local s = scene.start(1280, 720)
     node(s, "btn_entryStats").OnClicked:Fire()
     local live = node(s, "btn_statsModeRealtime")
     local history = node(s, "btn_statsModeHistory")
     assert.is_true(scene.screen_position(live).x - live.Size.x / 2 > 232)
-    local gold, cyan = { 255, 210, 87, 255 }, { 110, 215, 255, 255 }
+    local gold, cyan = { 255, 210, 87, 255 }, { 122, 226, 255, 255 }
     assert.are.same(gold, live.ButtonNormalColor)
     assert.are.same(cyan, history.ButtonNormalColor)
+    assert.are.equal("official://image/11082", live.NormalImage)
+    assert.is_false(live.StretchAreaPercentEnabled)
     history.OnClicked:Fire()
     assert.are.same(cyan, live.ButtonNormalColor)
     assert.are.same(gold, history.ButtonNormalColor)
@@ -321,11 +327,13 @@ describe("M3 客户端表现", function()
     node(s, "btn_entryActivity").OnClicked:Fire()
     for _, name in ipairs({ "btn_statsModeRealtime", "btn_statsTab_1", "btn_statsClose",
         "btn_activityRefresh", "btn_activityClose", "btn_dailyShare", "btn_signInDay_2" }) do
-      assert.are.same({ 8, 28, 46, 255 }, node(s, name).ButtonTextColor, name)
+      local btn = node(s, name)
+      assert.are.equal("official://image/11082", btn.NormalImage, name)
+      assert.are.same({ 42, 21, 9, 255 }, btn.ButtonTextColor, name)
     end
     local day = node(s, "btn_signInDay_2")
     assert.is_true(day.Disabled)
-    assert.are.same({ 169, 194, 220, 255 }, day.ButtonDisableColor)
+    assert.are.same({ 223, 199, 172, 255 }, day.ButtonDisableColor)
     s.runtime:stop()
   end)
 
@@ -593,11 +601,15 @@ describe("M3 客户端表现", function()
       assert.matches("://", button:FindFirstChild("img_ammoIcon_" .. i).Image)
     end
     local solid, grape = node(s, "btn_ammoSlot_1"), node(s, "btn_ammoSlot_2")
-    local selected = grape.ButtonNormalColor
+    local solidRing, grapeRing = node(s, "img_ammoRing_1"), node(s, "img_ammoRing_2")
+    -- 按钮本体保持纯白，避免 SE EUIButton 级联乘色把子图标与名称压黑
+    assert.are.same({ 255, 255, 255, 255 }, solid.ButtonNormalColor)
+    assert.are.same({ 255, 255, 255, 255 }, grape.ButtonNormalColor)
+    local selected = grapeRing.Color
     local before = #s.messages
     solid.OnClicked:Fire()
     assert.are.equal(before, #s.messages)
-    assert.are.same(selected, grape.ButtonNormalColor)
+    assert.are.same(selected, grapeRing.Color)
     combat.cooldowns.cannon = s.state.serverNow + 3
     combat.ownedAmmo = { 1, 2 }
     s:apply()
@@ -606,17 +618,17 @@ describe("M3 客户端表现", function()
     solid.OnClicked:Fire()
     local request = last_request(s, "select_ammo")
     assert.are.equal(2, request.ammoId)
-    assert.are.same(selected, solid.ButtonNormalColor)
-    assert.are_not.same(selected, grape.ButtonNormalColor)
+    assert.are.same(selected, solidRing.Color)
+    assert.are_not.same(selected, grapeRing.Color)
     assert.are.equal(1, combat.ammoId)
     s.runtime.hooks.onWeaponReceipt(s.runtime, {
       action = "select_ammo", accepted = false, operationId = request.operationId, reason = "ammo_locked", ammoId = 2,
     })
-    assert.are.same(selected, grape.ButtonNormalColor)
+    assert.are.same(selected, grapeRing.Color)
     solid.OnClicked:Fire()
     combat.ammoId = 2
     s:apply()
-    assert.are.same(selected, solid.ButtonNormalColor)
+    assert.are.same(selected, solidRing.Color)
     assert.is_near(50, ring.Percent, 0.01)
     s:tick(1)
     assert.is_near(100 / 3, ring.Percent, 0.01)
@@ -665,18 +677,30 @@ describe("M3 客户端表现", function()
     s.runtime:stop()
   end)
 
-  it("三档分辨率下自瞄正对鱼雷上方，点击走已有自瞄和冲刺入口，拖炮到取消区不发射", function()
+  it("三档分辨率下右手弧形键位成立（开炮->鱼雷->自瞄共轴、损管/冲刺在左弧），去套圈且拖炮到取消区不发射", function()
     for _, w in ipairs({ 1280, 1920, 2560 }) do
       local s = scene.start(w, w * 9 / 16)
       local aim, cannon, torpedo = node(s, "btn_autoAimToggle"), node(s, "btn_fireCannon"), node(s, "btn_fireTorpedo")
-      local sprint, cancel = node(s, "btn_sprint"), node(s, "btn_取消瞄准")
+      local sprint, repair, cancel = node(s, "btn_sprint"), node(s, "btn_damageControl"), node(s, "btn_取消瞄准")
       local center = scene.screen_position
       local buttons = s.main.shipPresentation.get_weapon_buttons()
       assert.is_true(cannon == buttons.cannon and torpedo == buttons.torpedo)
-      assert.is_near(center(torpedo).x, center(aim).x, 0.01)
+      -- 严格正圆与去套圈图标占比 >= 90%
+      for _, btn in ipairs({ cannon, torpedo, aim, sprint, repair }) do
+        assert.are.equal(btn.Size.x, btn.Size.y, btn.Name)
+      end
+      assert.is_true(node(s, "img_火炮").Size.x >= cannon.Size.x * 0.90)
+      assert.is_true(node(s, "img_鱼雷").Size.x >= torpedo.Size.x * 0.90)
+      assert.is_true(node(s, "img_冲刺图标").Size.x >= sprint.Size.x * 0.90)
+      assert.is_true(node(s, "img_损管图标").Size.x >= repair.Size.x * 0.90)
+      -- 右手弧形几何：开炮最大，鱼雷在开炮正上方，自瞄在鱼雷正上方，损管与冲刺在左弧
+      assert.is_near(center(cannon).x, center(torpedo).x, 1.0)
+      assert.is_true(center(torpedo).y - torpedo.Size.y / 2 > center(cannon).y + cannon.Size.y / 2)
+      assert.is_near(center(torpedo).x, center(aim).x, 1.0)
       assert.is_true(center(aim).y - aim.Size.y / 2 > center(torpedo).y + torpedo.Size.y / 2)
-      assert.is_true(center(sprint).x + sprint.Size.x / 2 < center(torpedo).x - torpedo.Size.x / 2)
-      assert.is_true(center(torpedo).x + torpedo.Size.x / 2 < center(cannon).x - cannon.Size.x / 2)
+      assert.is_true(center(sprint).x + sprint.Size.x / 2 < center(cannon).x - cannon.Size.x / 2)
+      assert.is_true(center(repair).x + repair.Size.x / 2 < center(cannon).x - cannon.Size.x / 2)
+      assert.is_true(center(repair).y - repair.Size.y / 2 > center(sprint).y + sprint.Size.y / 2)
       assert.matches("未解锁", node(s, "label_autoAimState").Text)
       local count = #s.messages
       cannon.OnTouchBegan:Fire({ TouchID = 3, BeganPosition = center(cannon) })
@@ -685,7 +709,8 @@ describe("M3 客户端表现", function()
       assert.are.equal(count, #s.messages)
       s.snapshot.entitlements = { autoAimOwned = true, autoAimEnabled = false }
       s:apply()
-      assert.are.same({ 110, 215, 255, 255 }, aim.ButtonNormalColor)
+      assert.are.same({ 255, 255, 255, 255 }, aim.ButtonNormalColor)
+      assert.are.same({ 43, 22, 11, 255 }, node(s, "img_btn_autoAimToggle_ring").Color)
       aim.OnClicked:Fire()
       local msg = s.messages[#s.messages]
       assert.are.equal(constants.MESSAGE_TYPES.AUTO_AIM_TOGGLE_REQUEST, msg.type)
@@ -933,24 +958,26 @@ describe("M3 客户端表现", function()
     s.runtime:stop()
   end)
 
-  it("舵盘复用摇杆与键盘的方向和死区，松手与阵亡回中，主屏重建只保留一组输入响应", function()
+  it("原生摇杆区保留不可见占位且复用方向与死区，松手与阵亡回中，主屏重建只保留一组输入响应", function()
     local s = scene.start()
-    local knob = node(s, "img_steerKnob")
-    local centerX, centerY = knob.Position.x, knob.Position.y
-    assert.is_false(knob.TouchEnabled)
+    local steerPanel = node(s, "panel_steerControl")
+    assert.is_false(steerPanel.Visible)
+    assert.is_nil(s.screen:FindFirstChild("img_steerKnob", true))
+    assert.is_nil(s.screen:FindFirstChild("img_steerBase", true))
+    local sea = s.main.combatHud.sea
     s.input.stick = s.env.Vector2.New(1, 0)
     s:tick(0.1)
-    assert.is_true(knob.Position.x > centerX)
+    assert.is_true(sea.steerX > 0)
     s.input.stick = s.env.Vector2.New(0.001, 0)
     s:tick(0.1)
-    assert.are.equal(centerX, knob.Position.x)
+    assert.are.equal(0, sea.steerX)
     s.input.IsKeyDown = function(_, key) return key == s.env.Enums.KeyCode.W end
     s:tick(0.1)
-    assert.is_true(knob.Position.y > centerY)
+    assert.is_true(sea.steerY > 0)
     s.snapshot.controllable = false
     s:apply()
     s:tick(0.1)
-    assert.are.equal(centerY, knob.Position.y)
+    assert.are.equal(0, sea.steerY)
 
     s.snapshot.controllable = true
     s:apply()
