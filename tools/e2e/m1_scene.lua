@@ -20,31 +20,33 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
     skinUnitName = "水体材质",
     surfaceOffsetY = 0.005,
     depth = 4,
+    visualMargin = 500, -- 每边纯视觉外海延伸目标 500 m，受 SE 单轴 Scale 硬上限 1000 m 钳位（覆盖 ±500 m，不改 sea_map 逻辑边界）。
+    maxRenderScale = 1000,
     alpha = 1,
     castShadow = false,
     colors = {
-      { 8, 54, 96 },
-      { 24, 134, 158 },
-      { 142, 190, 245 },
-      { 242, 248, 255 },
+      { 10, 56, 98 },
+      { 26, 118, 142 },
+      { 96, 138, 182 },
+      { 178, 206, 228 },
     },
     materialParam = {
-      MaterialDepthScale = 0.38,
-      MaterialDepthContrast = 0.58,
-      MaterialOpacityMax = 0.90,
-      MaterialRippleDensity = 1.15,
-      MaterialReflectStrength = 0.68,
-      MaterialReflectScope = 0.65,
-      MaterialWaveLightScale = 1.2,
-      MaterialWaveLightDensity = 0.45,
-      MaterialWaveLightScope = 0.55,
-      MaterialFoamWidth = 1.15,
-      MaterialFoamStep = 0.58,
-      MaterialFoamStrength = 0.65,
-      MaterialFoamSpeed = 2.4,
-      MaterialFoamEmis = 0.10,
-      MaterialEdgeWeaken = 0.50,
-      MaterialEdgeWidth = 0.45,
+      MaterialDepthScale = 0.44,
+      MaterialDepthContrast = 0.42,
+      MaterialOpacityMax = 0.88,
+      MaterialRippleDensity = 0.55,
+      MaterialReflectStrength = 0.42,
+      MaterialReflectScope = 0.48,
+      MaterialWaveLightScale = 0.90,
+      MaterialWaveLightDensity = 0.28,
+      MaterialWaveLightScope = 0.36,
+      MaterialFoamWidth = 0.85,
+      MaterialFoamStep = 0.72,
+      MaterialFoamStrength = 0.42,
+      MaterialFoamSpeed = 2.0,
+      MaterialFoamEmis = 0.04,
+      MaterialEdgeWeaken = 0.65,
+      MaterialEdgeWidth = 0.58,
       MaterialSFoamType = 0.0,
       MaterialSFoamBrightness = 0.0,
       MaterialSFoamContrast = 0.0,
@@ -56,6 +58,7 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
       "MaterialDepthScale",
       "MaterialDepthContrast",
       "MaterialOpacityMax",
+      "MaterialRippleDensity",
       "MaterialReflectStrength",
       "MaterialWaveLightScale",
       "MaterialWaveLightDensity",
@@ -79,11 +82,11 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
   local SEA_ENV_SHOAL_MESH = "official://mesh/59275"
   local SEA_ENV_SHOAL_SKIN = "official://skin/59275_0"
   local SEA_ENV_SHOALS = {
-    { name = "shoal_island_ag5", pos = { 150, -3.9, 150 }, scale = { 14.667, 2.067, 14.667 }, color = { 162, 154, 118 } },
-    { name = "shoal_harbor_1", pos = { 187.5, -3.9, 27 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
-    { name = "shoal_harbor_2", pos = { 214.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
-    { name = "shoal_harbor_3", pos = { 187.5, -3.9, -27 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
-    { name = "shoal_harbor_4", pos = { 160.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 150, 144, 112 } },
+    { name = "shoal_island_ag5", pos = { 150, -3.9, 150 }, scale = { 14.667, 2.067, 14.667 }, color = { 118, 134, 126 } },
+    { name = "shoal_harbor_1", pos = { 187.5, -3.9, 27 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
+    { name = "shoal_harbor_2", pos = { 214.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
+    { name = "shoal_harbor_3", pos = { 187.5, -3.9, -27 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
+    { name = "shoal_harbor_4", pos = { 160.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
   }
   local makeColor = color3 or function(r, g, b) return { r = r / 255, g = g / 255, b = b / 255 } end
   local makeMaterialParam = materialParam or function() return {} end
@@ -336,14 +339,20 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
 
   local function water_pose()
     local sea = scene.sea
+    local extra = WATER_CONTRACT.visualMargin * 2
+    local sx = math.min(WATER_CONTRACT.maxRenderScale, (sea.maxX - sea.minX) + extra)
+    local sz = math.min(WATER_CONTRACT.maxRenderScale, (sea.maxZ - sea.minZ) + extra)
     return vector((sea.minX + sea.maxX) / 2, sea.y + WATER_CONTRACT.surfaceOffsetY - WATER_CONTRACT.depth / 2, (sea.minZ + sea.maxZ) / 2),
-      vector(sea.maxX - sea.minX, WATER_CONTRACT.depth, sea.maxZ - sea.minZ)
+      vector(sx, WATER_CONTRACT.depth, sz)
   end
 
   local function seabed_pose()
     local sea = scene.sea
+    local extra = WATER_CONTRACT.visualMargin * 2
+    local sx = math.min(WATER_CONTRACT.maxRenderScale, (sea.maxX - sea.minX) + extra + SEA_ENV_SEABED.margin)
+    local sz = math.min(WATER_CONTRACT.maxRenderScale, (sea.maxZ - sea.minZ) + extra + SEA_ENV_SEABED.margin)
     return vector((sea.minX + sea.maxX) / 2, sea.y + SEA_ENV_SEABED.y, (sea.minZ + sea.maxZ) / 2),
-      vector((sea.maxX - sea.minX) + SEA_ENV_SEABED.margin, SEA_ENV_SEABED.thickness, (sea.maxZ - sea.minZ) + SEA_ENV_SEABED.margin)
+      vector(sx, SEA_ENV_SEABED.thickness, sz)
   end
 
   local function near_float(a, b)

@@ -602,8 +602,8 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     local baseline = release_manifest.SCENE_RECEIPT_BASELINE
     assert.are.equal("docs/m3-scene-receipt.json", baseline.source)
     assert.are.equal(92, baseline.prefabs)
-    assert.are.equal(16, baseline.roots)
-    assert.are.equal(2126, baseline.objects)
+    assert.are.equal(17, baseline.roots)
+    assert.are.equal(2730, baseline.objects)
     assert.are.equal(5, baseline.islands)
     assert.are.equal(4, baseline.harbors)
     assert.are.equal(baseline.prefabs, receipt.applied.prefabs)
