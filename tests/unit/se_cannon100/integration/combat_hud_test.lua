@@ -725,6 +725,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     ship.position = vec(3, 0, 4)
     s.hooks.onAreaChanged(s.runtime, { v2 = ship })
     assert.is_near(4.5 * visual * migrated_manifest.TEN_KILL_LINEAR_SCALE, root.Position.y, 1e-6)
+    assert.is_near(3.1 * visual * migrated_manifest.TEN_KILL_LINEAR_SCALE, bar.Position.y, 1e-6)
   end)
 
   it("船体销毁和阵亡快照无论谁先到都立即解绑，旧区域包不会复原尾迹或护盾", function()
@@ -905,8 +906,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.hooks.onAreaChanged(s.runtime, {}, nil)
     local shipBefore = { kind = "ship", id = "enemy1", position = { x = 0, y = 0, z = 8 }, hp = 500, maxHp = 500 }
     local salvo = make_area_salvo("multi", 101, { 1, 2, 3 })
-    salvo.origin = { x = 0, y = 0.4, z = 0 }
-    salvo.target = { x = 0, y = 0, z = 25 }
+    salvo.origin = { x = 0, y = 0.4, z = 0.547 }
+    salvo.target = { x = 0, y = 0, z = 25.547 }
     s.state.serverNow = 101.05
     s.hooks.onWeaponReceipt(s.runtime, { weapon = "cannon", accepted = true, cooldownUntil = 105, salvo = salvo })
     s.hooks.onAreaChanged(s.runtime, { multi = salvo, enemy1 = shipBefore }, nil)
@@ -914,22 +915,26 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     d = s.combatHud:get_debug_snapshot()
     assert.are.equal(3, d.vfx.activeProjectileCount)
     assert.are.equal(1, d.vfx.stats.muzzleFlashes)
-    local visual = migrated_manifest.SHIP_VISUAL_SCALE
+    local visual = 1.5
     local mount = migrated_manifest.get_entry("ship_lv1").calibration.muzzleOffset
     local launchWeight = 0.5
     local launchShiftX = (mount.x * visual - mount.x) * launchWeight
     local launchShiftY = (mount.y * visual - mount.y) * launchWeight
+    local launchShiftZ = 0.547 * (visual - 1) * launchWeight
+    local offsetShift = (visual - 1) * launchWeight
     for index = 1, 3 do
       local pose = d.vfx.projectiles["multi:" .. index].position
       local expectedPose = ballistics.sample(salvo, index, 101.1)
-      assert.is_near(expectedPose.x + launchShiftX, pose.x, 1e-6)
-      assert.is_near(expectedPose.y + launchShiftY, pose.y, 1e-6)
-      assert.is_near(expectedPose.z, pose.z, 1e-6)
+      local ox, oy, oz = ballistics.projectile_offset(salvo, index)
+      assert.is_near(expectedPose.x + launchShiftX + ox * offsetShift, pose.x, 1e-6)
+      assert.is_near(expectedPose.y + launchShiftY + oy * offsetShift, pose.y, 1e-6)
+      assert.is_near(expectedPose.z + launchShiftZ + oz * offsetShift, pose.z, 1e-6)
     end
     local p1, p2 = d.vfx.projectiles["multi:1"].position, d.vfx.projectiles["multi:2"].position
     local p3 = d.vfx.projectiles["multi:3"].position
-    assert.is_near(0.547, math.sqrt((p2.x - p1.x) ^ 2 + (p2.z - p1.z) ^ 2), 1e-6)
-    assert.is_near(0.547, math.sqrt((p3.x - p2.x) ^ 2 + (p3.z - p2.z) ^ 2), 1e-6)
+    local spacing = 0.547 * (1 + offsetShift)
+    assert.is_near(spacing, math.sqrt((p2.x - p1.x) ^ 2 + (p2.z - p1.z) ^ 2), 1e-6)
+    assert.is_near(spacing, math.sqrt((p3.x - p2.x) ^ 2 + (p3.z - p2.z) ^ 2), 1e-6)
 
     local shipAfter = { kind = "ship", id = "enemy1", position = shipBefore.position, hp = 420, maxHp = 500 }
     local afterTwo = {}

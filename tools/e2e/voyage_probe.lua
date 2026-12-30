@@ -48,7 +48,8 @@ if run:IsClient() then
   local function gun_error(name, index)
     local gun = assert(root:FindFirstChild(name), "缺少样船右舷炮 " .. name)
     local expected = ballistics.sample(salvo, index, 0)
-    local muzzle = ship * CFrame.New(expected.x * visualScale, expected.y * visualScale, expected.z * visualScale)
+    local visualOnly = manifest.SHIP_VISUAL_SCALE
+    local muzzle = ship * CFrame.New(expected.x * visualOnly, expected.y * visualOnly, expected.z * visualOnly)
     -- Lv1 右舷端面相对炮身枢轴的实测位置，独立于清单里的船心偏移，随表现倍率缩放。
     local tip = gun:GetPivot():ToObjectSpace(muzzle).Position
     return (tip - Vector3.New(0.305, 0.16, -0.001) * visualScale).Magnitude

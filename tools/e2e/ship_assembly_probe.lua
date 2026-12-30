@@ -34,6 +34,33 @@ local ok, result = pcall(function()
   local spline, negative = baseline.splineRecordCount or 0, baseline.negativeScaleRecordCount or 0
   local expected = baseline.childCount + spline * 2
 
+  phase = "reference"
+  local referenceUnits = assert(game:GetService("AssetService"):LoadUnitAssetByData(entry.prefabUri, {
+    Position = Vector3.New(0, 0, 0),
+  }), "reference_load_failed")
+  local referenceRoot = assert(type(referenceUnits) == "table" and referenceUnits[1], "reference_load_failed")
+  local rawRef = {}
+  local refOk, refErr = pcall(function()
+    local referencePivot = referenceRoot:GetPivot()
+    for _, part in ipairs(referenceRoot:GetDescendants()) do
+      if part.RenderMeshId then
+        local name = tostring(part.Name)
+        check(rawRef[name] == nil, "duplicate", name)
+        rawRef[name] = {
+          scale = part.Scale,
+          localCF = referencePivot:ToObjectSpace(part:GetPivot()),
+          mesh = part.RenderMeshId,
+          skin = part.SkinId,
+          colors = colors(part),
+        }
+      end
+    end
+  end)
+  local refDestroyed, refDestroyErr = pcall(function() referenceRoot:Destroy() end)
+  check(refOk, "reference", tostring(refErr))
+  check(refDestroyed, "reference_destroy", tostring(refDestroyErr))
+  check(next(rawRef) ~= nil, "reference_empty")
+
   phase = "world"
   hull = assert(game:CreateUnit("RenderUnit", {
     Parent = game:GetService("World"),
@@ -44,14 +71,12 @@ local ok, result = pcall(function()
   }), "hull_create_failed")
   check(hull.ModelVisible == true, "hull_visibility")
 
-  local normalRef, normalMirrored = {}, nil
   local function runState(scaled)
     local state = scaled and "scaled" or "normal"
     local k = scaled and manifest.TEN_KILL_LINEAR_SCALE or 1
     local visualScale = manifest.SHIP_VISUAL_SCALE * k
     phase = state .. ":plan"
     hull:PivotTo(CFrame.New(-72, 5, 90))
-    local initial = hull:GetPivot()
     local plan
     adapter, plan = presentation.create_manifest_appearance_adapter({ shipKey = shipKey, tenKillScaled = scaled, manifest = all })
     check(plan.mode == "preset" and plan.adapterKind == "preset" and plan.resolvedKey == shipKey
@@ -84,26 +109,17 @@ local ok, result = pcall(function()
         local scale = part.Scale
         if scale.x < 0 or scale.y < 0 or scale.z < 0 then mirrored = mirrored + 1 end
         if part.PhysicsActive == nil then replaced = replaced + 1 end
-        if not scaled then
-          normalRef[name] = { scale = scale, localCF = initial:ToObjectSpace(part:GetPivot()), mesh = part.RenderMeshId, skin = part.SkinId, colors = colors(part) }
-        else
-          local ref = assert(normalRef[name], "missing_scaled:" .. name)
-          check(ref.mesh == part.RenderMeshId and ref.skin == part.SkinId, "mesh_skin", name)
-          check(ref.colors == colors(part), "colors", name)
-          local delta = (scale - ref.scale * k).Magnitude
-          check(delta < 3e-5, "scale", name .. " delta=" .. tostring(delta))
-        end
+        local ref = assert(rawRef[name], "missing_reference:" .. name)
+        check(ref.mesh == part.RenderMeshId and ref.skin == part.SkinId, "mesh_skin", name)
+        check(ref.colors == colors(part), "colors", name)
+        local delta = (scale - ref.scale * visualScale).Magnitude
+        check(delta < 3e-5, "scale", name .. " delta=" .. tostring(delta))
         count, items[name] = count + 1, part
       end
     end
     check(count == expected, "model_count", count .. "/" .. expected)
-    if scaled then
-      check(mirrored == normalMirrored, "mirror_scaled", mirrored .. "/" .. tostring(normalMirrored))
-    else
-      check((negative == 0 and mirrored == 0) or (negative > 0 and mirrored > 0), "mirror", mirrored .. "/" .. negative)
-      if spline == 0 then check(mirrored == negative, "mirror_count", mirrored .. "/" .. negative) end
-      normalMirrored = mirrored
-    end
+    check((negative == 0 and mirrored == 0) or (negative > 0 and mirrored > 0), "mirror", mirrored .. "/" .. negative)
+    if spline == 0 then check(mirrored == negative, "mirror_count", mirrored .. "/" .. negative) end
 
     for directionIndex, yaw in ipairs({ 0, 90, 180, 270 }) do
       phase = state .. ":follow:" .. tostring(yaw)
@@ -113,8 +129,8 @@ local ok, result = pcall(function()
       adapter.follow(active, base)
       for name, part in pairs(items) do
         local cf = base:ToObjectSpace(part:GetPivot())
-        local ref = normalRef[name].localCF
-        local posErr = (cf.Position - ref.Position * k).Magnitude
+        local ref = rawRef[name].localCF
+        local posErr = (cf.Position - ref.Position * visualScale).Magnitude
         local rotErr = math.max((cf.LookVector - ref.LookVector).Magnitude, (cf.RightVector - ref.RightVector).Magnitude)
         check(posErr < 1e-3 and rotErr < 1e-3, "follow", name .. " yaw=" .. yaw .. " pos=" .. posErr .. " rot=" .. rotErr)
       end

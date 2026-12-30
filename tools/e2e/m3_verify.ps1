@@ -114,10 +114,6 @@ foreach ($anchor in @(
 )) {
   $hull = Set-M2HullProbeLine $hull $anchor ""
 }
-# 现行 ship_presentation 按快照连杀重算体积，M2 模板只在创建时传入倍率。
-$snapshot = '  ownSnapshot.combat = { hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey }'
-$streak = '  ownSnapshot.combat.streak = tenKillScaled and require("common.domain.bounty_rules").GODLIKE_STREAK or 0'
-$hull = Set-M2HullProbeLine $hull $snapshot ($snapshot + "`n" + $streak)
 $client = @"
 $common
 local function hull(targetTier, skinKey, tenKillScaled, direction, fromKey, expectedPresetUri, expectedCannon, expectedTorpedo, runTag)

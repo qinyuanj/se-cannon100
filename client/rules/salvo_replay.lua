@@ -19,23 +19,36 @@ local function copy_position(point)
     return { x = point.x, y = point.y, z = point.z }
 end
 
--- ADR 0002/0003：仅离膛表现随皮肤与船体表现倍率平移，两舷沿同阶阵列展开，弹道和鱼雷管沿用权威参数。
+local function launch_weight(salvo, now)
+    local duration = math.min(FRESH_MUZZLE_SECONDS, salvo.duration)
+    if duration <= 0 then
+        return 0
+    end
+    local weight = math.min(1, 1 - (now - salvo.firedAt) / duration)
+    return weight > 0 and weight or 0
+end
+
+-- ADR 0002/0003：仅离膛表现随皮肤与船体表现倍率展开炮列，弹道和鱼雷管沿用权威参数。
 local function launch_shift(salvo, skin)
     if salvo.weapon ~= "cannon" then return nil end
-    local baseEntry = manifest.get_entry("ship_lv" .. salvo.hullTier)
+    local baseKey = "ship_lv" .. tostring(salvo.hullTier)
+    local baseEntry = manifest.get_entry(baseKey)
     if not baseEntry or not baseEntry.calibration or not baseEntry.calibration.muzzleOffset then return nil end
     local base = baseEntry.calibration.muzzleOffset
-    local art = base
-    if type(skin) == "string" then
-        local entry = manifest.get_entry(skin)
-        if entry and entry.shipKind == "skin" then
-            art = entry.calibration.muzzleOffset
+    local resolved = manifest.resolve_ship_appearance(baseKey)
+    if type(skin) == "string" and skin ~= baseKey then
+        local skinResolved = manifest.resolve_ship_appearance(skin, { fallbackShipKey = baseKey })
+        if skinResolved.mode == manifest.APPEARANCE_MODES.PRESET then
+            resolved = skinResolved
         end
     end
+    local art = resolved.calibration.muzzleOffset
     local visualScale = manifest.SHIP_VISUAL_SCALE
-    local across = (math.abs(art.x) * visualScale - base.x) * (salvo.side == "left" and -1 or 1)
-    local along = art.z * visualScale - base.z
-    local height = art.y * visualScale - base.y
+    local columns = ship_stats.gun_columns(salvo.hullTier)
+    local frontSpacing = (columns - 1) * ship_stats.GUN_SPACING / 2
+    local across = (math.abs(art.x) - base.x) * (salvo.side == "left" and -1 or 1)
+    local along = art.z - base.z + frontSpacing * (visualScale - 1)
+    local height = art.y - base.y
     if across == 0 and along == 0 and height == 0 then return nil end
     local yaw = math.rad(salvo.shipHeadingDeg or 0)
     local scale = salvo.scale or 1
@@ -44,6 +57,19 @@ local function launch_shift(salvo, skin)
         y = height * scale,
         z = (along * math.cos(yaw) - across * math.sin(yaw)) * scale,
     }
+end
+
+function salvo_replay.projectile_offset(salvo, index, now)
+    local ox, oy, oz = ballistics.projectile_offset(salvo, index)
+    if salvo.weapon ~= "cannon" then
+        return ox, oy, oz
+    end
+    local weight = launch_weight(salvo, now)
+    if weight <= 0 then
+        return ox, oy, oz
+    end
+    local factor = 1 + (manifest.SHIP_VISUAL_SCALE - 1) * weight
+    return ox * factor, oy * factor, oz * factor
 end
 
 local function copy_salvo(salvo, skin)
@@ -168,8 +194,7 @@ local function visual_point(salvo, now)
     local point = ballistics.sample(salvo, 1, now)
     local shift = salvo.launchShift
     if shift then
-        local duration = math.min(FRESH_MUZZLE_SECONDS, salvo.duration)
-        local weight = math.min(1, 1 - (now - salvo.firedAt) / duration)
+        local weight = launch_weight(salvo, now)
         if weight > 0 then
             point.x = point.x + shift.x * weight
             point.y = point.y + shift.y * weight
@@ -219,7 +244,7 @@ function salvo_replay.new()
 
     local function spawn_action(entry, index, now, sample, direction, progress)
         local salvo = entry.salvo
-        local ox, oy, oz = ballistics.projectile_offset(salvo, index)
+        local ox, oy, oz = salvo_replay.projectile_offset(salvo, index, now)
         entry.shots[index] = true
         return {
             type = "spawn_projectile",

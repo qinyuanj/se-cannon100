@@ -16,6 +16,15 @@ local SCENE_NODE_HEIGHT = 54
 local SHIP_VISUAL_SCALE = migrated_manifest.SHIP_VISUAL_SCALE
 local HP_BAR_OFFSET_Y = 3.1 * SHIP_VISUAL_SCALE
 local OVERHEAD_OFFSET_Y = 4.5 * SHIP_VISUAL_SCALE
+
+local function ship_axis_scale(tenKillScaled)
+    return tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+end
+
+local function bar_offset_y(tenKillScaled)
+    return HP_BAR_OFFSET_Y * ship_axis_scale(tenKillScaled)
+end
+
 local OVERHEAD_WIDTH, OVERHEAD_HEIGHT = 780, 64
 local MAX_HP_DISTANCE = 105
 local WAKE_MIN_SPEED_METERS_PER_SECOND = 0.9
@@ -857,7 +866,8 @@ function combat_vfx.new(deps)
     function instance:_show_damage(hit, damage, previous)
         local visual = self.shipVisuals[hit.targetVoyageId]
         local position = visual and visual.lastPos or hit.position
-        local anchor = { x = position.x, y = position.y + HP_BAR_OFFSET_Y, z = position.z }
+        local tenKillScaled = visual and visual.barTenKillScaled == true
+        local anchor = { x = position.x, y = position.y + bar_offset_y(tenKillScaled), z = position.z }
         local total = damage + (previous and previous.damage or 0)
         local text = string.format("-%d", math.floor(total + 0.5))
         if previous then
@@ -912,12 +922,12 @@ function combat_vfx.new(deps)
         return ship_presentation.find_authoritative_ship(instance.world, voyageId, boundUnit)
     end
 
-    local function update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
+    local function update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow, tenKillScaled)
         local bar = visual.barNode
         if not bar then
             return
         end
-        local x, y, z = position.x, position.y + HP_BAR_OFFSET_Y, position.z
+        local x, y, z = position.x, position.y + bar_offset_y(tenKillScaled), position.z
         local lastPosition = visual.barPosition
         if not lastPosition or lastPosition.x ~= x or lastPosition.y ~= y or lastPosition.z ~= z then
             local applied = pcall(function()
@@ -962,7 +972,7 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
+    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar, tenKillScaled)
         local dx, dz, speed = 0, 0, 0
         if visual.lastPos and serverNow > visual.lastAt then
             dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
@@ -980,7 +990,7 @@ function combat_vfx.new(deps)
         else
             remove_ship_bar(visual)
         end
-        update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
+        update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow, tenKillScaled)
 
         local moving = speed > WAKE_MIN_SPEED_METERS_PER_SECOND
         if moving then visual.lastWakeAt = serverNow end
@@ -1089,13 +1099,16 @@ function combat_vfx.new(deps)
                     end
                     local shieldUntil = isSelf and (combat.shieldUntil or (object and object.shieldUntil))
                         or (object and object.shieldUntil) or 0
+                    local tenKillScaled = (object and object.tenKillScaled == true)
+                        or (isSelf and migrated_manifest.ten_kill_scaled(combat.streak))
+                    visual.barTenKillScaled = tenKillScaled
                     if hp and not self.pendingTargets[voyageId] then
                         self.lastHp[voyageId] = hp
                     end
                     update_overhead(visual, position, object and object.overhead)
                     update_one_ship(
                         visual, position, hp, maxHp, shieldUntil,
-                        serverNow, object ~= nil and not isSelf
+                        serverNow, object ~= nil and not isSelf, tenKillScaled
                     )
                 else
                     remove_ship_bar(visual)
@@ -1223,6 +1236,7 @@ function combat_vfx.new(deps)
                     samples[salvo] = sample
                 end
                 local point, offset = item.position, item.offset
+                offset.x, offset.y, offset.z = salvo_replay.projectile_offset(salvo, item.index, serverNow)
                 point.x = sample.point.x + offset.x
                 point.y = sample.point.y + offset.y
                 point.z = sample.point.z + offset.z

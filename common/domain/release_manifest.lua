@@ -125,7 +125,7 @@ end
 release_manifest.SOURCE_DOCUMENT_VERSIONS = {
   ["docs/game-spec.md"] = "6b29a07c",
   ["docs/monetization.md"] = "7f298ae1",
-  ["docs/assets-and-map.md"] = "c0489367",
+  ["docs/assets-and-map.md"] = "3c61048a",
   ["docs/m3-scene-receipt.json"] = "ff6d1965",
 }
 

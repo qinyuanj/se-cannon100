@@ -140,6 +140,8 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("ship_lv2", pendingRes.key)
     assert.are.equal("not_migrated", pendingRes.reason)
     assert.is_nil(pendingRes.presetUri)
+    assert.is_near(1, pendingRes.scaleMultiplier, 1e-12)
+    assert.is_near(1.6, pendingRes.calibration.deckOffset.y, 1e-12)
 
     local unknownRes = migrated_manifest.resolve_ship_appearance("island_2")
     assert.are.equal("fallback_simplified", unknownRes.mode)
@@ -182,6 +184,7 @@ describe("common.assets.migrated_manifest", function()
     assert.is_near(0.25 * visual, migratedRes.calibration.uniformScale, 1e-12)
     assert.is_near(1.0 * visual, migratedRes.calibration.deckOffset.x, 1e-12)
     assert.is_near(0.7 * visual, migratedRes.calibration.deckOffset.y, 1e-12)
+    assert.is_near(0, migratedRes.calibration.deckOffset.z, 1e-12)
     assert.is_near(0.8 * visual, migratedRes.calibration.muzzleOffset.x, 1e-12)
     assert.is_near(0.4 * visual, migratedRes.calibration.muzzleOffset.y, 1e-12)
     assert.is_near(1.2 * visual, migratedRes.calibration.muzzleOffset.z, 1e-12)
@@ -206,6 +209,13 @@ describe("common.assets.migrated_manifest", function()
     assert.are.equal("fallback_simplified", skinFallbackToSimplified.mode)
     assert.are.equal("skin_07", skinFallbackToSimplified.key)
     assert.are.equal("not_migrated", skinFallbackToSimplified.reason)
+    local pendingK = migrated_manifest.TEN_KILL_LINEAR_SCALE
+    local fallbackScaled = migrated_manifest.resolve_ship_appearance("ship_lv2", {
+      manifest = pendingManifest,
+      tenKillScaled = true,
+    })
+    assert.is_near(pendingK, fallbackScaled.scaleMultiplier, 1e-12)
+    assert.is_near(1.6 * pendingK, fallbackScaled.calibration.deckOffset.y, 1e-12)
 
     local scaledRes = migrated_manifest.resolve_ship_appearance("ship_lv1", {
       manifest = custom,
@@ -224,7 +234,7 @@ describe("common.assets.migrated_manifest", function()
 
   it("纯表现层船体倍率只作用于外观解析，原始标定真源不变且十杀继续叠乘", function()
     local visualScale = migrated_manifest.SHIP_VISUAL_SCALE
-    assert.is_true(visualScale > 1)
+    assert.are.equal(1.5, visualScale)
     local raw = migrated_manifest.get_entry("ship_lv1")
     assert.are.equal(1, raw.calibration.uniformScale)
     assert.are.same({ x = 0, y = 0.60, z = -1.57 }, raw.calibration.deckOffset)
@@ -233,10 +243,12 @@ describe("common.assets.migrated_manifest", function()
     local normal = migrated_manifest.resolve_ship_appearance("ship_lv1")
     assert.is_near(visualScale, normal.scaleMultiplier, 1e-12)
     assert.is_near(visualScale, normal.calibration.uniformScale, 1e-12)
+    assert.is_near(0, normal.calibration.deckOffset.x, 1e-12)
     assert.is_near(raw.calibration.deckOffset.y * visualScale, normal.calibration.deckOffset.y, 1e-12)
     assert.is_near(raw.calibration.deckOffset.z * visualScale, normal.calibration.deckOffset.z, 1e-12)
     assert.is_near(raw.calibration.muzzleOffset.x * visualScale, normal.calibration.muzzleOffset.x, 1e-12)
     assert.is_near(raw.calibration.muzzleOffset.y * visualScale, normal.calibration.muzzleOffset.y, 1e-12)
+    assert.is_near(raw.calibration.muzzleOffset.z * visualScale, normal.calibration.muzzleOffset.z, 1e-12)
 
     local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
     local scaled = migrated_manifest.resolve_ship_appearance("ship_lv1", { tenKillScaled = true })

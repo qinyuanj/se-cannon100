@@ -39,7 +39,7 @@ local function check_mounts(s, tier, scale, mount, side, id)
   local guns = ({ 3, 4, 8, 10, 10, 12, 18 })[tier]
   local tubes = tier < 5 and 1 or 2
   local torpedo = side == "bow"
-  local visual = manifest.SHIP_VISUAL_SCALE
+  local visual = 1.5
   local count = torpedo and tubes or guns
   local ship = { hullTier = tier, scale = scale, columns = columns, cannonCount = guns, torpedoCount = tubes }
   local pose = { position = s.snapshot.shipPosition, headingDeg = 0, voyageId = "v1" }
@@ -52,8 +52,9 @@ local function check_mounts(s, tier, scale, mount, side, id)
   for i = 1, count do
     local point = assert(view.projectiles[id .. ":" .. i]).position
     local x = torpedo and (tubes + 1) / 2 - i or sign * math.abs(mount.x) * visual
-    local y = torpedo and -0.5 or mount.y * visual + ((i - 1) // columns) * 0.5
-    local z = torpedo and 0 or mount.z * visual + ((columns - 1) / 2 - (i - 1) % columns) * 0.547
+    local y = torpedo and -0.5 or mount.y * visual + ((i - 1) // columns) * 0.5 * visual
+    local z = torpedo and 0
+      or mount.z * visual + ((columns - 1) / 2 - (i - 1) % columns) * 0.547 * visual
     assert.is_near(50 + x * scale, point.x, 1e-6, id)
     assert.is_near(y * scale, point.y, 1e-6, id)
     assert.is_near(50 + z * scale, point.z, 1e-6, id)
@@ -73,7 +74,7 @@ describe("M3 客户端表现", function()
     local s = scene.start()
     for _, streak in ipairs({ 9, 10 }) do
       local scale = streak == 10 and 1.5 ^ (1 / 3) or 1
-      local modelScale = manifest.SHIP_VISUAL_SCALE * scale
+      local modelScale = 1.5 * scale
       local groups, guns, tubes = 0, 0, 0
       for tier = 1, 7 do
         for skin = 0, 10 do

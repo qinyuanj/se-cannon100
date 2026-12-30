@@ -184,6 +184,7 @@ local function run_case()
   local baseKey = "ship_lv" .. tostring(targetTier)
   local k = tenKillScaled and manifest_module.TEN_KILL_LINEAR_SCALE or 1
   local visualScale = manifest_module.SHIP_VISUAL_SCALE * k
+  local streak = tenKillScaled and require("common.domain.bounty_rules").GODLIKE_STREAK or 0
   local skinLabel = skinKey ~= "" and skinKey or "base"
 
   phase = "manifest"
@@ -262,7 +263,9 @@ local function run_case()
   verify_follow(check_attachment("from"))
 
   phase = "target_plan"
-  ownSnapshot.combat = { hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey }
+  ownSnapshot.combat = {
+    hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey, streak = streak,
+  }
   presentation.hooks.onSnapshotApplied({}, ownSnapshot)
   local targetAdapter = presentation:get_appearance_adapter()
   local targetHandle = check_attachment("target")

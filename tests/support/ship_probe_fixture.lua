@@ -164,7 +164,7 @@ local function make_game(options)
       return created
     end
     if className == "RenderUnit" and options.failReplacement == props.Name
-      and (not options.failReplacementAfter or loadCount >= options.failReplacementAfter) then
+      and (options.failReplacementOnLoad == nil or loadCount == options.failReplacementOnLoad) then
       return nil
     end
     local created = unit(registry, props, className)

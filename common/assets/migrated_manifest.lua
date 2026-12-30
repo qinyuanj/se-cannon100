@@ -826,8 +826,8 @@ function migrated_manifest.resolve_ship_appearance(key, options)
       fallbackShipKey = opts.fallbackShipKey,
       reason = reason,
       tenKillScaled = tenKillScaled,
-      scaleMultiplier = factor,
-      calibration = default_ship_calibration(factor),
+      scaleMultiplier = tenKillFactor,
+      calibration = default_ship_calibration(tenKillFactor),
     }
   end
 

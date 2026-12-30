@@ -106,10 +106,6 @@ function Invoke-Hulls {
     }
 
     $template = Get-Content -LiteralPath $probePath -Raw -Encoding UTF8
-    # 现行 ship_presentation 按快照连杀重算体积，M2 模板只在创建时传入倍率。
-    $snapshot = '  ownSnapshot.combat = { hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey }'
-    $streak = '  ownSnapshot.combat.streak = tenKillScaled and require("common.domain.bounty_rules").GODLIKE_STREAK or 0'
-    $template = Set-M2HullProbeLine $template $snapshot ($snapshot + "`n" + $streak)
     $probeFile = [IO.Path]::GetTempFileName()
     for ($caseIndex = 0; $caseIndex -lt $caseSpecs.Count; $caseIndex++) {
       $spec = $caseSpecs[$caseIndex]

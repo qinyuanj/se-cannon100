@@ -106,7 +106,11 @@ local function make_shop()
   }
 end
 
-local function make_fixture()
+local function make_fixture(options)
+  local opts = type(options) == "table" and options or {}
+  local combat = type(opts.combat) == "table" and opts.combat or nil
+  local visualScale = SHIP_VISUAL_SCALE
+    * (manifest.ten_kill_scaled(combat and combat.streak) and manifest.TEN_KILL_LINEAR_SCALE or 1)
   local shipPivot = make_cframe(40, 2, -60, 0.7)
   local shipUnit = {
     Name = "m0_ship_voyage-1",
@@ -124,7 +128,7 @@ local function make_fixture()
       ((index - 1) % 7 - 3) * 0.45
     )
     if rightGunZ[index] then
-      localPosition = vector(0.795 * SHIP_VISUAL_SCALE, 0.16 * SHIP_VISUAL_SCALE, rightGunZ[index] * SHIP_VISUAL_SCALE)
+      localPosition = vector(0.795 * visualScale, 0.16 * visualScale, rightGunZ[index] * visualScale)
     end
     parts[index] = make_part(string.format("%02d_中式龙炮炮身", index),
       shipPivot * make_cframe(localPosition.x, localPosition.y, localPosition.z))
@@ -150,7 +154,7 @@ local function make_fixture()
   local adapter = {
     id = "ship_preset:ship_lv1",
     presetUri = presetUri,
-    muzzleOffset = vector(1.10 * SHIP_VISUAL_SCALE, 0.32 * SHIP_VISUAL_SCALE, 0),
+    muzzleOffset = vector(1.10 * visualScale, 0.32 * visualScale, 0),
   }
   local handle = {
     adapterId = adapter.id,
@@ -171,6 +175,7 @@ local function make_fixture()
           voyageId = "voyage-1",
           confirmedProgress = 3,
           controllable = true,
+          combat = combat,
         },
         readiness = { scene = true, character = true, network = true },
       },
@@ -179,7 +184,7 @@ local function make_fixture()
       state = {
         shipUnit = shipUnit,
         character = make_part("角色",
-          shipPivot * make_cframe(0, 0.60 * SHIP_VISUAL_SCALE, -1.57 * SHIP_VISUAL_SCALE)),
+          shipPivot * make_cframe(0, 0.60 * visualScale, -1.57 * visualScale)),
         boundVoyageId = "voyage-1",
         controllable = true,
         appearanceAdapter = adapter,

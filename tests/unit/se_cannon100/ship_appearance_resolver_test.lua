@@ -18,24 +18,23 @@ describe("client.rules.ship_appearance_resolver", function()
     assert.is_near(-1.57 * visual, plan.deckOffset.z, 1e-12)
     assert.is_near(1.10 * visual, plan.muzzleOffset.x, 1e-12)
     assert.is_near(0.32 * visual, plan.muzzleOffset.y, 1e-12)
+    assert.is_near(0, plan.muzzleOffset.z, 1e-12)
   end)
 
   it("装配前拒绝非法标定，十杀缩放也能回退到默认甲板", function()
-    local visual = migrated_manifest.SHIP_VISUAL_SCALE
     local entry = migrated_manifest.get_entry("ship_lv1")
     entry.calibration.deckOffset.y = "bad"
     local plan = ship_appearance_resolver.resolve({ manifest = { entry }, tenKillScaled = true })
     assert.are.equal("simplified_hull", plan.adapterKind)
     assert.are.equal("invalid_calibration", plan.fallbackReason)
     assert.is_nil(plan.presetUri)
-    assert.is_near(1.6 * visual * 1.5 ^ (1 / 3), plan.deckOffset.y, 1e-9)
+    assert.is_near(1.6 * 1.5 ^ (1 / 3), plan.deckOffset.y, 1e-9)
 
     entry.calibration = nil
     assert.are.equal("simplified_hull", ship_appearance_resolver.resolve({ manifest = { entry } }).adapterKind)
   end)
 
   it("未迁入的船只回退到简化船体与默认甲板站位", function()
-    local visual = migrated_manifest.SHIP_VISUAL_SCALE
     local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
     local plan = ship_appearance_resolver.resolve({ shipKey = "ship_lv2", manifest = pendingManifest })
     assert.are.equal("fallback_simplified", plan.mode)
@@ -45,11 +44,11 @@ describe("client.rules.ship_appearance_resolver", function()
     assert.is_nil(plan.resolvedKey)
     assert.are.equal("not_migrated", plan.fallbackReason)
     assert.is_nil(plan.presetUri)
-    assert.is_near(visual, plan.scale, 1e-12)
+    assert.is_near(1, plan.scale, 1e-12)
     assert.are.equal(0, plan.localYawDeg)
     assert.are.same({ x = 0, y = 0, z = 0 }, plan.localOffset)
     assert.is_near(0, plan.deckOffset.x, 1e-12)
-    assert.is_near(1.6 * visual, plan.deckOffset.y, 1e-12)
+    assert.is_near(1.6, plan.deckOffset.y, 1e-12)
     assert.is_near(0, plan.deckOffset.z, 1e-12)
   end)
 
@@ -531,14 +530,15 @@ describe("client.rules.ship_appearance_resolver", function()
 
     it("未迁入的船只使用简化船体", function()
       local ship_presentation = require("client.host.ship_presentation")
-      local visual = migrated_manifest.SHIP_VISUAL_SCALE
 
       install_host_stub()
       local pendingManifest = make_pending(migrated_manifest.get_manifest(), "ship_lv2")
       local fallbackPres = ship_presentation.create({ shipKey = "ship_lv2", manifest = pendingManifest })
       local fallbackAdapter = fallbackPres:get_appearance_adapter()
       assert.are.equal("m0_simplified_hull", fallbackAdapter.id)
-      assert.is_near(1.6 * visual, fallbackAdapter.deckOffset.y, 1e-12)
+      assert.is_near(0, fallbackAdapter.deckOffset.x, 1e-12)
+      assert.is_near(1.6, fallbackAdapter.deckOffset.y, 1e-12)
+      assert.is_near(0, fallbackAdapter.deckOffset.z, 1e-12)
     end)
 
     it("已迁入的预设和自定义甲板站位随船旋转", function()
