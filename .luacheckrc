@@ -51,6 +51,7 @@ local se_engine_globals = {
   "CFrame",
   "Color",
   "Color3",
+  "MaterialParam",
   "Enums",
   "RemoteEvent",
   "DataStoreGetOptions",

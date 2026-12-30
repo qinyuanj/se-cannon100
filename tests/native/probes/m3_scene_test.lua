@@ -864,6 +864,114 @@ describe("M3 两阶段静态优化", function()
     meta.floor.props.IsStaticOptimization = true
     assert.has_error(function() static_row(world, plan, "CheckAll") end)
   end)
+
+  it("存在合法 sea_visual_layer 时启用双桶静态优化，核心桶 394+649+2 不变且扩展桶全量回读", function()
+    local world, meta, plan = static_world()
+    local vlRoot = world:CreateUnit("Folder", { Name = "sea_visual_layer" })
+    vlRoot:AddAttribute("VisualLayerOwner", "sea_visual_layer")
+    local markers = world:CreateUnit("Folder", { Name = "harbor_markers" })
+    markers:SetParent(vlRoot)
+    local boundaries = world:CreateUnit("Folder", { Name = "sea_boundaries" })
+    boundaries:SetParent(vlRoot)
+    local vlUnits = {}
+    for i = 1, 3 do
+      local unit = world:CreateUnit("RenderUnit", { Name = "marker_" .. i })
+      unit:SetParent(markers)
+      unit:SetProperty("CastShadow", false)
+      unit:SetProperty("ModelVisible", true)
+      vlUnits[#vlUnits + 1] = unit
+    end
+    local vlSkin = world:CreateUnit("SkinUnit", { Name = "marker_skin" })
+    vlSkin:SetParent(vlUnits[1])
+    vlSkin.skipParentCascade = true
+    local buoy = world:CreateUnit("RenderUnit", { Name = "buoy_1" })
+    buoy:SetParent(boundaries)
+    buoy:SetProperty("CastShadow", false)
+    buoy:SetProperty("ModelVisible", true)
+    vlUnits[#vlUnits + 1] = buoy
+
+    assert.are.equal(
+      "Visual|targets=394|pending=394|obstacles=0|spawn_query=2|floor_static=false|visual_layer_targets=4|visual_layer_pending=4",
+      static_row(world, plan, "PlanVisual")
+    )
+    assert.are.equal(
+      "Visual|targets=394|written=394|skins=2|static=394|obstacles=0|spawn_query=0|floor_static=false|visual_layer_targets=4|visual_layer_written=4|visual_layer=4",
+      static_row(world, plan, "ApplyVisual")
+    )
+    all_static(meta.visual, true)
+    all_static(vlUnits, true)
+    assert.is_true(vlSkin:GetProperty("IsStaticOptimization"))
+    all_static(meta.obstacles, false)
+
+    -- 扩展桶漏开任一叶节点或伴随皮肤均会阻断第二阶段与 CheckAll
+    vlUnits[2].props.IsStaticOptimization = false
+    assert.has_error(function() static_row(world, plan, "ApplyObstacles") end, "视觉层未完成 3/4")
+    vlUnits[2].props.IsStaticOptimization = true
+    vlSkin.props.IsStaticOptimization = false
+    assert.has_error(function() static_row(world, plan, "ApplyObstacles") end, "marker_skin 皮肤未随视觉件静态优化")
+    vlSkin.props.IsStaticOptimization = true
+
+    assert.are.equal(
+      "Obstacles|targets=649|written=649|static=649|visual=394|spawn_query=0|floor_static=false|visual_layer=4/4",
+      static_row(world, plan, "ApplyObstacles")
+    )
+    assert.are.equal(
+      "All|visual=394|obstacles=649|spawns=2|spawn_query=0|floor_static=false|visual_layer=4/4",
+      static_row(world, plan, "CheckAll")
+    )
+    assert.are.equal(
+      "Visual|targets=394|written=0|skins=0|static=394|obstacles=649|spawn_query=0|floor_static=false|visual_layer_targets=4|visual_layer_written=0|visual_layer=4",
+      static_row(world, plan, "ApplyVisual")
+    )
+
+    -- 回退第二阶段保持双桶视觉态，回退第一阶段同步清理双桶叶节点与伴随皮肤
+    assert.are.equal(
+      "Obstacles|targets=649|cleared=649|static=0|visual=394|spawn_query=0|floor_static=false|visual_layer=4/4",
+      static_row(world, plan, "RollbackObstacles")
+    )
+    all_static(vlUnits, true)
+    assert.are.equal(
+      "Visual|targets=394|cleared=394|static=0|obstacles=0|spawn_query=0|floor_static=false|visual_layer_cleared=4|visual_layer=0",
+      static_row(world, plan, "RollbackVisual")
+    )
+    all_static(vlUnits, false)
+    assert.is_false(vlSkin:GetProperty("IsStaticOptimization"))
+  end)
+
+  it("sea_visual_layer 缺少归属、含物理/阴影/出生点或命中禁用命名时立即拒绝", function()
+    local world, _, plan = static_world()
+    local vlRoot = world:CreateUnit("Folder", { Name = "sea_visual_layer" })
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end, "视觉层容器缺少归属 sea_visual_layer")
+    vlRoot:AddAttribute("VisualLayerOwner", "sea_visual_layer")
+
+    local item = world:CreateUnit("RenderUnit", { Name = "buoy_base" })
+    item:SetParent(vlRoot)
+    item:SetProperty("CastShadow", true)
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end, "sea_visual_layer/buoy_base CastShadow 未关闭")
+    item:SetProperty("CastShadow", false)
+
+    item:SetProperty("CanCollide", true)
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end, "sea_visual_layer/buoy_base 非纯渲染 CanCollide")
+    item:SetProperty("CanCollide", nil)
+
+    item.Name = "01_绿地岩石_bad"
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end, "视觉层命中禁用命名 sea_visual_layer/01_绿地岩石_bad")
+    item.Name = "buoy_base"
+
+    local badSpawn = world:CreateUnit("SpawnLocationUnit", { Name = "bad_spawn" })
+    badSpawn:SetParent(vlRoot)
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end, "视觉层禁止包含出生点 sea_visual_layer/bad_spawn")
+    badSpawn:SetParent(nil)
+
+    -- ADR-0009：视觉层仅允许 Folder、RenderUnit 及伴随 SkinUnit，禁止无物理 WorldUnit 混入。
+    local badWorldUnit = world:CreateUnit("WorldUnit", { Name = "pure_decor_world_unit" })
+    badWorldUnit:SetParent(vlRoot)
+    for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanQuery", "CanTouch", "CastShadow" }) do
+      badWorldUnit:SetProperty(key, false)
+    end
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end,
+      "视觉层包含非法节点类型 sea_visual_layer/pure_decor_world_unit WorldUnit")
+  end)
 end)
 
 describe("M3 场景脚本离线编排", function()

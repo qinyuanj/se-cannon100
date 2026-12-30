@@ -342,6 +342,24 @@ local function make_node(kind, props)
     node.Position = node.Position or { x = 0, y = 0, z = 0 }
     local methods = {}
     function methods.IsA(target, className) return target.Kind == className or className == "Unit" end
+    function methods.GetChildren(target)
+        local list = {}
+        for _, child in ipairs(target._children) do
+            if not child._destroyed then list[#list + 1] = child end
+        end
+        return list
+    end
+    function methods.FindFirstChildOfClass(target, className)
+        for _, child in ipairs(target._children) do
+            if not child._destroyed and child.Kind == className then return child end
+        end
+        return nil
+    end
+    function methods.SetRenderMeshWithDefaultSkin(target, uri)
+        target.RenderMeshId = uri
+        target.SkinId = "official://skin/" .. tostring(uri:match("(%d+)$") or "0") .. "_0"
+        target._defaultSkinBound = true
+    end
     function methods.RemoveFromParent(target) target.Parent = nil end
     function methods.GetPivot(target) return { Position = target.Position } end
     function methods.Destroy(target)
@@ -376,14 +394,19 @@ local function make_node(kind, props)
     return node
 end
 
-local function make_host(screenW, screenH)
+local function make_host(screenW, screenH, hostOpts)
+    hostOpts = hostOpts or {}
     local state = { serverNow = 100, units = {}, euiCalls = 0 }
     local world = { _children = {} }
     function world:GetServerTime() return state.serverNow end
     function world:CreateUnit(kind, props)
+        if state.onCreateUnit then
+            local intercepted, replacement = state.onCreateUnit(kind, props)
+            if intercepted then return replacement end
+        end
         if kind:match("^EUI") then state.euiCalls = state.euiCalls + 1 end
         local node = make_node(kind, props)
-        node.Parent = world
+        if node.Parent == nil then node.Parent = world end
         state.units[#state.units + 1] = node
         return node
     end
@@ -407,12 +430,20 @@ local function make_host(screenW, screenH)
         Vector2 = { New = function(x, y) return { x = x, y = y } end },
         Vector3 = { New = function(x, y, z) return { x = x, y = y, z = z } end },
         Color = { New = function(r, g, b, a) return { r = r, g = g, b = b, a = a } end },
+        Color3 = { FromRGB = function(r, g, b) return { r = r, g = g, b = b, _kind = "Color3" } end },
+        MaterialParam = not hostOpts.noMaterialParam and {
+            New = function(props)
+                local copy = { _kind = "MaterialParam" }
+                for k, v in pairs(props or {}) do copy[k] = v end
+                return copy
+            end,
+        } or nil,
         Enums = {
             EUITextHorizontalAlignment = { Left = 0, Center = 1 },
             EUITextVerticalAlignment = { Center = 1 },
         },
     }, { __index = _G })
-    env._G = env
+    env._G = hostOpts.isolateGlobalTable and {} or env
     env.require = function(name)
         if name:match("^client%.") then
             return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
@@ -453,12 +484,44 @@ local function alive_count(state, kind)
     return count
 end
 
+local function alive_matching(state, kind, prefix)
+    local count = 0
+    for _, unit in ipairs(state.units) do
+        if not unit._destroyed and unit.Kind == kind
+            and (prefix == nil or (type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix)) then
+            count = count + 1
+        end
+    end
+    return count
+end
+
 local function created_count(state, kind, name)
     local count = 0
     for _, unit in ipairs(state.units) do
         if unit.Kind == kind and (name == nil or unit.Name == name) then count = count + 1 end
     end
     return count
+end
+
+local function created_matching(state, kind, prefix)
+    local count = 0
+    for _, unit in ipairs(state.units) do
+        if unit.Kind == kind
+            and (prefix == nil or (type(unit.Name) == "string" and unit.Name:sub(1, #prefix) == prefix)) then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function alive_beacon_count(state)
+    return alive_matching(state, "RenderUnit", "fx_宝箱光柱_")
+        + alive_matching(state, "RenderUnit", "fx_漂流瓶水圈_")
+end
+
+local function created_beacon_count(state)
+    return created_matching(state, "RenderUnit", "fx_宝箱光柱_")
+        + created_matching(state, "RenderUnit", "fx_漂流瓶水圈_")
 end
 
 local function model_by_id(models, id)
@@ -552,8 +615,12 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(1.0, chest_unit.Scale.x)
 
         hooks.onAreaChanged(h.runtime, { chest_a = chest, bottle_b = bottle }, nil)
-        assert.are.equal(2, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(2, created_count(h.state, "RenderUnit"))
+        assert.are.equal(2, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(2, alive_beacon_count(h.state))
+        assert.are.equal(4, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_count(h.state, "SkinUnit"))
+        assert.are.equal(2, created_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(2, created_beacon_count(h.state))
         local moved = {
             kind = "pickup", id = "chest_a", item = "chest", batch = 1,
             position = { x = 20, y = 0, z = 30 },
@@ -562,11 +629,15 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(20, chest_unit.Position.x)
         assert.are.equal(0.15, chest_unit.Position.y)
         assert.are.equal(30, chest_unit.Position.z)
-        assert.are.equal(2, created_count(h.state, "RenderUnit"))
+        assert.are.equal(2, created_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(2, created_beacon_count(h.state))
 
         hooks.onAreaChanged(h.runtime, { chest_a = moved }, nil)
         assert.are.equal(1, #h.presenter:get_models())
         assert.are.equal("chest_a", h.presenter:get_models()[1].id)
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
         local new_batch = {
             kind = "pickup", id = "chest_a", item = "chest", batch = 2,
             position = { x = 20, y = 0, z = 30 },
@@ -575,8 +646,10 @@ describe("M1 奖励宿主表现与生命周期", function()
         local rebuilt = h.presenter:get_models()
         assert.are.equal(1, #rebuilt)
         assert.are.equal(2, rebuilt[1].batch)
-        assert.are.equal(3, created_count(h.state, "RenderUnit"))
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(3, created_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(3, created_beacon_count(h.state))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
 
         hooks.onAreaChanged(h.runtime, {
             bad = { kind = "pickup", id = "bad", item = "chest", batch = 1, position = { x = 0, y = 0 } },
@@ -585,7 +658,249 @@ describe("M1 奖励宿主表现与生命周期", function()
         }, nil)
         assert.are.same({}, h.presenter:get_models())
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
         hooks.onStop(h.runtime)
+    end)
+
+    it("宝箱光柱与漂流瓶单环水圈按精调规格 1:1 创建、同步位移且只写 ModelColor1", function()
+        local h = make_host(1280, 720)
+        local hooks = h.hooks_with({})
+        apply_snapshot(h, hooks, { hp = 500 })
+        local chest = {
+            kind = "pickup", id = "chest_ne", item = "chest", batch = 1,
+            position = { x = 150, y = 1.2, z = 150 },
+        }
+        local bottle = {
+            kind = "pickup", id = "bottle_east", item = "bottle", batch = 3,
+            position = { x = 175, y = 0, z = 75 },
+        }
+        hooks.onAreaChanged(h.runtime, { chest_ne = chest, bottle_east = bottle }, nil)
+
+        local models = h.presenter:get_models()
+        local chestModel = model_by_id(models, "chest_ne")
+        local bottleModel = model_by_id(models, "bottle_east")
+        assert.are.equal("fx_宝箱光柱_chest_ne", chestModel.beaconUnitName)
+        assert.are.equal("official://mesh/54531", chestModel.beaconUri)
+        assert.are.equal("fx_漂流瓶水圈_bottle_east", bottleModel.beaconUnitName)
+        assert.are.equal("official://mesh/59269", bottleModel.beaconUri)
+
+        local chestBeacon = find_unit(h.state, "fx_宝箱光柱_chest_ne")
+        assert.is_truthy(chestBeacon)
+        assert.are.equal("RenderUnit", chestBeacon.Kind)
+        assert.are.equal(h.world, chestBeacon.Parent)
+        assert.are.equal("official://mesh/54531", chestBeacon.RenderMeshId)
+        assert.is_false(chestBeacon.CastShadow)
+        assert.is_false(chestBeacon.CanCollide)
+        assert.is_false(chestBeacon.CanQuery)
+        assert.is_false(chestBeacon.CanTouch)
+        assert.is_false(chestBeacon.PhysicsActive)
+        assert.is_false(chestBeacon.UseSkinList)
+        assert.is_true(chestBeacon._defaultSkinBound)
+        assert.is_near(150, chestBeacon.Position.x, 1e-6)
+        assert.is_near(1.35, chestBeacon.Position.y, 1e-6)
+        assert.is_near(150, chestBeacon.Position.z, 1e-6)
+        assert.is_near(0.56, chestBeacon.Scale.x, 1e-6)
+        assert.is_near(1.508, chestBeacon.Scale.y, 1e-6)
+        assert.is_near(0.56, chestBeacon.Scale.z, 1e-6)
+        assert.is_near(0.58, chestBeacon.ModelAlpha, 1e-6)
+        assert.are.same({ r = 255, g = 224, b = 132, _kind = "Color3" }, chestBeacon.ModelColor1)
+        assert.is_nil(chestBeacon.ModelColor2)
+        assert.is_nil(chestBeacon.ModelColor3)
+        assert.is_nil(chestBeacon.ModelColor4)
+
+        local bottleBeacon = find_unit(h.state, "fx_漂流瓶水圈_bottle_east")
+        assert.is_truthy(bottleBeacon)
+        assert.are.equal("RenderUnit", bottleBeacon.Kind)
+        assert.are.equal(h.world, bottleBeacon.Parent)
+        assert.are.equal("official://mesh/59269", bottleBeacon.RenderMeshId)
+        assert.is_false(bottleBeacon.CastShadow)
+        assert.is_false(bottleBeacon.CanCollide)
+        assert.is_false(bottleBeacon.CanQuery)
+        assert.is_false(bottleBeacon.CanTouch)
+        assert.is_false(bottleBeacon.PhysicsActive)
+        assert.is_near(175, bottleBeacon.Position.x, 1e-6)
+        assert.is_near(0.20, bottleBeacon.Position.y, 1e-6)
+        assert.is_near(75, bottleBeacon.Position.z, 1e-6)
+        assert.is_near(0.60, bottleBeacon.Scale.x, 1e-6)
+        assert.is_near(0.08, bottleBeacon.Scale.y, 1e-6)
+        assert.is_near(0.60, bottleBeacon.Scale.z, 1e-6)
+        assert.is_nil(bottleBeacon.ModelColor2)
+        assert.is_nil(bottleBeacon.ModelColor3)
+        assert.is_nil(bottleBeacon.ModelColor4)
+
+        local ringSkin = bottleBeacon:FindFirstChildOfClass("SkinUnit")
+        assert.is_truthy(ringSkin)
+        assert.are.equal(bottleBeacon, ringSkin.Parent)
+        assert.is_false(ringSkin.UseSkinList)
+        assert.are.equal("official://skin/59269_0", ringSkin.SkinId)
+        assert.are.same({ r = 212, g = 246, b = 236, _kind = "Color3" }, ringSkin.ModelColor1)
+        assert.is_nil(ringSkin.ModelColor2)
+        assert.is_nil(ringSkin.ModelColor3)
+        assert.is_nil(ringSkin.ModelColor4)
+        assert.is_table(ringSkin.MaterialParam)
+        assert.are.equal("MaterialParam", ringSkin.MaterialParam._kind)
+        assert.are.equal(2, ringSkin.MaterialParam.MaterialTransparentMode)
+        assert.is_near(0.46, ringSkin.MaterialParam.MaterialAlpha, 1e-6)
+        assert.is_near(1.2, ringSkin.MaterialParam.MaterialEmissiveIntensity1, 1e-6)
+
+        -- 同包幂等与位移同步（不重建；宝箱 y+0.15，漂流瓶恒定 y=0.20）
+        hooks.onAreaChanged(h.runtime, { chest_ne = chest, bottle_east = bottle }, nil)
+        assert.are.equal(2, created_beacon_count(h.state))
+        hooks.onAreaChanged(h.runtime, {
+            chest_ne = {
+                kind = "pickup", id = "chest_ne", item = "chest", batch = 1,
+                position = { x = 160, y = 2.5, z = 140 },
+            },
+            bottle_east = {
+                kind = "pickup", id = "bottle_east", item = "bottle", batch = 3,
+                position = { x = 180, y = 0.5, z = 90 },
+            },
+        }, nil)
+        assert.are.equal(2, created_beacon_count(h.state))
+        assert.is_near(160, chestBeacon.Position.x, 1e-6)
+        assert.is_near(2.65, chestBeacon.Position.y, 1e-6)
+        assert.is_near(140, chestBeacon.Position.z, 1e-6)
+        assert.is_near(180, bottleBeacon.Position.x, 1e-6)
+        assert.is_near(0.20, bottleBeacon.Position.y, 1e-6)
+        assert.is_near(90, bottleBeacon.Position.z, 1e-6)
+
+        -- 拾取/击破与换 batch 零孤儿
+        hooks.onAreaChanged(h.runtime, {
+            chest_ne = {
+                kind = "pickup", id = "chest_ne", item = "chest", batch = 2,
+                position = { x = 160, y = 2.5, z = 140 },
+            },
+        }, nil)
+        assert.is_true(chestBeacon._destroyed)
+        assert.is_false(chestBeacon.Visible)
+        assert.is_nil(chestBeacon.Parent)
+        assert.is_true(bottleBeacon._destroyed)
+        assert.is_false(bottleBeacon.Visible)
+        assert.is_nil(bottleBeacon.Parent)
+        assert.is_true(ringSkin._destroyed)
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+        assert.are_not.equal(chestBeacon, find_unit(h.state, "fx_宝箱光柱_chest_ne"))
+
+        hooks.onStop(h.runtime)
+        assert.are.equal(0, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+    end)
+
+    it("漂流瓶水圈不依赖 rawget(_G) 读取 MaterialParam，缺失时安全降级且皮肤 URI 随目录推导", function()
+        local official_catalog = require("common.assets.official_catalog")
+        local ringMesh = official_catalog.get_entry("scene_bottle_ring").assetUri
+        local expectedSkin = "official://skin/" .. assert(ringMesh:match("^official://mesh/(%d+)$")) .. "_0"
+
+        local isolated = make_host(1280, 720, { isolateGlobalTable = true })
+        local hooks = isolated.hooks_with({})
+        apply_snapshot(isolated, hooks, { hp = 500 })
+        hooks.onAreaChanged(isolated.runtime, {
+            b1 = { kind = "pickup", id = "b1", item = "bottle", batch = 1, position = { x = 10, y = 0, z = 20 } },
+        }, nil)
+        local beacon = find_unit(isolated.state, "fx_漂流瓶水圈_b1")
+        local skin = assert(beacon and beacon:FindFirstChildOfClass("SkinUnit"))
+        assert.are.equal(expectedSkin, skin.SkinId)
+        assert.are.equal("MaterialParam", skin.MaterialParam._kind)
+        assert.are.equal(2, skin.MaterialParam.MaterialTransparentMode)
+        hooks.onStop(isolated.runtime)
+
+        local fallback = make_host(1280, 720, { noMaterialParam = true })
+        local fbHooks = fallback.hooks_with({})
+        apply_snapshot(fallback, fbHooks, { hp = 500 })
+        fbHooks.onAreaChanged(fallback.runtime, {
+            b2 = { kind = "pickup", id = "b2", item = "bottle", batch = 1, position = { x = 10, y = 0, z = 20 } },
+        }, nil)
+        local fbBeacon = find_unit(fallback.state, "fx_漂流瓶水圈_b2")
+        local fbSkin = assert(fbBeacon and fbBeacon:FindFirstChildOfClass("SkinUnit"))
+        assert.is_nil(fbSkin.MaterialParam._kind)
+        assert.are.equal(2, fbSkin.MaterialParam.MaterialTransparentMode)
+        fbHooks.onStop(fallback.runtime)
+    end)
+
+    it("伴生 beaconUnit 在切 scope、root.Destroying 与 stop 全路径零孤儿，伴生创建失败安全降级", function()
+        local h = make_host(1280, 720)
+        local hooks = h.hooks_with({})
+        local objects = {
+            chest_a = { kind = "pickup", id = "chest_a", item = "chest", batch = 1, position = { x = 10, y = 1.2, z = 20 } },
+            bottle_b = { kind = "pickup", id = "bottle_b", item = "bottle", batch = 1, position = { x = -10, y = 0, z = 15 } },
+        }
+        h.runtime.syncState.area = { objects = objects }
+        apply_snapshot(h, hooks, { hp = 500 }, "v1")
+        assert.are.equal(2, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(2, alive_beacon_count(h.state))
+        assert.are.equal(1, alive_count(h.state, "SkinUnit"))
+
+        -- 切 scope（voyageId 变更）清旧建新零孤儿
+        local oldChestBeacon = find_unit(h.state, "fx_宝箱光柱_chest_a")
+        local oldBottleBeacon = find_unit(h.state, "fx_漂流瓶水圈_bottle_b")
+        apply_snapshot(h, hooks, { hp = 500 }, "v2")
+        assert.is_true(oldChestBeacon._destroyed)
+        assert.is_true(oldBottleBeacon._destroyed)
+        assert.are.equal(2, alive_beacon_count(h.state))
+        assert.are.equal(1, alive_count(h.state, "SkinUnit"))
+
+        -- 切 scope（connectionEpoch 变更，空区域清零）
+        h.runtime.syncState.area = { objects = {} }
+        local epochSnap = snapshot("e1", { hp = 500 }, "v2")
+        epochSnap.connectionEpoch = 2
+        h.runtime.syncState.currentSnapshot = epochSnap
+        hooks.onSnapshotApplied(h.runtime, epochSnap)
+        assert.are.equal(0, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+
+        -- root.Destroying 清空全部主模型与伴生节点
+        h.runtime.syncState.area = { objects = objects }
+        hooks.onAreaChanged(h.runtime, objects, nil)
+        assert.are.equal(2, alive_beacon_count(h.state))
+        assert.are.equal(1, alive_count(h.state, "SkinUnit"))
+        local root = find_unit(h.state, "panel_奖励反馈")
+        root:Destroy()
+        assert.are.equal(0, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+
+        -- 伴生创建失败（返回 nil / 抛错）与子 SkinUnit 失败均仅降级，不阻断主模型
+        h.state.onCreateUnit = function(kind, props)
+            if kind == "RenderUnit" and props and type(props.Name) == "string" then
+                if props.Name:find("fx_宝箱光柱_", 1, true) then return true, nil end
+                if props.Name:find("fx_漂流瓶水圈_", 1, true) then error("beacon_boom") end
+            end
+            return false
+        end
+        hooks.onAreaChanged(h.runtime, objects, nil)
+        local degradedModels = h.presenter:get_models()
+        assert.are.equal(2, #degradedModels)
+        assert.are.equal(2, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(0, alive_beacon_count(h.state))
+        assert.is_nil(model_by_id(degradedModels, "chest_a").beaconUnitName)
+        assert.is_nil(model_by_id(degradedModels, "chest_a").beaconUri)
+        assert.is_nil(model_by_id(degradedModels, "bottle_b").beaconUnitName)
+        assert.is_nil(model_by_id(degradedModels, "bottle_b").beaconUri)
+        -- 降级状态下位移与销毁照常执行无报错
+        hooks.onAreaChanged(h.runtime, {
+            chest_a = { kind = "pickup", id = "chest_a", item = "chest", batch = 1, position = { x = 30, y = 1.2, z = 40 } },
+        }, nil)
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(30, find_unit(h.state, "pickup_宝箱_chest_a").Position.x)
+
+        -- 漂流瓶子 SkinUnit 创建抛错也不阻断主模型，销毁时零孤儿
+        h.state.onCreateUnit = function(kind)
+            if kind == "SkinUnit" then error("skin_boom") end
+            return false
+        end
+        hooks.onAreaChanged(h.runtime, { bottle_b = objects.bottle_b }, nil)
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "fx_漂流瓶水圈_"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+
+        hooks.onStop(h.runtime)
+        assert.are.equal(0, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+        -- stop 后不再创建任何节点
+        h.state.onCreateUnit = nil
+        hooks.onAreaChanged(h.runtime, objects, nil)
+        assert.are.equal(0, alive_count(h.state, "RenderUnit"))
     end)
 
     it("本人领取只走 combat.pickup，对手领取短暂提示并去重，收益与进展串行播报", function()
@@ -668,7 +983,8 @@ describe("M1 奖励宿主表现与生命周期", function()
             hp = 500, stormUntil = 110, pickup = { id = "bottle_1", row = 16, status = "confirmed", at = 100 },
         })
         hooks.onAreaChanged(h.runtime, h.runtime.syncState.area.objects, nil)
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
         local rain_unit = find_unit(h.state, "fx_奖励暴雨")
         assert.is_truthy(rain_unit)
         assert.are.equal("official://effect/1850", rain_unit.EffectId)
@@ -713,7 +1029,8 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(0, alive_count(h.state, "EffectUnit"))
 
         apply_snapshot(h, hooks, { hp = 500 }, "v2")
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
         assert.are.equal(0, alive_count(h.state, "EffectUnit"))
         hooks.onStop(h.runtime)
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
@@ -741,7 +1058,8 @@ describe("M1 奖励宿主表现与生命周期", function()
         }, nil)
         hooks.onPickupClaim(h.runtime, claim("bottle_2", "bottle", 2, "v2", 100))
         assert.are.same({ "snapshot", "area", "claim" }, calls)
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
         assert.are.equal(1, alive_count(h.state, "EffectUnit"))
         assert.is_truthy(h.presenter:get_notice())
 
@@ -784,7 +1102,8 @@ describe("M1 奖励宿主表现与生命周期", function()
             pickup = { id = "bottle_1", row = 13, status = "confirmed", at = 100 },
         })
         hooks.onAreaChanged(h.runtime, h.runtime.syncState.area.objects, nil)
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
         assert.are.equal(1, alive_count(h.state, "EffectUnit"))
         h.runtime.syncState.characterId = nil
         hooks.onCharacterRemoving(h.runtime)
@@ -800,7 +1119,8 @@ describe("M1 奖励宿主表现与生命周期", function()
         h.tick(0.1)
         assert.is_false(h.presenter.pausedForCharacter)
         assert.are.equal(1, #h.presenter:get_models())
-        assert.are.equal(1, alive_count(h.state, "RenderUnit"))
+        assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
+        assert.are.equal(1, alive_beacon_count(h.state))
         assert.are.equal(1, alive_count(h.state, "EffectUnit"))
         assert.is_true(find_unit(h.state, "panel_奖励状态").Visible)
         assert.is_nil(h.presenter:get_notice())

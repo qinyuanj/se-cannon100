@@ -13,6 +13,21 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 - **证据汇总**默认扫描 `tmp/asset-previews`，可用 `-PreviewDir` 指定目录。按[命名规范](asset-official-selection.md#65-文件命名与存放路径约定)核对 PNG 文件头和宽高。可用 `-ReopenDir` 指向对应批次的历史回执目录，其中 `sessions.json` 记录不同的 `oldPid`、`newPid` 及 `cleanBefore`、`cleanAfter`，`saved.json` 和 `reopened.json` 的 `prefabs` 按 URI 映射名称。缺少回执时 `reopen` 标为 `pending`。图像或重开证据缺失时 `assets.evidence_complete` 为假。美术验收按[资产流程](assets-and-map.md#混合搬迁流水线与保底重组)审图。
 - **`-Voyage`** 使用正常键盘输入，要求单人单船、位于东港泊位的新航次。从西北门出港，沿岛西侧抵达北检查点，依次经过东、南、西，再回北岸。完成绕岛会按正常记账链路增加测试进度。重复完整试航需重开试玩。
 
+## M3 五岛四港视觉层与动态信标实机回归（#126）
+
+2026-12-30 在 SE Studio PC 对已保存并重开的绑定草稿（含 #124 服务端 `rawequal` 修复、#125 客户端宝箱光柱/漂流瓶水圈/大气雾兜底、#126 五岛四港独立静态视觉层与双桶静态优化）执行单次正常入口 PC 试玩回归，会话 `99ce69a`，代码同步核验 `differs/only-local/only-on-map=0/0/0`（`unchanged=158`），本机原始回执与 12 张 `1185×889` 实拍原图留存忽略目录 `tmp/visual-126/live/`，脱敏汇总见 [M3 场景回执的 `visualLayer`](m3-scene-receipt.json)。
+
+| 验收项 | 运行态实测与截图目视核查 | 截图证据 |
+| --- | --- | --- |
+| #124 起服健康与 #125 大气雾持久化 | 服务端 `boot_context` 与 `server.main` 零 `rawequal` 抛错正常起服；编辑态 `Lighting/sea_atmospheric_fog`（`Density=6.0`, `Start=150.0`, `End=480.0`）经保存重开 **100% 持久化**，客户端 `sea_fog_fallback.ensure()` 启动直接命中 `status=reused`，`LightingService` 下保持唯一启用态 `Fog` 节点。 | `05_boundary_buoy_fog.png` |
+| 四港 `CB_accent` 方位副色与港门/港岸 | 东（旭日琥珀金）、北（极光冰蓝）、南（珊瑚暖橙）、西（海松翠绿）四港灯柱顶环与侧向小旗方位色区分清晰；16 道门墙关闭阴影黑带消除；双层门顶细光带居中且灯柱与门墙零穿模；16 礁 `D2_scaled` 矮岸灯/木桩/箱桶低矮清爽、柔和浅滩过渡自然。 | `01_harbor_east.png`、`02_harbor_north.png`、`03_harbor_south.png`、`04_harbor_west.png` |
+| 收瘦边界浮标、外海延伸与大气雾 | 东边界收瘦 `2.7 m × 1.5 m` 红白航海浮标（4 件拼装）比例贴合无漂浮拼缝；`Water-B` 降噪水面清爽；受 SE 引擎单轴 `Scale` 硬上限 `1000 m` 约束外扩至 `±500 m` 的纯视觉外海配合编辑态持久化大气雾平滑融入天际线，无海面硬切。 | `05_boundary_buoy_fog.png` |
+| 中央岛 `17.5 m` `32°` 石拱四向剪影 | 南近景及东/北/西三向远望剪影均衡通透，5 块石拱衔接自然、两脚与树干无穿模，拱洞正中不遮宝箱与弹道视野。 | `07_center_arch_south_chest.png`、`08_center_arch_east.png`、`09_center_arch_north.png`、`10_center_arch_west.png` |
+| 五岛 `LIGHT` 碎花草运行态隐藏 | 运行态逐件回读五岛 20 株指定碎花草 `ModelVisible=false` 达成 `20/20`；南近景实拍确认宝箱正南草坪干净无遮挡，8 棵树冠保持可见。 | `07_center_arch_south_chest.png` |
+| #125 宝箱垂直光柱与漂流瓶单环水圈 | 进入中央岛 100 m 视野后挂出 `fx_宝箱光柱_*`（`official://mesh/54531`），经服务端 `pickups.claim_chest` + `remove_area_object` 击破后光柱与宝箱即时同步销毁；经真实服务端刷新循环重发新批次后光柱自动重亮。视野内漂流瓶挂出 `fx_漂流瓶水圈_*`（`official://mesh/59269`）贴水单环清晰可辨，移除漂流瓶后水圈同步销毁、零孤儿残留。 | `06_bottle_ring.png`、`07_center_arch_south_chest.png`、`11_chest_destroyed_no_beam.png`、`12_chest_respawned_beam.png` |
+
+- **退场状态**：恢复跟随相机并执行 `play stop --wait-idle` 回到空闲编辑态（`idle=true`）；会话 `99ce69a` 的 `log trace` 为 `FRESH_COMPLETE`（`hasRunBegin=true`、`hasRunEnd=true`、`windowComplete=true`、`errorCount=0`、`warningCount=0`）；退场后 `map dirty` 为 `dirty=false`，`code diff` 三类差异 `0/0/0`（`unchanged=158`）。
+
 ## M3 静态化后正常入口 PC 试玩（#111）
 
 2026-12-29 在 SE Studio PC 用绑定草稿的已保存场景启动正常入口，实测集成提交 `42e6692`，单人会话 `cc8716b`。运行时探针未依赖隔离档或隔离玩家会话。原始记录和实拍位于主仓忽略目录 `tmp/spec106/live/clean/`，脱敏数据见 [M3 场景回执的 `livePlaytest`](m3-scene-receipt.json)。首轮注入的诊断脚本曾因引用不存在的模块产生一条错误，本节实测均取自 `cc8716b`。

@@ -364,5 +364,127 @@
         "五岛四十株树冠逐株下扫"
       ]
     }
+  },
+  "visualLayer": {
+    "issue": 126,
+    "date": "2026-12-30",
+    "scope": "绑定草稿，SE 空闲编辑态施工、保存重开核查与单次 PC 实机试玩回归",
+    "rawDirectory": "tmp/visual-126/",
+    "container": {
+      "root": "sea_visual_layer",
+      "owner": "sea_visual_layer",
+      "schema": "v1",
+      "batch": "v1",
+      "groups": ["harbor_markers", "island_landmarks", "sea_boundaries"],
+      "folders": 95,
+      "renderUnits": 493,
+      "totalSubtreeObjects": 588,
+      "byGroup": {
+        "harbor_markers": 352,
+        "island_landmarks": 5,
+        "sea_boundaries": 136
+      },
+      "repeatedApply": {
+        "created": 0,
+        "updated": 0,
+        "removed": 0,
+        "water": 0,
+        "shoals": 0,
+        "fog": 0,
+        "gates": 0,
+        "weeds": 0
+      }
+    },
+    "surfaceAndEnvironment": {
+      "waterPreset": "Water-B",
+      "waterScaleApplied": [1000, 4, 1000],
+      "seabedScaleApplied": [1000, 0.5, 1000],
+      "seMaxRenderUnitScale": 1000,
+      "logicalSeaBoundsUnchanged": [-300, 300, -262.5, 262.5],
+      "softShoals": {
+        "islandCount": 5,
+        "islandRgb": [118, 134, 126],
+        "harborCount": 16,
+        "harborRgb": [110, 126, 120]
+      },
+      "gateWallsNoShadow": 16,
+      "islandLightWeedsHidden": 20,
+      "centralArchYawDeg": 32,
+      "centralArchHeightMeters": 17.5,
+      "boundaryBuoyCount": 34,
+      "boundaryBuoySizeMeters": { "height": 2.7, "diameter": 1.5 }
+    },
+    "dualBucketStaticOptimization": {
+      "coreVisual": 394,
+      "visualLayer": 493,
+      "coreObstacles": 649,
+      "spawnsBlacklist": 2,
+      "spawnQuery": 0,
+      "floorStatic": false
+    },
+    "fogPersistence": {
+      "name": "sea_atmospheric_fog",
+      "persisted": true,
+      "enabled": true,
+      "colorRgba": [182, 212, 234, 255],
+      "brightness": 1.0,
+      "density": 6.0,
+      "startDistance": 150.0,
+      "endDistance": 480.0,
+      "heightFogDensity": 0.0,
+      "runtimeFallbackStatus": "reused"
+    },
+    "reopen": {
+      "saveSuccess": true,
+      "saveDurationSeconds": 20.875,
+      "dirty": false,
+      "roots": 17,
+      "objects": 2730,
+      "prefabs": 133,
+      "prefabsAddedByIssue": 0,
+      "poses": 31,
+      "sampleChecks": 26,
+      "sceneChecks": 114,
+      "diff": {
+        "roots": 0,
+        "objects": 0,
+        "prefabs": 0,
+        "poses": 0,
+        "sampleChecks": 0,
+        "sceneChecks": 0
+      },
+      "codeDiff": {
+        "differs": 0,
+        "only-local": 0,
+        "only-on-map": 0,
+        "unchanged": 158
+      },
+      "evidence": ["Snapshot.json", "Verify-compared.json"]
+    },
+    "livePlaytest": {
+      "playSession": "99ce69a",
+      "freshness": "FRESH_COMPLETE",
+      "errorCount": 0,
+      "warningCount": 0,
+      "dirtyAfterStop": false,
+      "weedsHiddenRuntime": "20/20",
+      "seaFogRuntimeStatus": "reused",
+      "chestBeamDestroyedAndRespawned": true,
+      "bottleRingSyncedAndCleaned": true,
+      "screenshots": [
+        "live/01_harbor_east.png",
+        "live/02_harbor_north.png",
+        "live/03_harbor_south.png",
+        "live/04_harbor_west.png",
+        "live/05_boundary_buoy_fog.png",
+        "live/06_bottle_ring.png",
+        "live/07_center_arch_south_chest.png",
+        "live/08_center_arch_east.png",
+        "live/09_center_arch_north.png",
+        "live/10_center_arch_west.png",
+        "live/11_chest_destroyed_no_beam.png",
+        "live/12_chest_respawned_beam.png"
+      ]
+    }
   }
 }

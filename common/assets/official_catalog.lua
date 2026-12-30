@@ -3,7 +3,7 @@ local custom_image_manifest = require("common.assets.custom_image_manifest")
 -- 不变式：严禁按显示名猜拼 official:// URI，两代编号（data/OfficialAsset.lua 与 .teamai CSV）不混用；
 -- 缺口条目 assetUri 恒为 nil 并显式标明最晚交付里程碑（最晚 M3 前）；全部查询接口返回独立深拷贝。
 local official_catalog = {
-  CATALOG_VERSION = "2026-12-29.v1",
+  CATALOG_VERSION = "2026-12-30.v1",
 }
 
 official_catalog.CATEGORIES = {
@@ -183,6 +183,25 @@ local ENTRIES = {
       "official://effect/286",
     },
     notes = "外观核实为浅青色半透明竖直水墙与焦散光影；4 港 16 道门独立命名寻址，表现件关船体碰撞，服务端按门线全高度拦截炮弹与鱼雷。",
+  }),
+  selected_entry({
+    key = "scene_chest_beacon",
+    category = C.SCENE_PROP,
+    displayName = "宝箱垂直光柱",
+    assetType = T.MESH,
+    assetUri = "official://mesh/54531",
+    officialName = "淡黄色竖向光柱",
+    notes = "由客户端 reward_presenter 1:1 伴生挂载为无碰撞 RenderUnit，原生底枢轴羽化渐变光柱，顶高压于 17.5 m 中央石拱地标之下；仅存在于 data/OfficialAsset.lua（.teamai CSV 未收录）。",
+  }),
+  selected_entry({
+    key = "scene_bottle_ring",
+    category = C.SCENE_PROP,
+    displayName = "漂流瓶贴水单环水圈",
+    assetType = T.MESH,
+    assetUri = "official://mesh/59269",
+    officialName = "ugc_圆环",
+    csvRef = { file = "model.csv", id = "59269", name = "ugc_圆环" },
+    notes = "由客户端 reward_presenter 1:1 伴生挂载为无碰撞 RenderUnit（独立挂于 World 并配半透明 SkinUnit），压扁为 1.80 m 贴水单环以区分战斗水花。",
   }),
 
   selected_entry({

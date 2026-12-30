@@ -7,7 +7,9 @@ local combat_hud = require("client.host.combat_hud")
 local reward_presenter = require("client.host.reward_presenter")
 local skill_panel = require("client.host.skill_panel")
 local revival_panel = require("client.host.revival_panel")
+local sea_fog_fallback = require("client.host.sea_fog_fallback")
 
+local seaFog = sea_fog_fallback.ensure()
 local shipPresentation = ship_presentation.create()
 local rewardPresenter = reward_presenter.new({ shipPresentation = shipPresentation })
 local rewardHooks = reward_presenter.compose_runtime_hooks(rewardPresenter, shipPresentation.hooks)
@@ -36,4 +38,5 @@ return {
   rewardPresenter = rewardPresenter,
   skillPanel = skillPanel,
   revivalPanel = revivalPanel,
+  seaFog = seaFog,
 }

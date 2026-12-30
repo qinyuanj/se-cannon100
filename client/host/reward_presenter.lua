@@ -11,6 +11,27 @@ local PICKUP_CATALOG_KEY = { chest = "scene_island_chest", bottle = "scene_drift
 local PICKUP_LABEL = { chest = "宝箱", bottle = "漂流瓶" }
 local PICKUP_SCALE = { chest = 1.0, bottle = 0.12 }
 local MODEL_Y_OFFSET = 0.15
+local BEACON_CATALOG_KEY = { chest = "scene_chest_beacon", bottle = "scene_bottle_ring" }
+local BEACON_NAME_PREFIX = { chest = "fx_宝箱光柱_", bottle = "fx_漂流瓶水圈_" }
+local CHEST_BEACON_Y_OFFSET = MODEL_Y_OFFSET
+-- 实测 official://mesh/54531 在 Scale.y=1.508 时网格顶高达 17.0 m，严压在中央 17.5 m 石拱之下避免穿模抢主地标。
+local CHEST_BEACON_SCALE = { x = 0.56, y = 1.508, z = 0.56 }
+local CHEST_BEACON_ALPHA = 0.58
+local CHEST_BEACON_COLOR_RGB = { 255, 224, 132 }
+local BOTTLE_RING_Y = 0.20
+local BOTTLE_RING_SCALE = { x = 0.60, y = 0.08, z = 0.60 }
+local BOTTLE_RING_SKIN_NAME = "skin_漂流瓶水圈"
+local BOTTLE_RING_MESH_URI = official_catalog.get_entry(BEACON_CATALOG_KEY.bottle).assetUri
+local BOTTLE_RING_SKIN_ID = "official://skin/"
+    .. assert(BOTTLE_RING_MESH_URI and BOTTLE_RING_MESH_URI:match("^official://mesh/(%d+)$"),
+        "invalid scene_bottle_ring mesh uri")
+    .. "_0"
+local BOTTLE_RING_COLOR_RGB = { 212, 246, 236 }
+-- SE 引擎 MaterialParam.MaterialTransparentMode 枚举值：2 表示半透明混合模式（使 MaterialAlpha 生效）。
+local BOTTLE_RING_TRANSPARENT_MODE = 2
+local BOTTLE_RING_ALPHA = 0.46
+local BOTTLE_RING_EMISSIVE_INTENSITY_1 = 1.2
+local NO_COLLIDE_FIELDS = { "CanCollide", "CanQuery", "CanTouch", "PhysicsActive" }
 local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
 local RAIN_Y_OFFSET = 6.0
 local RAIN_SCALE = 2.0
@@ -77,10 +98,47 @@ local function self_voyage_id(snapshot)
     return non_empty(voyageId) and voyageId or nil
 end
 
+local function make_color3(rgb)
+    if Color3 and type(Color3.FromRGB) == "function" then
+        return Color3.FromRGB(rgb[1], rgb[2], rgb[3])
+    end
+    return Color.New(rgb[1], rgb[2], rgb[3], 255)
+end
+
+local function make_material_param(props)
+    if MaterialParam and type(MaterialParam.New) == "function" then
+        return MaterialParam.New(props)
+    end
+    return props
+end
+
+local function beacon_position(item, position)
+    if item == "bottle" then
+        return Vector3.New(position.x, BOTTLE_RING_Y, position.z)
+    end
+    return Vector3.New(position.x, position.y + CHEST_BEACON_Y_OFFSET, position.z)
+end
+
+local function beacon_scale(item)
+    local scale = item == "bottle" and BOTTLE_RING_SCALE or CHEST_BEACON_SCALE
+    return Vector3.New(scale.x, scale.y, scale.z)
+end
+
+local function disable_part_collision(unit)
+    for _, field in ipairs(NO_COLLIDE_FIELDS) do
+        safe_call(function() unit[field] = false end)
+    end
+end
+
 local function set_model_position(model, position)
     safe_call(function()
         model.unit.Position = Vector3.New(position.x, position.y + MODEL_Y_OFFSET, position.z)
     end)
+    if model.beaconUnit then
+        safe_call(function()
+            model.beaconUnit.Position = beacon_position(model.item, position)
+        end)
+    end
     model.position = copy_position(position)
 end
 
@@ -383,10 +441,66 @@ function Methods:_destroy_model(key)
     if not model then return end
     self.models[key] = nil
     destroy_unit(model.unit)
+    destroy_unit(model.beaconUnit)
 end
 
 function Methods:_clear_models()
     for key in pairs(self.models) do self:_destroy_model(key) end
+end
+
+function Methods:_create_beacon(object)
+    local catalogKey = BEACON_CATALOG_KEY[object.item]
+    local entry = catalogKey and official_catalog.get_entry(catalogKey) or nil
+    local beaconUri = entry and entry.assetUri
+    local prefix = BEACON_NAME_PREFIX[object.item]
+    if not beaconUri or not prefix then return nil, nil, nil end
+    local beaconName = prefix .. tostring(object.id)
+    local position = beacon_position(object.item, object.position)
+    local scale = beacon_scale(object.item)
+    local beacon = safe_call(function()
+        return self.world:CreateUnit("RenderUnit", {
+            Name = beaconName, RenderMeshId = beaconUri,
+            Position = position, Scale = scale, CastShadow = false,
+        })
+    end)
+    if not beacon then return nil, nil, nil end
+    disable_part_collision(beacon)
+    safe_call(function() beacon.CastShadow = false end)
+    safe_call(function() beacon.Parent = self.world end)
+    safe_call(function() beacon.Name = beaconName end)
+    safe_call(function() beacon.Scale = scale end)
+    -- SE 运行时 RenderUnit（UseSkinList=false）只写 ModelColor1，不写 ModelColor2~4 以防副槽重载冲掉主槽染色。
+    safe_call(function() beacon.UseSkinList = false end)
+    if type(beacon.SetRenderMeshWithDefaultSkin) == "function" then
+        safe_call(function() beacon:SetRenderMeshWithDefaultSkin(beaconUri) end)
+    end
+    if object.item == "chest" then
+        safe_call(function() beacon.ModelColor1 = make_color3(CHEST_BEACON_COLOR_RGB) end)
+        safe_call(function() beacon.ModelAlpha = CHEST_BEACON_ALPHA end)
+    elseif object.item == "bottle" then
+        local skin = safe_call(function()
+            return self.world:CreateUnit("SkinUnit", {
+                Name = BOTTLE_RING_SKIN_NAME,
+                Parent = beacon,
+                UseSkinList = false,
+                SkinId = BOTTLE_RING_SKIN_ID,
+            })
+        end)
+        if skin then
+            safe_call(function() skin.Parent = beacon end)
+            safe_call(function() skin.UseSkinList = false end)
+            safe_call(function() skin.SkinId = BOTTLE_RING_SKIN_ID end)
+            safe_call(function()
+                skin.MaterialParam = make_material_param({
+                    MaterialTransparentMode = BOTTLE_RING_TRANSPARENT_MODE,
+                    MaterialAlpha = BOTTLE_RING_ALPHA,
+                    MaterialEmissiveIntensity1 = BOTTLE_RING_EMISSIVE_INTENSITY_1,
+                })
+            end)
+            safe_call(function() skin.ModelColor1 = make_color3(BOTTLE_RING_COLOR_RGB) end)
+        end
+    end
+    return beacon, beaconName, beaconUri
 end
 
 function Methods:_create_model(object)
@@ -403,15 +517,25 @@ function Methods:_create_model(object)
         })
     end)
     if not unit then return nil end
-    for _, field in ipairs({ "CanCollide", "CanQuery", "CanTouch", "PhysicsActive" }) do
-        safe_call(function() unit[field] = false end)
+    if self.stopped then
+        destroy_unit(unit)
+        return nil
     end
+    disable_part_collision(unit)
     safe_call(function() unit.Parent = self.world end)
     safe_call(function() unit.Name = name end)
     safe_call(function() unit.Scale = Vector3.New(scale, scale, scale) end)
+    local beaconUnit, beaconName, beaconUri = self:_create_beacon(object)
+    if self.stopped then
+        destroy_unit(unit)
+        destroy_unit(beaconUnit)
+        return nil
+    end
     local model = {
         id = object.id, item = object.item, batch = object.batch, meshUri = meshUri,
-        scale = scale, name = name, unit = unit, position = copy_position(object.position),
+        scale = scale, name = name, unit = unit,
+        beaconUnit = beaconUnit, beaconName = beaconName, beaconUri = beaconUri,
+        position = copy_position(object.position),
     }
     set_model_position(model, object.position)
     return model
@@ -576,7 +700,10 @@ function Methods:get_models()
     for _, model in pairs(self.models) do
         list[#list + 1] = {
             id = model.id, item = model.item, batch = model.batch, meshUri = model.meshUri,
-            scale = model.scale, unitName = model.name, position = copy_position(model.position),
+            scale = model.scale, unitName = model.name,
+            beaconUnitName = model.beaconUnit and model.beaconName or nil,
+            beaconUri = model.beaconUnit and model.beaconUri or nil,
+            position = copy_position(model.position),
         }
     end
     table.sort(list, function(a, b) return a.id < b.id end)

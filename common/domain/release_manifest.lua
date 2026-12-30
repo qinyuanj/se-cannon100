@@ -99,19 +99,19 @@ function release_manifest.digest_source_text(text)
 end
 
 -- 三份策划表与编辑器场景/实机回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
--- 由离线测试重算比对。场景回执仅冻结聚合基线（92 预设/16 根/2126 对象），不伪造逐预设明细。
+-- 由离线测试重算比对。场景回执仅冻结 visualLayer.reopen 聚合基线（133 预设/17 根/2730 对象），不伪造逐预设明细。
 release_manifest.SOURCE_DOCUMENT_VERSIONS = {
   ["docs/game-spec.md"] = "6b29a07c",
   ["docs/monetization.md"] = "7f298ae1",
-  ["docs/assets-and-map.md"] = "65c00bf6",
-  ["docs/m3-scene-receipt.json"] = "2f4f586b",
+  ["docs/assets-and-map.md"] = "9f8227a6",
+  ["docs/m3-scene-receipt.json"] = "ff6d1965",
 }
 
 release_manifest.SCENE_RECEIPT_BASELINE = {
   source = "docs/m3-scene-receipt.json",
-  prefabs = 92,
-  roots = 16,
-  objects = 2126,
+  prefabs = 133,
+  roots = 17,
+  objects = 2730,
   islands = 5,
   harbors = 4,
 }
@@ -207,8 +207,9 @@ local function is_valid_version_value(kind, value)
   return false
 end
 
--- 运行时迁移清单条目内容与 docs/m3-handoff.md 固定的编辑器场景预设聚合回执（92 预设/16 根/2126 对象）
--- 及三份策划表来源摘要一并纳入 preset；回执只登记聚合基线，不伪造逐预设明细。
+-- 运行时迁移清单条目内容与 docs/m3-scene-receipt.json 的 visualLayer.reopen（见 docs/assets-and-map.md）
+-- 固定的编辑器场景预设聚合基线（133 预设/17 根/2730 对象）及三份策划表来源摘要一并纳入 preset；
+-- 回执只登记聚合基线，不伪造逐预设明细。
 function release_manifest.compute_preset_version(manifest)
   local source = type(manifest) == "table" and manifest or migrated_manifest.get_manifest()
   local entries = type(source.entries) == "table" and source.entries or {}

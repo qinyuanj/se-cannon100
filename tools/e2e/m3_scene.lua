@@ -499,11 +499,21 @@ function scene.repair(world, vector, plan, mode, batch, group)
 end
 
 local STATIC_COUNTS = { visual = 394, obstacles = 649, spawns = 2 }
+local VISUAL_LAYER_ROOT = "sea_visual_layer"
+local VISUAL_LAYER_OWNER_ATTR = "VisualLayerOwner"
+local VISUAL_LAYER_FORBIDDEN_NAMES = { "_树干_", "_绿地岩石", "_海岛石头", "出生点" }
+local RENDER_FORBIDDEN_FIELDS = { "BodyType", "PhysicsMeshId", "PhysicsActive", "CanCollide", "CanTouch", "CanQuery" }
 
 local function static_value(unit)
   local value = unit:GetProperty("IsStaticOptimization")
   assert(type(value) == "boolean", unit.Name .. " 缺少 IsStaticOptimization")
   return value
+end
+
+local function assert_visual_layer_name(name, path)
+  for _, token in ipairs(VISUAL_LAYER_FORBIDDEN_NAMES) do
+    assert(not name:find(token, 1, true), "视觉层命中禁用命名 " .. path)
+  end
 end
 
 local function static_targets(world, plan)
@@ -512,15 +522,41 @@ local function static_targets(world, plan)
     assert(scene.inspect(world, site), "缺少岛港 " .. site.id)
     sites[site.root] = true
   end
-  local targets = { visual = {}, obstacles = {}, spawns = {} }
+  local targets = { visual = {}, visual_layer = {}, obstacles = {}, spawns = {} }
   local floor
   local function add(group, unit, path)
     targets[group][#targets[group] + 1] = { unit = unit, path = path }
   end
+  local function visit_visual_layer(unit, path)
+    assert_visual_layer_name(unit.Name, path)
+    local kind = unit:GetUnitType()
+    assert(kind ~= "SpawnLocationUnit", "视觉层禁止包含出生点 " .. path)
+    -- ADR-0009：独立视觉层仅允许 Folder、纯渲染 RenderUnit 及伴随 SkinUnit，禁止 WorldUnit 等其他节点。
+    if kind == "Folder" then
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
+      end
+    elseif kind == "RenderUnit" then
+      for _, key in ipairs(RENDER_FORBIDDEN_FIELDS) do
+        assert(unit:GetProperty(key) == nil, path .. " 非纯渲染 " .. key)
+      end
+      assert(unit:GetProperty("CastShadow") == false, path .. " CastShadow 未关闭")
+      add("visual_layer", unit, path)
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
+      end
+    elseif kind == "SkinUnit" then
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
+      end
+    else
+      error("视觉层包含非法节点类型 " .. path .. " " .. kind)
+    end
+  end
   local function visit(unit, path, inSite)
     local kind = unit:GetUnitType()
     if kind == "RenderUnit" then
-      for _, key in ipairs({ "BodyType", "PhysicsMeshId", "PhysicsActive", "CanCollide", "CanTouch", "CanQuery" }) do
+      for _, key in ipairs(RENDER_FORBIDDEN_FIELDS) do
         assert(unit:GetProperty(key) == nil, path .. " 非纯渲染 " .. key)
       end
       add("visual", unit, path)
@@ -549,7 +585,16 @@ local function static_targets(world, plan)
     end
   end
   for _, root in ipairs(world:GetChildren()) do
-    visit(root, root.Name, sites[root.Name] == true)
+    if root.Name == VISUAL_LAYER_ROOT then
+      assert(root:GetUnitType() == "Folder", "视觉层容器类型异常 " .. root.Name)
+      assert(root.GetAttribute and root:GetAttribute(VISUAL_LAYER_OWNER_ATTR) == VISUAL_LAYER_ROOT,
+        "视觉层容器缺少归属 " .. root.Name)
+      for _, child in ipairs(root:GetChildren()) do
+        visit_visual_layer(child, root.Name .. "/" .. child.Name)
+      end
+    else
+      visit(root, root.Name, sites[root.Name] == true)
+    end
   end
   assert(floor, "缺少大地板")
   assert(#targets.visual == STATIC_COUNTS.visual, "纯视觉节点数量异常 " .. #targets.visual)
@@ -558,12 +603,14 @@ local function static_targets(world, plan)
   for _, group in pairs(targets) do
     table.sort(group, function(a, b) return a.path < b.path end)
   end
-  for _, entry in ipairs(targets.visual) do
-    for _, child in ipairs(entry.unit:GetDescendants()) do
-      local kind = child:GetUnitType()
-      if kind == "SpawnLocationUnit" or kind == "WorldUnit" and child.Name == "大地板"
-        or kind == "WorldUnit" and child:GetProperty("PhysicsActive") == true then
-        error("视觉件子树包含障碍或受保护对象 " .. entry.path)
+  for _, bucket in ipairs({ targets.visual, targets.visual_layer }) do
+    for _, entry in ipairs(bucket) do
+      for _, child in ipairs(entry.unit:GetDescendants()) do
+        local kind = child:GetUnitType()
+        if kind == "SpawnLocationUnit" or kind == "WorldUnit" and child.Name == "大地板"
+          or kind == "WorldUnit" and child:GetProperty("PhysicsActive") == true then
+          error("视觉件子树包含障碍或受保护对象 " .. entry.path)
+        end
       end
     end
   end
@@ -688,26 +735,46 @@ function scene.static_optimize(world, plan, mode)
 
   local targets, floor = static_targets(world, plan)
   local visual = static_count(targets.visual)
+  local visualLayerTotal = #targets.visual_layer
+  local visualLayer = static_count(targets.visual_layer)
   local obstacles = static_count(targets.obstacles)
   local queries = spawn_query_count(targets.spawns)
   local floor_static = tostring(static_value(floor))
+
+  local function vl_ratio_suffix(current)
+    if visualLayerTotal == 0 then return "" end
+    return string.format("|visual_layer=%d/%d", current, visualLayerTotal)
+  end
+
+  local function assert_visual_ready(currentVisual, currentLayer, visualPrefix)
+    assert(currentVisual == #targets.visual, (visualPrefix or "第一阶段未完成 ") .. currentVisual .. "/" .. #targets.visual)
+    guard_visual_skins(targets.visual)
+    if visualLayerTotal > 0 then
+      assert(currentLayer == visualLayerTotal, "视觉层未完成 " .. currentLayer .. "/" .. visualLayerTotal)
+      guard_visual_skins(targets.visual_layer)
+    end
+  end
+
   if stage == "All" then
     guard_spawns(targets.spawns, false)
     guard_floor(floor)
-    assert(visual == #targets.visual, "第一阶段未完成 " .. visual .. "/" .. #targets.visual)
-    guard_visual_skins(targets.visual)
+    assert_visual_ready(visual, visualLayer)
     assert(obstacles == #targets.obstacles, "第二阶段未完成 " .. obstacles .. "/" .. #targets.obstacles)
-    return { string.format("All|visual=%d|obstacles=%d|spawns=%d|spawn_query=%d|floor_static=%s",
-      visual, obstacles, #targets.spawns, queries, floor_static) }
+    return { string.format("All|visual=%d|obstacles=%d|spawns=%d|spawn_query=%d|floor_static=%s%s",
+      visual, obstacles, #targets.spawns, queries, floor_static, vl_ratio_suffix(visualLayer)) }
   end
 
   if action == "Plan" then
     if stage == "Visual" then
-      return { string.format("Visual|targets=%d|pending=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
-        #targets.visual, #targets.visual - visual, obstacles, queries, floor_static) }
+      local suffix = visualLayerTotal > 0
+        and string.format("|visual_layer_targets=%d|visual_layer_pending=%d",
+          visualLayerTotal, visualLayerTotal - visualLayer)
+        or ""
+      return { string.format("Visual|targets=%d|pending=%d|obstacles=%d|spawn_query=%d|floor_static=%s%s",
+        #targets.visual, #targets.visual - visual, obstacles, queries, floor_static, suffix) }
     end
-    return { string.format("Obstacles|targets=%d|pending=%d|visual=%d|spawn_query=%d|floor_static=%s",
-      #targets.obstacles, #targets.obstacles - obstacles, visual, queries, floor_static) }
+    return { string.format("Obstacles|targets=%d|pending=%d|visual=%d|spawn_query=%d|floor_static=%s%s",
+      #targets.obstacles, #targets.obstacles - obstacles, visual, queries, floor_static, vl_ratio_suffix(visualLayer)) }
   end
 
   if action == "Apply" then
@@ -717,70 +784,81 @@ function scene.static_optimize(world, plan, mode)
       local before = {}
       for i, entry in ipairs(targets.obstacles) do before[i] = static_value(entry.unit) end
       local written = write_static(targets.visual, true)
-      local skins = write_visual_skins(targets.visual)
+      local vlWritten = write_static(targets.visual_layer, true)
+      local skins = write_visual_skins(targets.visual) + write_visual_skins(targets.visual_layer)
       for i, entry in ipairs(targets.obstacles) do
         assert(static_value(entry.unit) == before[i], "第一阶段级联误改障碍 " .. entry.path)
       end
       guard_spawns(targets.spawns, false)
       guard_floor(floor)
       visual = static_count(targets.visual)
+      visualLayer = static_count(targets.visual_layer)
       obstacles = static_count(targets.obstacles)
       queries = spawn_query_count(targets.spawns)
       assert(visual == #targets.visual, "第一阶段回读不齐 " .. visual .. "/" .. #targets.visual)
-      return { string.format("Visual|targets=%d|written=%d|skins=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
-        #targets.visual, written, skins, visual, obstacles, queries, floor_static) }
+      assert(visualLayer == visualLayerTotal, "视觉层回读不齐 " .. visualLayer .. "/" .. visualLayerTotal)
+      local suffix = visualLayerTotal > 0
+        and string.format("|visual_layer_targets=%d|visual_layer_written=%d|visual_layer=%d",
+          visualLayerTotal, vlWritten, visualLayer)
+        or ""
+      return { string.format("Visual|targets=%d|written=%d|skins=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s%s",
+        #targets.visual, written, skins, visual, obstacles, queries, floor_static, suffix) }
     end
-    assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
-    guard_visual_skins(targets.visual)
+    assert_visual_ready(visual, visualLayer, "须先完成第一阶段 ")
     guard_spawns(targets.spawns, true)
     local written = write_static(targets.obstacles, true)
     guard_spawns(targets.spawns, false)
     guard_floor(floor)
     visual = static_count(targets.visual)
+    visualLayer = static_count(targets.visual_layer)
     obstacles = static_count(targets.obstacles)
     queries = spawn_query_count(targets.spawns)
-    assert(visual == #targets.visual and obstacles == #targets.obstacles, "第二阶段回读不齐")
-    return { string.format("Obstacles|targets=%d|written=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
-      #targets.obstacles, written, obstacles, visual, queries, floor_static) }
+    assert(visual == #targets.visual and visualLayer == visualLayerTotal and obstacles == #targets.obstacles,
+      "第二阶段回读不齐")
+    return { string.format("Obstacles|targets=%d|written=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s%s",
+      #targets.obstacles, written, obstacles, visual, queries, floor_static, vl_ratio_suffix(visualLayer)) }
   end
 
   guard_spawns(targets.spawns, false)
   guard_floor(floor)
   if stage == "Visual" then
     if action == "Check" then
-      assert(visual == #targets.visual, "第一阶段未完成 " .. visual .. "/" .. #targets.visual)
-      guard_visual_skins(targets.visual)
-      return { string.format("Visual|targets=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
-        #targets.visual, visual, obstacles, queries, floor_static) }
+      assert_visual_ready(visual, visualLayer)
+      return { string.format("Visual|targets=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s%s",
+        #targets.visual, visual, obstacles, queries, floor_static, vl_ratio_suffix(visualLayer)) }
     end
     assert(obstacles == 0, "须先回退第二阶段")
-    local cleared = 0
-    for _, entry in ipairs(targets.visual) do
-      if static_value(entry.unit) then cleared = cleared + 1 end
-    end
+    local cleared, vlCleared = visual, visualLayer
     for _, entry in ipairs(targets.visual) do clear_visual_tree(entry.unit) end
+    for _, entry in ipairs(targets.visual_layer) do clear_visual_tree(entry.unit) end
     visual = static_count(targets.visual)
-    assert(visual == 0, "第一阶段回退不齐 " .. visual)
-    return { string.format("Visual|targets=%d|cleared=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s",
-      #targets.visual, cleared, visual, obstacles, queries, floor_static) }
+    visualLayer = static_count(targets.visual_layer)
+    assert(visual == 0 and visualLayer == 0, "第一阶段回退不齐 " .. visual .. "/" .. visualLayer)
+    local suffix = visualLayerTotal > 0
+      and string.format("|visual_layer_cleared=%d|visual_layer=%d", vlCleared, visualLayer)
+      or ""
+    return { string.format("Visual|targets=%d|cleared=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s%s",
+      #targets.visual, cleared, visual, obstacles, queries, floor_static, suffix) }
   end
   if action == "Check" then
-    assert(visual == #targets.visual and obstacles == #targets.obstacles, "全阶段状态不符")
-    guard_visual_skins(targets.visual)
-    return { string.format("Obstacles|targets=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
-      #targets.obstacles, obstacles, visual, queries, floor_static) }
+    assert_visual_ready(visual, visualLayer)
+    assert(obstacles == #targets.obstacles, "全阶段状态不符")
+    return { string.format("Obstacles|targets=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s%s",
+      #targets.obstacles, obstacles, visual, queries, floor_static, vl_ratio_suffix(visualLayer)) }
   end
-  assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
+  assert_visual_ready(visual, visualLayer, "须先完成第一阶段 ")
   local cleared = write_static(targets.obstacles, false)
   visual = static_count(targets.visual)
+  visualLayer = static_count(targets.visual_layer)
   obstacles = static_count(targets.obstacles)
   queries = spawn_query_count(targets.spawns)
-  assert(visual == #targets.visual and obstacles == 0, "第二阶段回退不齐")
+  assert(visual == #targets.visual and visualLayer == visualLayerTotal and obstacles == 0, "第二阶段回退不齐")
   guard_visual_skins(targets.visual)
+  guard_visual_skins(targets.visual_layer)
   guard_spawns(targets.spawns, false)
   guard_floor(floor)
-  return { string.format("Obstacles|targets=%d|cleared=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s",
-    #targets.obstacles, cleared, obstacles, visual, queries, floor_static) }
+  return { string.format("Obstacles|targets=%d|cleared=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s%s",
+    #targets.obstacles, cleared, obstacles, visual, queries, floor_static, vl_ratio_suffix(visualLayer)) }
 end
 
 local function terrain(root, service, vector, rocks, trees, boxes)

@@ -64,9 +64,9 @@ describe("样板布景的归属与重跑", function()
     assert.are.equal("official://skin/250173_12", env.water:GetProperty("SkinId"))
     assert.is_false(env.water:GetProperty("CastShadow"))
     assert.is_near(-1.995, env.water:GetPosition().y, 1e-6)
-    assert.are.equal(600, env.water:GetScale().x)
+    assert.are.equal(1000, env.water:GetScale().x)
     assert.are.equal(4, env.water:GetScale().y)
-    assert.are.equal(525, env.water:GetScale().z)
+    assert.are.equal(1000, env.water:GetScale().z)
 
     local skinUnit = env.water:FindFirstChild("水体材质")
     assert.is_not_nil(skinUnit)
@@ -74,10 +74,22 @@ describe("样板布景的归属与重跑", function()
     assert.are.equal("official://skin/250173_12", skinUnit:GetProperty("SkinId"))
     local mp = skinUnit:GetProperty("MaterialParam")
     assert.is_true(mp.MaterialEnableTiling)
-    assert.is_near(0.58, mp.MaterialDepthContrast, 1e-6)
-    assert.is_near(0.90, mp.MaterialOpacityMax, 1e-6)
-    assert.is_near(0.68, mp.MaterialReflectStrength, 1e-6)
-    assert.is_near(1.15, mp.MaterialFoamWidth, 1e-6)
+    assert.is_near(0.44, mp.MaterialDepthScale, 1e-6)
+    assert.is_near(0.42, mp.MaterialDepthContrast, 1e-6)
+    assert.is_near(0.88, mp.MaterialOpacityMax, 1e-6)
+    assert.is_near(0.55, mp.MaterialRippleDensity, 1e-6)
+    assert.is_near(0.42, mp.MaterialReflectStrength, 1e-6)
+    assert.is_near(0.48, mp.MaterialReflectScope, 1e-6)
+    assert.is_near(0.85, mp.MaterialFoamWidth, 1e-6)
+    assert.is_near(2.0, mp.MaterialFoamSpeed, 1e-6)
+    assert.is_near(0.04, mp.MaterialFoamEmis, 1e-6)
+    assert.is_near(0.65, mp.MaterialEdgeWeaken, 1e-6)
+    assert.is_near(0.58, mp.MaterialEdgeWidth, 1e-6)
+    assert.is_false(mp.MaterialEnableRipples)
+
+    local m1_scene = require("tools.e2e.m1_scene")
+    assert.is_table(m1_scene.WATER_CONTRACT)
+    assert.are.equal(18, #m1_scene.WATER_CONTRACT.materialCheckKeys)
 
     local seaEnv = env.world:FindFirstChild("sea_environment")
     assert.is_not_nil(seaEnv)
@@ -85,6 +97,9 @@ describe("样板布景的归属与重跑", function()
     local bed = seaEnv:FindFirstChild("seabed_deep")
     assert.is_not_nil(bed)
     assert.is_false(bed:GetProperty("CastShadow"))
+    assert.are.equal(1000, bed:GetScale().x)
+    assert.are.equal(0.5, bed:GetScale().y)
+    assert.are.equal(1000, bed:GetScale().z)
 
     env.root:SetPosition(env.root:GetPosition() + { x = 150, y = 0, z = 150 })
     env.world:CreateUnit("Folder", { Name = "harbor_east" })
@@ -100,6 +115,21 @@ describe("样板布景的归属与重跑", function()
     mp.MaterialEnableTiling = false
     assert.has_error(function() run("check") end, "水体材质开关不符 MaterialEnableTiling=false")
     mp.MaterialEnableTiling = true
+    mp.MaterialEnableRipples = true
+    assert.has_error(function() run("check") end, "水体材质开关不符 MaterialEnableRipples=true")
+    mp.MaterialEnableRipples = false
+    for _, drift in ipairs({
+      { "MaterialRippleDensity", 1.15, 0.55 },
+      { "MaterialReflectScope", 0.65, 0.48 },
+      { "MaterialFoamSpeed", 2.4, 2.0 },
+      { "MaterialFoamEmis", 0.10, 0.04 },
+      { "MaterialEdgeWeaken", 0.50, 0.65 },
+      { "MaterialEdgeWidth", 0.45, 0.58 },
+    }) do
+      mp[drift[1]] = drift[2]
+      assert.has_error(function() run("check") end, "水体材质参数不符 " .. drift[1] .. "=" .. tostring(drift[2]))
+      mp[drift[1]] = drift[3]
+    end
     bed:Destroy()
     assert.has_error(function() run("check") end, "海底浅滩件数量异常")
 

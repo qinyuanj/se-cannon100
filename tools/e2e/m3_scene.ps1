@@ -8,6 +8,7 @@ param(
   [string]$Action = "Plan",
   [ValidatePattern('^[a-z_]+$')][string]$Site,
   [string]$OutDir = "tmp/m3-scene",
+  [string]$EditorInstance = "百人海战大乱斗",
   [string]$CliPath = (Join-Path $env:USERPROFILE ".eggitor/cli/editor-cli.exe"),
   [switch]$Apply,
   [switch]$AllowDelete
@@ -24,7 +25,7 @@ $dir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
 $beforeFile = Join-Path $dir "Before.json"
 
 function Read-Editor([string[]]$Arguments) {
-  $reply = & $CliPath --editor-instance $target --json --timeout 70 @Arguments | ConvertFrom-Json
+  $reply = & $CliPath --editor-instance $EditorInstance --json --timeout 70 @Arguments | ConvertFrom-Json
   if ($LASTEXITCODE -ne 0 -or $reply.success -eq $false) { throw "$($Arguments[0]) $($reply.error.message)" }
   return $reply
 }
@@ -109,7 +110,7 @@ return table.concat(rows, "~")
 
 # 使用 M1 的分页盘点和原图专项检查，逐项比较，保留两个同名出生点。
 function Read-Inventory {
-  & "$PSScriptRoot/m1_scene.ps1" -EditorInstance $target -Action Check -OutDir "$dir/inventory" -CliPath $CliPath | Out-Null
+  & "$PSScriptRoot/m1_scene.ps1" -EditorInstance $EditorInstance -Action Check -OutDir "$dir/inventory" -CliPath $CliPath | Out-Null
   $result = Get-Content -Raw -LiteralPath "$dir/inventory/Check.json" | ConvertFrom-Json
   # M1 迁入后有 92 个预设，现图已追加界面等资源。保存重开逐行比对本次盘点。
   if ($result.prefabs.Count -lt 92 -or !$result.objects) { throw "场景或预设基线异常" }
