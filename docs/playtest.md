@@ -30,6 +30,37 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 **未验范围。** 本轮未执行工单要求的 **2 名真实客户端、约 5 分钟定向联机剧本**。同房独立泊位与出船、互见船体/弹道/血条/名牌、互击沉后的五榜与广播一致、迟入或断线重连恢复、离房席位与主档租约释放均未获得双真人实测证据。会话 `4ce75bb` 只用于验证重开后的单实例正常入口与出生点启动日志，本地机器人、单人启动或离线规则测试均不计作真人联机验收；#134 的这些验收项仍待人工在双真实客户端补验。
 
+
+## M4-C1 百船 600 秒持续交火实机（#86）
+
+2026-12-31，SE Studio PC，编辑器/CLI 0.24.1（实例 `19857`、PID `19500`），绑定草稿《百人海战大乱斗》（地图 id `6b2a3110ee61587710523611`）。设备 Windows NT 10.0.26220.0、12 个逻辑处理器、34,247,663,616 字节内存。1 个实连 PC 观察端 + 100 名本地机器人 + 10 名候补，全部满阶，使用独立 Snapshot 隔离域 `m1_contest_loadm414ca3a3dda4b`；恢复提示为本地隔离快照，不代表真实 DataStore 跨次读回。
+
+本轮在 `feat/m4-86-final` 执行。`summary.json` 如实记录 `git_head=879ac72`、`worktree_dirty=true`：运行使用的是 `879ac72` 工作树加上 [m4_soak600.ps1](../tools/e2e/m4_soak600.ps1) 与 [m4_soak600_probe.lua](../tools/e2e/m4_soak600_probe.lua) 的第二阶段修复，该修复随后提交为 `8d0d9f7`（运行代码树与 `8d0d9f7` 一致）；港门放行与 100 船集结回归检查点为 `879ac72`（见 [m4_soak600_probe_test.lua](../tests/native/probes/m4_soak600_probe_test.lua)）。单次执行 `pwsh -NoProfile -File tools/e2e/m4_soak600.ps1 -Apply -EditorInstance 19857 -OutDir tmp/m4-soak600-20261231-attempt-03`，未拼接前轮 `attempt-01`、`attempt-02` 样本。原始回执在本机忽略目录 `tmp/m4-soak600-20261231-attempt-03/`，含 `summary.json`、`play.log`、`closed-trace.json`、`segments/` 与 7 张 PNG。
+
+**兼容边界与候选说明。** 临时 stage 相对宿主的部署计划为 `0 新增, 2 修改, 0 删除, 154 未变`：`server/main.lua` 写入隔离域、满阶初始化和 `TEST_GATE_MODE="test"`（摘要 `host_compat.test_gate_shim=true`，不含 Join 分支的拦人等待逻辑）；`server/host/boot_context.lua` 移除 `runService.IsStudio` 与 `world.GetServerTime` 两处 `type(...) == "function"` 守卫。摘要中 `host_type_guard_shim=false` 是标志位漏记（脚本只对另一处已不存在的守卫置位），实际改动以 2 文件部署差异为准；`rawequal_shim=false`，HEAD 已带 #124 的 `same_host_reference`。`M4_DIAG` 回读 `spawnPoints=2 desc=188 nowSpawns=2 ctxWorld=true isStudio=true host=studio localBot=true gateReason=nil`。因此这是临时 stage 兼容后的实机证据，**不是未修改候选的启动证明**；冻结玩法与仓库源码未改，退出后宿主已恢复。
+
+### 集结与 60 段窗口
+
+服务端运行 `srv-1de27850-b42e-4652-ba05-3588a4aa77f1`，客户端运行 `cli-1b5dc0b3-50b3-43e7-8c31-3a8bf247ceba`，试玩会话 `3206199`，协议 6，构建 `m1-c3-r2`，观察端 `aV4hRPE8g+TBOOTX`。
+
+- **集结**：`spawned=100`、`departed=100`、`enabled=100`；`formed8=2.787`、`formed32=29.124`、`formed64=68.062`、`formed100=122.546`、`formed=130.964` 秒，`aim_wait=0.000`，`capacity=111`（`router_bot_slots_111`），候补入场 `10/10`、`reserveBlocked=none`。日志 `M4_SOAK FORMED formed=129.568 out=100 lanes=100`、`AIM requested=1 wait=0.000`、`READY formed=130.964 aimEnabled=100` 与 `BEGIN attempt=1 windowStart=1798661495.828 roster=100 capacity=111` 在同一 tick 内完成。
+- **窗口**：`attempt=1`，`elapsed=601.332` 秒，按 60×10 秒切段；`segmentsClosed=60`、`segmentsOk=60`、`missingFire=0`、`missingHit=0`、`inactiveBots=0`、`interruptions=0`、`state=completed_pass`、`allSegmentsFireHit=true`。阶段日志依次为 `island_melee`（120.045 秒，`MELEE_ROW marked=15 targetZ=72`）、`harbor_auto_repair_ignite`（300.035 秒）、`staggered_revive`（480.062 秒），`WINDOW state=completed_pass attempt=1 seconds=600.024 missingFire=0 missingHit=0 inactive=0`。
+- **分段与总账**：60/60 段均有受理开火与舰对舰命中；分段 `acceptedFires` 40～652（合计 5,196）、`rejectedFires` 全 0、`shipToShipHits` 87～7,703（合计 43,519）。整窗 `result` 总账为 `fires=5202`、`firesRejected=0`、`cannon=46962`、`torpedo=5186`、`shipHits=43608`、`selfHits=0`、`nonRosterHits=776`；逐段取自 soak 评测的段界切分，与探针整窗累计在边界处相差 6 发与 89 次命中。
+- **100 名机器人**：`roster=100`、`activeRoster=100`、`operatedBots=100`、`firedBots=100`，`roster_summary.operated_and_fired_once=100/100`；每人受理开火 26～82 次、舰对舰命中 218～648 次、击沉 0～10 次，`inactiveBots=0`。
+- **交火与成长/阵亡对账**：`kills=448`、`maxStreak=9`、`godlike=0`；`respawns=435`、`redepartures=564`、`gateIn=636`、`gateOut=664`；`reviveReq=441`、`reviveRejected=0`；`repairs=263`、`repairReq=263`、`repairRejected=0`；`igniteHits=9529`、`igniteTicks=10201`；`purchaseReq=178`、`selectReq=98`、`ammoOwned=98`、`ammoSelected=98`；`bottles=4`、`chests=0`、`outside=0`。
+
+### 耗时、内存与清理
+
+服务端 `stepN=9418`、`stepP95=52.190` ms、`stepMax=203.171` ms；`battleN=9682`、`battleP95=71.876` ms、`battleMax=319.263` ms。按段统计 `stepP95` 21.67～108.41 ms（均值 57.18）、`battleP95` 53.22～169.88 ms（均值 77.48）；整窗 P95 均高于 30 fps 的 33.3 ms 单帧预算，本轮记录为压测观测值而非性能达标。编辑器进程私有内存由首段 2,845.8 MiB 升至末段 3,317.5 MiB（全程 2,845.8～3,318.6 MiB）。
+
+客户端整轮（`client_cleanup` 的 `total`）时长 737.014 秒、30,565 样本、`avg_fps=42.463`、`low1_fps=5.694`、`max_frame_ms=500.000`、`over_50ms_count=775`、`render_samples=706`、`render_fps_avg=42.425`、`render_fps_min=1.906`、`lua_kib=190160.4`（查询时读数，`lua_start_kib=49722.2`）。逐段 `avg_fps` 11.35～48.51、`low1_fps` 2.18～17.11、`max_frame_ms` 63.21～500.00、每 10 秒 `over_50ms_count` 4～24、Lua 堆 157.2～323.8 MiB；各段 `client.missing_fields` 均为空。
+
+7 张 PNG 均 `valid=true`、`reason_code=FRAME_VALID`（`summary.json` 记录 SHA-256），采样于服务端第 2、6、16、22、34、51、59 段（`elapsed` 15.9、56.3、150.7、210.7、336.2、505.3、589.2 秒），依次为 `01-phase1-far.png`、`02-phase1-gate.png`、`03-phase2-melee.png`、`04-phase2-tree.png`、`05-phase3-auto-repair-ignite.png`、`06-phase4-staggered-revive.png`、`07-final-near.png`。**相机预设未生效**：7 张的 `camera` 字段均为 `M4_CAM error=...PivotTo...nil`；目视抽查确认画面来自默认跟随相机（01～04 含阵亡「普通复活」面板，05～07 为港内休整/近岛船群），并非预设远景、港门、树干遮挡视角，因此这 7 张只证明有效实拍帧与界面可见，不能作为远景或遮挡复核通过。
+
+`exitCheck` 为 `FRESH_COMPLETE`、错误 0、警告 0、`dirty=false`、`passed=true`、代码差异 `differs/only-on-map/only-local=0/0/0`；入口 `logs` 的双端错误与警告计数均为 0、`complete=true`、`truncated=false`（`closed-trace.json` 的单次窗口回查受 `max-bytes` 限制标记 `truncated=true`、`windowComplete=false`，其 `freshness=FRESH_COMPLETE`、`hasRunBegin/hasRunEnd=true`、`summary.errorCount=0`、`warningCount=0`）。服务端 `cleaned=true`：`ships=1`、`units=1`、`occupied=1`、`inFlight=0`、`botLeases=0`、`listeners=0`、`pending=0`、`pendingAcquires=0`、`unresolved=0`、`writing=0`。恢复回执 `editor_verified=true`、`code_diff_total=0`；退出后编辑器处于 `idle`（`edit_mode=true`、`in_game_runtime=false`、`ready=true`），`map dirty=false`，`deploy` dry-run 为 `0 新增, 0 修改, 0 删除, 156 未变`。
+
+**本轮缺口。** `all_passed=true` 是入口对退出、日志、清场、60 段开火命中与 100 名机器人操船开火的通过标记，不替代 #86 全部验收项：`godlike=0`、`maxStreak=9` 未实测十杀；`chests=0` 未实测宝箱争抢；7 张截图因 `PivotTo` 缺失未摆到预设机位，完整海域近远景、树干遮挡与 32/100 船混战关键帧的视觉层复核仍缺证。补齐这些缺口需单独安排实机复核。
+
 ## M3 五岛四港视觉层与动态信标实机回归（#126）
 
 2026-12-30 在 SE Studio PC 对已保存并重开的绑定草稿（含 #124 服务端 `rawequal` 修复、#125 客户端宝箱光柱/漂流瓶水圈/大气雾兜底、#126 五岛四港独立静态视觉层与双桶静态优化）执行单次正常入口 PC 试玩回归，会话 `99ce69a`，代码同步核验 `differs/only-local/only-on-map=0/0/0`（`unchanged=158`），本机原始回执与 12 张 `1185×889` 实拍原图留存忽略目录 `tmp/visual-126/live/`，脱敏汇总见 [M3 场景回执的 `visualLayer`](m3-scene-receipt.json)。
