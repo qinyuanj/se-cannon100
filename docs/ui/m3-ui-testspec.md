@@ -49,18 +49,18 @@
     │       │   ├── img_ammoLock_{i} [Image]  居中覆盖 ◇
     │       │   └── label_ammoName_{i} [TextLabel]  贴底
     │       └── ... 共5个, 固定顺序实心弹/霰弹/链弹/爆破弹/燃烧弹水平排列
-    ├── panel_actionCluster [Layout]  右下角
-    │   ├── btn_damageControl [Button]  左侧
-    │   │   └── ring_damageControlCD [ProgressTimer]  居中覆盖 ◇
-    │   ├── btn_sprint [Button]  左下角
-    │   │   └── ring_sprintCD [ProgressTimer]  居中覆盖 ◇
-    │   ├── btn_autoAimToggle [Button]  居中
-    │   │   └── label_autoAimState [TextLabel]  居中
-    │   ├── btn_fireTorpedo [Button]  靠下
-    │   │   └── ring_torpedoCD [ProgressTimer]  居中覆盖 ◇
-    │   ├── panel_ramStatus [Layout]  右上角
+    ├── panel_actionCluster [Layout]  右下角（右手拇指弧形键位）
+    │   ├── panel_ramStatus [Layout]  左上角（只读被动撞击徽章，非按钮）
     │   │   └── label_ramStatus [TextLabel]  居中
-    │   └── btn_fireCannon [Button]  右下角
+    │   ├── btn_damageControl [Button]  左弧上方（严格正圆）
+    │   │   └── ring_damageControlCD [ProgressTimer]  居中覆盖 ◇
+    │   ├── btn_sprint [Button]  左弧下方（严格正圆）
+    │   │   └── ring_sprintCD [ProgressTimer]  居中覆盖 ◇
+    │   ├── btn_autoAimToggle [Button]  右列顶端（严格正圆，位于鱼雷正上方）
+    │   │   └── label_autoAimState [TextLabel]  底部
+    │   ├── btn_fireTorpedo [Button]  右列中部（严格正圆，位于开炮正上方）
+    │   │   └── ring_torpedoCD [ProgressTimer]  居中覆盖 ◇
+    │   └── btn_fireCannon [Button]  右下最大主键（严格正圆）
     │       └── ring_cannonCD [ProgressTimer]  居中覆盖 ◇
     ├── mask_modalBackdrop [Image]  全屏 ◇
     ├── panel_statsModal [Layout]  居中 ◇
@@ -117,9 +117,7 @@
 | `label_diamondBalance` | TextLabel | `panel_currencyBar` | true | 钻石千分位余额 |
 | `panel_marqueeBar` | Layout | `panel_m3HudRoot` | false | 顶部独立走马灯行，位于入口栏下方且不遮挡赏格前五 |
 | `rtxt_marqueeBanner` | RichTextLabel | `panel_marqueeBar` | true | 富文本双广播内容（终结广播绿标击沉者、红标目标） |
-| `panel_steerControl` | Layout | `panel_m3HudRoot` | true | 左下航行摇杆与 WASD 舵控容器 |
-| `img_steerBase` | Image | `panel_steerControl` | true | 航行舵盘底圈 |
-| `img_steerKnob` | Image | `panel_steerControl` | true | 航行舵盘摇杆头 |
+| `panel_steerControl` | Layout | `panel_m3HudRoot` | false | 左下原生摇杆安全避让占位容器（视觉与交互均由蛋仔原生摇杆承载，不再自绘叠层假摇杆） |
 | `panel_bottomCenter` | Layout | `panel_m3HudRoot` | true | 下方中央生命、经验、待选与五弹位容器 |
 | `bar_hp` | LoadingBar | `panel_bottomCenter` | true | 战舰生命条 |
 | `label_hp` | TextLabel | `bar_hp` | true | 当前生命与最大生命文本 |
@@ -353,7 +351,7 @@
 
 ## 五、设计意图
 
-#79 正常入口首帧复验（1185×889 及三档标准布局）。展开和收起赏格前五时，标题都应在系统按钮下方、默认商城右侧。货币条应在性能浮层下方、警告图标左侧、奖励区上方。走马灯与五入口等宽。截图核对五入口、榜单标题和未解锁自瞄的浅底深字能逐字辨认。
+#129 主屏重构（16:9 主画布 + 方案 Y 海盗木船暖棕古铜风 + 2A 去双层套圈 + 3B 右手弧形键位）。顶栏三段齐平贴顶：左上赏格前五仅避开正式发布态最左侧返回按钮与下方系统商城；右上货币条、奖励状态面板与奖励提示条等宽且严格共右轴线，避开最右上系统警告图标；走马灯位于五入口正下方。底部去巨型底盒，使用原生 11180 异形血条框、细经验条与五枚正圆去套圈弹药键，左下直接使用原生摇杆。右下采用右手拇指弧形大热区（右列下至上依次为开炮、鱼雷、索敌/自瞄，左弧为损管、冲刺，被动撞击为只读古铜小牌匾，拖瞄取消区独立置于左上方开阔海面）。
 
 本套 UI 视图规则模块覆盖《百人海战大乱斗》M3 阶段完整战斗主屏 HUD、同服实时五榜与历史三榜数据统计面板、免费活动任务面板、独立双广播走马灯以及船顶称号与红名表现。所有模块保持纯 Lua 零引擎依赖，先通过离线单测与本地 HTML 预览验证视觉布局和数学无重叠边界，再交由 M3-INT2 宿主装配层统一创建运行时 EggyUI 节点，并由 M3-E1 完成集中集成试玩与实机截图验收。
 

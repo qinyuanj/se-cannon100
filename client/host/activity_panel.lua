@@ -54,7 +54,9 @@ end
 function Methods:render(model, pending, reason)
     local ready = model ~= nil
     model = model or activity.build()
-    self.badge.Visible = ready and model.claimableCount > 0
+    local showBadge = ready and model.claimableCount > 0
+    self.badge.Visible = showBadge
+    if self.badgeBg then self.badgeBg.Visible = showBadge end
     self.badge.Text = tostring(model.claimableCount)
     self.notice.Text = reason and "活动同步失败，请刷新重试" or (ready and "" or "正在同步活动")
     render_days(self, model.signIn, ready, pending)
@@ -62,9 +64,11 @@ function Methods:render(model, pending, reason)
     render_rewards(self, model)
 end
 
-function activity_panel.Init(ui, parent, badge, request, close)
+function activity_panel.Init(ui, parent, badge, request, close, badgeBg)
     local root = ui:modal(parent, "panel_activityModal", 1360, 820)
-    local self = setmetatable({ root = root, ui = ui, badge = badge, days = {}, tasks = {}, invites = {} }, Methods)
+    local self = setmetatable({
+        root = root, ui = ui, badge = badge, badgeBg = badgeBg, days = {}, tasks = {}, invites = {},
+    }, Methods)
     local model = activity.build()
     ui:label(root, "label_activityTitle", 40, 22, 180, 48, "免费活动", 32, ui.colors.ACCENT_GOLD)
     self.notice = ui:label(root, "label_activityNotice", 240, 22, 780, 48, "", 21, ui.colors.TXT_SECONDARY)

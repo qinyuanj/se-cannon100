@@ -9,6 +9,7 @@ local PanelMethods = {}
 PanelMethods.__index = PanelMethods
 
 local PANEL_IMAGE = "official://image/11017"
+local CARD_IMAGE = "official://image/11082"
 local BUTTON_IMAGE = "official://image/10047"
 local BUTTON_PRESS_IMAGE = "official://image/10048"
 local MAX_CHOICES = 3
@@ -236,18 +237,19 @@ function PanelMethods:_create_label(parent, name, left, top, width, height, text
   })
 end
 
-function PanelMethods:_create_button(parent, name, left, top, width, height, text, fontSize, parentHeight)
-  return self:_create_unit("EUIButton", {
+function PanelMethods:_create_button(parent, name, left, top, width, height, text, fontSize, parentHeight, useCard)
+  local image = useCard and CARD_IMAGE or BUTTON_IMAGE
+  local props = {
     Parent = parent,
     Name = name,
     Anchor = Vector2.New(0, 1),
     Position = Vector2.New(left, parentHeight - top),
     Size = Vector2.New(width, height),
     ButtonText = text or "",
-    NormalImage = BUTTON_IMAGE,
-    PressImage = BUTTON_PRESS_IMAGE,
-    DisableImage = BUTTON_IMAGE,
-    ButtonNormalColor = self.colors.button,
+    NormalImage = image,
+    PressImage = useCard and CARD_IMAGE or BUTTON_PRESS_IMAGE,
+    DisableImage = image,
+    ButtonNormalColor = useCard and Color.New(255, 240, 206, 255) or self.colors.button,
     ButtonPressColor = self.colors.buttonPressed,
     ButtonDisableColor = self.colors.buttonDisabled,
     ButtonTextColor = self.colors.darkText,
@@ -256,7 +258,15 @@ function PanelMethods:_create_button(parent, name, left, top, width, height, tex
     SwallowTouchEnabled = true,
     Disabled = true,
     Visible = true,
-  })
+  }
+  if useCard then
+    local stretch = widgets.nine_slice(width, height, 18)
+    if stretch then
+      props.StretchArea = stretch
+      props.StretchAreaPercentEnabled = false
+    end
+  end
+  return self:_create_unit("EUIButton", props)
 end
 
 function PanelMethods:_clear_refs()
@@ -663,7 +673,8 @@ function PanelMethods:_ensure_ui()
       layout.choiceHeight,
       "",
       layout.fontChoice,
-      cardHeight
+      cardHeight,
+      true
     )
     if not button then
       self:_destroy_ui()
@@ -880,7 +891,7 @@ function PanelMethods:_render(view)
     set_button_enabled(self.pendingButton, view.ready)
     if self.skillMount then
       self.skillMount.count.Text = tostring(view.pendingCount)
-      self.skillMount.ram.Text = "撞击\n" .. view.ramLabel
+      self.skillMount.ram.Text = "撞击 · " .. view.ramLabel
       widgets.update_cooldown(self.skillMount.ring, view.repairCooldownRemaining, view.repairCooldownTotal)
     else
       self.pendingButton.ButtonText = view.pendingPrompt
@@ -890,12 +901,29 @@ function PanelMethods:_render(view)
     local visible = view.showRepair and not view.open
     self.repairButton.Visible = visible
     set_button_enabled(self.repairButton, view.canRepair)
-    self.repairButton.ButtonNormalColor = view.canRepair and self.colors.cyan or self.colors.buttonDisabled
+    if self.skillMount then
+      -- 挂载至主屏去套圈损管圆键时，本体保持纯白阻断 SE 级联乘黑，状态色改由底层环与图标承载。
+      self.repairButton.ButtonNormalColor = self.colors.white
+      if self.skillMount.repairRingBg then
+        self.skillMount.repairRingBg.Color = view.canRepair
+          and Color.New(43, 22, 11, 255) or Color.New(91, 67, 52, 255)
+      end
+      if self.skillMount.repairIcon then
+        self.skillMount.repairIcon.Color = view.canRepair
+          and self.colors.white or Color.New(182, 188, 198, 255)
+      end
+    else
+      self.repairButton.ButtonNormalColor = view.canRepair and self.colors.cyan or self.colors.buttonDisabled
+    end
     if self.repairTitleLabel then
       self.repairTitleLabel.Text = "损管"
     end
     if self.repairStateLabel then
       self.repairStateLabel.Text = view.repairLabel
+      if self.skillMount then
+        local showCenter = (not view.canRepair) or ((view.repairCooldownRemaining or 0) > 0.05)
+        self.repairStateLabel.Visible = showCenter
+      end
     end
   end
   if self.feedbackToast and self.feedbackToastLabel then

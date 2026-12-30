@@ -1,12 +1,14 @@
 -- 只消费正式快照字段与 onPickupClaim 钩子；探针接口为 get_models() 与 get_notice()。
 local official_catalog = require("common.assets.official_catalog")
+local hud_layout = require("client.rules.hud_layout")
 local reward_view = require("client.rules.reward_view")
 
 local reward_presenter = {}
 local Methods = {}
 Methods.__index = Methods
 
-local IMAGE_PANEL = "official://image/11017"
+local IMAGE_FADE_STRIP = "official://image/15009"
+local IMAGE_NOTICE = "official://image/10045"
 local PICKUP_CATALOG_KEY = { chest = "scene_island_chest", bottle = "scene_drift_bottle" }
 local PICKUP_LABEL = { chest = "宝箱", bottle = "漂流瓶" }
 local PICKUP_SCALE = { chest = 1.0, bottle = 0.12 }
@@ -37,7 +39,6 @@ local RAIN_Y_OFFSET = 6.0
 local RAIN_SCALE = 2.0
 local ROW_HEIGHT = 28
 local PANEL_PADDING = 10
-local NOTICE_HEIGHT = 40
 local NOTICE_GAP = 9
 
 local function safe_call(fn, ...)
@@ -235,16 +236,25 @@ function Methods:_create_eui(kind, props)
     return node
 end
 
-function Methods:_label(parent, name, text, fontSize, color, position, size, alignLeft)
+function Methods:_label(parent, name, text, fontSize, color, position, size, alignMode)
     local align = Enums and Enums.EUITextHorizontalAlignment
     local vertical = Enums and Enums.EUITextVerticalAlignment
+    local hAlign = align and align.Center or nil
+    local anchor = Vector2.New(0.5, 0.5)
+    if alignMode == "left" or alignMode == true then
+        hAlign = align and align.Left or nil
+        anchor = Vector2.New(0, 0.5)
+    elseif alignMode == "right" then
+        hAlign = align and (align.Right or align.Center) or nil
+        anchor = Vector2.New(1, 0.5)
+    end
     return self:_create_eui("EUITextLabel", {
         Parent = parent, Name = name,
-        Anchor = alignLeft and Vector2.New(0, 0.5) or Vector2.New(0.5, 0.5),
+        Anchor = anchor,
         Position = position, Size = size, Text = text, FontSize = fontSize,
-        TextColor = color, TextHorizontalAlignment = align and (alignLeft and align.Left or align.Center) or nil,
+        TextColor = color, TextHorizontalAlignment = hAlign,
         TextVerticalAlignment = vertical and vertical.Center or nil,
-        OutlineEnabled = true, OutlineColor = self.colors.outline, OutlineWidth = 2,
+        OutlineEnabled = true, OutlineColor = self.colors.outline, OutlineWidth = 3,
         TouchEnabled = false, SwallowTouchEnabled = false, Visible = true,
     })
 end
@@ -265,11 +275,19 @@ function Methods:_ensure_ui()
         return false
     end
     self:destroy_ui()
+    local geometry = hud_layout.compute_layout(screen.x, screen.y)
+    local scale = geometry.screen.scale
+    local statusRect = geometry.topLevel.rewardStatus
+    local noticeRect = geometry.topLevel.rewardNotice
+    self.rowHeight = statusRect.rowHeight or math.max(18, math.floor(ROW_HEIGHT * scale + 0.5))
+    self.panelPadding = statusRect.padY or math.max(4, math.floor(PANEL_PADDING * scale + 0.5))
+    self.noticeGap = statusRect.gapY or math.max(4, math.floor(NOTICE_GAP * scale + 0.5))
+    self.panelWidth = statusRect.width
     self.colors = {
-        text = Color.New(245, 248, 255, 255), gold = Color.New(255, 210, 90, 255),
-        cyan = Color.New(110, 215, 255, 255), warning = Color.New(255, 165, 95, 255),
-        success = Color.New(125, 235, 170, 255), outline = Color.New(8, 16, 28, 230),
-        panel = Color.New(15, 34, 52, 215), notice = Color.New(24, 34, 48, 230),
+        text = Color.New(255, 248, 235, 255), gold = Color.New(255, 210, 87, 255),
+        cyan = Color.New(122, 226, 255, 255), warning = Color.New(255, 165, 85, 255),
+        success = Color.New(124, 255, 178, 255), outline = Color.New(31, 16, 7, 245),
+        panel = Color.New(56, 32, 18, 255), notice = Color.New(255, 255, 255, 255),
     }
     local root = self:_create_eui("EUILayout", {
         Parent = parentRoot, Name = "panel_奖励反馈",
@@ -281,24 +299,29 @@ function Methods:_ensure_ui()
     self:_listen(root.Destroying, function()
         if self.rootNode ~= root then return end
         disconnect_all(self.connections)
-        self.nodes, self.labels = {}, {}
+        self.nodes, self.labels, self.rowStrips = {}, {}, {}
         self.rootNode, self.noticeNode, self.noticeLabel, self.panelNode = nil, nil, nil, nil
         self.uiBuilt = false
         self:_clear_transient()
     end)
-    local panelW = math.min(464, math.floor(screen.x * 0.32))
-    local panelY = screen.y - math.min(196, math.floor(screen.y * 0.14))
-    local font = math.min(20, math.floor((panelW - 28) / 20))
+    local panelW = statusRect.width
+    local panelTopY = screen.y - statusRect.y
+    local rightX = statusRect.right
+    local font = hud_layout.scaled_font(hud_layout.FONT_BASE.REWARD_LINE, scale)
+    local summaryFont = hud_layout.scaled_font(hud_layout.FONT_BASE.REWARD_SUMMARY, scale)
+    local noticeFont = hud_layout.scaled_font(hud_layout.FONT_BASE.REWARD_NOTICE, scale)
+    local noticeH = noticeRect.height
+    -- 方案 Y：右上奖励提示采用 10045 斜纹亮金条，奖励状态采用透明容器 + 逐行 15009 右实左渐隐条，与货币条严格共右轴线。
     local notice = self:_create_eui("EUIImage", {
         Parent = root, Name = "panel_奖励提示", Anchor = Vector2.New(1, 1),
-        Position = Vector2.New(screen.x - 16, panelY), Size = Vector2.New(panelW, NOTICE_HEIGHT),
-        Image = IMAGE_PANEL, Color = self.colors.notice, LocalZOrder = 18,
+        Position = Vector2.New(rightX, screen.y - noticeRect.y), Size = Vector2.New(panelW, noticeH),
+        Image = IMAGE_NOTICE, Color = self.colors.notice, LocalZOrder = 18,
         TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
     })
-    local panel = self:_create_eui("EUIImage", {
+    local panel = self:_create_eui("EUILayout", {
         Parent = root, Name = "panel_奖励状态", Anchor = Vector2.New(1, 1),
-        Position = Vector2.New(screen.x - 16, panelY),
-        Size = Vector2.New(panelW, ROW_HEIGHT), Image = IMAGE_PANEL, Color = self.colors.panel,
+        Position = Vector2.New(rightX, panelTopY),
+        Size = Vector2.New(panelW, self.rowHeight),
         LocalZOrder = 18, TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
     })
     if not notice or not panel then
@@ -306,20 +329,30 @@ function Methods:_ensure_ui()
         return false
     end
     self.noticeNode, self.panelNode = notice, panel
-    self.noticeLabel = self:_label(notice, "label_奖励提示", "", font, self.colors.gold,
-        Vector2.New(panelW * 0.5, NOTICE_HEIGHT * 0.5), Vector2.New(panelW - 16, ROW_HEIGHT), false)
+    self.noticeLabel = self:_label(notice, "label_奖励提示", "", noticeFont, self.colors.text,
+        Vector2.New(panelW * 0.5, noticeH * 0.5), Vector2.New(panelW - 20, noticeH - 4), "center")
     local rows = {
-        { "summary", "label_奖励摘要" },
-        { "earned", "label_奖励本局赏金" },
-        { "kill", "label_奖励击沉收益" },
-        { "pickup", "label_奖励领取" },
-        { "effectsA", "label_奖励效果一" },
-        { "effectsB", "label_奖励效果二" },
+        { "summary", "label_奖励摘要", 0.80 },
+        { "earned", "label_奖励本局赏金", 0.68 },
+        { "kill", "label_奖励击沉收益", 0.72 },
+        { "pickup", "label_奖励领取", 0.72 },
+        { "effectsA", "label_奖励效果一", 0.66 },
+        { "effectsB", "label_奖励效果二", 0.66 },
     }
+    self.rowStrips = {}
     for _, row in ipairs(rows) do
-        local size = row[1] == "summary" and font + 2 or font
+        local strip = self:_create_eui("EUIImage", {
+            Parent = panel, Name = "img_" .. row[2] .. "_bg",
+            Anchor = Vector2.New(1, 0.5),
+            Position = Vector2.New(panelW, 0),
+            Size = Vector2.New(panelW, math.max(16, self.rowHeight - 2)),
+            Image = IMAGE_FADE_STRIP, Color = self.colors.panel, Opacity = row[3],
+            FlippedX = true, TouchEnabled = false, SwallowTouchEnabled = false, Visible = false,
+        })
+        self.rowStrips[row[1]] = strip
+        local size = row[1] == "summary" and summaryFont or font
         self.labels[row[1]] = self:_label(panel, row[2], "", size, self.colors.text,
-            Vector2.New(14, 0), Vector2.New(panelW - 28, ROW_HEIGHT), true)
+            Vector2.New(panelW - 10, 0), Vector2.New(panelW - 20, self.rowHeight), "right")
     end
     if not self.noticeLabel or not self.labels.summary then
         self:destroy_ui()
@@ -333,7 +366,7 @@ end
 function Methods:destroy_ui()
     disconnect_all(self.connections)
     self.rootNode, self.noticeNode, self.noticeLabel, self.panelNode = nil, nil, nil, nil
-    self.labels, self.uiBuilt = {}, false
+    self.labels, self.rowStrips, self.uiBuilt = {}, {}, false
     local nodes = self.nodes
     self.nodes = {}
     for index = #nodes, 1, -1 do
@@ -415,22 +448,33 @@ function Methods:_render_ui(runtimeInstance, nowSeconds)
         item.visible = item[2] ~= nil and item[2] ~= "" and not showingReceipt
         if item.visible then count = count + 1 end
     end
-    local height = count * ROW_HEIGHT + 2 * PANEL_PADDING
+    local rowH = self.rowHeight or ROW_HEIGHT
+    local padY = self.panelPadding or PANEL_PADDING
+    local noticeGap = self.noticeGap or NOTICE_GAP
+    local panelW = self.panelWidth or self.panelNode.Size.x
+    local height = count * rowH + 2 * padY
     local panel = self.panelNode
     if panel.Size.y ~= height then
         panel.Size = Vector2.New(panel.Size.x, height)
-        self.noticeNode.Position = Vector2.New(panel.Position.x, panel.Position.y - height - NOTICE_GAP)
+        self.noticeNode.Position = Vector2.New(panel.Position.x, panel.Position.y - height - noticeGap)
     end
-    local y = height - PANEL_PADDING - ROW_HEIGHT * 0.5
+    local y = height - padY - rowH * 0.5
     for _, item in ipairs(lines) do
         local label = self.labels[item[1]]
+        local strip = self.rowStrips and self.rowStrips[item[1]]
+        if strip then
+            strip.Visible = item.visible
+            if item.visible and strip.Position.y ~= y then
+                strip.Position = Vector2.New(panelW, y)
+            end
+        end
         if label then
             label.Visible = item.visible
             label.Text = item[2] or ""
             label.TextColor = item[3]
             if label.Visible then
-                if label.Position.y ~= y then label.Position = Vector2.New(14, y) end
-                y = y - ROW_HEIGHT
+                if label.Position.y ~= y then label.Position = Vector2.New(panelW - 10, y) end
+                y = y - rowH
             end
         end
     end

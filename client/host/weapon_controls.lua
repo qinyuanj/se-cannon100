@@ -9,30 +9,53 @@ weapon_controls.__index = weapon_controls
 local FULL_DRAG_WIDTH_FRACTION = 0.078
 local FULL_DRAG_HEIGHT_FRACTION = 0.13
 
-local function create_button(world, root, title, iconKey, position, size, color, name)
+local function create_button(world, root, title, iconKey, position, size, color, name, isPrimary)
+  -- #129 2A 去双层套圈：官方 14xxx 圆图占满按钮 94% 主体，仅主攻击键配柔和光晕与细金边。
+  if isPrimary then
+    world:CreateUnit("EUIImage", {
+      Parent = root, Name = "img_" .. title .. "_aura",
+      Position = position, Size = Vector2.New(size * 1.24, size * 1.24),
+      Image = "official://image/11064", Color = Color.New(255, 210, 87, 255),
+      Opacity = 0.36, TouchEnabled = false, Visible = true,
+    })
+  end
   local button = world:CreateUnit("EUIButton", {
     Parent = root, Name = name or "btn_" .. title,
     Position = position, Size = Vector2.New(size, size),
     NormalImage = "official://image/11018", PressImage = "official://image/11018",
-    ButtonNormalColor = color, ButtonPressColor = Color.New(255, 244, 187, 255),
+    -- 按钮本体保持纯白，避免 SE EUIButton 级联乘色把子图标和白字压黑；外框色由底层 ring 承担。
+    ButtonNormalColor = Color.New(255, 255, 255, 255),
+    ButtonPressColor = Color.New(255, 248, 224, 255),
+    ButtonDisableColor = Color.New(242, 242, 242, 255),
     TouchEnabled = true, SwallowTouchEnabled = true, Visible = true,
   })
   if not button then return nil end
+  world:CreateUnit("EUIImage", {
+    Parent = button, Name = "img_" .. title .. "_ring",
+    Position = Vector2.New(size * 0.5, size * 0.5),
+    Size = Vector2.New(size + 2, size + 2),
+    Image = "official://image/11018", Color = color,
+    TouchEnabled = false,
+  })
+  local iconSize = size * 0.94
   local icon = world:CreateUnit("EUIImage", {
     Parent = button, Name = "img_" .. title,
-    Position = Vector2.New(size * 0.5, size * 0.61),
-    Size = Vector2.New(size * 0.56, size * 0.56),
+    Position = Vector2.New(size * 0.5, size * 0.5),
+    Size = Vector2.New(iconSize, iconSize),
     Image = official_catalog.get_entry(iconKey).assetUri,
     TouchEnabled = false,
   })
+  local fontSize = math.max(15, math.floor(size * (isPrimary and 0.19 or 0.20)))
   local label = world:CreateUnit("EUITextLabel", {
     Parent = button, Name = "label_" .. title,
-    Position = Vector2.New(size * 0.5, size * 0.22),
-    Size = Vector2.New(size * 0.84, size * 0.27),
-    Text = title, FontSize = math.floor(size * 0.18),
+    Position = Vector2.New(size * 0.5, size * 0.12),
+    Size = Vector2.New(size * 1.15, fontSize + 12),
+    Text = title, FontSize = fontSize,
     TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
     TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center,
-    TextColor = Color.New(13, 34, 54, 255), TouchEnabled = false,
+    TextColor = Color.New(255, 253, 245, 255),
+    OutlineEnabled = true, OutlineColor = Color.New(31, 16, 7, 250), OutlineWidth = 4,
+    TouchEnabled = false,
   })
   if not icon or not label then return nil end
   return { button = button, label = label }
@@ -80,24 +103,51 @@ function weapon_controls.Init(preview, readView, submit, isBlocked, options)
     TouchEnabled = false, Visible = true,
   })
   if not root then return nil end
-  local function weapon_button(key, title, icon, x, y, size, color)
+  local function weapon_button(key, title, icon, x, y, size, color, isPrimary)
     local rect = mount and mount.actions[key]
-    if rect then x, y, size = rect.centerX, screen.y - rect.centerY, rect.width end
+    if rect then x, y, size = rect.centerX, screen.y - rect.centerY, math.min(rect.width, rect.height) end
     return create_button(world, root, title, icon, Vector2.New(x - offsetX, y - offsetY), size, color,
-      rect and rect.name)
+      rect and rect.name, isPrimary)
   end
   local cannon = weapon_button("fireCannon", "火炮", "icon_accessory_14",
-    screen.x - 1.9 * radius, 1.85 * radius, radius * 1.16, Color.New(255, 200, 80, 255))
+    screen.x - 1.9 * radius, 1.85 * radius, radius * 1.16, Color.New(255, 216, 89, 255), true)
   local torpedo = weapon_button("fireTorpedo", "鱼雷", "icon_accessory_20",
-    screen.x - 3.35 * radius, 1.6 * radius, radius, Color.New(111, 210, 255, 255))
-  local cancelCenter = Vector2.New(screen.x - 2.6 * radius, 3.6 * radius)
+    screen.x - 3.35 * radius, 1.6 * radius, radius, Color.New(43, 22, 11, 255), false)
+  local cancelRect = mount and mount.actions and mount.actions.cancelAim
+  local cancelCenter = cancelRect
+    and Vector2.New(cancelRect.centerX, screen.y - cancelRect.centerY)
+    or Vector2.New(screen.x - 2.6 * radius, 3.6 * radius)
+  local cancelSize = cancelRect
+    and Vector2.New(cancelRect.width, cancelRect.height)
+    or Vector2.New(1.75 * radius, 0.68 * radius)
+  local cancelFontSize = math.max(15, math.floor(cancelSize.y * 0.34))
   local cancel = world:CreateUnit("EUIButton", {
     Name = "btn_取消瞄准", Parent = root,
     Position = Vector2.New(cancelCenter.x - offsetX, cancelCenter.y - offsetY),
-    Size = Vector2.New(1.75 * radius, 0.68 * radius),
-    NormalImage = "official://image/10067", ButtonText = "拖至此处取消",
-    ButtonTextFontSize = math.floor(radius * 0.18),
+    Size = cancelSize,
+    NormalImage = "official://image/10045", PressImage = "official://image/10045",
+    ButtonNormalColor = Color.New(255, 255, 255, 255),
+    ButtonText = "拖至此处取消",
+    ButtonTextColor = Color.New(255, 255, 255, 0),
+    ButtonTextFontSize = cancelFontSize,
     TouchEnabled = false, Visible = false,
+  })
+  local cancelLabel = cancel and world:CreateUnit("EUIImage", {
+    Name = "img_取消瞄准底", Parent = cancel,
+    Position = Vector2.New(cancelSize.x * 0.5, cancelSize.y * 0.5),
+    Size = cancelSize,
+    Image = "official://image/10045", Color = Color.New(255, 92, 84, 255),
+    TouchEnabled = false,
+  }) and world:CreateUnit("EUITextLabel", {
+    Name = "label_取消瞄准", Parent = cancel,
+    Position = Vector2.New(cancelSize.x * 0.5, cancelSize.y * 0.5),
+    Size = cancelSize,
+    Text = "拖至此处取消", FontSize = cancelFontSize,
+    TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,
+    TextVerticalAlignment = Enums.EUITextVerticalAlignment.Center,
+    TextColor = Color.New(255, 253, 245, 255),
+    OutlineEnabled = true, OutlineColor = Color.New(31, 16, 7, 250), OutlineWidth = 3,
+    TouchEnabled = false,
   })
   if not cannon or not torpedo or not cancel then
     destroy_root(root)
@@ -197,7 +247,9 @@ function weapon_controls.Init(preview, readView, submit, isBlocked, options)
   bind("torpedo", torpedo.button)
   self.subscription = preview:subscribe(function(aim)
     cancel.Visible = aim ~= nil
-    cancel.ButtonText = aim and aim.cancelled and "松手取消" or "拖至此处取消"
+    local cancelText = aim and aim.cancelled and "松手取消" or "拖至此处取消"
+    cancel.ButtonText = cancelText
+    if cancelLabel then cancelLabel.Text = cancelText end
     cannon.label.Text, torpedo.label.Text = "火炮", "鱼雷"
     if aim and aim.aimMode == "drag" then
       local label = aim.weapon == "cannon" and cannon.label or torpedo.label

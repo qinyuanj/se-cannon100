@@ -17,12 +17,18 @@ local Methods = {}
 Methods.__index = Methods
 
 local IMAGE_BUTTON = "official://image/11018"
-local IMAGE_PANEL = "official://image/11017"
+local IMAGE_HP_FRAME = "official://image/11180"
 local IMAGE_HP_FILL = "official://image/30007"
 local IMAGE_HP_BG = "official://image/30008"
+local IMAGE_XP_FILL = "official://image/30003"
+local IMAGE_XP_BG = "official://image/30010"
+local IMAGE_LV_BADGE = "official://image/10059"
+local IMAGE_STATUS_STRIP = "official://image/11099"
 local IMAGE_CD_RING = "official://image/30013"
 local IMAGE_LOCK = "official://image/30031"
 local IMAGE_SPRINT = "official://image/14050"
+local IMAGE_AURA = "official://image/11064"
+local IMAGE_TOAST = "official://image/10045"
 local MAX_FEEDBACK_LOG = 30
 local AIM_RAY_DEPTH_METERS = 2
 local AIM_WATER_TOLERANCE_METERS = 0.1
@@ -131,21 +137,21 @@ function combat_hud.new(options)
         shipActionRequests = 0,
         seaRequestSerial = 0,
         colors = {
-            text = Color.New(245, 248, 255, 255),
-            darkText = Color.New(15, 30, 46, 255),
-            outline = Color.New(8, 16, 28, 230),
-            panel = Color.New(15, 34, 52, 205),
-            hp = Color.New(255, 255, 255, 255),
-            hpLow = Color.New(255, 95, 80, 255),
-            cyan = Color.New(110, 215, 255, 255),
-            gold = Color.New(255, 210, 90, 255),
-            warning = Color.New(255, 155, 85, 255),
+            text = Color.New(255, 248, 235, 255),
+            darkText = Color.New(42, 21, 9, 255),
+            outline = Color.New(31, 16, 7, 245),
+            panel = Color.New(59, 34, 20, 224),
+            hp = Color.New(255, 77, 79, 255),
+            hpLow = Color.New(255, 55, 55, 255),
+            cyan = Color.New(122, 226, 255, 255),
+            gold = Color.New(255, 210, 87, 255),
+            warning = Color.New(255, 165, 85, 255),
             danger = Color.New(255, 105, 95, 255),
-            owned = Color.New(52, 128, 156, 245),
-            locked = Color.New(115, 134, 149, 245),
-            disabledIcon = Color.New(175, 190, 205, 255),
+            owned = Color.New(78, 48, 29, 245),
+            locked = Color.New(66, 52, 42, 240),
+            disabledIcon = Color.New(178, 186, 194, 255),
             white = Color.New(255, 255, 255, 255),
-            ringMask = Color.New(16, 24, 36, 185),
+            ringMask = Color.New(18, 24, 32, 185),
         },
         assetSelection = {
             reticle = official_catalog.get_entry("icon_goods_auto_aim").assetUri,
@@ -304,58 +310,126 @@ function Methods:_ensure_ui()
     self.sea:sync(self.runtimeInstance, self:_current_snapshot(self.runtimeInstance))
     local ui = self.sea.ui
     local bottom, bars = ui.geometry.topLevel.bottomCenter, ui.geometry.bottomBars
-    local panel = ui:rect(root, "EUIImage", bottom, nil, { Color = ui.colors.BG_PANEL })
+    -- 方案 Y：拆掉底部巨型砖盒，以透明容器承载 11099 轻透状态条、11180 异形血条框、细经验条与 5 正圆弹位。
+    local panel = ui:rect(root, "EUILayout", bottom)
     self.sea:mount_skills(panel)
-    local width = bottom.width / ui.scale
-    local function progress(rect, label, color, font)
-        local bg = { name = "img_" .. rect.name, x = rect.x, y = rect.y, width = rect.width, height = rect.height }
-        ui:rect(panel, "EUIImage", bg, bottom, { Image = IMAGE_HP_BG, Color = ui.colors.BG_CARD })
-        local bar = ui:rect(panel, "EUILoadingBar", rect, bottom, { Image = IMAGE_HP_FILL, Color = color })
-        local text = ui:label(bar, label, 0, 0, rect.width / ui.scale, rect.height / ui.scale, "", font)
-        return bar, text
-    end
-    self.hpBar, self.hpLabel = progress(bars.hpBar, "label_hp", self.colors.hp, 21)
-    self.xpBar, self.growthLabel = progress(bars.xpBar, "label_levelXp", ui.colors.BORDER_STEEL, 18)
-    self.shieldLabel = ui:label(panel, "label_自身护盾", width / 3, -30, width / 3, 28, "", 19, self.colors.cyan)
-    self.effectsLabel = ui:label(panel, "label_持续效果", 0, -58, width, 28, "", 20, self.colors.warning)
-    self.statusLabel = ui:label(panel, "label_战斗状态", 0, -30, width / 3, 28, "", 19)
-    self.ammoNameLabel = ui:label(panel, "label_当前弹种", width * 2 / 3, -30, width / 3, 28, "", 19, self.colors.gold)
+    local statusRect = bars.statusBar
+    local stX = (statusRect.x - bottom.x) / ui.scale
+    local stY = (statusRect.y - bottom.y) / ui.scale
+    local stW, stH = statusRect.width / ui.scale, statusRect.height / ui.scale
+    local leftAlign = Enums and Enums.EUITextHorizontalAlignment and Enums.EUITextHorizontalAlignment.Left
+    local rightAlign = Enums and Enums.EUITextHorizontalAlignment
+        and (Enums.EUITextHorizontalAlignment.Right or Enums.EUITextHorizontalAlignment.Center)
+    local statusStrip = ui:node(panel, "EUIImage", "panel_combatStatus", stX, stY, stW, stH, {
+        Image = IMAGE_STATUS_STRIP, Color = ui.colors.BG_STRIP, Opacity = 0.80,
+    })
+    self.statusLabel = ui:label(statusStrip, "label_战斗状态", 12, 0, stW * 0.44, stH, "",
+        hud_layout.FONT_BASE.STATUS, self.colors.cyan, { align = leftAlign, outlineWidth = 3 })
+    self.shieldLabel = ui:label(statusStrip, "label_自身护盾", stW * 0.32, 0, stW * 0.36, stH, "",
+        hud_layout.FONT_BASE.STATUS, self.colors.cyan, { outlineWidth = 3 })
+    self.ammoNameLabel = ui:label(statusStrip, "label_当前弹种", stW * 0.54, 0, stW * 0.44 - 12, stH, "",
+        hud_layout.FONT_BASE.STATUS, self.colors.gold, { align = rightAlign, outlineWidth = 3 })
+    self.effectsLabel = ui:label(panel, "label_持续效果", stX, stY - 30, stW, 28, "",
+        hud_layout.FONT_BASE.STATUS, self.colors.warning, { outlineWidth = 3 })
 
+    -- 11180 原生异形血条框（左侧圆形等级徽章 + 右侧鲜红血条）
+    local hpRect = bars.hpBar
+    local hpX = (hpRect.x - bottom.x) / ui.scale
+    local hpY = (hpRect.y - bottom.y) / ui.scale
+    local hpW, hpH = hpRect.width / ui.scale, hpRect.height / ui.scale
+    ui:node(panel, "EUIImage", "img_hpFrame", hpX - 4, hpY - 6, hpW + 8, hpH + 12, {
+        Image = IMAGE_HP_FRAME, Color = ui.colors.BG_PANEL, Opacity = 0.94,
+    })
+    local lvSize = hpH + 4
+    local barInnerX = hpX + lvSize - 4
+    local barInnerW = math.max(120, hpW - lvSize - 4)
+    local barInnerH = math.max(18, hpH - 18)
+    local barInnerY = hpY + (hpH - barInnerH) * 0.5
+    ui:node(panel, "EUIImage", "img_bar_hp", barInnerX, barInnerY, barInnerW, barInnerH, {
+        Image = IMAGE_HP_BG, Color = widgets.color("#2B110E"),
+    })
+    self.hpBar = ui:node(panel, "EUILoadingBar", "bar_hp", barInnerX, barInnerY, barInnerW, barInnerH, {
+        Image = IMAGE_HP_FILL, Color = self.colors.hp,
+    })
+    self.hpLabel = ui:label(self.hpBar, "label_hp", 0, 0, barInnerW, barInnerH, "",
+        hud_layout.FONT_BASE.HP, self.colors.white, { outlineWidth = 3 })
+    local lvBadge = ui:node(panel, "EUIImage", "img_levelBadge", hpX - 2, hpY - 2, lvSize, lvSize, {
+        Image = IMAGE_LV_BADGE, Color = self.colors.white,
+    })
+    self.levelBadgeLabel = ui:label(lvBadge, "label_levelBadge", 0, 0, lvSize, lvSize, "Lv1",
+        20, self.colors.text, { outlineWidth = 3 })
+
+    -- 纤细暖金斜纹经验条
+    local xpRect = bars.xpBar
+    local xpX = (xpRect.x - bottom.x) / ui.scale
+    local xpY = (xpRect.y - bottom.y) / ui.scale
+    local xpW, xpH = xpRect.width / ui.scale, xpRect.height / ui.scale
+    ui:node(panel, "EUIImage", "img_bar_xp", xpX, xpY, xpW, xpH, {
+        Image = IMAGE_XP_BG, Color = ui.colors.BG_PANEL, Opacity = 0.92,
+    })
+    self.xpBar = ui:node(panel, "EUILoadingBar", "bar_xp", xpX, xpY, xpW, xpH, {
+        Image = IMAGE_XP_FILL, Color = self.colors.gold,
+    })
+    self.growthLabel = ui:label(self.xpBar, "label_levelXp", 0, -2, xpW, xpH + 4, "",
+        hud_layout.FONT_BASE.XP, self.colors.text, { outlineWidth = 3 })
+
+    -- 5 固定正圆去套圈弹药槽（本体纯白阻断级联乘黑，底层 ringBg 承接细金边/暖石板，原图占 94%）
     local first = ui.geometry.ammoSlots[1]
     local ammo = ui:node(panel, "EUILayout", "panel_ammoBar",
         (first.x - bottom.x) / ui.scale, (first.y - bottom.y) / ui.scale,
         bars.xpBar.width / ui.scale, first.height / ui.scale)
     for i, slot in ipairs(hud_layout.build_ammo_slots().slots) do
         local rect = ui.geometry.ammoSlots[i]
-        local w, height = rect.width / ui.scale, rect.height / ui.scale
-        local button = ui:button(ammo, slot.nodeName, (rect.x - first.x) / ui.scale, 0, w, height, "", function()
+        local slotSz = math.min(rect.width, rect.height) / ui.scale
+        local relX = (rect.x - first.x) / ui.scale
+        local button = ui:button(ammo, slot.nodeName, relX, 0, slotSz, slotSz, "", function()
             self:_interrupt_input()
             self:_request_select_ammo(slot.ammoId)
-        end)
+        end, {
+            image = IMAGE_BUTTON,
+            normalColor = self.colors.white,
+            pressColor = ui.colors.CREAM_HIGHLIGHT,
+            disableColor = Color.New(242, 242, 242, 255),
+            nineSlice = false,
+        })
+        local aura = ui:node(button, "EUIImage", "img_ammoAura_" .. i,
+            -slotSz * 0.20, -slotSz * 0.20, slotSz * 1.40, slotSz * 1.40, {
+                Image = IMAGE_AURA, Color = self.colors.gold, Opacity = 0.65, Visible = false,
+            })
+        local ringBg = ui:node(button, "EUIImage", "img_ammoRing_" .. i,
+            -1, -1, slotSz + 2, slotSz + 2, {
+                Image = IMAGE_BUTTON, Color = self.colors.locked,
+            })
+        local icoPad = slotSz * 0.03
         self.ammoWidgets[slot.ammoId] = {
-            button = button, slotIndex = i,
-            icon = ui:node(button, "EUIImage", "img_ammoIcon_" .. i, (w - 54) / 2, 7, 54, 54,
-                { Image = self.assetSelection.ammoIcons[slot.ammoId] }),
-            lockIcon = ui:node(button, "EUIImage", "img_ammoLock_" .. i, w - 32, 6, 26, 26,
+            button = button, slotIndex = i, aura = aura, ringBg = ringBg,
+            icon = ui:node(button, "EUIImage", "img_ammoIcon_" .. i,
+                icoPad, icoPad, slotSz - icoPad * 2, slotSz - icoPad * 2, {
+                    Image = self.assetSelection.ammoIcons[slot.ammoId],
+                }),
+            lockIcon = ui:node(button, "EUIImage", "img_ammoLock_" .. i, slotSz - 28, 2, 26, 26,
                 { Image = IMAGE_LOCK, Visible = false }),
-            nameLabel = ui:label(button, "label_ammoName_" .. i, 0, height - 34, w, 30, slot.name, 20),
+            nameLabel = ui:label(button, "label_ammoName_" .. i, -10, slotSz - 24, slotSz + 20, 26, slot.name,
+                hud_layout.FONT_BASE.AMMO_NAME, self.colors.text, { outlineWidth = 4 }),
         }
     end
 
     self.sprintButton, self.sprintLabel = self.sea.sprint, self.sea.sprintLabel
 
+    local toastW = math.floor(320 * ui.scale)
+    local toastH = math.floor(40 * ui.scale)
     local toast = self:_track(safe_call(function()
         return self.world:CreateUnit("EUIImage", {
             Parent = root, Name = "panel_战斗提示",
-            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(screen.x * 0.5, screen.y - bottom.y + 82 * ui.scale),
-            Size = Vector2.New(264, 34), Image = IMAGE_PANEL,
-            Color = Color.New(24, 34, 48, 225), TouchEnabled = false, Visible = false,
+            Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(bottom.centerX, screen.y - bottom.y + 52 * ui.scale),
+            Size = Vector2.New(toastW, toastH), Image = IMAGE_TOAST,
+            Color = Color.New(255, 224, 140, 255), TouchEnabled = false, Visible = false,
         })
     end))
     if toast then
         self.toastNode = toast
-        self.toastLabel = self:_label(toast, "label_战斗提示", "", 20, self.colors.gold,
-            Vector2.New(132, 17), Vector2.New(252, 30))
+        self.toastLabel = self:_label(toast, "label_战斗提示", "", hud_layout.scaled_font(20, ui.scale),
+            self.colors.text, Vector2.New(toastW * 0.5, toastH * 0.5), Vector2.New(toastW - 20, toastH - 4))
         toast.Visible = false
     end
 
@@ -449,7 +523,7 @@ end
 
 function Methods:_clear_ui_refs()
     self.sea = nil
-    self.hpBar, self.hpLabel, self.xpBar = nil, nil, nil
+    self.hpBar, self.hpLabel, self.xpBar, self.levelBadgeLabel = nil, nil, nil, nil
     self.shieldLabel, self.statusLabel, self.ammoNameLabel = nil, nil, nil
     self.growthLabel, self.effectsLabel = nil, nil
     self.sprintButton = nil
@@ -600,6 +674,10 @@ function Methods:_apply_view(view)
     end
     self.xpBar.Percent = view.xpRatio * 100
     self.growthLabel.Text = view.growthText
+    if self.levelBadgeLabel then
+        local lv = tonumber(tostring(view.growthText):match("(%d+)")) or 1
+        self.levelBadgeLabel.Text = "Lv" .. tostring(lv)
+    end
     if self.effectsLabel then self.effectsLabel.Text = view.dead and "" or view.effectsText end
     if self.shieldLabel then
         self.shieldLabel.Visible = view.shieldActive
@@ -633,6 +711,8 @@ function Methods:_apply_view(view)
         self.ammoNameLabel.TextColor = view.selectedAmmoOwned and self.colors.gold or self.colors.warning
     end
 
+    local lockedIconTint = Color.New(168, 168, 180, 255)
+    local lockedTextTint = Color.New(226, 212, 194, 255)
     local pending = self.pendingAmmo
     local highlight = pending and view.ownedSet[pending.ammoId] and pending.ammoId or view.selectedAmmoId
     for ammoId, widget in pairs(self.ammoWidgets) do
@@ -640,22 +720,25 @@ function Methods:_apply_view(view)
         if slot and widget.button then
             local flashing = (self.ammoFlashUntil[ammoId] or 0) > now
             local selected = slot.owned and ammoId == highlight
+            local ringColor = self.colors.owned
             if selected then
-                widget.button.ButtonNormalColor = self.colors.gold
+                ringColor = self.colors.gold
             elseif flashing then
-                widget.button.ButtonNormalColor = self.colors.warning
+                ringColor = self.colors.warning
             elseif slot.locked then
-                widget.button.ButtonNormalColor = self.colors.locked
-            else
-                widget.button.ButtonNormalColor = self.colors.owned
+                ringColor = self.colors.locked
             end
+            if widget.ringBg then
+                widget.ringBg.Color = ringColor
+            end
+            if widget.aura then widget.aura.Visible = selected end
             if widget.icon then
-                widget.icon.Color = slot.locked and self.colors.disabledIcon or self.colors.white
+                widget.icon.Color = slot.locked and lockedIconTint or self.colors.white
             end
             if widget.lockIcon then widget.lockIcon.Visible = slot.locked end
             if widget.nameLabel then
-                widget.nameLabel.TextColor = selected and self.colors.darkText
-                    or (slot.locked and self.colors.disabledIcon or self.colors.text)
+                widget.nameLabel.TextColor = selected and self.colors.gold
+                    or (slot.locked and lockedTextTint or self.colors.text)
             end
         end
     end
@@ -663,14 +746,16 @@ function Methods:_apply_view(view)
     if self.sprintButton then
         widgets.update_cooldown(self.sea.sprintRing, view.sprintCooldown, view.sprintTotal)
         local flashing = (self.weaponFlashUntil.sprint or 0) > now
+        local ringColor = self.colors.darkText
         if flashing then
-            self.sprintButton.ButtonNormalColor = self.colors.danger
+            ringColor = self.colors.danger
         elseif view.sprintActive then
-            self.sprintButton.ButtonNormalColor = self.colors.gold
+            ringColor = self.colors.gold
         elseif view.sprintCooldown > 0 then
-            self.sprintButton.ButtonNormalColor = Color.New(85, 115, 135, 245)
-        else
-            self.sprintButton.ButtonNormalColor = self.colors.cyan
+            ringColor = self.colors.locked
+        end
+        if self.sea.sprintRingBg then
+            self.sea.sprintRingBg.Color = ringColor
         end
         local label = self.sprintLabel
         if label then
@@ -704,16 +789,23 @@ function Methods:_make_weapon_overlay(weapon, button)
         return self.world:CreateUnit("EUIProgressTimer", {
             Parent = overlay, Name = "ring_" .. weapon .. "CD",
             Anchor = Vector2.New(0.5, 0.5), Position = Vector2.New(size.x * 0.5, size.y * 0.5),
-            Size = Vector2.New(size.x * 0.96, size.y * 0.96), Image = IMAGE_CD_RING,
+            Size = Vector2.New(size.x * 0.94, size.y * 0.94), Image = IMAGE_CD_RING,
             Percent = 0, Color = self.colors.ringMask, TouchEnabled = false, Visible = false,
         })
     end), true)
-    local text = self:_label(overlay, "label_冷却秒数_" .. weapon, "", math.max(13, math.floor(size.x * 0.20)),
-        self.colors.text, Vector2.New(size.x * 0.5, size.y * 0.48), Vector2.New(size.x * 0.9, 26), nil, true)
-    if text then text.Visible = false end
-    local limit = self:_label(overlay, "label_武器限制_" .. weapon, "", 13, self.colors.warning,
-        Vector2.New(size.x * 0.5, size.y + 12), Vector2.New(size.x * 1.45, 22), nil, true)
-    if limit then limit.Visible = false end
+    local text = self:_label(overlay, "label_冷却秒数_" .. weapon, "", math.max(18, math.floor(size.x * 0.30)),
+        self.colors.text, Vector2.New(size.x * 0.5, size.y * 0.54), Vector2.New(size.x * 0.9, size.y * 0.42), nil, true)
+    if text then
+        text.OutlineWidth = 4
+        text.Visible = false
+    end
+    -- 限制文案置于开炮按钮顶部内沿（远离鱼雷底部文字与撞击徽章），零碰撞且双背景高对比。
+    local limit = self:_label(overlay, "label_武器限制_" .. weapon, "", math.max(13, math.floor(size.x * 0.11)),
+        self.colors.danger, Vector2.New(size.x * 0.5, size.y * 0.84), Vector2.New(size.x * 0.92, 24), nil, true)
+    if limit then
+        limit.OutlineWidth = 3
+        limit.Visible = false
+    end
     return { root = overlay, ring = ring, text = text, limit = limit }
 end
 

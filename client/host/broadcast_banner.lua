@@ -6,10 +6,13 @@ Methods.__index = Methods
 
 function banner.Init(ui, root)
     local rect = ui.geometry.topLevel.marqueeBar
-    local bar = ui:rect(root, "EUIImage", rect, nil, { Color = ui.colors.BG_PANEL, Visible = false })
+    local bar = ui:rect(root, "EUIImage", rect, nil, {
+        Image = "official://image/11099", Color = ui.colors.BG_STRIP, Opacity = 0.86, Visible = false,
+    })
     local label = ui:node(bar, "EUIRichTextLabel", "rtxt_marqueeBanner", 0, 0,
         rect.width / ui.scale, rect.height / ui.scale, {
-            Text = "", FontSize = math.floor(23 * ui.scale), TextColor = ui.colors.TXT_PRIMARY,
+            Text = "", FontSize = math.max(15, math.floor(23 * ui.scale + 0.5)), TextColor = ui.colors.TXT_PRIMARY,
+            OutlineEnabled = true, OutlineColor = ui.colors.OUTLINE_DARK, OutlineWidth = 2,
             ArrangeMode = Enums.EUIArrangeMode.SingleLine, OverflowPolicy = Enums.EUIOverflowPolicy.AutoScroll,
             SingleLineMinWidth = rect.width, SingleLineMaxWidth = rect.width, EnableMaxWidth = true,
             AutoScrollSpeed = 160 * ui.scale, TextHorizontalAlignment = Enums.EUITextHorizontalAlignment.Center,

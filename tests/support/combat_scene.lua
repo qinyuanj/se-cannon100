@@ -266,6 +266,7 @@ local function create(width, height)
   env = setmetatable({
     game = { GetService = function(_, name) return services[name] end, CreateUnit = world.CreateUnit },
     Vector2 = { New = vec }, Vector3 = { New = vec },
+    Vector4 = { New = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end },
     CFrame = {
       New = ship_fixture.cframe,
       FromEulerAnglesYXZ = function(_, yaw) return ship_fixture.cframe(0, 0, 0, yaw) end,
@@ -276,7 +277,7 @@ local function create(width, height)
     Color = { New = function(...) return { ... } end },
     Enums = {
       CoreGuiType = { All = 0, Joystick = 1, JumpButton = 2, RollButton = 3, RushButton = 4, LiftButton = 5 },
-      EUITextHorizontalAlignment = { Left = 0, Center = 1 }, EUITextVerticalAlignment = { Center = 1 },
+      EUITextHorizontalAlignment = { Left = 0, Center = 1, Right = 2 }, EUITextVerticalAlignment = { Center = 1 },
       KeyCode = { Escape = 27, W = 87, A = 65, S = 83, D = 68 }, CameraMode = { FOLLOW = 1 },
       UserInputState = { Cancel = 3 }, UserInputType = { None = 0, MouseButton1 = 1, Keyboard = 6, Touch = 7 },
       RaycastFilterType = { Include = 1, Exclude = 2 }, EUIProgressDirection = { Normal = 0 },

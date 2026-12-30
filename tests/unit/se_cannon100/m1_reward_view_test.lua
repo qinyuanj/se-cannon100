@@ -439,7 +439,7 @@ local function make_host(screenW, screenH, hostOpts)
             end,
         } or nil,
         Enums = {
-            EUITextHorizontalAlignment = { Left = 0, Center = 1 },
+            EUITextHorizontalAlignment = { Left = 0, Center = 1, Right = 2 },
             EUITextVerticalAlignment = { Center = 1 },
         },
     }, { __index = _G })

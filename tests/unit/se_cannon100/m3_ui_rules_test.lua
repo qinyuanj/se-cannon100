@@ -98,24 +98,82 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
     assert.is_true(fallbackSelected.slots[2].selected)
   end)
 
-  it("#79 正常入口的赏格前五与货币条避开系统控件、默认商城和奖励区", function()
+  it("#79/#129 发布态赏格前五、货币条与奖励区避开返回键、默认商城与系统警告图标，且满足防失真与共轴守卫", function()
     assert.is_true(hud_layout.compute_layout(1280, 720).topLevel.top5Bounty.bottom <= 720 / 2)
-    -- 1185×889 首帧中的占用范围，坐标从左上角起算。
-    local leftControls = { x = 0, y = 0, right = 244, bottom = 113 }
+    -- 1185×889 正式发布态系统控件占用（左上仅返回键与下方商城，右上系统警告图标；Studio 刷新/虫子/FPS 调试浮层不挤压发布布局）。
+    local returnBtn = { x = 0, y = 0, right = 82, bottom = 82 }
     local mall = { x = 29, y = 198, right = 82, bottom = 251 }
-    local performance = { x = 1023, y = 3, right = 1178, bottom = 38 }
     local warning = { x = 1119, y = 46, right = 1157, bottom = 83 }
-    local rewards = { x = 889, y = 121, right = 1175, bottom = 168 }
     for _, collapsed in ipairs({ false, true }) do
       local layout = hud_layout.compute_layout(1185, 889, { top5Collapsed = collapsed })
       local top = layout.topLevel
-      assert.is_false(hud_layout.rects_overlap(top.top5Bounty, leftControls, 4))
+      assert.is_false(hud_layout.rects_overlap(top.top5Bounty, returnBtn, 4))
       assert.is_false(hud_layout.rects_overlap(top.top5Bounty, mall, 4))
-      assert.is_false(hud_layout.rects_overlap(top.currencyBar, performance, 4))
       assert.is_false(hud_layout.rects_overlap(top.currencyBar, warning, 4))
-      assert.is_false(hud_layout.rects_overlap(top.currencyBar, rewards, 4))
+      assert.is_false(hud_layout.rects_overlap(top.rewardStatus, warning, 4))
+      assert.is_false(hud_layout.rects_overlap(top.rewardNotice, warning, 4))
+      assert.is_false(hud_layout.rects_overlap(top.currencyBar, top.rewardStatus, 4))
+      assert.is_false(hud_layout.rects_overlap(top.rewardStatus, top.rewardNotice, 4))
+      -- 右侧三模块严格共右轴线（误差 <= 1px）
+      assert.is_true(math.abs(top.currencyBar.right - top.rewardStatus.right) <= 1)
+      assert.is_true(math.abs(top.currencyBar.right - top.rewardNotice.right) <= 1)
       local ok, violations = hud_layout.validate_layout(layout, 4)
       assert.is_true(ok, table.concat(violations, "; "))
+    end
+  end)
+
+  it("#129 五档分辨率几何与防失真守卫：圆形正圆、非九宫格比例偏差<=15%、右手弧形与最小字号达标", function()
+    assert.are.equal(5, #hud_layout.ALL_VERIFY_RESOLUTIONS)
+    local plaque = hud_layout.ASSET_NATIVE_SIZES.PLAQUE_10104
+    for _, res in ipairs(hud_layout.ALL_VERIFY_RESOLUTIONS) do
+      for _, collapsed in ipairs({ false, true }) do
+        local layout = hud_layout.compute_layout(res.width, res.height, {
+          top5Collapsed = collapsed,
+          rewardRows = 6,
+        })
+        local ok, violations = hud_layout.validate_layout(layout, 4)
+        assert.is_true(ok, string.format(
+          "%s (collapsed=%s) 布局违规: %s", res.label, tostring(collapsed), table.concat(violations, "; ")
+        ))
+
+        -- 1. 全部 10 个圆形战斗/弹药控件严格 width == height
+        assert.are.equal(10, #layout.circleControls)
+        for _, circle in ipairs(layout.circleControls) do
+          assert.are.equal(circle.width, circle.height, res.label .. " " .. circle.name)
+        end
+
+        -- 2. 非九宫格原画（顶部 5 入口 10104 古铜牌匾）宽高比相对原生素材偏差 <= 15%
+        for _, entry in ipairs(layout.entries) do
+          local dev = hud_layout.aspect_ratio_deviation(entry, plaque.width, plaque.height)
+          assert.is_true(dev <= 0.15, string.format("%s %s 比例偏差=%.3f", res.label, entry.name, dev))
+        end
+
+        -- 3. 右手弧形键位（3B）：开炮最大，鱼雷在开炮正上方，索敌在鱼雷正上方，损管/冲刺在左弧，撞击非大圆键
+        local act = layout.actions
+        assert.is_true(act.fireCannon.width > act.fireTorpedo.width)
+        assert.is_true(act.fireTorpedo.width > act.autoAimToggle.width)
+        assert.is_true(math.abs(act.fireTorpedo.centerX - act.fireCannon.centerX) <= 1.0)
+        assert.is_true(act.fireTorpedo.bottom <= act.fireCannon.y)
+        assert.is_true(math.abs(act.autoAimToggle.centerX - act.fireTorpedo.centerX) <= 1.0)
+        assert.is_true(act.autoAimToggle.bottom <= act.fireTorpedo.y)
+        assert.is_true(act.sprint.right < act.fireCannon.x)
+        assert.is_true(act.damageControl.right < act.fireCannon.x)
+        assert.is_true(act.damageControl.bottom < act.sprint.y)
+        assert.is_true(act.ramStatus.width > act.ramStatus.height)
+        assert.is_false(hud_layout.rects_overlap(act.cancelAim, layout.topLevel.actionCluster, 4))
+
+        -- 4. 右侧三模块右缘共轴误差 <= 1px
+        assert.is_true(math.abs(layout.topLevel.currencyBar.right - layout.topLevel.rewardStatus.right) <= 1)
+        assert.is_true(math.abs(layout.topLevel.currencyBar.right - layout.topLevel.rewardNotice.right) <= 1)
+
+        -- 5. 最小实屏字号达标（>= 13px）
+        for key, baseSize in pairs(hud_layout.FONT_BASE) do
+          if key ~= "MIN_PHYSICAL" then
+            local actual = hud_layout.scaled_font(baseSize, layout.screen.scale)
+            assert.is_true(actual >= hud_layout.FONT_BASE.MIN_PHYSICAL, res.label .. " " .. key)
+          end
+        end
+      end
     end
   end)
 

@@ -48,6 +48,7 @@ local se_engine_globals = {
   "game",
   "Vector2",
   "Vector3",
+  "Vector4",
   "CFrame",
   "Color",
   "Color3",
