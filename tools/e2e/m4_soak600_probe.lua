@@ -16,6 +16,9 @@ local registry = require("server.rules.session_registry")
 local combat = require("common.protocol.combat_protocol")
 local battle = require("server.rules.battle")
 local fleetGeometry = require("server.rules.combat_geometry")
+local ballistics = require("common.domain.ballistics")
+local shipStats = require("common.domain.ship_stats")
+local projectile = require("server.rules.projectile")
 local seaMap = require("common.domain.sea_map")
 local catalog = require("common.core.catalog")
 local schema = require("server.rules.profile_schema")
@@ -70,14 +73,35 @@ local HARBOR_LANE_OFFSET = {
   harbor_west = { axis = "z", laneCoord = -144, frontCoord = -132, backCoord = -156, list = "inner" },
   harbor_east = { axis = "z", laneCoord = 144, frontCoord = 132, backCoord = 156, list = "inner" },
 }
+-- 甲乙沿用已验证的西南/东南射线：炮口到宝箱约 21.2m，仍在默认主炮 25m 射程内；
+-- 双船间距 30m 超过主炮自瞄粗筛，避免自动瞄准互射造成两船主炮冷却错相。
 local CHEST_CONTEST_SLOTS = {
   { x = -15, z = -15 },
   { x = 15, z = -15 },
 }
+local CHEST_APPROACH_METERS = 40
+local POSE_APPROACH_TOLERANCE = 0.5
+local POSE_ARRIVE_TOLERANCE = 0.25
+local CHEST_CONTEST_TOLERANCE = 0.08
+local GATE_PROBE_STAND_METERS = 12
+local HUNTER_CIRCLE_CENTER = { x = 0, z = 118 }
+local HUNTER_CIRCLE_RADIUS = 8
+local HUNTER_KEEPALIVE = 0.1
+local SCENARIO_STAGE_TIMEOUT = 60
+local TREE_OCCLUSION_ANCHOR = { x = -10, z = -20 }
 
 local scene = seaMap.get_scene()
 local sea = scene.sea
 local mapX, mapZ = (sea.minX + sea.maxX) / 2, (sea.minZ + sea.maxZ) / 2
+local centerChestTarget
+for _, island in ipairs(scene.islands or {}) do
+  if island.chest and (island.key == "center"
+    or (math.abs(island.center.x) < 1e-6 and math.abs(island.center.z) < 1e-6)) then
+    centerChestTarget = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    break
+  end
+end
+assert(centerChestTarget, "center_chest_missing")
 
 local harborInfo = {}
 for _, harbor in ipairs(scene.harbors) do
@@ -86,7 +110,7 @@ for _, harbor in ipairs(scene.harbors) do
     local gx, gz = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
     local dx, dz = gx - harbor.center.x, gz - harbor.center.z
     local len = math.sqrt(dx * dx + dz * dz)
-    local item = { x = gx, z = gz, ox = dx / len, oz = dz / len }
+    local item = { name = gate.name, x = gx, z = gz, ox = dx / len, oz = dz / len }
     item.inner = dx * (mapX - harbor.center.x) + dz * (mapZ - harbor.center.z) > 0
     local list = item.inner and info.inner or info.outer
     list[#list + 1] = item
@@ -118,6 +142,7 @@ local plan = {
   PARK_SPACING = PARK_SPACING,
   MELEE_ROW_Z = MELEE_ROW_Z,
   MELEE_ROW_COUNT = MELEE_ROW_COUNT,
+  CHEST_CONTEST_SLOTS = CHEST_CONTEST_SLOTS,
 }
 
 local function insert_sorted_free(freeList, slot)
@@ -196,6 +221,173 @@ function plan.new_layout()
   return layout
 end
 
+-- 满阶船的炮口相对船心约有 1.8m 水平偏移。基准试射点是炮口投影而非船心，
+-- 用正式弹道反推船位，确保实机发炮时炮口落在文档标定位置。
+function plan.chest_firing_pose(ship, anchor, target, headingDeg, at)
+  if type(ship) ~= "table" or type(anchor) ~= "table" or type(target) ~= "table" then
+    return nil
+  end
+  local heading = tonumber(headingDeg) or 0
+  local firedAt = tonumber(at) or 0
+  local y = sea and sea.y or 0
+  local intent = { weapon = "cannon", aimMode = "drag", target = target }
+  local position = { x = anchor.x, y = y, z = anchor.z }
+  for _ = 1, 6 do
+    local preview = ballistics.project(ship, { position = position, headingDeg = heading }, intent, firedAt)
+    if not preview or not preview.salvo or not preview.salvo.origin then return nil end
+    local origin = preview.salvo.origin
+    local dx, dz = anchor.x - origin.x, anchor.z - origin.z
+    position = { x = position.x + dx, y = y, z = position.z + dz }
+    if math.abs(dx) < 1e-9 and math.abs(dz) < 1e-9 then break end
+  end
+  local final = ballistics.project(ship, { position = position, headingDeg = heading }, intent, firedAt)
+  if not final or not final.salvo then return nil end
+  local origin = final.salvo.origin
+  if math.abs(origin.x - anchor.x) > 1e-6 or math.abs(origin.z - anchor.z) > 1e-6 then
+    return nil
+  end
+  return {
+    position = position,
+    headingDeg = heading,
+    origin = { x = origin.x, y = origin.y, z = origin.z },
+    target = final.salvo.target,
+    requestedDistance = final.requestedDistance,
+    range = final.range,
+    side = final.salvo.side,
+    scale = final.salvo.scale,
+  }
+end
+
+function plan.same_batch_contestants(shots, pickupEvent, tolerance)
+  local object = type(pickupEvent) == "table" and (pickupEvent.object or pickupEvent.target) or nil
+  local eventTime = type(pickupEvent) == "table" and pickupEvent.time or nil
+  if type(shots) ~= "table" or type(object) ~= "table"
+    or object.id == nil or object.batch == nil or type(eventTime) ~= "number" then
+    return {}
+  end
+  local limit = type(tolerance) == "number" and math.abs(tolerance) or 0.05
+  local seen, contestants = {}, {}
+  for _, shot in ipairs(shots) do
+    if type(shot) == "table" and shot.accountKey ~= nil
+      and shot.chestId == object.id and shot.chestBatch == object.batch
+      and type(shot.impactAt) == "number"
+      and math.abs(shot.impactAt - eventTime) <= limit
+      and not seen[shot.accountKey] then
+      seen[shot.accountKey] = true
+      contestants[#contestants + 1] = shot.accountKey
+    end
+  end
+  table.sort(contestants)
+  return contestants
+end
+
+function plan.impact_progress(impact)
+  local salvo = impact and impact.shot and impact.shot.salvo
+  local point = impact and impact.position
+  if type(salvo) ~= "table" or type(point) ~= "table" then return 0 end
+  local origin, target = salvo.origin, salvo.target
+  if type(origin) ~= "table" or type(target) ~= "table" then return 0 end
+  local dx, dz = target.x - origin.x, target.z - origin.z
+  local lengthSquared = dx * dx + dz * dz
+  if lengthSquared <= 1e-12 then return 0 end
+  local ratio = ((point.x - origin.x) * dx + (point.z - origin.z) * dz) / lengthSquared
+  return math.max(0, math.min(1, ratio))
+end
+
+function plan.gate_probe_pose(ship, harbor, descriptor, at)
+  if type(descriptor) ~= "table" then return nil end
+  local x, z = tonumber(descriptor.x), tonumber(descriptor.z)
+  local ox, oz = tonumber(descriptor.ox), tonumber(descriptor.oz)
+  if not (x and z and ox and oz) then return nil end
+  local length = math.sqrt(ox * ox + oz * oz)
+  if length <= 1e-9 then return nil end
+  ox, oz = ox / length, oz / length
+  local y = sea and sea.y or 0
+  local stand = {
+    x = x + ox * GATE_PROBE_STAND_METERS,
+    y = y,
+    z = z + oz * GATE_PROBE_STAND_METERS,
+  }
+  local target = {
+    x = x - ox * GATE_PROBE_STAND_METERS,
+    y = y,
+    z = z - oz * GATE_PROBE_STAND_METERS,
+  }
+  local headingDeg = math.deg(math.atan(-ox, -oz))
+  local pose = plan.chest_firing_pose(ship, stand, target, headingDeg, at)
+  if not pose then return nil end
+  pose.stand = stand
+  pose.target = target
+  pose.harborId = harbor and harbor.id
+  pose.gateName = descriptor.name
+  return pose
+end
+
+function plan.hunt_target(sceneArg, ship, pose, candidates, selfKey, at)
+  if not (sceneArg and ship and pose and pose.position and candidates) then return nil end
+  local now = tonumber(at) or 0
+  local best, bestHp, bestDist = nil, math.huge, math.huge
+  for _, item in ipairs(candidates) do
+    if type(item) == "table" and item.accountKey ~= nil and item.accountKey ~= selfKey
+      and type(item.shipPosition) == "table" and type(item.combat) == "table" then
+      local state = item.combat
+      local position = item.shipPosition
+      if not combat.is_sunk(state) and not combat.needs_first_choice(state)
+        and not fleetGeometry.in_harbor(sceneArg, position)
+        and not (state.shieldUntil and now < state.shieldUntil) then
+        local target = { x = position.x, y = sceneArg.sea.y, z = position.z }
+        local preview = ballistics.project(ship, {
+          position = pose.position,
+          headingDeg = pose.headingDeg or 0,
+        }, { weapon = "cannon", aimMode = "drag", target = target }, now)
+        if preview and preview.requestedDistance <= preview.range then
+          local hp = type(state.hp) == "number" and state.hp or math.huge
+          local dx, dz = position.x - pose.position.x, position.z - pose.position.z
+          local distSquared = dx * dx + dz * dz
+          if not best or hp < bestHp
+            or (hp == bestHp and (distSquared < bestDist
+              or (distSquared == bestDist and tostring(item.accountKey) < tostring(best.accountKey)))) then
+            best = {
+              accountKey = item.accountKey,
+              position = target,
+              hp = state.hp,
+              distance = math.sqrt(distSquared),
+              preview = preview,
+            }
+            bestHp, bestDist = hp, distSquared
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+function plan.revive_accepted(result)
+  if type(result) ~= "table" then return false end
+  if result.action == "receipt" or result.action == "replay" then
+    return type(result.message) == "table" and result.message.accepted == true
+  end
+  if result.accepted ~= nil then return result.accepted == true end
+  return false
+end
+
+-- 复活受理回调在重生替换 sessionsByAccount 前写入提交时 session 的 weaponReceipts，
+-- 轮询同时保留新旧引用，避免异步写入恰好落在重生同帧时丢掉受理回执。
+function plan.pending_revive_receipt(currentSession, originSession, operationId)
+  local function lookup(session)
+    local receipts = type(session) == "table" and session.weaponReceipts or nil
+    if type(receipts) ~= "table" then return nil end
+    return receipts[operationId]
+  end
+  local current = lookup(currentSession)
+  if type(current) == "table" then return current end
+  local origin = lookup(originSession)
+  if type(origin) == "table" then return origin end
+  if current ~= nil then return current end
+  return origin
+end
+
 local function gate_lock_key(boat)
   if not boat or not boat.harborId or not boat.gateIndex then return nil end
   return boat.harborId .. ":" .. tostring(boat.gateIndex)
@@ -227,8 +419,12 @@ function plan.release(boat)
   boat.targetKey = nil
   boat.meleeMoving = false
   boat.gateWaiting = false
-  boat.chestTarget = nil
+  boat.firingPose = nil
+  boat.arriveTolerance = nil
+  boat.waypointTolerance = nil
   boat.godlikeTransit = nil
+  boat.scenarioRole = nil
+  boat.hunterActive = nil
 end
 
 function plan.acquire(layout, boat, harborId)
@@ -247,34 +443,68 @@ function plan.acquire(layout, boat, harborId)
   boat.targetKey = nil
   boat.routes = nil
   boat.wp = 1
+  boat.arriveTolerance = nil
+  boat.waypointTolerance = nil
   return slot
 end
 
 function plan.ensure_route(boat, position, at, phaseIdx)
   if not boat or not position then return end
-  if boat.chestTarget then
-    local desiredKey = "chest:" .. tostring(boat.chestTarget.id or "1")
+  if boat.firingPose then
+    local desiredKey = "pose:" .. tostring(boat.firingPose.id or "1")
     if boat.targetKey == desiredKey and boat.routes then return end
     release_gate_lock(boat)
     boat.targetKey = desiredKey
-    boat.routes = { { x = boat.chestTarget.x, z = boat.chestTarget.z } }
+    local pose = boat.firingPose.pose
+    local destination = pose and pose.position or boat.firingPose
+    local heading = pose and (pose.headingDeg or 0) or 0
+    local yaw = math.rad(heading)
+    local forwardX, forwardZ = math.sin(yaw), math.cos(yaw)
+    local lead = boat.firingPose.lead or CHEST_APPROACH_METERS
+    boat.routes = {
+      { x = destination.x - forwardX * lead, z = destination.z - forwardZ * lead },
+      { x = destination.x, z = destination.z },
+    }
     boat.wp = 1
     boat.arrived = false
     boat.meleeMoving = true
+    boat.arriveTolerance = boat.firingPose.tolerance or POSE_ARRIVE_TOLERANCE
+    boat.waypointTolerance = POSE_APPROACH_TOLERANCE
     boat.refresh = at
     return
   end
   local slot = boat.slot
   if not slot then return end
+  local center = harborInfo[slot.harborId].harbor.center
   if boat.godlikeTransit == "in" then
     local desiredKey = "godlike_in:" .. slot.key
     if boat.targetKey == desiredKey and boat.routes then return end
-    local center = harborInfo[slot.harborId].harbor.center
     boat.targetKey = desiredKey
-    boat.routes = { slot.laneSlot, slot.laneEntry, slot.gateExit, slot.gate, { x = center.x, z = center.z } }
+    boat.routes = {
+      slot.park, slot.laneSlot, slot.laneEntry, slot.gateExit, slot.gate,
+      { x = center.x, z = center.z },
+    }
     boat.wp = 1
     boat.arrived = false
     boat.meleeMoving = false
+    boat.arriveTolerance = nil
+    boat.waypointTolerance = nil
+    boat.refresh = at
+    return
+  end
+  if boat.godlikeTransit == "out" then
+    local desiredKey = "godlike_out:" .. slot.key
+    if boat.targetKey == desiredKey and boat.routes then return end
+    boat.targetKey = desiredKey
+    boat.routes = {
+      { x = center.x, z = center.z }, slot.gate, slot.gateExit,
+      slot.laneEntry, slot.laneSlot, slot.park,
+    }
+    boat.wp = 1
+    boat.arrived = false
+    boat.meleeMoving = false
+    boat.arriveTolerance = nil
+    boat.waypointTolerance = nil
     boat.refresh = at
     return
   end
@@ -287,6 +517,8 @@ function plan.ensure_route(boat, position, at, phaseIdx)
   boat.targetKey = desiredKey
   boat.wp = 1
   boat.arrived = false
+  boat.arriveTolerance = nil
+  boat.waypointTolerance = nil
   boat.refresh = at
   local inHarbor = fleetGeometry.in_harbor(scene, position)
   if wantMelee then
@@ -393,7 +625,8 @@ function plan.step_boat(boat, position, at, runner, byKey)
     local dx, dz = target.x - position.x, target.z - position.z
     local distance = math.sqrt(dx * dx + dz * dz)
     local final = boat.wp == #boat.routes
-    local tolerance = final and FINAL_TOLERANCE or WAYPOINT_TOLERANCE
+    local tolerance = final and (boat.arriveTolerance or FINAL_TOLERANCE)
+      or (boat.waypointTolerance or WAYPOINT_TOLERANCE)
     if distance > tolerance then
       if at >= (boat.refresh or 0) or (final and distance < BRAKING_METERS) then
         local throttle = final and math.min(1, distance / BRAKING_METERS) or 1
@@ -452,10 +685,13 @@ local stats = {
   firesAccepted = 0, firesRejected = 0, cannonShots = 0, torpedoShots = 0,
   shipHits = 0, selfHits = 0, nonRosterHits = 0, igniteHits = 0, igniteTicks = 0,
   respawns = 0, redepartures = 0, reviveRequests = 0, reviveRejected = 0,
+  reviveAccepted = 0, reviveRespawned = 0, reviveRedeparted = 0,
   repairs = 0, repairRejected = 0, repairRequests = 0,
   purchaseRequests = 0, selectRequests = 0, shopRequests = 0,
   ammoObserved = 0, selectObserved = 0,
   chests = 0, bottles = 0, kills = 0, maxStreak = 0, godlikeEvents = 0,
+  chestContest = 0, treeBlocks = 0, gateBlocks = 0,
+  godlikeGateIn = 0, godlikeGateOut = 0, godlikeCenter = 0, hunterShots = 0, hunterKills = 0,
   gateEntries = 0, gateExits = 0, enabled = 0, reservesSpawned = 0,
   formed8 = 0, formed32 = 0, formed64 = 0, formed100 = 0, formed = 0, aimSeconds = 0,
   waveIndex = 1, spawnedMain = 0, departedMain = 0, reserveTried = 0,
@@ -471,6 +707,9 @@ local function ensure_seg(index)
     seg = {
       cannon = 0, torpedo = 0, hits = 0, respawns = 0, redepartures = 0, repairs = 0,
       igniteHits = 0, igniteTicks = 0, chests = 0, bottles = 0, kills = 0, godlike = 0,
+      chestContest = 0, treeBlocks = 0, gateBlocks = 0,
+      reviveAccepted = 0, reviveRespawned = 0, reviveRedeparted = 0,
+      godlikeGateIn = 0, godlikeGateOut = 0,
       gateEntries = 0, gateExits = 0, purchaseRequests = 0, selectRequests = 0,
     }
     segExtra[index] = seg
@@ -540,7 +779,7 @@ end
 local function ensure_route(boat, session, at, phaseIdx)
   local position = session.shipPosition
   if not position then return end
-  if not boat.slot and not boat.chestTarget then
+  if not boat.slot and not boat.firingPose then
     local origin = harbor_of(position)
     if not origin then return end
     local slot = plan.acquire(batch.layout, boat, origin.harbor.id)
@@ -669,7 +908,84 @@ local function queue_revive(boat, session, death, at)
   }
 end
 
+local function mark_revive_respawn(boat, deathId, at)
+  if not batch or not boat or not deathId then return end
+  batch.reviveSettled = batch.reviveSettled or {}
+  if batch.reviveSettled[deathId] then return end
+  local session = reg.sessionsByAccount[boat.key]
+  local state = session and session.combat
+  if not state or (state.death and state.death.id == deathId) then return end
+  batch.reviveSettled[deathId] = true
+  stats.reviveRespawned = stats.reviveRespawned + 1
+  bump("reviveRespawned", 1, at)
+  if boat.outside then
+    stats.reviveRedeparted = stats.reviveRedeparted + 1
+    bump("reviveRedeparted", 1, at)
+  elseif not boat.deathId then
+    boat.reviveRedepartPending = true
+  end
+  boat.reviveAcceptedDeathId = nil
+end
+
+local function note_revive_receipt(receipt, at, explicitAccountKey)
+  if not batch or not receipt then return end
+  batch.reviveSeen = batch.reviveSeen or {}
+  local operationId = receipt.operationId or receipt.deathId or "unknown"
+  if batch.reviveSeen[operationId] then return end
+  batch.reviveSeen[operationId] = true
+  stats.reviveAccepted = stats.reviveAccepted + 1
+  bump("reviveAccepted", 1, at)
+  local accountKey = explicitAccountKey or (receipt.voyageId and voyageOwner[receipt.voyageId] or nil)
+  local boat = accountKey and boatByAccount[accountKey] or nil
+  if not boat then
+    for _, candidate in ipairs(batch.mainBoats or {}) do
+      local session = reg.sessionsByAccount[candidate.key]
+      if session and (session.entryId == receipt.entryId or session.voyageId == receipt.voyageId) then
+        boat = candidate
+        break
+      end
+    end
+  end
+  if boat then
+    boat.reviveAcceptedDeathId = receipt.deathId
+    boat.reviveAcceptedAt = at
+    mark_revive_respawn(boat, receipt.deathId, at)
+  end
+end
+
+local pendingRevives = {}
+
+local function record_revive_rejection(reason)
+  stats.reviveRejected = stats.reviveRejected + 1
+  local key = token(reason or "revive_rejected")
+  reviveRejectReasons[key] = (reviveRejectReasons[key] or 0) + 1
+end
+
+local function poll_pending_revives(at)
+  if #pendingRevives == 0 then return end
+  local remaining = {}
+  for _, item in ipairs(pendingRevives) do
+    local session = reg.sessionsByAccount[item.accountKey]
+    local receipt = plan.pending_revive_receipt(session, item.session, item.operationId)
+    if type(receipt) == "table" then
+      if receipt.accepted == true and plan.revive_accepted({ action = "receipt", message = receipt }) then
+        note_revive_receipt(receipt, at, item.accountKey)
+      else
+        record_revive_rejection(receipt.reason or "revive_rejected")
+      end
+    else
+      if at - item.sentAt < 240 then
+        remaining[#remaining + 1] = item
+      else
+        record_revive_rejection("revive_pending_timeout")
+      end
+    end
+  end
+  pendingRevives = remaining
+end
+
 local function process_revive_queue(at)
+  poll_pending_revives(at)
   if #reviveQueue == 0 then return end
   local pending = {}
   for _, item in ipairs(reviveQueue) do
@@ -684,18 +1000,22 @@ local function process_revive_queue(at)
         if request then
           stats.reviveRequests = stats.reviveRequests + 1
           local result = submitIntent(runtime, session, request, at)
-          if result and result.action == "rejected" then
-            stats.reviveRejected = stats.reviveRejected + 1
-            local reason = token(result.reason)
-            reviveRejectReasons[reason] = (reviveRejectReasons[reason] or 0) + 1
+          if result and result.action == "pending" then
+            pendingRevives[#pendingRevives + 1] = {
+              accountKey = session.accountKey, deathId = death.id,
+              operationId = operationId, sentAt = at, session = session,
+            }
+          elseif plan.revive_accepted(result) then
+            note_revive_receipt(result.message or result, at, session.accountKey)
+          elseif result and result.action == "rejected" then
+            record_revive_rejection(result.reason)
           elseif result and result.message and result.message.accepted == false then
-            stats.reviveRejected = stats.reviveRejected + 1
-            local reason = token(result.message.reason)
-            reviveRejectReasons[reason] = (reviveRejectReasons[reason] or 0) + 1
+            record_revive_rejection(result.message.reason)
+          elseif result and result.action ~= "pending" then
+            record_revive_rejection(result.reason or "revive_unknown")
           end
         else
-          stats.reviveRejected = stats.reviveRejected + 1
-          reviveRejectReasons.revive_payload_invalid = (reviveRejectReasons.revive_payload_invalid or 0) + 1
+          record_revive_rejection("revive_payload_invalid")
         end
       end
     else
@@ -781,73 +1101,597 @@ local function center_chest_active()
   return nil
 end
 
-local function assign_chest_contest(at)
-  if batch.chestContestAssigned or stats.chests > 0 then return end
-  local candidates = {}
-  for _, boat in ipairs(batch.mainBoats) do
-    if not boat.dead and boat.arrived and boat.harborId == "harbor_south" and boat.park then
-      candidates[#candidates + 1] = boat
-    end
+local function ensure_scenario(at)
+  if batch.scenario then return batch.scenario end
+  local scenario = {
+    startedAt = at,
+    tree = { state = "pending", attempts = 0 },
+    gate = { state = "pending", attempts = 0 },
+    chest = {
+      started = false, done = false, sameBatch = false, attempts = 0, shots = {},
+      slots = {
+        { state = "pending", attempts = 0 },
+        { state = "pending", attempts = 0 },
+      },
+    },
+    bySalvo = {},
+  }
+  batch.scenario = scenario
+  return scenario
+end
+
+local function next_scenario_operation(session, tag)
+  batch.scenarioSeq = (batch.scenarioSeq or 0) + 1
+  return string.format("%s:m4%s:%d", session.voyageId or "voy", tag, batch.scenarioSeq)
+end
+
+local function session_for_boat(boat)
+  if not boat then return nil end
+  local session = reg.sessionsByAccount[boat.key]
+  local state = session and session.combat
+  if not session or not session.shipPosition or not state then return nil end
+  if boat.dead or boat.deathId or state.death or combat.is_sunk(state)
+    or combat.needs_first_choice(state) then
+    return nil
   end
-  table.sort(candidates, function(a, b)
-    local aDist = math.abs(math.abs(a.park.x) - 18)
-    local bDist = math.abs(math.abs(b.park.x) - 18)
-    if aDist ~= bDist then return aDist < bDist end
-    return a.park.x < b.park.x
-  end)
-  if #candidates < 2 then return end
-  local picked = {}
-  for _, boat in ipairs(candidates) do
-    if #picked == 0 and boat.park.x < 0 then
-      picked[1] = boat
-    elseif #picked == 1 and boat.park.x > 0 then
-      picked[2] = boat
-      break
-    end
-  end
-  if #picked < 2 then return end
-  batch.chestContestAssigned = true
-  batch.chestContestUntil = at + 45
-  for idx = 1, 2 do
-    local boat = picked[idx]
-    boat.chestTarget = { id = idx, x = CHEST_CONTEST_SLOTS[idx].x, z = CHEST_CONTEST_SLOTS[idx].z }
-    boat.chestShotAt = 0
+  return session, state
+end
+
+local function detach_role_boat(role, at)
+  local boat = role and role.boat
+  if boat then
+    boat.scenarioRole = nil
+    boat.firingPose = nil
     boat.targetKey = nil
     boat.routes = nil
+    boat.wp = 1
     boat.arrived = false
+    boat.arriveTolerance = nil
+    boat.waypointTolerance = nil
+    boat.meleeMoving = false
+    boat.gateWaiting = false
+    boat.refresh = at or 0
+  end
+  if role then
+    role.boat = nil
+    role.pose = nil
+    role.anchor = nil
+    role.target = nil
+    role.impactDeadline = nil
   end
 end
 
-local function step_chest_contest(boat, session, at)
-  if not boat.chestTarget then return end
-  if stats.chests > 0 or (batch.chestContestUntil and at >= batch.chestContestUntil) then
-    boat.chestTarget = nil
-    boat.targetKey = nil
-    boat.routes = nil
-    boat.arrived = false
+local function validate_role(role, at)
+  if not role or role.done or role.abandoned then return end
+  if role.state == "fired" then
+    if role.impactDeadline and at >= role.impactDeadline then
+      role.lastResult = "impact_timeout"
+      role.state = "pending"
+      detach_role_boat(role, at)
+      role.retryAt = at + 0.5
+    end
     return
   end
-  if not boat.arrived then return end
-  if at < (boat.chestShotAt or 0) then return end
-  local chest = center_chest_active()
-  if not chest then
-    boat.chestTarget = nil
-    boat.targetKey = nil
-    boat.routes = nil
-    boat.arrived = false
+  if not role.boat then return end
+  local session = session_for_boat(role.boat)
+  if not session or not role.boat.firingPose then
+    detach_role_boat(role, at)
+    role.state = "pending"
+    role.retryAt = at + 0.2
+  end
+end
+
+local function select_scenario_boat(roleName)
+  local best, bestScore
+  for _, boat in ipairs(batch.mainBoats) do
+    if not boat.hunterMode and not boat.scenarioRole and not boat.firingPose
+      and not boat.godlikeTransit and boat.slot then
+      local session = session_for_boat(boat)
+      if session and not fleetGeometry.in_harbor(scene, session.shipPosition) then
+        local harborId = boat.harborId
+        local park = boat.park or session.shipPosition
+        local score
+        if roleName == "tree" then
+          if harborId == "harbor_south" then score = math.abs(park.x) * 0.02
+          elseif harborId == "harbor_west" or harborId == "harbor_east" then score = 30 + math.abs(park.x) * 0.02
+          else score = 80 + math.abs(park.x) * 0.02 end
+        elseif roleName == "gate" then
+          if harborId == "harbor_west" then score = math.abs(park.z) * 0.02
+          elseif harborId == "harbor_south" and park.x < -30 then score = 15 + math.abs(park.x + 54) * 0.02
+          elseif harborId == "harbor_south" then score = 95 + math.abs(park.x) * 0.02
+          else score = 70 + math.abs(park.x) * 0.02 end
+        else
+          local wantX = roleName == "chest1" and CHEST_CONTEST_SLOTS[1].x or CHEST_CONTEST_SLOTS[2].x
+          if harborId == "harbor_south" then score = math.abs(park.x - wantX) * 0.05
+          elseif harborId == "harbor_west" or harborId == "harbor_east" then
+            score = 40 + math.abs(park.x - wantX) * 0.05
+          else score = 90 + math.abs(park.x - wantX) * 0.05 end
+        end
+        if not boat.arrived then score = score + 25 end
+        score = score + (boat.index or 0) * 0.0001
+        if not bestScore or score < bestScore
+          or (score == bestScore and tostring(boat.key) < tostring(best.key)) then
+          best, bestScore = boat, score
+        end
+      end
+    end
+  end
+  if not best then return nil end
+  return best, reg.sessionsByAccount[best.key]
+end
+
+local function gate_probe_descriptor()
+  local info = harborInfo.harbor_south
+  if not info then return nil, nil end
+  local descriptor
+  for _, gate in ipairs(info.inner or {}) do
+    if gate.name == "harbor_south_gate_1" then
+      descriptor = gate
+      break
+    end
+  end
+  if not descriptor then descriptor = (info.inner and info.inner[1]) or (info.outer and info.outer[1]) end
+  if not descriptor then return nil, nil end
+  return info, descriptor
+end
+
+local function assign_scenario_role(roleName, role, at, poseBuilder)
+  if role.boat or role.done or role.abandoned then return false end
+  if role.retryAt and at < role.retryAt then return false end
+  local boat, session = select_scenario_boat(roleName)
+  if not boat or not session then return false end
+  local ship = shipStats.resolve(session.combat)
+  local pose, anchor, target = poseBuilder(ship, session)
+  if not pose or not target then
+    role.retryAt = at + 0.5
+    return false
+  end
+  local intent = { weapon = "cannon", aimMode = "drag", target = target }
+  local preview = ballistics.project(ship, {
+    position = pose.position, headingDeg = pose.headingDeg,
+  }, intent, at)
+  if not preview or preview.requestedDistance > preview.range
+    or not projectile.valid_target(scene, target) then
+    role.retryAt = at + 0.5
+    return false
+  end
+  boat.scenarioRole = roleName
+  boat.firingPose = {
+    id = roleName, pose = pose, lead = CHEST_APPROACH_METERS, tolerance = POSE_ARRIVE_TOLERANCE,
+  }
+  boat.targetKey = nil
+  boat.routes = nil
+  boat.wp = 1
+  boat.arrived = false
+  boat.arriveTolerance = nil
+  boat.waypointTolerance = nil
+  boat.meleeMoving = true
+  boat.gateWaiting = false
+  boat.refresh = at
+  role.boat = boat
+  role.boatKey = boat.key
+  role.pose = pose
+  role.anchor = anchor
+  role.target = target
+  role.gateName = pose.gateName
+  role.obstacle = nil
+  role.progress = nil
+  role.salvoId = nil
+  role.impactDeadline = nil
+  role.state = "moving"
+  role.assignedAt = at
+  role.retryAt = nil
+  return true
+end
+
+local function select_hunter(at)
+  local best, bestScore
+  for _, boat in ipairs(batch.mainBoats) do
+    if not boat.hunterMode and not boat.scenarioRole and not boat.firingPose
+      and not boat.godlikeTransit and boat.slot then
+      local session = session_for_boat(boat)
+      if session and not fleetGeometry.in_harbor(scene, session.shipPosition) then
+        local park = boat.park or session.shipPosition
+        local score = math.abs(park.x - HUNTER_CIRCLE_CENTER.x)
+          + math.abs(park.z - HUNTER_CIRCLE_CENTER.z) * 0.3
+        if boat.harborId == "harbor_north" then score = score * 0.5 end
+        if not boat.arrived then score = score + 20 end
+        score = score + (boat.index or 0) * 0.0001
+        if not bestScore or score < bestScore
+          or (score == bestScore and tostring(boat.key) < tostring(best.key)) then
+          best, bestScore = boat, score
+        end
+      end
+    end
+  end
+  if best then
+    best.hunterMode = true
+    best.hunterPatrolAngle = 0
+    best.hunterRefresh = at
+    batch.hunter = best
+  end
+  return best
+end
+
+local function prepare_scenarios(at)
+  local sc = ensure_scenario(at)
+  if not batch.hunter then select_hunter(at) end
+  validate_role(sc.tree, at)
+  validate_role(sc.gate, at)
+  if not sc.tree.done and not sc.tree.abandoned and not sc.tree.boat then
+    local anchor = { x = TREE_OCCLUSION_ANCHOR.x, z = TREE_OCCLUSION_ANCHOR.z }
+    assign_scenario_role("tree", sc.tree, at, function(ship)
+      local pose = plan.chest_firing_pose(ship, anchor, centerChestTarget, 0, at)
+      return pose, anchor, centerChestTarget
+    end)
+  end
+  if not sc.gate.done and not sc.gate.abandoned and not sc.gate.boat then
+    local info, descriptor = gate_probe_descriptor()
+    if info and descriptor then
+      assign_scenario_role("gate", sc.gate, at, function(ship)
+        local pose = plan.gate_probe_pose(ship, info.harbor, descriptor, at)
+        if not pose then return nil end
+        return pose, descriptor, pose.target
+      end)
+    end
+  end
+  local elapsed = at - sc.startedAt
+  if not sc.chest.started then
+    local stageDone = (sc.tree.done and sc.gate.done) or elapsed >= SCENARIO_STAGE_TIMEOUT
+    if stageDone then
+      if not sc.tree.done and not sc.tree.abandoned then
+        sc.tree.abandoned = true
+        sc.tree.state = "abandoned"
+        if sc.tree.boat then detach_role_boat(sc.tree, at) end
+      end
+      if not sc.gate.done and not sc.gate.abandoned then
+        sc.gate.abandoned = true
+        sc.gate.state = "abandoned"
+        if sc.gate.boat then detach_role_boat(sc.gate, at) end
+      end
+      sc.chest.started = true
+      sc.chest.startedAt = at
+    end
+  end
+  if sc.chest.started and not sc.chest.done then
+    local chest = center_chest_active()
+    if chest then
+      local chestTarget = {
+        x = chest.position.x, y = chest.position.y or centerChestTarget.y, z = chest.position.z,
+      }
+      for index = 1, 2 do
+        local slot = sc.chest.slots[index]
+        local roleName = "chest" .. tostring(index)
+        validate_role(slot, at)
+        slot.target = chestTarget
+        if not slot.boat and not slot.done and not slot.abandoned then
+          local anchor = CHEST_CONTEST_SLOTS[index]
+          assign_scenario_role(roleName, slot, at, function(ship)
+            local pose = plan.chest_firing_pose(ship, anchor, chestTarget, 0, at)
+            return pose, anchor, chestTarget
+          end)
+        end
+      end
+    else
+      for index = 1, 2 do validate_role(sc.chest.slots[index], at) end
+    end
+  end
+end
+
+local function try_fire_role(sc, roleName, role, at)
+  if not role or role.done or role.abandoned or role.state ~= "moving" then return end
+  if role.retryAt and at < role.retryAt then return end
+  local boat = role.boat
+  if not boat or not boat.arrived or not role.target then return end
+  local session, state = session_for_boat(boat)
+  if not session then return end
+  if state.sealedUntil and at < state.sealedUntil then return end
+  local cooldown = state.cooldowns and state.cooldowns.cannon
+  if cooldown and at < cooldown then return end
+  local target = role.target
+  if not projectile.valid_target(scene, target) then return end
+  local intent = { weapon = "cannon", aimMode = "drag", target = target }
+  local ship = shipStats.resolve(state)
+  local preview = ballistics.project(ship, {
+    position = session.shipPosition, headingDeg = session.shipHeadingDeg or 0,
+  }, intent, at)
+  if not preview or preview.requestedDistance > preview.range then
+    role.retryAt = at + 0.25
     return
   end
-  boat.chestShotAt = at + 2.2
-  local operationId = string.format("%s:m4chest:%d", session.voyageId or "voy", (boat.actionSeq or 0) + 1)
-  boat.actionSeq = (boat.actionSeq or 0) + 1
-  local payload = combat.build_weapon_intent(session.entryId, session.voyageId, operationId, {
-    weapon = "cannon",
-    aimMode = "drag",
-    target = { x = chest.position.x, y = chest.position.y or 1.2, z = chest.position.z },
-  }, session.connectionEpoch)
-  if payload then
-    submitIntent(runtime, session, payload, at)
+  local payload = combat.build_weapon_intent(session.entryId, session.voyageId,
+    next_scenario_operation(session, roleName), intent, session.connectionEpoch)
+  if not payload then return end
+  local result = runtime.submit_weapon_intent(runtime, session, payload, at)
+  local receipt = result and result.action == "receipt" and result.message or nil
+  role.attempts = (role.attempts or 0) + 1
+  if receipt and receipt.accepted == true and receipt.salvo then
+    role.state = "fired"
+    role.firedAt = at
+    role.salvoId = receipt.salvo.id
+    role.impactDeadline = receipt.salvo.firedAt + receipt.salvo.duration + 2.0
+    sc.bySalvo[receipt.salvo.id] = {
+      role = roleName, boatKey = boat.key, target = target,
+      firedAt = receipt.salvo.firedAt, impactAt = receipt.salvo.firedAt + receipt.salvo.duration,
+    }
+  else
+    role.lastReason = token(receipt and receipt.reason or (result and result.reason) or "rejected")
+    role.retryAt = at + 0.5
   end
+end
+
+local function chest_slot_ready(slot, at)
+  if not slot.boat or not slot.boat.arrived or slot.done or slot.abandoned then return nil end
+  if slot.nextFireAt and at < slot.nextFireAt then return nil end
+  local session, state = session_for_boat(slot.boat)
+  if not session then return nil end
+  if state.sealedUntil and at < state.sealedUntil then return nil end
+  local cooldown = state.cooldowns and state.cooldowns.cannon
+  if cooldown and at < cooldown then return nil end
+  return session, state
+end
+
+local function fire_chest_contest(sc, at)
+  local chest = sc.chest
+  if not chest.started or chest.done then return end
+  local active = center_chest_active()
+  if not active then return end
+  local first, firstState = chest_slot_ready(chest.slots[1], at)
+  local second, secondState = chest_slot_ready(chest.slots[2], at)
+  if not (first and second) then return end
+  local target = {
+    x = active.position.x, y = active.position.y or centerChestTarget.y, z = active.position.z,
+  }
+  if not projectile.valid_target(scene, target) then return end
+  local function preview_ok(session, state)
+    local ship = shipStats.resolve(state)
+    local preview = ballistics.project(ship, {
+      position = session.shipPosition, headingDeg = session.shipHeadingDeg or 0,
+    }, { weapon = "cannon", aimMode = "drag", target = target }, at)
+    return preview ~= nil and preview.requestedDistance <= preview.range
+  end
+  if not (preview_ok(first, firstState) and preview_ok(second, secondState)) then
+    chest.slots[1].nextFireAt = at + 0.25
+    chest.slots[2].nextFireAt = at + 0.25
+    return
+  end
+  chest.attempts = (chest.attempts or 0) + 1
+  local sessions = { first, second }
+  for index = 1, 2 do
+    local session = sessions[index]
+    local payload = combat.build_weapon_intent(session.entryId, session.voyageId,
+      next_scenario_operation(session, "chest"),
+      { weapon = "cannon", aimMode = "drag", target = target }, session.connectionEpoch)
+    if payload then
+      local result = runtime.submit_weapon_intent(runtime, session, payload, at)
+      local receipt = result and result.action == "receipt" and result.message or nil
+      if receipt and receipt.accepted == true and receipt.salvo then
+        chest.shots[#chest.shots + 1] = {
+          accountKey = session.accountKey,
+          chestId = active.id,
+          chestBatch = active.batch,
+          firedAt = receipt.salvo.firedAt,
+          duration = receipt.salvo.duration,
+          impactAt = receipt.salvo.firedAt + receipt.salvo.duration,
+          salvoId = receipt.salvo.id,
+        }
+        sc.bySalvo[receipt.salvo.id] = {
+          role = "chest" .. tostring(index), chest = true, target = target,
+          firedAt = receipt.salvo.firedAt, impactAt = receipt.salvo.firedAt + receipt.salvo.duration,
+        }
+      else
+        chest.slots[index].lastReason = token(receipt and receipt.reason
+          or (result and result.reason) or "rejected")
+      end
+    end
+  end
+  chest.slots[1].nextFireAt = at + 2.2
+  chest.slots[2].nextFireAt = at + 2.2
+end
+
+local function fire_scenarios(at)
+  local sc = batch.scenario
+  if not sc then return end
+  try_fire_role(sc, "tree", sc.tree, at)
+  try_fire_role(sc, "gate", sc.gate, at)
+  fire_chest_contest(sc, at)
+end
+
+local function hunt_candidates(selfKey)
+  local list = {}
+  for _, boat in ipairs(batch.mainBoats) do
+    if boat.key ~= selfKey and not boat.scenarioRole and not boat.godlikeTransit
+      and not boat.dead and not boat.deathId then
+      local session = reg.sessionsByAccount[boat.key]
+      if session and session.shipPosition and session.combat then
+        list[#list + 1] = {
+          accountKey = boat.key,
+          shipPosition = session.shipPosition,
+          shipHeadingDeg = session.shipHeadingDeg,
+          combat = session.combat,
+        }
+      end
+    end
+  end
+  return list
+end
+
+local function chase_goal_for(selfKey, position, at)
+  local best, bestScore
+  for _, boat in ipairs(batch.mainBoats) do
+    if boat.key ~= selfKey and not boat.scenarioRole and not boat.godlikeTransit
+      and not boat.dead and not boat.deathId then
+      local session = reg.sessionsByAccount[boat.key]
+      local state = session and session.combat
+      if session and session.shipPosition and state and not state.death and not combat.is_sunk(state)
+        and not combat.needs_first_choice(state) then
+        local targetPosition = session.shipPosition
+        if not fleetGeometry.in_harbor(scene, targetPosition) then
+          local dx, dz = targetPosition.x - position.x, targetPosition.z - position.z
+          local distance = math.sqrt(dx * dx + dz * dz)
+          local maxHp = type(state.maxHp) == "number" and state.maxHp > 0 and state.maxHp or 1
+          local hp = type(state.hp) == "number" and state.hp or maxHp
+          local score = distance + (hp / maxHp) * 25
+          if state.shieldUntil and at < state.shieldUntil then score = score + 400 end
+          score = score + (boat.index or 0) * 0.0001
+          if not best or score < bestScore
+            or (score == bestScore and tostring(boat.key) < tostring(best.key)) then
+            best = { accountKey = boat.key, position = { x = targetPosition.x, y = scene.sea.y, z = targetPosition.z } }
+            bestScore = score
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+local function avoid_islands(position, dirX, dirZ)
+  for _, island in ipairs(scene.islands or {}) do
+    local cx, cz = island.center.x, island.center.z
+    local radius = (island.radius or 24) + 6
+    local ox, oz = position.x - cx, position.z - cz
+    local centerDistance = math.sqrt(ox * ox + oz * oz)
+    if centerDistance < radius then
+      local rx, rz = ox / centerDistance, oz / centerDistance
+      local tx, tz = -rz, rx
+      if tx * dirX + tz * dirZ < 0 then tx, tz = -tx, -tz end
+      dirX, dirZ = tx * 0.85 + rx * 0.15, tz * 0.85 + rz * 0.15
+    elseif centerDistance > 1e-3 then
+      local forward = ox * dirX + oz * dirZ
+      if forward < 0 then
+        local along = -forward
+        if along < 35 then
+          local px, pz = ox + dirX * along, oz + dirZ * along
+          local perpendicular = math.sqrt(px * px + pz * pz)
+          if perpendicular < radius then
+            local rx, rz = ox / centerDistance, oz / centerDistance
+            local tx, tz = -rz, rx
+            if tx * dirX + tz * dirZ < 0 then tx, tz = -tx, -tz end
+            dirX, dirZ = tx * 0.85 + dirX * 0.15, tz * 0.85 + dirZ * 0.15
+          end
+        end
+      end
+    end
+  end
+  local length = math.sqrt(dirX * dirX + dirZ * dirZ)
+  if length < 1e-6 then return 0, 1 end
+  return dirX / length, dirZ / length
+end
+
+local function drive_hunter(boat, session, at)
+  local state = session.combat
+  local position = session.shipPosition
+  if not position then return end
+  if not boat.hunterActive then
+    release_gate_lock(boat)
+    boat.hunterActive = true
+    boat.arrived = false
+    boat.targetKey = nil
+    boat.routes = nil
+    boat.gateWaiting = false
+    boat.meleeMoving = false
+  end
+  local ship = shipStats.resolve(state)
+  local pose = { position = position, headingDeg = session.shipHeadingDeg or 0 }
+  local target = plan.hunt_target(scene, ship, pose, hunt_candidates(boat.key), boat.key, at)
+  if target and at >= (boat.hunterNextFireAt or 0) then
+    local cooldown = state.cooldowns and state.cooldowns.cannon
+    if (not cooldown or at >= cooldown) and not (state.sealedUntil and at < state.sealedUntil) then
+      local payload = combat.build_weapon_intent(session.entryId, session.voyageId,
+        next_scenario_operation(session, "hunt"),
+        { weapon = "cannon", aimMode = "drag", target = target.position }, session.connectionEpoch)
+      if payload then
+        local result = runtime.submit_weapon_intent(runtime, session, payload, at)
+        local receipt = result and result.action == "receipt" and result.message or nil
+        if receipt and receipt.accepted == true and receipt.salvo then
+          boat.hunterNextFireAt = at + 0.4
+          stats.hunterShots = stats.hunterShots + 1
+        else
+          boat.hunterNextFireAt = at + 0.25
+        end
+      end
+    end
+  end
+  local orbiting = target ~= nil
+  local goalPosition = target and target.position or nil
+  if not goalPosition then
+    local chase = chase_goal_for(boat.key, position, at)
+    if chase then goalPosition = chase.position end
+  end
+  if not goalPosition then
+    boat.hunterPatrolAngle = ((boat.hunterPatrolAngle or 0) + HUNTER_KEEPALIVE * 0.7) % (2 * math.pi)
+    goalPosition = {
+      x = HUNTER_CIRCLE_CENTER.x + math.cos(boat.hunterPatrolAngle) * HUNTER_CIRCLE_RADIUS,
+      z = HUNTER_CIRCLE_CENTER.z + math.sin(boat.hunterPatrolAngle) * HUNTER_CIRCLE_RADIUS,
+    }
+  end
+  local dx, dz = goalPosition.x - position.x, goalPosition.z - position.z
+  local distance = math.sqrt(dx * dx + dz * dz)
+  local dirX, dirZ
+  if distance < 1e-3 then
+    dirX, dirZ = 0, 1
+  elseif orbiting then
+    local nx, nz = dx / distance, dz / distance
+    if distance < 12 then
+      local radial = math.min(1, (12 - distance) / 12)
+      dirX, dirZ = -nz * 0.8 - nx * radial, nx * 0.8 - nz * radial
+    elseif distance > 20 then
+      dirX, dirZ = nx, nz
+    else
+      dirX, dirZ = -nz, nx
+    end
+  else
+    dirX, dirZ = dx / distance, dz / distance
+  end
+  dirX, dirZ = avoid_islands(position, dirX, dirZ)
+  if at >= (boat.hunterRefresh or 0) then
+    local result = batch.runner:submit_turn(boat.key, dirX, dirZ, 1)
+    if not result.accepted then error("hunter_steer_rejected:" .. tostring(result.reason)) end
+    boat.hunterRefresh = at + HUNTER_KEEPALIVE
+  end
+end
+
+local function reberth_near_harbor(boat, position)
+  local bestId, bestDistance
+  for harborId, info in pairs(harborInfo) do
+    local center = info.harbor.center
+    local dx, dz = position.x - center.x, position.z - center.z
+    local distance = dx * dx + dz * dz
+    if not bestDistance or distance < bestDistance
+      or (distance == bestDistance and tostring(harborId) < tostring(bestId)) then
+      bestId, bestDistance = harborId, distance
+    end
+  end
+  if bestId and plan.acquire(batch.layout, boat, bestId) then return true end
+  local ids = {}
+  for harborId in pairs(harborInfo) do ids[#ids + 1] = harborId end
+  table.sort(ids)
+  for _, harborId in ipairs(ids) do
+    if plan.acquire(batch.layout, boat, harborId) then return true end
+  end
+  return false
+end
+
+local function start_godlike_transit(boat, session, at)
+  if not batch or not boat or boat.reserve then return false end
+  if boat.godlikeTransitDone or boat.godlikeTransit then return false end
+  if boat.scenarioRole or boat.firingPose then return false end
+  if (streaks[boat.key] or 0) < bounty.GODLIKE_STREAK then return false end
+  local position = session and session.shipPosition
+  if not position or fleetGeometry.in_harbor(scene, position) then return false end
+  if batch.godlikeActiveBoat and batch.godlikeActiveBoat ~= boat then return false end
+  if not reberth_near_harbor(boat, position) then return false end
+  boat.godlikeTransit = "in"
+  boat.godlikeInsideRecorded = false
+  boat.targetKey = nil
+  boat.routes = nil
+  boat.arrived = false
+  boat.meleeMoving = false
+  boat.gateWaiting = false
+  boat.refresh = at
+  batch.godlikeActiveBoat = boat
+  return true
 end
 
 local function spawn_next_main(at)
@@ -930,6 +1774,9 @@ local function drive_boat(boat, session, at, phaseIdx)
       boat.dead = true
       boat.deathSince = at
       boat.purchaseTried = false
+      boat.reviveRedepartPending = false
+      boat.reviveRespawnPendingDeath = nil
+      if batch.godlikeActiveBoat == boat then batch.godlikeActiveBoat = nil end
       queue_revive(boat, session, death, at)
       reset_route(boat)
     end
@@ -942,11 +1789,15 @@ local function drive_boat(boat, session, at, phaseIdx)
     return
   end
   if boat.deathId then
+    local clearedDeathId = boat.deathId
     boat.deathId = nil
     boat.dead = false
     stats.respawns = stats.respawns + 1
     bot_stat(boat.key).respawns = bot_stat(boat.key).respawns + 1
     bump("respawns", 1, at)
+    if boat.reviveAcceptedDeathId == clearedDeathId then
+      boat.reviveRespawnPendingDeath = clearedDeathId
+    end
     reset_route(boat)
   end
   local position = session.shipPosition
@@ -972,35 +1823,69 @@ local function drive_boat(boat, session, at, phaseIdx)
         boat.operated = true
         stats.gateExits = stats.gateExits + 1
         bump("gateExits", 1, at)
+        if boat.godlikeTransit == "out" then
+          stats.godlikeGateOut = stats.godlikeGateOut + 1
+          bump("godlikeGateOut", 1, at)
+          boat.godlikeTransit = nil
+          boat.godlikeTransitDone = true
+          if batch.godlikeActiveBoat == boat then batch.godlikeActiveBoat = nil end
+          boat.targetKey = nil
+          boat.routes = nil
+          boat.arrived = false
+          boat.meleeMoving = false
+          boat.gateWaiting = false
+          boat.refresh = at
+        end
+        if boat.reviveRedepartPending then
+          stats.reviveRedeparted = stats.reviveRedeparted + 1
+          bump("reviveRedeparted", 1, at)
+          boat.reviveRedepartPending = false
+        end
       else
         stats.gateEntries = stats.gateEntries + 1
         bump("gateEntries", 1, at)
+        if boat.godlikeTransit == "in" and not boat.godlikeInsideRecorded then
+          stats.godlikeGateIn = stats.godlikeGateIn + 1
+          bump("godlikeGateIn", 1, at)
+          boat.godlikeInsideRecorded = true
+        end
       end
     end
   end
+  if boat.reviveRespawnPendingDeath then
+    local deathId = boat.reviveRespawnPendingDeath
+    boat.reviveRespawnPendingDeath = nil
+    mark_revive_respawn(boat, deathId, at)
+  end
   if not combat.needs_first_choice(state) then
-    if phaseIdx >= 3 then
+    if phaseIdx >= 3 or (boat.hunterMode and not boat.godlikeTransit) then
       try_repair(boat, session, at)
+    end
+    if phaseIdx >= 3 then
       try_ignite_setup(boat, session, at)
-      if not batch.godlikeTransitStarted and (streaks[boat.key] or 0) >= bounty.GODLIKE_STREAK
-        and boat.arrived and boat.slot and not boat.meleeRow and not boat.chestTarget then
-        batch.godlikeTransitStarted = true
-        boat.godlikeTransit = "in"
-        boat.targetKey = nil
-        boat.routes = nil
-        boat.arrived = false
-      end
+    end
+    if not boat.godlikeTransit and not boat.godlikeTransitDone and boat.outside
+      and (streaks[boat.key] or 0) >= bounty.GODLIKE_STREAK then
+      start_godlike_transit(boat, session, at)
     end
     if boat.godlikeTransit == "in" and boat.arrived then
-      boat.godlikeTransit = nil
+      stats.godlikeCenter = stats.godlikeCenter + 1
+      boat.godlikeTransit = "out"
       boat.targetKey = nil
       boat.routes = nil
       boat.arrived = false
+      boat.meleeMoving = false
+      boat.gateWaiting = false
+      boat.refresh = at
     end
-    ensure_route(boat, session, at, phaseIdx)
-    steer(boat, session, at)
-    if boat.chestTarget then
-      step_chest_contest(boat, session, at)
+    if boat.godlikeTransit then
+      ensure_route(boat, session, at, phaseIdx)
+      steer(boat, session, at)
+    elseif boat.hunterMode and boat.outside then
+      drive_hunter(boat, session, at)
+    else
+      ensure_route(boat, session, at, phaseIdx)
+      steer(boat, session, at)
     end
   else
     poll_first_choice(boat, session, at)
@@ -1041,14 +1926,23 @@ local function start_window(at)
   local outsideCount = 0
   for _, boat in ipairs(batch.mainBoats) do
     local session = reg.sessionsByAccount[boat.key]
-    if session and session.shipPosition and not fleetGeometry.in_harbor(scene, session.shipPosition) then
+    local state = session and session.combat
+    if session and session.shipPosition and state and not combat.is_sunk(state)
+      and not combat.needs_first_choice(state)
+      and not fleetGeometry.in_harbor(scene, session.shipPosition) then
       outsideCount = outsideCount + 1
       soak:set_bot_harbor_state(boat.key, true, at)
     end
   end
+  if outsideCount ~= ROBOT_COUNT then
+    return false, string.format("outside=%d/%d", outsideCount, ROBOT_COUNT)
+  end
   local eval = soak:evaluate(at)
   if not (eval.ok and eval.state == soakLib.STATES.RUNNING) then
     return false, string.format("state=%s outside=%d/%d", tostring(eval.state), outsideCount, ROBOT_COUNT)
+  end
+  if #(eval.activeRosterIds or {}) ~= ROBOT_COUNT then
+    return false, string.format("roster=%d/%d", #(eval.activeRosterIds or {}), ROBOT_COUNT)
   end
   windowStart = eval.windowStartSeconds
   phaseIndex = 1
@@ -1123,15 +2017,13 @@ local function tick(at)
     spawn_reserves(at)
     local elapsed = at - windowStart
     local nextPhase = phase_of(elapsed)
-    if elapsed >= 12 and not batch.chestContestAssigned and ROBOT_COUNT >= 100 then
-      assign_chest_contest(at)
-    end
     if nextPhase ~= currentPhase then
       phaseIndex = nextPhase
       print(string.format("M4_SOAK PHASE run=%s index=%d name=%s elapsed=%.3f",
         runtime.banner.runId, nextPhase, PHASE_NAMES[nextPhase], elapsed))
       if nextPhase == 2 then
         local marked = plan.mark_melee_row(batch.mainBoats, function(b)
+          if b.hunterMode or b.scenarioRole or b.firingPose or b.godlikeTransit then return false end
           local s = reg.sessionsByAccount[b.key]
           return not b.dead and s and s.combat and not combat.is_sunk(s.combat)
         end)
@@ -1147,10 +2039,12 @@ local function tick(at)
       error("soak_window_interrupted:attempt=" .. tostring(eval.attemptCount)
         .. ":interruptions=" .. tostring(eval.interruptionCount))
     end
+    prepare_scenarios(at)
     for _, boat in ipairs(batch.mainBoats) do
       local session = reg.sessionsByAccount[boat.key]
       drive_boat(boat, session, at, phaseIndex or 1)
     end
+    fire_scenarios(at)
     process_revive_queue(at)
     eval = soak:evaluate(at)
     if eval.ok and (eval.state == soakLib.STATES.COMPLETED_PASS or eval.state == soakLib.STATES.COMPLETED_FAIL) then
@@ -1180,6 +2074,34 @@ local function handle_sunk(record, at)
     stats.kills = stats.kills + 1
     if streak > stats.maxStreak then stats.maxStreak = streak end
     bot_stat(attackerKey).kills = bot_stat(attackerKey).kills + 1
+    local attackerBoat = boatByAccount[attackerKey]
+    if attackerBoat and attackerBoat.hunterMode then
+      stats.hunterKills = stats.hunterKills + 1
+    end
+    if attackerBoat and batch and not attackerBoat.reserve
+      and not attackerBoat.scenarioRole and not attackerBoat.firingPose
+      and not attackerBoat.godlikeTransit and not attackerBoat.godlikeTransitDone
+      and streak >= 6 and attackerBoat ~= batch.hunter then
+      local current = batch.hunter
+      if not current or not current.hunterMode or (streaks[current.key] or 0) < streak then
+        if current and current.hunterMode then
+          current.hunterMode = nil
+          current.hunterActive = nil
+          current.targetKey = nil
+          current.routes = nil
+          current.arrived = false
+          current.refresh = at
+        end
+        attackerBoat.hunterMode = true
+        attackerBoat.hunterActive = nil
+        attackerBoat.hunterPatrolAngle = 0
+        attackerBoat.hunterRefresh = at
+        attackerBoat.targetKey = nil
+        attackerBoat.routes = nil
+        attackerBoat.arrived = false
+        batch.hunter = attackerBoat
+      end
+    end
     bump("kills", 1, at)
     if streak >= bounty.GODLIKE_STREAK and not godlikeDone[attackerKey] then
       godlikeDone[attackerKey] = true
@@ -1189,7 +2111,49 @@ local function handle_sunk(record, at)
   end
 end
 
+local function handle_scenario_impact(impact, at)
+  local sc = batch and batch.scenario
+  local shot = impact and impact.shot
+  local salvo = shot and shot.salvo
+  if not sc or not salvo or not salvo.id then return end
+  local meta = sc.bySalvo[salvo.id]
+  if not meta or meta.chest then return end
+  local role = meta.role == "tree" and sc.tree or (meta.role == "gate" and sc.gate or nil)
+  if not role or role.done or role.abandoned or role.state ~= "fired"
+    or role.salvoId ~= salvo.id then
+    return
+  end
+  local progress = plan.impact_progress(impact)
+  if meta.role == "tree" then
+    if impact.kind == "terrain" and progress >= 0.5 and progress <= 0.9 then
+      role.done = true
+      role.state = "done"
+      role.obstacle = token(impact.obstacle or "terrain")
+      role.progress = progress
+      stats.treeBlocks = stats.treeBlocks + 1
+      bump("treeBlocks", 1, at)
+      detach_role_boat(role, at)
+      return
+    end
+  elseif meta.role == "gate" then
+    if impact.kind == "gate"
+      and (not role.gateName or not impact.obstacle or impact.obstacle == role.gateName) then
+      role.done = true
+      role.state = "done"
+      role.obstacle = token(impact.obstacle or "gate")
+      role.progress = progress
+      stats.gateBlocks = stats.gateBlocks + 1
+      bump("gateBlocks", 1, at)
+      detach_role_boat(role, at)
+      return
+    end
+  end
+  role.lastResult = token(impact.kind or "miss")
+  role.progress = progress
+end
+
 local function handle_impact(impact, at)
+  handle_scenario_impact(impact, at)
   local shot = impact.shot
   if not shot then return end
   local attackerKey = shot.accountKey
@@ -1223,6 +2187,26 @@ local function handle_pickup(event, at)
   if item == "chest" then
     stats.chests = stats.chests + 1
     bump("chests", 1, at)
+    local sc = batch and batch.scenario
+    local chest = sc and sc.chest
+    if chest and chest.started and not chest.done and object and object.position
+      and math.abs(object.position.x) <= 2 and math.abs(object.position.z) <= 2 then
+      local contestants = plan.same_batch_contestants(chest.shots, event, CHEST_CONTEST_TOLERANCE)
+      if #contestants >= 2 then
+        chest.done = true
+        chest.sameBatch = true
+        chest.contestants = contestants
+        chest.pickedAt = event.time
+        stats.chestContest = stats.chestContest + 1
+        bump("chestContest", 1, at)
+        for index = 1, 2 do
+          local slot = chest.slots[index]
+          slot.done = true
+          slot.state = "done"
+          if slot.boat then detach_role_boat(slot, at) end
+        end
+      end
+    end
   elseif item == "bottle" then
     stats.bottles = stats.bottles + 1
     bump("bottles", 1, at)
@@ -1414,6 +2398,9 @@ local function read_sample()
     local elapsed = (stopped or at) - windowStart
     if elapsed >= 0 then curSegment = math.min(SEGMENT_COUNT, math.floor(elapsed / SEGMENT_SECONDS) + 1) end
   end
+  local scenario = batch and batch.scenario
+  local treeRole = scenario and scenario.tree
+  local gateRole = scenario and scenario.gate
   local fields = {
     "M4_SOAK", "run=" .. runtime.banner.runId,
     "phase=" .. tostring(batch and batch.phase or "idle"),
@@ -1469,6 +2456,21 @@ local function read_sample()
     "repairReject=" .. summarize_reasons(repairRejectReasons):sub(1, 120),
     "reviveReject=" .. summarize_reasons(reviveRejectReasons):sub(1, 120),
     "allSegmentsFireHit=" .. tostring(eval ~= nil and eval.state == soakLib.STATES.COMPLETED_PASS),
+    "chestContest=" .. tostring(stats.chestContest),
+    "treeBlocks=" .. tostring(stats.treeBlocks),
+    "treeObstacle=" .. token(treeRole and treeRole.obstacle or "none"),
+    "treeProgress=" .. string.format("%.3f", treeRole and treeRole.progress or 0),
+    "gateBlocks=" .. tostring(stats.gateBlocks),
+    "gateObstacle=" .. token(gateRole and gateRole.obstacle or "none"),
+    "gateProgress=" .. string.format("%.3f", gateRole and gateRole.progress or 0),
+    "reviveAccepted=" .. tostring(stats.reviveAccepted),
+    "reviveRespawned=" .. tostring(stats.reviveRespawned),
+    "reviveRedeparted=" .. tostring(stats.reviveRedeparted),
+    "godlikeGateIn=" .. tostring(stats.godlikeGateIn),
+    "godlikeGateOut=" .. tostring(stats.godlikeGateOut),
+    "godlikeCenter=" .. tostring(stats.godlikeCenter),
+    "hunterShots=" .. tostring(stats.hunterShots),
+    "hunterKills=" .. tostring(stats.hunterKills),
   }
   local line = table.concat(fields, " ")
   if cleaned then
@@ -1518,6 +2520,7 @@ function probe.start(targetBots, targetWindowSeconds)
   end
   soak = soakLib.new({ requiredBotCount = ROBOT_COUNT })
   reviveQueue, nextReviveAt, nextRepairAt, nextAmmoAt = {}, 0, 0, 0
+  pendingRevives = {}
   local baselineOccupied = 0
   for _, session in ipairs(registry.list_active_sessions(reg)) do
     if session.actorKind == constants.ACTOR_KINDS.PLAYER then
@@ -1622,6 +2625,14 @@ function probe.segment(index)
     "stepMax=" .. string.format("%.3f", stepMax),
     "battleN=" .. tostring(#(segBattleMs[i] or {})), "battleP95=" .. string.format("%.3f", battleP95),
     "battleMax=" .. string.format("%.3f", battleMax),
+    "chestContest=" .. tostring(extra.chestContest or 0),
+    "treeBlocks=" .. tostring(extra.treeBlocks or 0),
+    "gateBlocks=" .. tostring(extra.gateBlocks or 0),
+    "reviveAccepted=" .. tostring(extra.reviveAccepted or 0),
+    "reviveRespawned=" .. tostring(extra.reviveRespawned or 0),
+    "reviveRedeparted=" .. tostring(extra.reviveRedeparted or 0),
+    "godlikeGateIn=" .. tostring(extra.godlikeGateIn or 0),
+    "godlikeGateOut=" .. tostring(extra.godlikeGateOut or 0),
   }
   return table.concat(fields, " ")
 end

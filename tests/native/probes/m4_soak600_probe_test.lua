@@ -1,14 +1,142 @@
 -- tools/e2e/m4_soak600_probe.lua 的离线航线与集结回归：使用真实 sea_map、ship_control 与 ram 规则。
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
+local growth = require("common.domain.growth")
+local shipStats = require("common.domain.ship_stats")
+local ballistics = require("common.domain.ballistics")
 local seaMap = require("common.domain.sea_map")
 local geometry = require("server.rules.combat_geometry")
 local ram = require("server.rules.ram")
 local shipControl = require("server.rules.ship_control")
 local seaObstaclesModule = require("server.rules.sea_obstacles")
+local battle = require("server.rules.battle")
+local area = require("server.rules.area_sync")
+local pickups = require("server.rules.pickups")
+local soakWindow = require("server.rules.soak_window")
 
 local HARBOR_IDS = { "harbor_north", "harbor_south", "harbor_west", "harbor_east" }
 local DT = 0.1
+
+local function fullGrowth()
+  local first = function() return 1 end
+  local xp = growth.level_info(growth.MAX_LEVEL).totalXp
+  local value = assert(growth.grant_xp(growth.new(), xp * 4, first).growth)
+  while growth.pending_count(value) > 0 do
+    value = assert(growth.choose(value, value.choices[1], first).growth)
+  end
+  assert(growth.hull_tier(value.skills, value.level) == 7)
+  return value
+end
+
+local function centerIsland(scene)
+  for _, island in ipairs(scene.islands or {}) do
+    if island.key == "center" or (island.center.x == 0 and island.center.z == 0) then
+      return island
+    end
+  end
+  error("center_island_missing")
+end
+
+local function freshBattle(options)
+  options = options or {}
+  local settings = {
+    scene = options.scene or seaMap.get_scene(),
+    sweep = options.sweep or function() return nil end,
+  }
+  if options.pickups ~= false then
+    settings.pickups = options.pickups or {
+      idPrefix = options.idPrefix or "probe:1",
+      random = function(low) return low end,
+    }
+  end
+  return battle.new(settings), area.new(1000)
+end
+
+local function makeBattleSession(accountKey, pose, growthData, options)
+  options = options or {}
+  local stats = shipStats.resolve({
+    growth = growthData,
+    ammoId = options.ammoId or 1,
+    skinKey = options.skinKey,
+  })
+  return {
+    accountKey = accountKey,
+    entryId = "entry:" .. accountKey,
+    voyageId = "voyage:" .. accountKey,
+    runId = "run:test",
+    state = constants.SESSION_STATE.ACTIVE,
+    recoveryStatus = constants.RECOVERY_STATUS.READY,
+    combat = {
+      cooldowns = {},
+      hp = options.hp or stats.maxHp,
+      maxHp = stats.maxHp,
+      ownedAmmo = { 1, 2, 3, 4, 5 },
+      ammoId = options.ammoId or 1,
+      growth = growthData,
+      skin = stats.skinKey,
+      hullTier = stats.hullTier,
+      streak = 0,
+      death = options.death,
+      shieldUntil = options.shieldUntil,
+      sealedUntil = options.sealedUntil,
+    },
+    shipPosition = { x = pose.position.x, y = pose.position.y or 0, z = pose.position.z },
+    shipHeadingDeg = pose.headingDeg or 0,
+  }
+end
+
+local function stepBattle(state, sessions, field, now)
+  local frame = battle.advance(state, sessions, field, now)
+  for _, impact in ipairs(frame.impacts or {}) do
+    area.finish_shot(field, impact.shot.salvo.id, impact.index, impact)
+    if impact.kind == "chest" and field.objects[impact.target.id] == impact.target then
+      area.remove(field, impact.target.id)
+    end
+  end
+  return frame
+end
+
+local function centerChestSite(state)
+  for _, site in ipairs(state.pickups.sites) do
+    if math.abs(site.position.x) <= 1 and math.abs(site.position.z) <= 1 then
+      return site
+    end
+  end
+  error("center_chest_site_missing")
+end
+
+local function laneDistanceToPoint(anchor, target, point)
+  local dx, dz = target.x - anchor.x, target.z - anchor.z
+  local length = math.sqrt(dx * dx + dz * dz)
+  return math.abs(dx * (anchor.z - point.z) - dz * (anchor.x - point.x)) / length
+end
+
+local function minLaneTreeGap(anchor, target, island)
+  local best = math.huge
+  for _, tree in ipairs(island.trees or {}) do
+    local gap = laneDistanceToPoint(anchor, target, tree)
+    if gap < best then best = gap end
+  end
+  return best
+end
+
+local function treeSweep(treeX, treeZ, trunkRadius)
+  return function(from, to, shotRadius)
+    local dx, dz = to.x - from.x, to.z - from.z
+    local lengthSquared = dx * dx + dz * dz
+    local ratio = 0
+    if lengthSquared > 1e-12 then
+      ratio = ((treeX - from.x) * dx + (treeZ - from.z) * dz) / lengthSquared
+      ratio = math.max(0, math.min(1, ratio))
+    end
+    local nearestX, nearestZ = from.x + dx * ratio, from.z + dz * ratio
+    local gap = math.sqrt((nearestX - treeX) ^ 2 + (nearestZ - treeZ) ^ 2)
+    if gap <= trunkRadius + shotRadius then
+      return ratio, "tree_trunk_7"
+    end
+    return nil
+  end
+end
 
 local function loadProbe()
   local main = {
@@ -345,5 +473,415 @@ describe("tools/e2e/m4_soak600_probe", function()
       end
     end
     assert.is_true(inRow >= 10, "melee_row_arrivals:" .. tostring(inRow))
+  end)
+
+  it("满阶船按真实炮口反推三个基准射位：甲乙方位畅通且遮挡点弹道穿第七棵树", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local island = centerIsland(scene)
+    local target = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    local ship = shipStats.resolve({ growth = fullGrowth() })
+    local cases = {
+      { key = "southwest", anchor = { x = -15, z = -15 }, heading = 0, clear = true },
+      { key = "southeast", anchor = { x = 15, z = -15 }, heading = 0, clear = true },
+      { key = "tree", anchor = { x = -10, z = -20 }, heading = 0, clear = false },
+    }
+    for _, item in ipairs(cases) do
+      local anchor = item.anchor
+      local laneGap = minLaneTreeGap(anchor, target, island)
+      if item.clear then
+        assert.is_true(laneGap > 2.0, item.key .. ":lane_gap=" .. tostring(laneGap))
+      else
+        assert.is_true(laneGap < 0.05, item.key .. ":lane_gap=" .. tostring(laneGap))
+      end
+      local pose = assert(planner.chest_firing_pose(ship, anchor, target, item.heading, 100))
+      assert.are.equal(item.heading, pose.headingDeg)
+      assert.is_true(math.abs(pose.origin.x - anchor.x) < 1e-6, item.key .. ":origin_x")
+      assert.is_true(math.abs(pose.origin.z - anchor.z) < 1e-6, item.key .. ":origin_z")
+      assert.is_true(pose.origin.y > 0.3 and pose.origin.y < 0.35, item.key .. ":origin_y")
+      assert.is_true(pose.requestedDistance <= pose.range, item.key .. ":range")
+      local anchorRadius = math.sqrt(anchor.x * anchor.x + anchor.z * anchor.z)
+      local centerRadius = math.sqrt(pose.position.x * pose.position.x + pose.position.z * pose.position.z)
+      assert.is_true(centerRadius > anchorRadius + 1.5, item.key .. ":ship_outward")
+      local preview = assert(ballistics.project(ship, {
+        position = pose.position, headingDeg = pose.headingDeg,
+      }, { weapon = "cannon", aimMode = "drag", target = target }, 100))
+      assert.is_true(math.abs(preview.salvo.origin.x - anchor.x) < 1e-6, item.key .. ":preview_x")
+      assert.is_true(math.abs(preview.salvo.origin.z - anchor.z) < 1e-6, item.key .. ":preview_z")
+      assert.is_true(preview.requestedDistance <= preview.range, item.key .. ":preview_range")
+    end
+  end)
+
+  it("同刻双船真实火炮争抢同批次宝箱：批次归属由第二候选翻盘，单射对照归另一船", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local island = centerIsland(scene)
+    local target = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    local growthData = fullGrowth()
+    local ship = shipStats.resolve({ growth = growthData })
+    local slots = assert(planner.CHEST_CONTEST_SLOTS, "missing_CHEST_CONTEST_SLOTS")
+    local southwest = assert(planner.chest_firing_pose(ship, { x = slots[1].x, z = slots[1].z }, target, 0, 0))
+    local southeast = assert(planner.chest_firing_pose(ship, { x = slots[2].x, z = slots[2].z }, target, 0, 0))
+    local function runContest(entries)
+      local state, field = freshBattle({ scene = scene })
+      local sessions = {}
+      for _, entry in ipairs(entries) do
+        sessions[#sessions + 1] = makeBattleSession(entry.key, entry.pose, growthData)
+      end
+      stepBattle(state, sessions, field, 0)
+      pickups.set_roll(state.pickups, "chest", 1)
+      local site = centerChestSite(state)
+      local shots = {}
+      for _, session in ipairs(sessions) do
+        local result = battle.fire(state, session, {
+          weapon = "cannon", aimMode = "drag", target = target,
+        }, 0)
+        assert.is_true(result.accepted, tostring(result.reason))
+        assert.is_true(area.publish(field, result.salvo, result.shot))
+        shots[#shots + 1] = {
+          accountKey = session.accountKey,
+          chestId = site.object.id,
+          chestBatch = site.batch,
+          impactAt = result.salvo.firedAt + result.salvo.duration,
+          firedAt = result.salvo.firedAt,
+          duration = result.salvo.duration,
+        }
+      end
+      local frame = stepBattle(state, sessions, field, 3)
+      return frame, shots, state, site
+    end
+    local bothFrame, bothShots, bothState = runContest({
+      { key = "alpha", pose = southwest },
+      { key = "beta", pose = southeast },
+    })
+    assert.are.equal(1, #bothFrame.pickups)
+    assert.are.equal("alpha", bothFrame.pickups[1].session.accountKey)
+    assert.are.same({ "alpha", "beta" }, planner.same_batch_contestants(bothShots, bothFrame.pickups[1], 0.05))
+    assert.is_false(bothState.pickups.sites[1].active)
+    local lateShots = {}
+    for _, shot in ipairs(bothShots) do
+      local copy = {}
+      for key, value in pairs(shot) do copy[key] = value end
+      copy.impactAt = copy.impactAt + 1
+      lateShots[#lateShots + 1] = copy
+    end
+    assert.are.same({}, planner.same_batch_contestants(lateShots, bothFrame.pickups[1], 0.05))
+    local controlFrame, controlShots = runContest({ { key = "beta", pose = southeast } })
+    assert.are.equal(1, #controlFrame.pickups)
+    assert.are.equal("beta", controlFrame.pickups[1].session.accountKey)
+    assert.are.same({ "beta" }, planner.same_batch_contestants(controlShots, controlFrame.pickups[1], 0.05))
+  end)
+
+  it("争抢射位沿甲乙射线：炮口在射程内且双船间距超出主炮自动瞄准粗筛", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local island = centerIsland(scene)
+    local target = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    local ship = shipStats.resolve({ growth = fullGrowth() })
+    local slots = assert(planner.CHEST_CONTEST_SLOTS, "missing_CHEST_CONTEST_SLOTS")
+    assert.are.equal(2, #slots)
+    local poses = {}
+    for index, slot in ipairs(slots) do
+      local anchor = { x = slot.x, z = slot.z }
+      local laneGap = minLaneTreeGap(anchor, target, island)
+      assert.is_true(laneGap > 2.0, "contest_lane_gap=" .. tostring(laneGap))
+      local pose = assert(planner.chest_firing_pose(ship, anchor, target, 0, 0))
+      local preview = assert(ballistics.project(ship, {
+        position = pose.position, headingDeg = pose.headingDeg,
+      }, { weapon = "cannon", aimMode = "drag", target = target }, 0))
+      assert.is_true(preview.requestedDistance <= preview.range - 1.0,
+        string.format("contest_range=%.3f/%.3f", preview.requestedDistance, preview.range))
+      poses[index] = pose
+    end
+    local dx = poses[1].position.x - poses[2].position.x
+    local dz = poses[1].position.z - poses[2].position.z
+    local separation = math.sqrt(dx * dx + dz * dz)
+    local reference = assert(ballistics.project(ship, {
+      position = poses[1].position, headingDeg = 0,
+    }, { weapon = "cannon", aimMode = "tap" }, 0))
+    local ox = reference.salvo.origin.x - poses[1].position.x
+    local oz = reference.salvo.origin.z - poses[1].position.z
+    local coarseLimit = reference.range + math.sqrt(ox * ox + oz * oz)
+    assert.is_true(separation > coarseLimit + 0.5,
+      string.format("contest_separation=%.3f coarse=%.3f", separation, coarseLimit))
+  end)
+
+  it("真实弹道命中港门与树干：拦截不产宝箱，港外射入港内命中 gate，遮挡弹道命中 terrain", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local island = centerIsland(scene)
+    local growthData = fullGrowth()
+    local ship = shipStats.resolve({ growth = growthData })
+    local target = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    local occludedPose = assert(planner.chest_firing_pose(ship, { x = -10, z = -20 }, target, 0, 0))
+    local treeState, treeField = freshBattle({
+      scene = scene,
+      sweep = treeSweep(-3, -6, 0.5),
+    })
+    local treeSession = makeBattleSession("tree", occludedPose, growthData)
+    stepBattle(treeState, { treeSession }, treeField, 0)
+    pickups.set_roll(treeState.pickups, "chest", 1)
+    local treeFire = battle.fire(treeState, treeSession, {
+      weapon = "cannon", aimMode = "drag", target = target,
+    }, 0)
+    assert.is_true(treeFire.accepted, tostring(treeFire.reason))
+    assert.is_true(area.publish(treeField, treeFire.salvo, treeFire.shot))
+    local treeFrame = stepBattle(treeState, { treeSession }, treeField, 3)
+    assert.are.equal(0, #treeFrame.pickups)
+    local terrainImpact
+    for _, impact in ipairs(treeFrame.impacts) do
+      if impact.kind == "terrain" then terrainImpact = impact end
+    end
+    assert.is_not_nil(terrainImpact)
+    assert.are.equal("tree_trunk_7", terrainImpact.obstacle)
+    local progress = planner.impact_progress(terrainImpact)
+    assert.is_true(progress > 0.5 and progress < 0.9, "tree_progress=" .. tostring(progress))
+    assert.is_true(treeState.pickups.sites[1].active)
+    assert.is_not_nil(treeField.objects[centerChestSite(treeState).object.id])
+
+    local southHarbor, gate
+    for _, harbor in ipairs(scene.harbors) do
+      if harbor.id == "harbor_south" then southHarbor = harbor end
+    end
+    for _, item in ipairs(southHarbor.gates) do
+      if item.name == "harbor_south_gate_1" then gate = item end
+    end
+    local gateX, gateZ = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
+    local ox, oz = gateX - southHarbor.center.x, gateZ - southHarbor.center.z
+    local length = math.sqrt(ox * ox + oz * oz)
+    ox, oz = ox / length, oz / length
+    local descriptor = { name = gate.name, x = gateX, z = gateZ, ox = ox, oz = oz }
+    local gatePose = assert(planner.gate_probe_pose(ship, southHarbor, descriptor, 0))
+    assert.is_false(geometry.in_harbor(scene, gatePose.position))
+    assert.is_true(geometry.in_harbor(scene, gatePose.target))
+    local contactT, contactName = geometry.gate_contact(southHarbor, gatePose.origin, gatePose.target)
+    assert.is_not_nil(contactT)
+    assert.are.equal(gate.name, contactName)
+    assert.is_true(gatePose.requestedDistance <= gatePose.range)
+    assert.is_true(math.abs(gatePose.stand.x - (gateX + ox * 12)) < 1e-6)
+    assert.is_true(math.abs(gatePose.stand.z - (gateZ + oz * 12)) < 1e-6)
+    local gateState, gateField = freshBattle({ scene = scene })
+    local gateSession = makeBattleSession("gate", gatePose, growthData)
+    stepBattle(gateState, { gateSession }, gateField, 0)
+    pickups.set_roll(gateState.pickups, "chest", 1)
+    local gateFire = battle.fire(gateState, gateSession, {
+      weapon = "cannon", aimMode = "drag", target = gatePose.target,
+    }, 0)
+    assert.is_true(gateFire.accepted, tostring(gateFire.reason))
+    assert.is_true(area.publish(gateField, gateFire.salvo, gateFire.shot))
+    local gateFrame = stepBattle(gateState, { gateSession }, gateField, 3)
+    assert.are.equal(0, #gateFrame.pickups)
+    local gateImpact
+    for _, impact in ipairs(gateFrame.impacts) do
+      if impact.kind == "gate" then gateImpact = impact end
+    end
+    assert.is_not_nil(gateImpact)
+    assert.are.equal(gate.name, gateImpact.obstacle)
+  end)
+
+  it("猎手只选真实炮口射程内最低血可伤害目标，并排除自身、港内、护盾与击沉", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local growthData = fullGrowth()
+    local ship = shipStats.resolve({ growth = growthData })
+    local pose = { position = { x = 0, y = 0, z = -145 }, headingDeg = 90 }
+    local function candidate(accountKey, x, z, hp, options)
+      options = options or {}
+      return {
+        accountKey = accountKey,
+        shipPosition = { x = x, y = 0, z = z },
+        shipHeadingDeg = 0,
+        combat = {
+          hp = hp, maxHp = 5400, cooldowns = {}, death = options.death,
+          shieldUntil = options.shieldUntil, growth = growthData,
+        },
+      }
+    end
+    local candidates = {
+      candidate("self", 3, -146, 50),
+      candidate("low", 8, -145, 120),
+      candidate("mid", 12, -147, 400),
+      candidate("shielded", 6, -144, 40, { shieldUntil = 50 }),
+      candidate("sunk", 5, -143, 10, { death = { id = "death-1" } }),
+      candidate("harbor", 0, -166, 20),
+      candidate("far", 44, -145, 15),
+    }
+    local target = planner.hunt_target(scene, ship, pose, candidates, "self", 10)
+    assert.is_not_nil(target)
+    assert.are.equal("low", target.accountKey)
+    assert.are.equal(scene.sea.y, target.position.y)
+    local withoutLow = {}
+    for _, item in ipairs(candidates) do
+      if item.accountKey ~= "low" then withoutLow[#withoutLow + 1] = item end
+    end
+    local nextTarget = planner.hunt_target(scene, ship, pose, withoutLow, "self", 10)
+    assert.is_not_nil(nextTarget)
+    assert.are.equal("mid", nextTarget.accountKey)
+    local excluded = {}
+    for _, item in ipairs(candidates) do
+      if item.accountKey ~= "low" and item.accountKey ~= "mid" then
+        excluded[#excluded + 1] = item
+      end
+    end
+    assert.is_nil(planner.hunt_target(scene, ship, pose, excluded, "self", 10))
+  end)
+
+  it("窗口守卫要求 100 船同时出港，回港/复活不打断，活跃席位离场后从 0 重计 600 秒", function()
+    local ids = {}
+    for index = 1, 100 do ids[index] = string.format("bot_%03d", index) end
+    local timer = soakWindow.new({ requiredBotCount = 100 })
+    for _, id in ipairs(ids) do assert.is_true(timer:register_bot(id, 0).ok) end
+    for index = 1, 99 do timer:set_bot_harbor_state(ids[index], true, 0) end
+    local waiting = timer:evaluate(0)
+    assert.are.equal(soakWindow.STATES.WAITING_ASSEMBLY, waiting.state)
+    assert.are.equal(0, waiting.attemptCount)
+    timer:set_bot_harbor_state(ids[100], true, 0)
+    local running = timer:evaluate(0)
+    assert.are.equal(soakWindow.STATES.RUNNING, running.state)
+    assert.are.equal(1, running.attemptCount)
+    assert.are.equal(0, running.windowStartSeconds)
+    assert.are.equal(100, #running.activeRosterIds)
+    for segment = 1, 60 do
+      local at = (segment - 1) * 10 + 1
+      if segment == 1 then
+        for _, id in ipairs(ids) do
+          timer:record_fire({ botId = id, accepted = true }, at)
+        end
+      end
+      timer:record_fire({ botId = ids[1], accepted = true }, at)
+      timer:record_hit({
+        attackerBotId = ids[1], targetBotId = ids[2], targetKind = "ship",
+      }, at)
+      if segment == 11 then
+        assert.is_false(timer:set_bot_harbor_state(ids[1], false, at + 0.2).interrupted)
+        timer:set_bot_harbor_state(ids[1], true, at + 1)
+      elseif segment == 18 then
+        assert.is_false(timer:set_bot_harbor_state(ids[2], false, at + 0.2).interrupted)
+        timer:set_bot_harbor_state(ids[2], true, at + 2)
+      end
+      local mid = timer:evaluate(at + 2)
+      assert.are.equal(soakWindow.STATES.RUNNING, mid.state)
+      assert.are.equal(0, mid.interruptionCount)
+      assert.are.equal(1, mid.attemptCount)
+    end
+    assert.are.equal(soakWindow.STATES.RUNNING, timer:evaluate(599.9).state)
+    local passed = timer:evaluate(600)
+    assert.are.equal(soakWindow.STATES.COMPLETED_PASS, passed.state)
+    assert.are.equal(0, #passed.missingFireSegments)
+    assert.are.equal(0, #passed.missingHitSegments)
+    assert.are.equal(0, #passed.inactiveBotIds)
+
+    local restartedTimer = soakWindow.new({ requiredBotCount = 100 })
+    for _, id in ipairs(ids) do
+      restartedTimer:register_bot(id, 0)
+      restartedTimer:set_bot_harbor_state(id, true, 0)
+    end
+    local removed = restartedTimer:remove_bot(ids[3], 200, "left")
+    assert.is_true(removed.interrupted)
+    assert.are.equal(soakWindow.STATES.WAITING_ASSEMBLY, removed.state)
+    assert.is_nil(removed.windowStartSeconds)
+    assert.are.equal(1, removed.interruptionCount)
+    restartedTimer:register_bot(ids[3], 201)
+    restartedTimer:set_bot_harbor_state(ids[3], true, 201)
+    local restarted = restartedTimer:evaluate(201)
+    assert.are.equal(soakWindow.STATES.RUNNING, restarted.state)
+    assert.are.equal(2, restarted.attemptCount)
+    assert.are.equal(201, restarted.windowStartSeconds)
+    for segment = 1, 30 do
+      local at = 201 + (segment - 1) * 10 + 1
+      if segment == 1 then
+        for _, id in ipairs(ids) do
+          restartedTimer:record_fire({ botId = id, accepted = true }, at)
+        end
+      end
+      restartedTimer:record_fire({ botId = ids[1], accepted = true }, at)
+      restartedTimer:record_hit({
+        attackerBotId = ids[1], targetBotId = ids[2], targetKind = "ship",
+      }, at)
+    end
+    assert.are.equal(soakWindow.STATES.RUNNING, restartedTimer:evaluate(501).state)
+    for segment = 31, 60 do
+      local at = 201 + (segment - 1) * 10 + 1
+      restartedTimer:record_fire({ botId = ids[1], accepted = true }, at)
+      restartedTimer:record_hit({
+        attackerBotId = ids[1], targetBotId = ids[2], targetKind = "ship",
+      }, at)
+    end
+    assert.are.equal(soakWindow.STATES.COMPLETED_PASS, restartedTimer:evaluate(801).state)
+  end)
+
+  it("复活成功证据只认真实受理回执", function()
+    local planner = loadProbe()
+    assert.is_true(planner.revive_accepted({ action = "receipt", message = { accepted = true } }))
+    assert.is_true(planner.revive_accepted({ action = "replay", message = { accepted = true } }))
+    assert.is_true(planner.revive_accepted({ accepted = true }))
+    assert.is_false(planner.revive_accepted({ action = "receipt", message = { accepted = false } }))
+    assert.is_false(planner.revive_accepted({ action = "rejected", reason = "dead" }))
+    assert.is_false(planner.revive_accepted(nil))
+  end)
+
+  it("待定复活回执在重生替换 session 后仍可从提交时 session 取回", function()
+    local planner = loadProbe()
+    local receipt = { accepted = true, deathId = "death-1", operationId = "op-1" }
+    local origin = { weaponReceipts = { ["op-1"] = receipt } }
+    local current = { weaponReceipts = {} }
+    assert.are.equal(receipt, planner.pending_revive_receipt(current, origin, "op-1"))
+    assert.are.equal(receipt, planner.pending_revive_receipt({ weaponReceipts = { ["op-1"] = false } }, origin, "op-1"))
+    assert.is_false(planner.pending_revive_receipt({ weaponReceipts = { ["op-2"] = false } }, origin, "op-2"))
+    assert.is_false(planner.pending_revive_receipt({}, { weaponReceipts = { ["op-3"] = false } }, "op-3"))
+    assert.is_nil(planner.pending_revive_receipt({}, {}, "missing"))
+  end)
+
+  it("真实操船按炮口反推射位抵达停稳，十杀进港到中心后经门道出港", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local island = centerIsland(scene)
+    local target = { x = island.chest.x, y = island.chest.y, z = island.chest.z }
+    local ship = shipStats.resolve({ growth = fullGrowth() })
+    local pose = assert(planner.chest_firing_pose(ship, { x = -10, z = -20 }, target, 0, 0))
+    local fleet = makeFleet(planner)
+    local southHarbor
+    for _, harbor in ipairs(scene.harbors) do
+      if harbor.id == "harbor_south" then southHarbor = harbor end
+    end
+    local boat = fleet:spawn(1, "harbor_south", 0)
+    local deadline = fleet.now + 200
+    while not boat.arrived and fleet.now < deadline do fleet:step(DT) end
+    assert.is_true(boat.arrived)
+    local current = fleet.controller.shipsByAccount[boat.key].position
+    assert.is_false(geometry.in_harbor(scene, current))
+
+    boat.firingPose = { id = "tree", pose = pose, lead = 40, tolerance = 0.4 }
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    planner.ensure_route(boat, current, fleet.now, 1)
+    deadline = fleet.now + 80
+    while not boat.arrived and fleet.now < deadline do fleet:step(DT) end
+    assert.is_true(boat.arrived)
+    current = fleet.controller.shipsByAccount[boat.key].position
+    local dx, dz = current.x - pose.position.x, current.z - pose.position.z
+    assert.is_true(math.sqrt(dx * dx + dz * dz) <= 0.4 + 1e-6)
+
+    boat.firingPose = nil
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    boat.godlikeTransit = "in"
+    planner.ensure_route(boat, current, fleet.now, 1)
+    deadline = fleet.now + 120
+    while not boat.arrived and fleet.now < deadline do fleet:step(DT) end
+    assert.is_true(boat.arrived)
+    current = fleet.controller.shipsByAccount[boat.key].position
+    assert.is_true(geometry.in_harbor(scene, current))
+    assert.is_true(math.sqrt((current.x - southHarbor.center.x) ^ 2
+      + (current.z - southHarbor.center.z) ^ 2) <= 1.5 + 1e-6)
+
+    boat.godlikeTransit = "out"
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    planner.ensure_route(boat, current, fleet.now, 1)
+    deadline = fleet.now + 120
+    while not boat.arrived and fleet.now < deadline do fleet:step(DT) end
+    assert.is_true(boat.arrived)
+    current = fleet.controller.shipsByAccount[boat.key].position
+    assert.is_false(geometry.in_harbor(scene, current))
+    local park = boat.park
+    assert.is_true(math.sqrt((current.x - park.x) ^ 2 + (current.z - park.z) ^ 2) <= 1.5 + 1e-6)
   end)
 end)
