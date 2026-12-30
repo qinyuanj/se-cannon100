@@ -1,9 +1,8 @@
-# 统一门禁入口。pwsh -NoProfile -File tools/check.ps1 [-Page Unit] [-Tier l0,l1] [-All] [-Fresh]
+# 统一门禁入口。pwsh -NoProfile -File tools/check.ps1 [-Page Contracts,Lint] [-Tier l0,l1] [-All] [-Fresh]
 # 输入未变的页面复用上次通过的结果。缺省跳过 slow 页，-Tier 按层级筛选，-All 包含慢页，-Fresh 忽略已有结果（无 -Tier/-Page 时包含慢页）。
 [CmdletBinding(PositionalBinding = $false)]
 param(
-  [ValidatePattern('^[A-Za-z]*$')]
-  [string]$Page,
+  [string[]]$Page,
   [string[]]$Tier,
   [switch]$All,
   [switch]$Fresh,
@@ -12,6 +11,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 $validTiers = @('l0', 'l1', 'l2', 'l2.5', 'l3')
+$wantedPages = @()
+if ($Page) {
+  $wantedPages = @(
+    $Page |
+      ForEach-Object { $_ -split ',' } |
+      ForEach-Object { $_.Trim() } |
+      Where-Object { $_ -ne '' } |
+      Select-Object -Unique
+  )
+  if ($wantedPages.Count -eq 0) { throw "参数错误：-Page 不能为空" }
+  $invalidPages = @($wantedPages | Where-Object { $_ -notmatch '^[A-Za-z]+$' })
+  if ($invalidPages.Count -gt 0) {
+    throw "无效页面名 $($invalidPages -join '、')，仅允许字母"
+  }
+}
 $wantedTiers = @()
 if ($Tier) {
   $wantedTiers = @(
@@ -27,7 +41,8 @@ if ($Tier) {
     throw "无效层级 $($invalidTiers -join '、')，合法值：$($validTiers -join '、')"
   }
 }
-if ($Page -and $wantedTiers.Count -gt 0) { throw "参数冲突：-Page 与 -Tier 不能同时使用" }
+if ($wantedPages.Count -gt 0 -and $wantedTiers.Count -gt 0) { throw "参数冲突：-Page 与 -Tier 不能同时使用" }
+if ($wantedPages.Count -gt 0 -and $All) { throw "参数冲突：-Page 与 -All 不能同时使用" }
 if ($All -and $wantedTiers.Count -gt 0) { throw "参数冲突：-All 与 -Tier 不能同时使用" }
 $repo = (Resolve-Path "$PSScriptRoot/..").ProviderPath
 $wiki = (Resolve-Path $WikiDir).ProviderPath
@@ -111,9 +126,11 @@ $pageMeta = @($pages | ForEach-Object {
 })
 
 $skipped = @()
-if ($Page) {
-  $expected = @($pageMeta | Where-Object { $_.Name -eq $Page } | ForEach-Object Name)
-  if ($expected.Count -eq 0) { throw "没有门禁页面 $Page" }
+if ($wantedPages.Count -gt 0) {
+  $available = @($pageMeta | ForEach-Object Name)
+  $missingPages = @($wantedPages | Where-Object { $_ -notin $available })
+  if ($missingPages.Count -gt 0) { throw "没有门禁页面 $($missingPages -join '、')" }
+  $expected = @($pageMeta | Where-Object { $_.Name -in $wantedPages } | ForEach-Object Name)
 } elseif ($wantedTiers.Count -gt 0) {
   $expected = @($pageMeta | Where-Object {
     $tags = $_.Tags
@@ -127,7 +144,7 @@ if ($Page) {
   $expected = @($pageMeta | Where-Object { $_.Name -notin $skipped } | ForEach-Object Name)
   if ($expected.Count -eq 0) { throw "没有可运行的默认门禁页面" }
 }
-$target = if ($Page) { "Gates.$($expected[0])?test" } else { "Gates?suite" }
+$target = if ($expected.Count -eq 1) { "Gates.$($expected[0])?test" } else { "Gates?suite" }
 
 $run = Join-Path $repo "tmp/agnesse/$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $run | Out-Null

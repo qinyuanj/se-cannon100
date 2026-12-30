@@ -80,14 +80,36 @@ local QUARTER_EDGE_FRACTION_PROBES = {
   { numerator = 1, denominator = 1, quarters = 600 },
   { numerator = 13, denominator = 12, quarters = 650 },
 }
+local AMMO_SKIN_SAMPLE_LEVELS = { 1, 2, 16, 32 }
+local REWARD_BUCKET_SAMPLE_ROLLS = { 1, 20, 25, 35, 40, 50, 60, 70, 75, 80, 85, 90, 97, 100 }
+
+local string_byte = string.byte
+local string_format = string.format
+local math_type = math.type
+local math_huge = math.huge
+local table_sort = table.sort
 
 local function fnv1a(text, seed)
   local hash = seed or FNV_OFFSET_BASIS
   for index = 1, #text do
-    hash = (hash ~ string.byte(text, index)) & FNV_MASK
-    hash = (hash * FNV_PRIME) & FNV_MASK
+    hash = ((hash ~ string_byte(text, index)) * FNV_PRIME) & FNV_MASK
   end
   return hash
+end
+
+local function fnv1a_byte(hash, byteValue)
+  return ((hash ~ byteValue) * FNV_PRIME) & FNV_MASK
+end
+
+local function compare_canonical_keys(a, b)
+  local typeA, typeB = type(a), type(b)
+  if typeA ~= typeB then
+    return typeA < typeB
+  end
+  if typeA == "number" or typeA == "string" then
+    return a < b
+  end
+  return tostring(a) < tostring(b)
 end
 
 local function normalize_source_text(text)
@@ -95,7 +117,7 @@ local function normalize_source_text(text)
 end
 
 function release_manifest.digest_source_text(text)
-  return string.format("%08x", fnv1a(normalize_source_text(text)))
+  return string_format("%08x", fnv1a(normalize_source_text(text)))
 end
 
 -- 三份策划表与编辑器场景/实机回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
@@ -134,16 +156,7 @@ local function canonical_value(value)
     for key in pairs(value) do
       keys[#keys + 1] = key
     end
-    table.sort(keys, function(a, b)
-      local typeA, typeB = type(a), type(b)
-      if typeA ~= typeB then
-        return typeA < typeB
-      end
-      if typeA == "number" or typeA == "string" then
-        return a < b
-      end
-      return tostring(a) < tostring(b)
-    end)
+    table_sort(keys, compare_canonical_keys)
     local parts = {}
     for index = 1, #keys do
       local key = keys[index]
@@ -152,22 +165,22 @@ local function canonical_value(value)
     return "{" .. table.concat(parts, ";") .. "}"
   end
   if valueType == "string" then
-    return string.format("%q", value)
+    return string_format("%q", value)
   end
   if valueType == "number" then
     if value ~= value then
       return "nan"
     end
-    if value == math.huge then
+    if value == math_huge then
       return "inf"
     end
-    if value == -math.huge then
+    if value == -math_huge then
       return "-inf"
     end
-    if math.type(value) == "integer" then
-      return string.format("%d", value)
+    if math_type(value) == "integer" then
+      return string_format("%d", value)
     end
-    return string.format("%.17g", value)
+    return string_format("%.17g", value)
   end
   if valueType == "boolean" or valueType == "nil" then
     return tostring(value)
@@ -175,17 +188,81 @@ local function canonical_value(value)
   return "<" .. valueType .. ">"
 end
 
+-- 流式规范化 FNV-1a：避免为整棵设计快照分配数 MB 临时拼接字符串，且保持与 canonical_value 逐字节同源。
+local function hash_canonical(value, seed)
+  local hash = seed or FNV_OFFSET_BASIS
+  local valueType = type(value)
+  if valueType == "table" then
+    hash = fnv1a_byte(hash, 123) -- '{'
+    local seqLen = #value
+    local keyCount = 0
+    local isSequence = true
+    for key in pairs(value) do
+      keyCount = keyCount + 1
+      if isSequence and (type(key) ~= "number" or math_type(key) ~= "integer" or key < 1 or key > seqLen) then
+        isSequence = false
+      end
+    end
+    if isSequence and keyCount == seqLen then
+      for index = 1, seqLen do
+        if index > 1 then
+          hash = fnv1a_byte(hash, 59) -- ';'
+        end
+        hash = fnv1a("number:" .. tostring(index) .. "=", hash)
+        hash = hash_canonical(value[index], hash)
+      end
+    else
+      local keys = {}
+      for key in pairs(value) do
+        keys[#keys + 1] = key
+      end
+      table_sort(keys, compare_canonical_keys)
+      for index = 1, #keys do
+        if index > 1 then
+          hash = fnv1a_byte(hash, 59) -- ';'
+        end
+        local key = keys[index]
+        hash = fnv1a(type(key) .. ":" .. tostring(key) .. "=", hash)
+        hash = hash_canonical(value[key], hash)
+      end
+    end
+    return fnv1a_byte(hash, 125) -- '}'
+  end
+  if valueType == "string" then
+    return fnv1a(string_format("%q", value), hash)
+  end
+  if valueType == "number" then
+    if value ~= value then
+      return fnv1a("nan", hash)
+    end
+    if value == math_huge then
+      return fnv1a("inf", hash)
+    end
+    if value == -math_huge then
+      return fnv1a("-inf", hash)
+    end
+    if math_type(value) == "integer" then
+      return fnv1a(string_format("%d", value), hash)
+    end
+    return fnv1a(string_format("%.17g", value), hash)
+  end
+  if valueType == "boolean" or valueType == "nil" then
+    return fnv1a(tostring(value), hash)
+  end
+  return fnv1a("<" .. valueType .. ">", hash)
+end
+
 -- 七类版本号只接受固定标量，不递归比较任意表结构。
 local function scalar_text(value)
   local valueType = type(value)
   if valueType == "string" then
-    return "s:" .. string.format("%q", value)
+    return "s:" .. string_format("%q", value)
   end
   if valueType == "number" then
-    if math.type(value) == "integer" then
-      return "n:" .. string.format("%d", value)
+    if math_type(value) == "integer" then
+      return "n:" .. string_format("%d", value)
     end
-    return "n:" .. string.format("%.17g", value)
+    return "n:" .. string_format("%.17g", value)
   end
   if valueType == "boolean" then
     return "b:" .. tostring(value)
@@ -202,7 +279,7 @@ local function is_valid_version_value(kind, value)
     return type(value) == "string" and #value > 0
   end
   if expected == "integer" then
-    return type(value) == "number" and math.type(value) == "integer" and value >= 1
+    return type(value) == "number" and math_type(value) == "integer" and value >= 1
   end
   return false
 end
@@ -217,7 +294,7 @@ function release_manifest.compute_preset_version(manifest)
   for index = 1, #entries do
     ordered[index] = entries[index]
   end
-  table.sort(ordered, function(a, b)
+  table_sort(ordered, function(a, b)
     local keyA = type(a) == "table" and tostring(a.key or "") or ""
     local keyB = type(b) == "table" and tostring(b.key or "") or ""
     if keyA ~= keyB then
@@ -229,7 +306,7 @@ function release_manifest.compute_preset_version(manifest)
   local canonical = tostring(schemaVersion) .. "|" .. tostring(#ordered) .. "|" .. canonical_value(ordered)
     .. "|" .. canonical_value(release_manifest.SOURCE_DOCUMENT_VERSIONS)
     .. "|" .. canonical_value(release_manifest.SCENE_RECEIPT_BASELINE)
-  return tostring(schemaVersion) .. ":" .. string.format("%08x", fnv1a(canonical))
+  return tostring(schemaVersion) .. ":" .. string_format("%08x", fnv1a(canonical))
 end
 
 local function snapshot_public_module(module)
@@ -381,6 +458,9 @@ function release_manifest.collect_design_snapshot(sources)
         streak = 10,
       }),
     }
+  end
+  -- 全 32 级已由 resolveBare/resolveFull 覆盖；弹药×皮肤组合在代表等级交叉采样，避免 32×5×10 冗余展开。
+  for _, level in ipairs(AMMO_SKIN_SAMPLE_LEVELS) do
     for ammoId = 1, 5 do
       for skin = 1, 10 do
         snapshot.ship_stats[#snapshot.ship_stats + 1] = {
@@ -578,15 +658,24 @@ function release_manifest.collect_design_snapshot(sources)
   for environment in pairs(commerce_catalog.ENVIRONMENT_BINDINGS) do
     environments[#environments + 1] = tostring(environment)
   end
-  table.sort(environments)
+  table_sort(environments)
   for _, environment in ipairs(environments) do
     snapshot.commerce_catalog.environmentCatalogs[environment] =
       commerce_catalog.build_environment_catalog(environment)
   end
 
+  -- 1 级全扫 1..100 捕获任意概率权重改动，2..MAX_LEVEL 沿全部奖励档位边界采样覆盖等级成长。
   for _, pool in ipairs({ "chest", "bottle" }) do
-    for level = 1, growth_rules.MAX_LEVEL do
-      for roll = 1, 100 do
+    for roll = 1, 100 do
+      snapshot.rewards[#snapshot.rewards + 1] = {
+        pool = pool,
+        level = 1,
+        roll = roll,
+        value = rewards.resolve(pool, roll, 1),
+      }
+    end
+    for level = 2, growth_rules.MAX_LEVEL do
+      for _, roll in ipairs(REWARD_BUCKET_SAMPLE_ROLLS) do
         snapshot.rewards[#snapshot.rewards + 1] = {
           pool = pool,
           level = level,
@@ -771,7 +860,7 @@ function release_manifest.collect_design_snapshot(sources)
   for _, status in pairs(repair_ledger.STATUS or {}) do
     statuses[#statuses + 1] = status
   end
-  table.sort(statuses)
+  table_sort(statuses)
   for _, from in ipairs(statuses) do
     for _, to in ipairs(statuses) do
       snapshot.repair_ledger_behavior[#snapshot.repair_ledger_behavior + 1] = {
@@ -788,19 +877,26 @@ end
 -- 两者口径不同，不混用官方目录版本号冒称商品发放规则指纹。
 function release_manifest.compute_design_version(snapshot)
   local data = snapshot ~= nil and snapshot or release_manifest.collect_design_snapshot()
-  return "content:" .. string.format("%08x", fnv1a(canonical_value(data)))
+  return "content:" .. string_format("%08x", hash_canonical(data, FNV_OFFSET_BASIS))
 end
 
-local PRESET_VERSION = release_manifest.compute_preset_version()
-local DESIGN_VERSION = release_manifest.compute_design_version()
+-- 惰性缓存默认版本，避免测试隔离 require 阶段为不读取清单的用例支付全量快照计算。
+local cachedPresetVersion = nil
+local cachedDesignVersion = nil
 
 function release_manifest.get_versions()
+  if cachedPresetVersion == nil then
+    cachedPresetVersion = release_manifest.compute_preset_version()
+  end
+  if cachedDesignVersion == nil then
+    cachedDesignVersion = release_manifest.compute_design_version()
+  end
   return {
     map = release_manifest.MAP_ID,
-    preset = PRESET_VERSION,
+    preset = cachedPresetVersion,
     build = constants.BUILD_TAG,
     protocol = constants.PROTOCOL_VERSION,
-    design = DESIGN_VERSION,
+    design = cachedDesignVersion,
     profileSchema = schema_compat.CURRENT_SCHEMA_VERSION,
     catalog = official_catalog.CATALOG_VERSION,
   }
@@ -813,7 +909,7 @@ function release_manifest.fingerprint(versions)
   for _, kind in ipairs(release_manifest.ORDERED_KINDS) do
     parts[#parts + 1] = kind .. "=" .. scalar_text(values[kind])
   end
-  return string.format("%08x", fnv1a(table.concat(parts, ";")))
+  return string_format("%08x", fnv1a(table.concat(parts, ";")))
 end
 
 function release_manifest.build_handshake(side, versions)

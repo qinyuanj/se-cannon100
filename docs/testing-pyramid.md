@@ -6,8 +6,8 @@
 
 | 层级 | 拦截目标 | 物理位置 / 工具 | AgNesse Gate 页 | `.busted` 车道 | 触发时机 | 典型耗时预算 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **L0 静态与契约** | LF/BOM/换行、目录边界、架构单向依赖、spoke 清单、Lua 语法、Luacheck 零告警、EmmyLua 基线 | `tests/native/repo_contracts_test.lua`、`tests/native/lint_test.lua`、`lua tools/cli.lua emmylua` | `Contracts`、`Lint`、`Emmy`（默认，标 `l0`） | `fast` 含 `Contracts`+`Lint` | Inner Loop + `pre-commit` + CI（`l0-static`） | 热缓存合计 ≤ 10s |
-| **L1 纯规则与轻工具** | 零引擎依赖纯规则、协议编解码、视图投影、CLI/工程工具单测 | `tests/unit/se_cannon100/*.lua`、`tests/native/cli/*_test.lua` | `UnitRules`、`CliTools`（默认，标 `l1`） | `fast` 含 `UnitRules`；`tools` 含 `CliTools` | Inner Loop + `pre-commit` + CI（`l1-unit`） | `test fast` ≤ 18s；`CliTools` ~17s |
+| **L0 静态与契约** | LF/BOM/换行、目录边界、架构单向依赖、spoke 清单、Lua 语法、Luacheck 零告警、EmmyLua 基线 | `tests/native/repo_contracts_test.lua`、`tests/native/lint_test.lua`、`lua tools/cli.lua emmylua` | `Contracts`、`Lint`、`Emmy`（默认，标 `l0`） | `fast` 含 `Contracts`+`Lint` | Inner Loop + `pre-commit` + CI（`fast-gate`） | 热缓存合计 ≤ 10s |
+| **L1 纯规则与轻工具** | 零引擎依赖纯规则、协议编解码、视图投影、CLI/工程工具单测 | `tests/unit/se_cannon100/*.lua`、`tests/native/cli/*_test.lua` | `UnitRules`、`CliTools`（默认，标 `l1`） | `fast` 含 `UnitRules`；`tools` 含 `CliTools` | Inner Loop + `pre-commit` + CI（`fast-gate`） | `test fast` ≤ 18s；`CliTools` ~17s |
 | **L2 离线宿主集成与守卫** | 双端宿主场景替身、百船客户端、77 组外观、24 项商品集成、轻量 E2E 探针、快速矩阵/机器人、三项定向变异 | `tests/unit/se_cannon100/integration/*_test.lua`、`tests/native/probes/*_test.lua`、`FastMatrices`、`tools/check_mutations.ps1` | `UnitHost`、`E2EProbes`、`FastMatrices`、`Mutations`（默认，标 `l2`） | `game` 含 `integration`+`slow`；`tools` 含 `probes` | `pre-commit` + CI（`l2-integration`） | 单页 3–30s，本地 `pre-commit` 关键路径目标 ≤ 30s |
 | **L2.5 形式化模型** | 入场围栏、争宝、反杀状态机并发交错不变量（TLC + 负例自测） | `tests/tla/*`、`tools/check_gameplay.ps1` | `Gameplay`（默认，标 `l2.5`，含 TLC 二级缓存） | — | `pre-commit` + CI（`l2-5-formal`） | 导出表未变 ~5s；冷跑 ~27s |
 | **L3 重型离线矩阵与传输** | 百船压测探针与日志解析、真实 Git/Hook/索引传输、720 组复活重放、209,764 选卡状态枚举、300 钻石 720 组补发重放 | `tests/native/load/*_test.lua`、`tests/native/slow/*_test.lua`、`m2_revive_matrix_test.lua`、`m2_offline_enumeration_test.lua`、`m4_repair_matrix_test.lua` | `LoadProbes`、`Transport`、`Revive`、`Growth`、`RepairMatrix`（均标 `l3` 与 `slow`） | `game`/`tools`/`full` | PR CI（`l3-slow`）+ 本地按需 `-All` / `-Tier l3` / `-Page` | 单页 16–75s |
@@ -15,14 +15,15 @@
 
 ### PR CI 分层拓扑
 
-`.github/workflows/test.yml` 将离线五层直接镜像为 5 个 GitHub Actions 作业，共享复合动作 `.github/actions/setup-toolchain/action.yml`，并由 Gate 页 frontmatter 的 `"tags"` 作为分层单一真源：
+`.github/workflows/test.yml` 将离线五层组织为 2 级波次、4 个 GitHub Actions 作业，共享复合动作 `.github/actions/setup-toolchain/action.yml`，并由 Gate 页 frontmatter 的 `"tags"` 作为分层单一真源：
 
 ```text
-l0-static (L0) -> l1-unit (L1) -> l2-integration (L2)   \
-                               -> l2-5-formal    (L2.5) -> l3-slow (L3)
+fast-gate (L0+L1) -> l2-integration (L2)
+                  -> l2-5-formal    (L2.5)
+                  -> l3-slow        (L3)
 ```
 
-各作业分别执行 `./tools/check.ps1 -Tier <tier> -Fresh`，在 `L0` 或 `L1` 失败时快速止损，避免触发下游重型矩阵与 TLA+ 任务；`L2` 与 `L2.5` 在 `L1` 通过后并行执行，二者均通过后进入 `L3`。
+首波 `fast-gate` 在同一 runner 内并行执行 `./tools/check.ps1 -Tier l0,l1 -Fresh`，静态契约或纯规则失败时快速止损；通过后并行拉起 `L2`、`L2.5` 与 `L3`，将 Windows runner 冷启次数从 4 级串行压减为 2 级。
 
 ## 2. 常用命令与职责边界
 
@@ -32,7 +33,7 @@ lua tools/cli.lua test fast -- --filter=<名>       # 定向单测迭代
 pwsh -NoProfile -File tools/check.ps1              # pre-commit 同款：10 个默认页并行增量检查（≤ 30s 预算）
 pwsh -NoProfile -File tools/check.ps1 -Tier l0,l1  # 按金字塔层级筛选运行（支持 l0/l1/l2/l2.5/l3，可与 -Fresh 组合）
 pwsh -NoProfile -File tools/check.ps1 -All         # 补跑 5 个 slow 页（LoadProbes/Transport/Revive/Growth/RepairMatrix）
-pwsh -NoProfile -File tools/check.ps1 -Page <页>   # 单跑指定 Gate 页（不可与 -Tier 同用）
+pwsh -NoProfile -File tools/check.ps1 -Page <页1,页2> # 定向并行跑指定 Gate 页（不可与 -Tier/-All 同用；日常勿加 -Fresh）
 pwsh -NoProfile -File tools/check.ps1 -Fresh       # 里程碑收口：15 页全量冷跑，忽略全部回执与二级缓存
 lua tools/cli.lua test game --compact              # 全玩法回归（含 integration 与 slow 矩阵）
 lua tools/cli.lua test tools --compact             # 全工程工具与探针回归（含 load 与 slow 传输）

@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  l0-static:
-    name: L0 静态与契约
+  fast-gate:
+    name: L0+L1 静态契约与纯规则
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -27,31 +27,13 @@ jobs:
       - name: 配置工具链与缓存
         uses: ./.github/actions/setup-toolchain
 
-      - name: 运行 L0 静态与契约门禁
+      - name: 运行 L0+L1 快速门禁
         shell: pwsh
-        run: ./tools/check.ps1 -Tier l0 -Fresh
-
-  l1-unit:
-    name: L1 纯规则与轻工具
-    needs: [l0-static]
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - name: 检出仓库
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: 配置工具链与缓存
-        uses: ./.github/actions/setup-toolchain
-
-      - name: 运行 L1 纯规则与轻工具门禁
-        shell: pwsh
-        run: ./tools/check.ps1 -Tier l1 -Fresh
+        run: ./tools/check.ps1 -Tier l0,l1 -Fresh
 
   l2-integration:
     name: L2 离线宿主集成与守卫
-    needs: [l1-unit]
+    needs: [fast-gate]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -69,7 +51,7 @@ jobs:
 
   l2-5-formal:
     name: L2.5 形式化模型
-    needs: [l1-unit]
+    needs: [fast-gate]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -93,7 +75,7 @@ jobs:
 
   l3-slow:
     name: L3 重型离线矩阵与传输
-    needs: [l2-integration, l2-5-formal]
+    needs: [fast-gate]
     runs-on: windows-latest
     timeout-minutes: 15
     steps:

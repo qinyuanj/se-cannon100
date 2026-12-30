@@ -5,6 +5,7 @@ local fs = require("tests.support.fs_fixture")
 local sha256 = require("tools.sha256")
 local arch_policy = require("tools.arch_policy")
 local arch_scan = require("tools.arch_policy.scan")
+local release_manifest = require("common.domain.release_manifest")
 
 local ROOT = fs.repo_root()
 local REALMS = { "client", "common", "server" }
@@ -208,7 +209,7 @@ local function parse_workflow(body)
         if uses == "./.github/actions/setup-toolchain" then
           current_job.uses_setup = true
         end
-        local tier = line:match("^%s+run:%s*%./tools/check%.ps1%s+%-Tier%s+([%w%.]+)%s+%-Fresh%s*$")
+        local tier = line:match("^%s+run:%s*%./tools/check%.ps1%s+%-Tier%s+([%w%.,]+)%s+%-Fresh%s*$")
         if tier then
           current_job.tier_runs[#current_job.tier_runs + 1] = tier
         end
@@ -314,6 +315,139 @@ describe("仓库机械契约", function()
     assert.are.same({}, hits, table.concat(hits, "\n"))
   end)
 
+  it("收窄 inputs 的门禁页面包含入口文件的全部传递 require 闭包", function()
+    local function resolve_module_path(mod)
+      local direct = mod:gsub("%.", "/") .. ".lua"
+      if fs.exists(ROOT .. "/" .. direct) then return direct end
+      local init = mod:gsub("%.", "/") .. "/init.lua"
+      if fs.exists(ROOT .. "/" .. init) then return init end
+      return nil
+    end
+    local function require_closure(entries)
+      local seen, queue = {}, {}
+      for _, entry in ipairs(entries) do
+        seen[entry] = true
+        queue[#queue + 1] = entry
+      end
+      local idx = 1
+      while idx <= #queue do
+        local current = queue[idx]
+        idx = idx + 1
+        local src = read(current)
+        for _, mod in ipairs(arch_scan.scan_source(src).requires) do
+          local target = resolve_module_path(mod)
+          if target and not seen[target] then
+            seen[target] = true
+            queue[#queue + 1] = target
+          end
+        end
+      end
+      table.sort(queue)
+      return queue
+    end
+    local narrowed = {
+      {
+        page = "tools/agnesse/AgNesseRoot/Gates/Mutations.md",
+        entries = {
+          "tests/unit/se_cannon100/ship_control_test.lua",
+          "tests/unit/se_cannon100/integration/profile_store_test.lua",
+        },
+      },
+      {
+        page = "tools/agnesse/AgNesseRoot/Gates/Gameplay.md",
+        entries = {
+          "tests/tla/entry_rules.lua",
+          "tests/tla/gameplay_rules.lua",
+        },
+      },
+      {
+        page = "tools/agnesse/AgNesseRoot/Gates/FastMatrices.md",
+        entries = {
+          "tests/unit/se_cannon100/slow/bot_runner_test.lua",
+          "tests/unit/se_cannon100/slow/m1_random_replay_test.lua",
+          "tests/unit/se_cannon100/slow/m3_invite_matrix_test.lua",
+          "tests/unit/se_cannon100/slow/m3_history_rank_matrix_test.lua",
+        },
+      },
+      {
+        page = "tools/agnesse/AgNesseRoot/Gates/Transport.md",
+        entries = {
+          "tests/native/slow/deploy_transport_test.lua",
+          "tests/native/slow/git_hooks_test.lua",
+          "tests/native/slow/m3_scene_ps1_test.lua",
+          "tests/native/slow/m3_visual_layer_ps1_test.lua",
+          "tests/native/slow/sync_transport_test.lua",
+          "tests/native/slow/tracked_only_test.lua",
+          "tools/e2e/m1_scene.lua",
+          "tools/e2e/m3_scene.lua",
+          "tools/e2e/m3_visual_layer.lua",
+        },
+      },
+    }
+    local hits = {}
+    for _, spec in ipairs(narrowed) do
+      local inputs = assert(read(spec.page):match("| inputs | ([^|]+) |"), spec.page .. "：缺少 inputs")
+      for _, dep in ipairs(require_closure(spec.entries)) do
+        if not path_in_inputs(dep, inputs) then
+          hits[#hits + 1] = spec.page .. "：inputs 遗漏传递依赖 " .. dep
+        end
+      end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+  end)
+
+  it("营销/玩法/资产文档与场景回执摘要冻结与发布清单基线一致", function()
+    local function offline_digest(text)
+      local normalized = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+      local hash = 2166136261
+      for index = 1, #normalized do
+        hash = (hash ~ string.byte(normalized, index)) & 0xFFFFFFFF
+        hash = (hash * 16777619) & 0xFFFFFFFF
+      end
+      return string.format("%08x", hash)
+    end
+    local docs = release_manifest.SOURCE_DOCUMENT_VERSIONS
+    local expectedDocs = {
+      ["docs/game-spec.md"] = true,
+      ["docs/monetization.md"] = true,
+      ["docs/assets-and-map.md"] = true,
+      ["docs/m3-scene-receipt.json"] = true,
+    }
+    local docCount = 0
+    for rel, expected in pairs(docs) do
+      docCount = docCount + 1
+      assert.is_true(expectedDocs[rel] == true, rel)
+      local body = read(rel)
+      assert.are.equal(expected, offline_digest(body), rel)
+      assert.are.equal(expected, release_manifest.digest_source_text(body), rel)
+    end
+    assert.are.equal(4, docCount)
+
+    local receipt = assert(json.decode(read("docs/m3-scene-receipt.json")))
+    -- 守卫 #75 历史段与同级重开回执完全自洽，禁止改写历史段。
+    assert.are.equal(92, receipt.applied.prefabs)
+    assert.are.equal(16, receipt.applied.roots)
+    assert.are.equal(2126, receipt.applied.objects)
+    assert.are.equal(receipt.applied.prefabs, receipt.reopen.prefabs)
+    assert.are.equal(receipt.applied.roots, receipt.reopen.roots)
+    assert.are.equal(receipt.applied.objects, receipt.reopen.objects)
+
+    -- 当前发布聚合基线取自最新 #126 visualLayer.reopen 实测回执。
+    local baseline = release_manifest.SCENE_RECEIPT_BASELINE
+    local latestReopen = assert(receipt.visualLayer and receipt.visualLayer.reopen)
+    assert.are.equal("docs/m3-scene-receipt.json", baseline.source)
+    assert.are.equal(133, baseline.prefabs)
+    assert.are.equal(17, baseline.roots)
+    assert.are.equal(2730, baseline.objects)
+    assert.are.equal(5, baseline.islands)
+    assert.are.equal(4, baseline.harbors)
+    assert.are.equal(baseline.prefabs, latestReopen.prefabs)
+    assert.are.equal(baseline.roots, latestReopen.roots)
+    assert.are.equal(baseline.objects, latestReopen.objects)
+    assert.are.equal(baseline.islands, receipt.geometry.islands)
+    assert.are.equal(baseline.harbors, receipt.geometry.harbors)
+  end)
+
   it("AgNesse 门禁页面具备合法层级标签且 slow 与 l3 一一对应", function()
     local pages, hits, tier_counts = {}, {}, {}
     walk("tools/agnesse/AgNesseRoot/Gates", pages)
@@ -368,11 +502,10 @@ describe("仓库机械契约", function()
     assert.are.equal("read", wf.permissions_contents)
 
     local expected_jobs = {
-      { id = "l0-static", tier = "l0", needs = {} },
-      { id = "l1-unit", tier = "l1", needs = { "l0-static" } },
-      { id = "l2-integration", tier = "l2", needs = { "l1-unit" } },
-      { id = "l2-5-formal", tier = "l2.5", needs = { "l1-unit" } },
-      { id = "l3-slow", tier = "l3", needs = { "l2-integration", "l2-5-formal" } },
+      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" }, needs = {} },
+      { id = "l2-integration", tier = "l2", tiers = { "l2" }, needs = { "fast-gate" } },
+      { id = "l2-5-formal", tier = "l2.5", tiers = { "l2.5" }, needs = { "fast-gate" } },
+      { id = "l3-slow", tier = "l3", tiers = { "l3" }, needs = { "fast-gate" } },
     }
     local expected_ids = {}
     local covered_tiers = {}
@@ -383,7 +516,9 @@ describe("仓库机械契约", function()
       assert.are.same(spec.needs, job.needs, spec.id .. " 的 needs 依赖图不匹配")
       assert.are.same({ spec.tier }, job.tier_runs,
         spec.id .. " 必须执行 ./tools/check.ps1 -Tier " .. spec.tier .. " -Fresh")
-      covered_tiers[spec.tier] = (covered_tiers[spec.tier] or 0) + 1
+      for _, tier in ipairs(spec.tiers) do
+        covered_tiers[tier] = (covered_tiers[tier] or 0) + 1
+      end
     end
     assert.are.same(expected_ids, wf.job_ids)
     for _, tier in ipairs(OFFLINE_TIERS) do
