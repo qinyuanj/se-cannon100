@@ -369,6 +369,20 @@ describe("仓库机械契约", function()
           "tests/unit/se_cannon100/slow/m3_history_rank_matrix_test.lua",
         },
       },
+      {
+        page = "tools/agnesse/AgNesseRoot/Gates/Transport.md",
+        entries = {
+          "tests/native/slow/deploy_transport_test.lua",
+          "tests/native/slow/git_hooks_test.lua",
+          "tests/native/slow/m3_scene_ps1_test.lua",
+          "tests/native/slow/m3_visual_layer_ps1_test.lua",
+          "tests/native/slow/sync_transport_test.lua",
+          "tests/native/slow/tracked_only_test.lua",
+          "tools/e2e/m1_scene.lua",
+          "tools/e2e/m3_scene.lua",
+          "tools/e2e/m3_visual_layer.lua",
+        },
+      },
     }
     local hits = {}
     for _, spec in ipairs(narrowed) do

@@ -196,10 +196,14 @@ local function hash_canonical(value, seed)
     hash = fnv1a_byte(hash, 123) -- '{'
     local seqLen = #value
     local keyCount = 0
-    for _ in pairs(value) do
+    local isSequence = true
+    for key in pairs(value) do
       keyCount = keyCount + 1
+      if isSequence and (type(key) ~= "number" or math_type(key) ~= "integer" or key < 1 or key > seqLen) then
+        isSequence = false
+      end
     end
-    if keyCount == seqLen then
+    if isSequence and keyCount == seqLen then
       for index = 1, seqLen do
         if index > 1 then
           hash = fnv1a_byte(hash, 59) -- ';'

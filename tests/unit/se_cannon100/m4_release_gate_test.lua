@@ -112,6 +112,16 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     local changedRules = deep_copy(snapshot)
     changedRules.growth[1].info.baseBounty = changedRules.growth[1].info.baseBounty + 1
     assert.are_not.equal(baseVersion, release_manifest.compute_design_version(changedRules))
+
+    -- 稀疏混合表满足 #t == keyCount 时不得漏算非数组键。
+    local sparseA = { "a", "b", "c", "d", foo = "bar" }
+    sparseA[2] = nil
+    local sparseB = { "a", "b", "c", "d", foo = "changed" }
+    sparseB[2] = nil
+    assert.are_not.equal(
+      release_manifest.compute_design_version(sparseA),
+      release_manifest.compute_design_version(sparseB)
+    )
   end)
 
   it("design 指纹完整覆盖规则源表：修改源副本的弹药伤害/范围、连杀、奖励等级与发放绑定即变化，且与官方资产目录版本口径分离", function()
