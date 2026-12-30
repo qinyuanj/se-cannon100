@@ -7,8 +7,47 @@ BootContextMethods.__index = BootContextMethods
 local fallbackGuidSeq = 0
 local trustedIdentities = setmetatable({}, { __mode = "k" })
 
+local PRIMITIVE_TYPES = {
+  ["nil"] = true,
+  boolean = true,
+  number = true,
+  string = true,
+  ["function"] = true,
+  thread = true,
+}
+
+-- SE 1.0.43 服务端沙箱裁剪了全局 rawequal（#124）：优先走受控 rawequal，缺失时改用私有表键原始同一性探测（不触发 __eq 也不写源对象）。
+local function same_host_reference(a, b)
+  if a == nil or b == nil then
+    return false
+  end
+  local rawEqualFn = rawequal
+  if type(rawEqualFn) == "function" then
+    return rawEqualFn(a, b)
+  end
+  local aType = type(a)
+  if aType ~= type(b) then
+    return false
+  end
+  local okProbe, matched = pcall(function()
+    local probe = {}
+    probe[a] = true
+    return probe[b] == true
+  end)
+  if okProbe then
+    return matched
+  end
+  if aType == "table" then
+    return false
+  end
+  local okEq, equal = pcall(function()
+    return a == b
+  end)
+  return okEq and equal == true
+end
+
 local function safe_get_service(gameObject, name)
-  if type(gameObject) ~= "table" and type(gameObject) ~= "userdata" then
+  if gameObject == nil or PRIMITIVE_TYPES[type(gameObject)] then
     return nil
   end
   local ok, service = pcall(function()
@@ -81,7 +120,7 @@ function boot_context.probe(gameObject)
     services = {},
   }
   local boundHost = game
-  if target ~= nil and boundHost ~= nil and rawequal(target, boundHost) then
+  if target ~= nil and boundHost ~= nil and same_host_reference(target, boundHost) then
     trustedIdentities[context] = {
       isStudio = isStudio,
       hostIdentity = hostIdentity,
@@ -134,7 +173,7 @@ function boot_context.resolve(context, gameObject)
   end
   if type(context) == "table" then
     local boundHost = game
-    if gameObject ~= nil and boundHost ~= nil and rawequal(gameObject, boundHost) then
+    if gameObject ~= nil and boundHost ~= nil and same_host_reference(gameObject, boundHost) then
       return boot_context.probe(gameObject)
     end
     return untrusted_context_copy(context)

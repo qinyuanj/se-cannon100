@@ -2251,6 +2251,205 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     end)
   end)
 
+  it("SE 1.0.43 无 rawequal 沙箱：table、userdata 与自定义引擎类型宿主均零抛错且防 __eq 伪造", function()
+    local function make_stripped_sandbox_env(gameObject, extra)
+      local stripped = { rawequal = true, rawget = true, rawset = true }
+      local env = {
+        game = gameObject,
+        print = function() end,
+        Vector3 = { New = function(x, y, z) return { x = x or 0, y = y or 0, z = z or 0 } end },
+        CFrame = { New = function() return {} end },
+      }
+      for key, value in pairs(extra or {}) do
+        env[key] = value
+      end
+      setmetatable(env, {
+        __index = function(_, key)
+          if stripped[key] then
+            return nil
+          end
+          return _G[key]
+        end,
+      })
+      local lazyBootContext = nil
+      env.require = function(name)
+        if env.__stubs and env.__stubs[name] ~= nil then
+          return env.__stubs[name]
+        end
+        if name == "server.host.boot_context" then
+          if lazyBootContext == nil then
+            lazyBootContext = assert(loadfile("server/host/boot_context.lua", "t", env))()
+          end
+          return lazyBootContext
+        end
+        return require(name)
+      end
+      return env
+    end
+
+    local function make_userdata_host(isStudio, extraMeta)
+      local ud = assert(io.tmpfile())
+      ud:close()
+      local backing, state = make_m4_host_game({ isStudio = isStudio })
+      local mt = {
+        __index = function(_, key)
+          local value = backing[key]
+          if type(value) == "function" then
+            return function(_, ...)
+              return value(backing, ...)
+            end
+          end
+          return value
+        end,
+      }
+      for key, value in pairs(extraMeta or {}) do
+        mt[key] = value
+      end
+      debug.setmetatable(ud, mt)
+      return ud, state
+    end
+
+    -- 1. 普通 table 宿主（附加只读 __newindex 验证同一性探测零污染）+ __eq 伪造表防伪负例
+    local studioTableHost, studioTableState = make_m4_host_game({ isStudio = true })
+    setmetatable(studioTableHost, {
+      __newindex = function()
+        error("host_table_must_not_be_mutated")
+      end,
+    })
+    local impostorTableHost, impostorTableState = make_m4_host_game({ isStudio = false })
+    setmetatable(impostorTableHost, {
+      __eq = function() return true end,
+      __metatable = "locked",
+    })
+    local boomTableHost = make_m4_host_game({ isStudio = false })
+    setmetatable(boomTableHost, {
+      __eq = function() error("eq_should_never_be_called") end,
+    })
+
+    local tableEnv = make_stripped_sandbox_env(nil, {
+      __stubs = {},
+      DataStoreGetOptions = { New = function() return {} end },
+      DataStoreSetOptions = { New = function() return {} end },
+    })
+    assert.is_nil(tableEnv.rawequal)
+    assert.is_nil(tableEnv.rawget)
+    assert.is_nil(tableEnv.rawset)
+    local tableBoot = load_host_module("server/host/boot_context.lua", tableEnv)
+    tableEnv.__stubs["server.host.boot_context"] = tableBoot
+    local tableBridge = load_host_module("server/host/datastore_bridge.lua", tableEnv)
+
+    with_global_game(studioTableHost, function()
+      assert.is_true(impostorTableHost == studioTableHost)
+
+      local probedNil = tableBoot.probe(nil)
+      local trustedNil = assert(tableBoot.trusted_identity(probedNil))
+      assert.are.equal("studio", trustedNil.hostIdentity)
+      assert.is_true(trustedNil.isStudio)
+
+      local probedDirect = tableBoot.probe(studioTableHost)
+      local trustedDirect = assert(tableBoot.trusted_identity(probedDirect))
+      assert.are.equal("studio", trustedDirect.hostIdentity)
+
+      local resolvedReal = tableBoot.resolve({ _isBootContext = true, hostIdentity = "server" }, studioTableHost)
+      local trustedResolved = assert(tableBoot.trusted_identity(resolvedReal))
+      assert.are.equal("studio", trustedResolved.hostIdentity)
+
+      local impostorCtx = tableBoot.probe(impostorTableHost)
+      assert.is_nil(tableBoot.trusted_identity(impostorCtx))
+      local resolvedImpostor = tableBoot.resolve({ _isBootContext = true, hostIdentity = "server" }, impostorTableHost)
+      assert.are.equal("unknown", resolvedImpostor.hostIdentity)
+      assert.are.equal("host_identity_untrusted", resolvedImpostor.hostReason)
+      assert.is_nil(tableBoot.trusted_identity(resolvedImpostor))
+      local resolvedImpostorNil = tableBoot.resolve(nil, impostorTableHost)
+      assert.are.equal("unknown", resolvedImpostorNil.hostIdentity)
+      assert.are.equal("host_identity_untrusted", resolvedImpostorNil.hostReason)
+      assert.is_nil(tableBoot.trusted_identity(resolvedImpostorNil))
+
+      local boomCtx = tableBoot.probe(boomTableHost)
+      assert.is_nil(tableBoot.trusted_identity(boomCtx))
+
+      local handle, err = tableBridge.open_se_datastore_handle(
+        "se_cannon100_m0_profiles", "production", impostorCtx
+      )
+      assert.is_nil(handle)
+      assert.matches("production datastore access denied", err)
+      assert.are.equal(0, studioTableState.dataStoreOpened["se_cannon100_m0_profiles:production"] or 0)
+      assert.are.equal(0, impostorTableState.dataStoreOpened["se_cannon100_m0_profiles:production"] or 0)
+    end)
+
+    -- 2. 真实引擎 userdata 宿主桩 + 伪造 __eq table 与伪造 __eq userdata 负例
+    local serverUdHost = make_userdata_host(false)
+    local impostorUdHost = make_userdata_host(true, {
+      __eq = function() return true end,
+    })
+    assert.are.equal("userdata", type(serverUdHost))
+    assert.are.equal("userdata", type(impostorUdHost))
+    assert.is_true(impostorUdHost == serverUdHost)
+
+    local udEnv = make_stripped_sandbox_env(serverUdHost)
+    assert.is_nil(udEnv.rawequal)
+    local udBoot = load_host_module("server/host/boot_context.lua", udEnv)
+
+    local udProbed = udBoot.probe(serverUdHost)
+    local udTrusted = assert(udBoot.trusted_identity(udProbed))
+    assert.are.equal("server", udTrusted.hostIdentity)
+    assert.is_false(udTrusted.isStudio)
+
+    local udResolved = udBoot.resolve({ _isBootContext = true, hostIdentity = "studio" }, serverUdHost)
+    local udResolvedTrusted = assert(udBoot.trusted_identity(udResolved))
+    assert.are.equal("server", udResolvedTrusted.hostIdentity)
+
+    local udImpostorCtx = udBoot.probe(impostorUdHost)
+    assert.is_nil(udBoot.trusted_identity(udImpostorCtx))
+    local udImpostorResolved = udBoot.resolve(nil, impostorUdHost)
+    assert.are.equal("host_identity_untrusted", udImpostorResolved.hostReason)
+    assert.is_nil(udBoot.trusted_identity(udImpostorResolved))
+
+    local tableAgainstUdResolved = udBoot.resolve(nil, impostorTableHost)
+    assert.are.equal("host_identity_untrusted", tableAgainstUdResolved.hostReason)
+    assert.is_nil(udBoot.trusted_identity(tableAgainstUdResolved))
+
+    -- 3. SE 引擎自定义类型名代理（type(host) 返回非 table/userdata 的自定义类型字符串）
+    local customHost = make_m4_host_game({ isStudio = false })
+    local otherCustomHost = make_m4_host_game({ isStudio = true })
+    setmetatable(otherCustomHost, { __eq = function() return true end })
+    local customEnv = make_stripped_sandbox_env(customHost, {
+      type = function(value)
+        if rawequal(value, customHost) or rawequal(value, otherCustomHost) then
+          return "Game"
+        end
+        return type(value)
+      end,
+    })
+    assert.is_nil(customEnv.rawequal)
+    local customBoot = load_host_module("server/host/boot_context.lua", customEnv)
+
+    local customProbed = customBoot.probe(customHost)
+    local customTrusted = assert(customBoot.trusted_identity(customProbed))
+    assert.are.equal("server", customTrusted.hostIdentity)
+    assert.is_false(customTrusted.isStudio)
+
+    local otherCustomResolved = customBoot.resolve(nil, otherCustomHost)
+    assert.are.equal("host_identity_untrusted", otherCustomResolved.hostReason)
+    assert.is_nil(customBoot.trusted_identity(otherCustomResolved))
+
+    -- 4. 当全局 rawequal 可用时优先调用 rawequal
+    local rawEqualCalls = 0
+    local normalHost = make_m4_host_game({ isStudio = true })
+    local trackedEnv = make_host_env(normalHost, {
+      rawequal = function(a, b)
+        rawEqualCalls = rawEqualCalls + 1
+        return rawequal(a, b)
+      end,
+    })
+    local trackedBoot = load_host_module("server/host/boot_context.lua", trackedEnv)
+    local trackedProbed = trackedBoot.probe(normalHost)
+    assert.are.equal("studio", assert(trackedBoot.trusted_identity(trackedProbed)).hostIdentity)
+    local trackedResolved = trackedBoot.resolve({ _isBootContext = true }, normalHost)
+    assert.are.equal("studio", assert(trackedBoot.trusted_identity(trackedResolved)).hostIdentity)
+    assert.is_true(rawEqualCalls >= 2)
+  end)
+
   it("三态负例经真实 server/main 组合入口：只探测一次宿主身份、不崩、不落正式档且机器人不可达", function()
     local probeCalls = 0
     local cases = {
