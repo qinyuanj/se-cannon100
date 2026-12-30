@@ -163,6 +163,8 @@ function ship_presentation.create_simplified_hull_adapter(options)
   local deckOffset = ship_appearance_resolver.resolve_deck_offset(opts)
   return {
     id = opts.id or ship_appearance_resolver.DEFAULT_ADAPTER_ID,
+    adapterKind = ship_appearance_resolver.ADAPTER_KINDS.SIMPLIFIED_HULL,
+    scaleMultiplier = tonumber(opts.scaleMultiplier) or 1,
     deckOffset = deckOffset,
     muzzleOffset = opts.muzzleOffset,
     attach = function(shipRootUnit, context)
@@ -187,6 +189,8 @@ function ship_presentation.create_preset_appearance_adapter(presetUri, options)
 
   return {
     id = opts.id or ("preset:" .. tostring(presetUri)),
+    adapterKind = ship_appearance_resolver.ADAPTER_KINDS.PRESET,
+    scaleMultiplier = tonumber(opts.scaleMultiplier) or 1,
     presetUri = presetUri,
     deckOffset = deckOffset,
     muzzleOffset = opts.muzzleOffset,
@@ -270,6 +274,7 @@ function ship_presentation.create_adapter_from_plan(plan)
       localOffset = plan.localOffset,
       localYawDeg = plan.localYawDeg,
       scale = plan.scale,
+      scaleMultiplier = plan.scaleMultiplier,
       deckOffset = plan.deckOffset,
       muzzleOffset = plan.muzzleOffset,
     })
@@ -277,13 +282,22 @@ function ship_presentation.create_adapter_from_plan(plan)
 
   return ship_presentation.create_simplified_hull_adapter({
     id = type(plan) == "table" and plan.adapterId or nil,
+    scaleMultiplier = type(plan) == "table" and plan.scaleMultiplier or nil,
     deckOffset = type(plan) == "table" and plan.deckOffset or nil,
     muzzleOffset = type(plan) == "table" and plan.muzzleOffset or nil,
   })
 end
 
 function ship_presentation.create_manifest_appearance_adapter(options)
-  local plan = ship_appearance_resolver.resolve(options)
+  local opts = type(options) == "table" and options or {}
+  local plan = ship_appearance_resolver.resolve({
+    shipKey = opts.shipKey,
+    fallbackShipKey = opts.fallbackShipKey,
+    tenKillScaled = opts.tenKillScaled,
+    manifest = opts.manifest,
+    forceSimplified = opts.forceSimplified == true,
+    simplifiedReason = opts.simplifiedReason,
+  })
   return ship_presentation.create_adapter_from_plan(plan), plan
 end
 
@@ -315,11 +329,13 @@ function ship_presentation.create(options)
   })
 
   local initialAdapter = opts.appearanceAdapter
+  local initialPlan
   if not initialAdapter then
     if type(opts.appearancePlan) == "table" then
       initialAdapter = ship_presentation.create_adapter_from_plan(opts.appearancePlan)
+      initialPlan = opts.appearancePlan
     else
-      initialAdapter = ship_presentation.create_manifest_appearance_adapter({
+      initialAdapter, initialPlan = ship_presentation.create_manifest_appearance_adapter({
         shipKey = opts.shipKey,
         fallbackShipKey = opts.fallbackShipKey,
         tenKillScaled = opts.tenKillScaled,
@@ -331,10 +347,16 @@ function ship_presentation.create(options)
   local state = {
     mapper = mapper,
     appearanceAdapter = initialAdapter,
+    requestedAppearanceAdapter = initialAdapter,
+    requestedShipKey = initialPlan and initialPlan.requestedKey or opts.shipKey,
+    fallbackShipKey = opts.fallbackShipKey
+      or (initialPlan and initialPlan.resolvedKey)
+      or opts.shipKey,
     manifest = opts.manifest,
     tenKillScaled = opts.tenKillScaled,
     manualAppearance = opts.appearanceAdapter ~= nil or opts.appearancePlan ~= nil,
     appearanceHandle = nil,
+    appearanceFallback = false,
     boundEntryId = nil,
     boundVoyageId = nil,
     targetEntryId = nil,
@@ -399,11 +421,28 @@ function ship_presentation.create(options)
     if not state.shipUnit or not state.appearanceAdapter or not state.appearanceAdapter.attach then
       return
     end
-    state.appearanceHandle = state.appearanceAdapter.attach(state.shipUnit, {
+    local context = {
       entryId = state.boundEntryId,
       voyageId = state.boundVoyageId,
       appearanceId = state.appearanceAdapter.id,
-    })
+    }
+    local handle = state.appearanceAdapter.attach(state.shipUnit, context)
+    if not handle
+      and state.appearanceAdapter.adapterKind == ship_appearance_resolver.ADAPTER_KINDS.PRESET then
+      local fallbackAdapter = ship_presentation.create_manifest_appearance_adapter({
+        shipKey = state.fallbackShipKey or state.requestedShipKey,
+        fallbackShipKey = state.fallbackShipKey,
+        tenKillScaled = state.tenKillScaled,
+        manifest = state.manifest,
+        forceSimplified = true,
+        simplifiedReason = "preset_attach_failed",
+      })
+      state.appearanceAdapter = fallbackAdapter
+      state.appearanceFallback = true
+      context.appearanceId = fallbackAdapter.id
+      handle = fallbackAdapter.attach(state.shipUnit, context)
+    end
+    state.appearanceHandle = handle
   end
 
   local function attach_camera_to_ship(shipUnit)
@@ -448,13 +487,13 @@ function ship_presentation.create(options)
       tenKillScaled = state.tenKillScaled,
     })
     if plan.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET and shipKey ~= baseKey then
-      return ship_presentation.create_manifest_appearance_adapter({
+      adapter, plan = ship_presentation.create_manifest_appearance_adapter({
         shipKey = baseKey,
         manifest = state.manifest,
         tenKillScaled = state.tenKillScaled,
       })
     end
-    return adapter
+    return adapter, plan
   end
 
   local function sync_snapshot_appearance(snapshot)
@@ -468,8 +507,9 @@ function ship_presentation.create(options)
     local scaled = manifest.ten_kill_scaled(snapshot.combat.streak)
     local scaleChanged = scaled ~= (state.tenKillScaled == true)
     state.tenKillScaled = scaled
-    local adapter = create_snapshot_adapter(shipKey, baseKey)
-    if not scaleChanged and state.appearanceAdapter and state.appearanceAdapter.id == adapter.id then
+    local adapter, plan = create_snapshot_adapter(shipKey, baseKey)
+    local requested = state.requestedAppearanceAdapter
+    if not scaleChanged and requested and requested.id == adapter.id then
       return
     end
 
@@ -478,6 +518,10 @@ function ship_presentation.create(options)
       and state.boundEntryId == state.targetEntryId
     detach_current_appearance()
     state.appearanceAdapter = adapter
+    state.appearanceFallback = false
+    state.requestedAppearanceAdapter = adapter
+    state.requestedShipKey = plan.requestedKey or shipKey
+    state.fallbackShipKey = baseKey
     if boundToTarget then
       attach_current_appearance()
       sync_ship_pose(state.shipUnit)
@@ -580,6 +624,10 @@ function ship_presentation.create(options)
     self.state.manualAppearance = true
     detach_current_appearance()
     self.state.appearanceAdapter = adapter
+    self.state.appearanceFallback = false
+    self.state.requestedAppearanceAdapter = adapter
+    self.state.requestedShipKey = adapter.id
+    self.state.fallbackShipKey = nil
     if self.state.shipUnit then
       attach_current_appearance()
     end
@@ -591,6 +639,15 @@ function ship_presentation.create(options)
 
   function instance:get_appearance_adapter()
     return self.state.appearanceAdapter
+  end
+
+  function instance:get_visible_appearance()
+    local adapter = self.state.appearanceAdapter
+    return {
+      adapterKind = adapter and adapter.adapterKind or nil,
+      scaleMultiplier = adapter and adapter.scaleMultiplier or 1,
+      fallback = self.state.appearanceFallback == true,
+    }
   end
 
   function instance.get_steering()

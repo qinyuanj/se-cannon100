@@ -15,12 +15,16 @@ for tier = 1, 7 do
   mounts[tier] = manifest.get_entry("ship_lv" .. tier).calibration.muzzleOffset
 end
 
+function ballistics.cannon_row_half_span(columns)
+  return (columns - 1) * GUN_SPACING / 2
+end
+
 local function launch_offset(ship, shot, left)
   if shot.weapon == "torpedo" then
     return (ship.torpedoCount - 1) * TUBE_SPACING / 2, -TORPEDO_DEPTH, 0, "bow"
   end
   local mount = mounts[ship.hullTier]
-  local along = mount.z + (ship.columns - 1) * GUN_SPACING / 2
+  local along = mount.z + ballistics.cannon_row_half_span(ship.columns)
   return left and -mount.x or mount.x, mount.y, along, left and "left" or "right"
 end
 

@@ -4,6 +4,7 @@ local ship_stats = require("common.domain.ship_stats")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local salvo_replay = require("client.rules.salvo_replay")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 local banner_view = require("client.rules.broadcast_banner_view")
 local widgets = require("client.host.hud_widgets")
 
@@ -13,16 +14,19 @@ local HP_BAR_IMAGE = "official://image/30007"
 local HP_BG_IMAGE = "official://image/30008"
 local SCENE_NODE_WIDTH = 128
 local SCENE_NODE_HEIGHT = 54
-local SHIP_VISUAL_SCALE = migrated_manifest.SHIP_VISUAL_SCALE
-local HP_BAR_OFFSET_Y = 3.1 * SHIP_VISUAL_SCALE
-local OVERHEAD_OFFSET_Y = 4.5 * SHIP_VISUAL_SCALE
+local HP_BAR_BASE_OFFSET_Y = 3.1
+local OVERHEAD_BASE_OFFSET_Y = 4.5
 
-local function ship_axis_scale(tenKillScaled)
-    return tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+local function visual_scale(visual)
+    return visual and visual.scaleMultiplier or migrated_manifest.SHIP_VISUAL_SCALE
 end
 
-local function bar_offset_y(tenKillScaled)
-    return HP_BAR_OFFSET_Y * ship_axis_scale(tenKillScaled)
+local function bar_offset_y(visual)
+    return HP_BAR_BASE_OFFSET_Y * visual_scale(visual)
+end
+
+local function overhead_offset_y(visual)
+    return OVERHEAD_BASE_OFFSET_Y * visual_scale(visual)
 end
 
 local OVERHEAD_WIDTH, OVERHEAD_HEIGHT = 780, 64
@@ -141,6 +145,7 @@ local function detach_ship(instance, visual)
         end
     end
     visual.handle, visual.adapter, visual.hull, visual.appearanceKey = nil, nil, nil, nil
+    visual.scaleMultiplier, visual.salvoAppearance = nil, nil
 end
 
 local function attach_remote_ship(instance, adapter, plan, hull, voyageId)
@@ -158,6 +163,23 @@ local function attach_remote_ship(instance, adapter, plan, hull, voyageId)
     return adapter.attach(hull, { voyageId = voyageId })
 end
 
+local function set_salvo_appearance(instance, visual, source)
+    local previous = visual.salvoAppearance
+    if previous and previous.skin == source.skin and previous.forceSimplified == source.forceSimplified then
+        return
+    end
+    visual.salvoAppearance = source
+    instance.replay:refresh_ship_appearance(visual.voyageId, source)
+end
+
+local function apply_effective_appearance(instance, visual, effective, skin)
+    visual.scaleMultiplier = effective.scaleMultiplier or 1
+    set_salvo_appearance(instance, visual, {
+        skin = skin,
+        forceSimplified = effective.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET,
+    })
+end
+
 local function follow_remote_ship(instance, visual, hull, pivot, object)
     local baseKey = "ship_lv" .. tostring(object.hullTier or 1)
     local key = object.skin or baseKey
@@ -166,10 +188,23 @@ local function follow_remote_ship(instance, visual, hull, pivot, object)
         local adapter, plan = ship_presentation.create_manifest_appearance_adapter({
             shipKey = key, fallbackShipKey = baseKey, tenKillScaled = object.tenKillScaled,
         })
+        local handle = attach_remote_ship(instance, adapter, plan, hull, visual.voyageId)
+        if not handle and plan.adapterKind == ship_appearance_resolver.ADAPTER_KINDS.PRESET then
+            adapter, plan = ship_presentation.create_manifest_appearance_adapter({
+                shipKey = key, fallbackShipKey = baseKey, tenKillScaled = object.tenKillScaled,
+                forceSimplified = true, simplifiedReason = "preset_attach_failed",
+            })
+            handle = attach_remote_ship(instance, adapter, plan, hull, visual.voyageId)
+        end
         visual.hull, visual.adapter, visual.appearanceKey = hull, adapter, key
         visual.tenKillScaled = object.tenKillScaled
         visual.modelUri, visual.modelScale = plan.presetUri, plan.scale
-        visual.handle = attach_remote_ship(instance, adapter, plan, hull, visual.voyageId)
+        visual.handle = handle
+        visual.scaleMultiplier = plan.scaleMultiplier or 1
+        set_salvo_appearance(instance, visual, {
+            skin = object.skin,
+            forceSimplified = plan.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET,
+        })
         if visual.handle and visual.handle.rootUnit and hull.AncestryChanged then
             visual.ancestry = hull.AncestryChanged:Connect(function(child, parent)
                 if child == hull and not parent and visual.hull == hull then
@@ -180,6 +215,21 @@ local function follow_remote_ship(instance, visual, hull, pivot, object)
     elseif visual.handle and visual.adapter.follow then
         visual.adapter.follow(visual.handle, pivot)
     end
+end
+
+local function own_effective_appearance(shipPresentation, combat)
+    if shipPresentation and type(shipPresentation.get_visible_appearance) == "function" then
+        local presented = shipPresentation:get_visible_appearance()
+        if presented then
+            return presented
+        end
+    end
+    local baseKey = "ship_lv" .. tostring(combat.hullTier or 1)
+    return ship_appearance_resolver.resolve({
+        shipKey = combat.skin or baseKey,
+        fallbackShipKey = baseKey,
+        tenKillScaled = migrated_manifest.ten_kill_scaled(combat.streak),
+    })
 end
 
 local function pivot_projectile(root, position, direction, up)
@@ -565,7 +615,7 @@ function combat_vfx.new(deps)
             tag.titles.Visible = #labels > 0
             tag.state, tag.scale = state, model.axisScale
         end
-        local y = position.y + OVERHEAD_OFFSET_Y * tag.scale
+        local y = position.y + overhead_offset_y(visual)
         if tag.x ~= position.x or tag.y ~= y or tag.z ~= position.z then
             tag.root.Position = Vector3.New(position.x, y, position.z)
             tag.x, tag.y, tag.z = position.x, y, position.z
@@ -866,8 +916,7 @@ function combat_vfx.new(deps)
     function instance:_show_damage(hit, damage, previous)
         local visual = self.shipVisuals[hit.targetVoyageId]
         local position = visual and visual.lastPos or hit.position
-        local tenKillScaled = visual and visual.barTenKillScaled == true
-        local anchor = { x = position.x, y = position.y + bar_offset_y(tenKillScaled), z = position.z }
+        local anchor = { x = position.x, y = position.y + bar_offset_y(visual), z = position.z }
         local total = damage + (previous and previous.damage or 0)
         local text = string.format("-%d", math.floor(total + 0.5))
         if previous then
@@ -883,12 +932,57 @@ function combat_vfx.new(deps)
         self.stats.damageTexts = self.stats.damageTexts + 1
     end
 
-    function instance:observe_salvo(salvo, serverNow, skin)
+    function instance:prepare_ship_appearances(areaObjects, snapshot, shipPresentation, serverNow)
+        if self.destroyed then
+            return
+        end
+        self.currentNow = serverNow or self.currentNow
+        snapshot = snapshot or {}
+        local combat = snapshot.combat or {}
+        local selfId = snapshot.voyageId or combat.voyageId or (snapshot.voyage and snapshot.voyage.voyageId)
+        if selfId and not combat_protocol.is_sunk(combat) then
+            local key = tostring(selfId)
+            local visual = self.shipVisuals[key]
+            if not visual then
+                visual = { voyageId = selfId }
+                self.shipVisuals[key] = visual
+            end
+            apply_effective_appearance(self, visual, own_effective_appearance(shipPresentation, combat), combat.skin)
+        end
+        for _, object in pairs(areaObjects or {}) do
+            if type(object) == "table" and object.kind == "ship" and object.hp ~= 0 then
+                local voyageId = object.voyageId or object.id
+                if voyageId and voyageId ~= selfId then
+                    local key = tostring(voyageId)
+                    local visual = self.shipVisuals[key]
+                    if not visual then
+                        visual = { voyageId = voyageId }
+                        self.shipVisuals[key] = visual
+                    end
+                    local unit = ship_presentation.find_authoritative_ship(self.world, voyageId, visual.hull)
+                    local pivot = unit and unit:GetPivot()
+                    if pivot then
+                        follow_remote_ship(self, visual, unit, pivot, object)
+                    else
+                        local baseKey = "ship_lv" .. tostring(object.hullTier or 1)
+                        local plan = ship_appearance_resolver.resolve({
+                            shipKey = object.skin or baseKey,
+                            fallbackShipKey = baseKey,
+                            tenKillScaled = object.tenKillScaled == true,
+                        })
+                        apply_effective_appearance(self, visual, plan, object.skin)
+                    end
+                end
+            end
+        end
+    end
+
+    function instance:observe_salvo(salvo, serverNow, appearanceSource)
         if self.destroyed then
             return {}
         end
         self.currentNow = serverNow
-        local actions = self.replay:observe_salvo(salvo, serverNow, false, skin)
+        local actions = self.replay:observe_salvo(salvo, serverNow, false, appearanceSource)
         apply_actions(actions)
         return actions
     end
@@ -898,7 +992,13 @@ function combat_vfx.new(deps)
             return {}
         end
         self.currentNow = serverNow
-        local actions = self.replay:reconcile_area(objects, serverNow)
+        local appearances = {}
+        for key, visual in pairs(self.shipVisuals) do
+            if visual.salvoAppearance then
+                appearances[visual.voyageId or key] = visual.salvoAppearance
+            end
+        end
+        local actions = self.replay:reconcile_area(objects, serverNow, appearances)
         apply_actions(actions)
         return actions
     end
@@ -922,12 +1022,12 @@ function combat_vfx.new(deps)
         return ship_presentation.find_authoritative_ship(instance.world, voyageId, boundUnit)
     end
 
-    local function update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow, tenKillScaled)
+    local function update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
         local bar = visual.barNode
         if not bar then
             return
         end
-        local x, y, z = position.x, position.y + bar_offset_y(tenKillScaled), position.z
+        local x, y, z = position.x, position.y + bar_offset_y(visual), position.z
         local lastPosition = visual.barPosition
         if not lastPosition or lastPosition.x ~= x or lastPosition.y ~= y or lastPosition.z ~= z then
             local applied = pcall(function()
@@ -972,7 +1072,7 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar, tenKillScaled)
+    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
         local dx, dz, speed = 0, 0, 0
         if visual.lastPos and serverNow > visual.lastAt then
             dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
@@ -990,7 +1090,7 @@ function combat_vfx.new(deps)
         else
             remove_ship_bar(visual)
         end
-        update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow, tenKillScaled)
+        update_ship_bar(visual, position, hp, maxHp, shieldUntil, serverNow)
 
         local moving = speed > WAKE_MIN_SPEED_METERS_PER_SECOND
         if moving then visual.lastWakeAt = serverNow end
@@ -1099,16 +1199,29 @@ function combat_vfx.new(deps)
                     end
                     local shieldUntil = isSelf and (combat.shieldUntil or (object and object.shieldUntil))
                         or (object and object.shieldUntil) or 0
-                    local tenKillScaled = (object and object.tenKillScaled == true)
-                        or (isSelf and migrated_manifest.ten_kill_scaled(combat.streak))
-                    visual.barTenKillScaled = tenKillScaled
+                    local effective
+                    if isSelf then
+                        effective = own_effective_appearance(shipPresentation, combat)
+                    elseif visual.adapter then
+                        effective = visual.adapter
+                    else
+                        local baseKey = "ship_lv" .. tostring(tier or 1)
+                        local skin = object and object.skin
+                        effective = ship_appearance_resolver.resolve({
+                            shipKey = skin or baseKey,
+                            fallbackShipKey = baseKey,
+                            tenKillScaled = object and object.tenKillScaled == true,
+                        })
+                    end
+                    apply_effective_appearance(self, visual, effective,
+                        isSelf and combat.skin or (object and object.skin))
                     if hp and not self.pendingTargets[voyageId] then
                         self.lastHp[voyageId] = hp
                     end
                     update_overhead(visual, position, object and object.overhead)
                     update_one_ship(
                         visual, position, hp, maxHp, shieldUntil,
-                        serverNow, object ~= nil and not isSelf, tenKillScaled
+                        serverNow, object ~= nil and not isSelf
                     )
                 else
                     remove_ship_bar(visual)

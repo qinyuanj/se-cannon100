@@ -37,11 +37,20 @@ function ship_appearance_resolver.resolve(options)
     and opts.shipKey
     or migrated_manifest.DEFAULT_SHIP_KEY
 
-  local resolved = migrated_manifest.resolve_ship_appearance(requestedKey, {
-    manifest = opts.manifest,
-    fallbackShipKey = opts.fallbackShipKey,
-    tenKillScaled = opts.tenKillScaled == true,
-  })
+  local resolved
+  if opts.forceSimplified == true then
+    resolved = migrated_manifest.resolve_simplified_ship_appearance(requestedKey, {
+      fallbackShipKey = opts.fallbackShipKey,
+      tenKillScaled = opts.tenKillScaled == true,
+      reason = opts.simplifiedReason or "preset_unavailable",
+    })
+  else
+    resolved = migrated_manifest.resolve_ship_appearance(requestedKey, {
+      manifest = opts.manifest,
+      fallbackShipKey = opts.fallbackShipKey,
+      tenKillScaled = opts.tenKillScaled == true,
+    })
+  end
 
   local cal = resolved.calibration
   local preset = resolved.mode == migrated_manifest.APPEARANCE_MODES.PRESET

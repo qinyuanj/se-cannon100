@@ -2,6 +2,7 @@ local ballistics = require("common.domain.ballistics")
 local ship_stats = require("common.domain.ship_stats")
 local weapons = require("common.domain.weapons")
 local manifest = require("common.assets.migrated_manifest")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 
 local salvo_replay = {}
 
@@ -28,24 +29,38 @@ local function launch_weight(salvo, now)
     return weight > 0 and weight or 0
 end
 
--- ADR 0002/0003：仅离膛表现随皮肤与船体表现倍率展开炮列，弹道和鱼雷管沿用权威参数。
-local function launch_shift(salvo, skin)
+local function resolve_cannon_appearance(salvo, source)
     if salvo.weapon ~= "cannon" then return nil end
+    local skin, forceSimplified
+    if type(source) == "table" then
+        skin = source.skin
+        forceSimplified = source.forceSimplified == true
+    elseif type(source) == "string" then
+        skin = source
+    end
     local baseKey = "ship_lv" .. tostring(salvo.hullTier)
-    local baseEntry = manifest.get_entry(baseKey)
+    local requestedKey = type(skin) == "string" and skin ~= "" and skin or baseKey
+    local plan = ship_appearance_resolver.resolve({
+        shipKey = requestedKey,
+        fallbackShipKey = baseKey,
+        forceSimplified = forceSimplified,
+    })
+    if plan.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET then
+        return nil
+    end
+    return plan
+end
+
+-- ADR 0002/0003：预设外观按实际有效表现倍率展开炮列，弹道和鱼雷管沿用权威参数。
+local function launch_shift(salvo, appearance)
+    if not appearance then return nil end
+    local baseEntry = manifest.get_entry("ship_lv" .. tostring(salvo.hullTier))
     if not baseEntry or not baseEntry.calibration or not baseEntry.calibration.muzzleOffset then return nil end
     local base = baseEntry.calibration.muzzleOffset
-    local resolved = manifest.resolve_ship_appearance(baseKey)
-    if type(skin) == "string" and skin ~= baseKey then
-        local skinResolved = manifest.resolve_ship_appearance(skin, { fallbackShipKey = baseKey })
-        if skinResolved.mode == manifest.APPEARANCE_MODES.PRESET then
-            resolved = skinResolved
-        end
-    end
-    local art = resolved.calibration.muzzleOffset
-    local visualScale = manifest.SHIP_VISUAL_SCALE
+    local art = appearance.muzzleOffset
+    local visualScale = appearance.scaleMultiplier or 1
     local columns = ship_stats.gun_columns(salvo.hullTier)
-    local frontSpacing = (columns - 1) * ship_stats.GUN_SPACING / 2
+    local frontSpacing = ballistics.cannon_row_half_span(columns)
     local across = (math.abs(art.x) - base.x) * (salvo.side == "left" and -1 or 1)
     local along = art.z - base.z + frontSpacing * (visualScale - 1)
     local height = art.y - base.y
@@ -68,14 +83,19 @@ function salvo_replay.projectile_offset(salvo, index, now)
     if weight <= 0 then
         return ox, oy, oz
     end
-    local factor = 1 + (manifest.SHIP_VISUAL_SCALE - 1) * weight
+    local factor = 1 + ((salvo.muzzleVisualScale or 1) - 1) * weight
     return ox * factor, oy * factor, oz * factor
 end
 
-local function copy_salvo(salvo, skin)
-    return {
+local function apply_appearance(salvo, source)
+    local appearance = resolve_cannon_appearance(salvo, source)
+    salvo.launchShift = launch_shift(salvo, appearance)
+    salvo.muzzleVisualScale = appearance and appearance.scaleMultiplier or 1
+end
+
+local function copy_salvo(salvo, source)
+    local copy = {
         kind = "salvo",
-        launchShift = launch_shift(salvo, skin),
         id = salvo.id,
         voyageId = salvo.voyageId,
         firedAt = salvo.firedAt,
@@ -92,6 +112,8 @@ local function copy_salvo(salvo, skin)
         inFlight = {},
         radius = salvo.radius,
     }
+    apply_appearance(copy, source)
+    return copy
 end
 
 local function valid_salvo(salvo)
@@ -204,7 +226,7 @@ local function visual_point(salvo, now)
     return point
 end
 
--- 同轮弹体平行飞行，调用方按原弹序叠加偏移，共享的方向只读。
+-- 同轮弹体共享表现近似朝向；离膛窗内逐发收缩到权威炮列偏移，脱离窗口后恢复平行飞行。
 function salvo_replay.sample_motion(salvo, now)
     local point = visual_point(salvo, now)
     local before = visual_point(salvo, math.max(salvo.firedAt, now - DIRECTION_INTERVAL_SECONDS))
@@ -322,13 +344,13 @@ function salvo_replay.new()
         salvo.inFlight = nextFlight
     end
 
-    local function observe(salvo, now, fromArea, actions, skin)
+    local function observe(salvo, now, fromArea, actions, appearanceSource)
         if not valid_salvo(salvo) then return end
         local entry = instance.entries[salvo.id]
         local initial = entry == nil
         if initial then
             entry = {
-                salvo = copy_salvo(salvo, skin),
+                salvo = copy_salvo(salvo, appearanceSource),
                 shots = {},
                 seenInArea = fromArea == true,
                 shotCount = weapons.shot_count(salvo.weapon, salvo.hullTier),
@@ -357,21 +379,38 @@ function salvo_replay.new()
         end
     end
 
-    function instance:observe_salvo(salvo, now, fromArea, skin)
+    function instance:observe_salvo(salvo, now, fromArea, appearanceSource)
         local _ = self
         local actions = {}
-        observe(salvo, now, fromArea, actions, skin)
+        observe(salvo, now, fromArea, actions, appearanceSource)
         return actions
     end
 
-    function instance:reconcile_area(objects, now)
+    function instance:refresh_ship_appearance(voyageId, appearanceSource)
+        for _, entry in pairs(self.entries) do
+            if entry.salvo.voyageId == voyageId then
+                apply_appearance(entry.salvo, appearanceSource)
+            end
+        end
+    end
+
+    function instance:reconcile_area(objects, now, appearances)
         local actions = {}
-        local salvosById, skins = {}, {}
+        local salvosById, sources = {}, {}
         for _, object in pairs(objects or {}) do
             if type(object) == "table" and object.kind == "salvo" and type(object.id) == "string" then
                 salvosById[object.id] = object
-            elseif type(object) == "table" and object.kind == "ship" and object.skin then
-                skins[object.voyageId or object.id] = object.skin
+            elseif type(object) == "table" and object.kind == "ship" then
+                local voyageId = object.voyageId or object.id
+                if voyageId then
+                    sources[voyageId] = (type(appearances) == "table" and appearances[voyageId])
+                        or { skin = object.skin }
+                end
+            end
+        end
+        if type(appearances) == "table" then
+            for voyageId, source in pairs(appearances) do
+                sources[voyageId] = source
             end
         end
         local changedIds = {}
@@ -383,7 +422,7 @@ function salvo_replay.new()
         table.sort(changedIds)
         for _, id in ipairs(changedIds) do
             local salvo = salvosById[id]
-            observe(salvo, now, true, actions, skins[salvo.voyageId])
+            observe(salvo, now, true, actions, sources[salvo.voyageId])
         end
         local removedIds = {}
         for id, entry in pairs(self.entries) do

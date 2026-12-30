@@ -728,6 +728,97 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_near(3.1 * visual * migrated_manifest.TEN_KILL_LINEAR_SCALE, bar.Position.y, 1e-6)
   end)
 
+  it("预设挂载失败的远船回退简化船倍率，血条、飘字、称号与离膛齐射不叠乘基础倍率", function()
+    local s = make_scene()
+    s.env.game:GetService("AssetService").LoadUnitAssetByData = function() return nil end
+    local hull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v2", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    hull.Parent = s.worldRoot
+    local ship = {
+      kind = "ship", id = "v2", position = vec(65, 0, 55), hp = 500, maxHp = 500, hullTier = 1,
+      overhead = { playerId = "two", displayName = "海星", streak = 4, alive = true, leaderBoards = {} },
+    }
+    s.hooks.onAreaChanged(s.runtime, { v2 = ship }, nil)
+    local visual = s.combatHud.vfx.shipVisuals.v2
+    assert.are.equal("simplified_hull", visual.adapter.adapterKind)
+    assert.is_near(1, visual.scaleMultiplier, 1e-9)
+    local bar = assert(find_scene_node(s.state, "hud_舰船血条"))
+    local title = assert(find_scene_node(s.state, "panel_overhead_v2"))
+    assert.is_near(3.1, bar.Position.y, 1e-6)
+    assert.is_near(4.5, title.Position.y, 1e-6)
+
+    hit_ship(s, ship, "fallback-hit", 460)
+    local label = assert(damage_labels(s.state)[1])
+    assert.is_near(3.1, label.Parent.Position.y, 1e-6)
+
+    local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
+    ship.tenKillScaled = true
+    ship.overhead = { playerId = "two", displayName = "海星", streak = 10, alive = true, leaderBoards = {} }
+    s.hooks.onAreaChanged(s.runtime, { v2 = ship }, nil)
+    assert.is_near(k, visual.scaleMultiplier, 1e-9)
+    assert.is_near(3.1 * k, bar.Position.y, 1e-6)
+    assert.is_near(4.5 * k, title.Position.y, 1e-6)
+    hit_ship(s, ship, "fallback-scaled-hit", 420)
+    local scaledFloat
+    for _, item in ipairs(damage_labels(s.state)) do
+      if math.abs(item.Parent.Position.y - 3.1 * k) < 1e-6 then scaledFloat = item end
+    end
+    assert.is_not_nil(scaledFloat)
+
+    s.state.serverNow = 110
+    local salvo = make_area_salvo("fallback-salvo", 110, { 1, 2 })
+    salvo.voyageId = "v2"
+    salvo.origin = { x = 65, y = 0.4, z = 55.547 }
+    salvo.target = { x = 65, y = 0, z = 80.547 }
+    s.hooks.onAreaChanged(s.runtime, { v2 = ship, ["fallback-salvo"] = salvo }, nil)
+    local view = s.combatHud:get_debug_snapshot().vfx
+    assert.are.equal(2, view.activeProjectileCount)
+    for index = 1, 2 do
+      local pose = view.projectiles["fallback-salvo:" .. index].position
+      local expected = ballistics.sample(salvo, index, 110)
+      assert.is_near(expected.x, pose.x, 1e-6)
+      assert.is_near(expected.y, pose.y, 1e-6)
+      assert.is_near(expected.z, pose.z, 1e-6)
+    end
+  end)
+
+  it("远船预设挂载失败回退简化船体时，已在途齐射同步收回炮口与炮列倍率", function()
+    local s = make_scene()
+    local salvo = make_area_salvo("fallback-live", 101, { 1, 2 })
+    salvo.voyageId = "v3"
+    salvo.origin = { x = 65, y = 0.4, z = 55.547 }
+    salvo.target = { x = 65, y = 0, z = 80.547 }
+    local ship = { kind = "ship", id = "v3", position = vec(65, 0, 55), hp = 500, maxHp = 500, hullTier = 1 }
+    s.state.serverNow = 101
+    s.hooks.onAreaChanged(s.runtime, { v3 = ship, ["fallback-live"] = salvo }, nil)
+    local d = s.combatHud:get_debug_snapshot().vfx
+    local first = d.projectiles["fallback-live:1"].position
+    local expectedAtLaunch = ballistics.sample(salvo, 1, 101)
+    assert.is_near(expectedAtLaunch.x + 0.55, first.x, 1e-6)
+    assert.is_near(expectedAtLaunch.y + 0.16, first.y, 1e-6)
+    assert.is_near(expectedAtLaunch.z + 0.2735, first.z, 1e-6)
+
+    s.env.game:GetService("AssetService").LoadUnitAssetByData = function() return nil end
+    local hull = make_node("WorldUnit", {
+      Name = constants.SHIP_UNIT_NAME_PREFIX .. "v3", Position = vec(65, 0, 55), ModelVisible = true,
+    })
+    hull.Parent = s.worldRoot
+    s.hooks.onAreaChanged(s.runtime, { v3 = ship, ["fallback-live"] = salvo }, nil)
+    s.tick(0.01)
+    local visual = s.combatHud.vfx.shipVisuals.v3
+    assert.are.equal("simplified_hull", visual.adapter.adapterKind)
+    assert.is_near(1, visual.scaleMultiplier, 1e-9)
+    d = s.combatHud:get_debug_snapshot().vfx
+    for index = 1, 2 do
+      local pose = d.projectiles["fallback-live:" .. index].position
+      local expected = ballistics.sample(salvo, index, s.state.serverNow)
+      assert.is_near(expected.x, pose.x, 1e-6)
+      assert.is_near(expected.y, pose.y, 1e-6)
+      assert.is_near(expected.z, pose.z, 1e-6)
+    end
+  end)
+
   it("船体销毁和阵亡快照无论谁先到都立即解绑，旧区域包不会复原尾迹或护盾", function()
     for _, destroyFirst in ipairs({ true, false }) do
       local s = make_scene()
@@ -915,26 +1006,17 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     d = s.combatHud:get_debug_snapshot()
     assert.are.equal(3, d.vfx.activeProjectileCount)
     assert.are.equal(1, d.vfx.stats.muzzleFlashes)
-    local visual = 1.5
-    local mount = migrated_manifest.get_entry("ship_lv1").calibration.muzzleOffset
-    local launchWeight = 0.5
-    local launchShiftX = (mount.x * visual - mount.x) * launchWeight
-    local launchShiftY = (mount.y * visual - mount.y) * launchWeight
-    local launchShiftZ = 0.547 * (visual - 1) * launchWeight
-    local offsetShift = (visual - 1) * launchWeight
     for index = 1, 3 do
       local pose = d.vfx.projectiles["multi:" .. index].position
       local expectedPose = ballistics.sample(salvo, index, 101.1)
-      local ox, oy, oz = ballistics.projectile_offset(salvo, index)
-      assert.is_near(expectedPose.x + launchShiftX + ox * offsetShift, pose.x, 1e-6)
-      assert.is_near(expectedPose.y + launchShiftY + oy * offsetShift, pose.y, 1e-6)
-      assert.is_near(expectedPose.z + launchShiftZ + oz * offsetShift, pose.z, 1e-6)
+      assert.is_near(expectedPose.x, pose.x, 1e-6)
+      assert.is_near(expectedPose.y, pose.y, 1e-6)
+      assert.is_near(expectedPose.z, pose.z, 1e-6)
     end
     local p1, p2 = d.vfx.projectiles["multi:1"].position, d.vfx.projectiles["multi:2"].position
     local p3 = d.vfx.projectiles["multi:3"].position
-    local spacing = 0.547 * (1 + offsetShift)
-    assert.is_near(spacing, math.sqrt((p2.x - p1.x) ^ 2 + (p2.z - p1.z) ^ 2), 1e-6)
-    assert.is_near(spacing, math.sqrt((p3.x - p2.x) ^ 2 + (p3.z - p2.z) ^ 2), 1e-6)
+    assert.is_near(0.547, math.sqrt((p2.x - p1.x) ^ 2 + (p2.z - p1.z) ^ 2), 1e-6)
+    assert.is_near(0.547, math.sqrt((p3.x - p2.x) ^ 2 + (p3.z - p2.z) ^ 2), 1e-6)
 
     local shipAfter = { kind = "ship", id = "enemy1", position = shipBefore.position, hp = 420, maxHp = 500 }
     local afterTwo = {}
@@ -1010,8 +1092,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       s.hooks.onAreaChanged(s.runtime, { [id] = salvo })
       local root = assert(s.world:FindFirstChild("弹体_" .. weapon .. "_1"))
       assert.is_true(root.Parent == s.world)
-      assert.is_near(x + (weapon == "cannon" and 1.1 * (migrated_manifest.SHIP_VISUAL_SCALE - 1) or 0),
-        root:GetPivot().Position.x, 1e-6)
+      assert.is_near(x, root:GetPivot().Position.x, 1e-6)
       return root
     end
     local cannon = fire("a", "cannon", 10)

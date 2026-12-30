@@ -801,6 +801,23 @@ local function preset_problem(entry)
   end
 end
 
+function migrated_manifest.resolve_simplified_ship_appearance(key, options)
+  local opts = type(options) == "table" and options or {}
+  local tenKillScaled = opts.tenKillScaled == true
+  local tenKillFactor = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+  local requestedKey = is_non_empty_string(key) and key or migrated_manifest.DEFAULT_SHIP_KEY
+  return {
+    mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
+    key = requestedKey,
+    requestedKey = requestedKey,
+    fallbackShipKey = opts.fallbackShipKey,
+    reason = opts.reason or "preset_unavailable",
+    tenKillScaled = tenKillScaled,
+    scaleMultiplier = tenKillFactor,
+    calibration = default_ship_calibration(tenKillFactor),
+  }
+end
+
 function migrated_manifest.resolve_ship_appearance(key, options)
   local opts = type(options) == "table" and options or {}
   local tenKillScaled = opts.tenKillScaled == true
@@ -819,16 +836,11 @@ function migrated_manifest.resolve_ship_appearance(key, options)
   end
 
   if reason then
-    return {
-      mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
-      key = key,
-      requestedKey = key,
+    return migrated_manifest.resolve_simplified_ship_appearance(key, {
       fallbackShipKey = opts.fallbackShipKey,
       reason = reason,
       tenKillScaled = tenKillScaled,
-      scaleMultiplier = tenKillFactor,
-      calibration = default_ship_calibration(tenKillFactor),
-    }
+    })
   end
 
   return {

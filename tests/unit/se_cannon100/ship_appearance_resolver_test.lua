@@ -514,6 +514,83 @@ describe("client.rules.ship_appearance_resolver", function()
       assert.are.equal("explicit_simplified", pres2.state.appearanceHandle.adapterId)
     end)
 
+    it("预设挂载失败回退简化船体，蛋仔回到默认甲板且换肤重试预设", function()
+      local presentation = require("client.host.ship_presentation")
+      local ship = make_hull_unit("v1")
+      local uriLv1 = migrated_manifest.get_entry("ship_lv1").prefabUri
+      local uriSkin01 = migrated_manifest.get_entry("skin_01").prefabUri
+      local roots, loadCalls = {}, 0
+      local skinFactory = make_root_factory(roots)
+      install_host_stub({
+        shipUnit = ship,
+        loadedUnits = {
+          [uriLv1] = function() loadCalls = loadCalls + 1; return nil end,
+          [uriSkin01] = function() loadCalls = loadCalls + 1; return skinFactory() end,
+        },
+      })
+      local pres = presentation.create()
+      local runtime = { elapsedSeconds = 0 }
+      local character = {
+        PivotTo = function(self, cf) self.appliedPivot = cf end,
+      }
+      local snap = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 1 },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snap)
+      pres.hooks.onBindPresentation(runtime, snap, character)
+      pres.hooks.onHeartbeat(runtime, 0.016, 1)
+
+      local visible = pres:get_visible_appearance()
+      assert.are.equal("simplified_hull", visible.adapterKind)
+      assert.is_true(visible.fallback)
+      assert.is_near(1, visible.scaleMultiplier, 1e-12)
+      assert.are.equal("m0_simplified_hull", pres:get_appearance_adapter().id)
+      assert.are.equal(1, loadCalls)
+      assert.is_true(ship.ModelVisible)
+      assert.is_near(1.6, character.appliedPivot.Position.y, 1e-9)
+
+      -- 同一快照不反复重试失败的预设挂载
+      pres.hooks.onSnapshotApplied(runtime, snap)
+      pres.hooks.onHeartbeat(runtime, 0.016, 1)
+      assert.are.equal(1, loadCalls)
+      assert.are.equal("m0_simplified_hull", pres:get_appearance_adapter().id)
+
+      local k = migrated_manifest.TEN_KILL_LINEAR_SCALE
+      local snapScaled = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 1, streak = 10 },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snapScaled)
+      pres.hooks.onHeartbeat(runtime, 0.016, 2)
+      visible = pres:get_visible_appearance()
+      assert.are.equal("simplified_hull", visible.adapterKind)
+      assert.is_true(visible.fallback)
+      assert.is_near(k, visible.scaleMultiplier, 1e-12)
+      assert.are.equal(2, loadCalls)
+      assert.is_near(1.6 * k, pres:get_appearance_adapter().deckOffset.y, 1e-9)
+      assert.is_near(1.6 * k, character.appliedPivot.Position.y, 1e-9)
+
+      local expectedDeck = ship_appearance_resolver.resolve({
+        shipKey = "skin_01", fallbackShipKey = "ship_lv1", tenKillScaled = true,
+      }).deckOffset
+      local snapSkin = {
+        entryId = "e1", voyageId = "v1", connectionEpoch = 1, controllable = false,
+        combat = { hullTier = 1, skin = "skin_01", streak = 10 },
+      }
+      pres.hooks.onSnapshotApplied(runtime, snapSkin)
+      pres.hooks.onHeartbeat(runtime, 0.016, 3)
+      visible = pres:get_visible_appearance()
+      assert.are.equal("preset", visible.adapterKind)
+      assert.is_false(visible.fallback)
+      assert.is_near(migrated_manifest.SHIP_VISUAL_SCALE * k, visible.scaleMultiplier, 1e-12)
+      assert.are.equal("ship_preset:skin_01", pres:get_appearance_adapter().id)
+      assert.are.equal(1, #roots)
+      assert.is_false(ship.ModelVisible)
+      assert.are.equal(3, loadCalls)
+      assert.is_near(expectedDeck.y, character.appliedPivot.Position.y, 1e-9)
+    end)
+
     it("预设根无法移动时回收实例并保留简化船体", function()
       local presentation = require("client.host.ship_presentation")
       local uri = "map://preset/bad_root"
@@ -582,14 +659,21 @@ describe("client.rules.ship_appearance_resolver", function()
           return shipPivot
         end,
       }
-      local character = {
+      local character = setmetatable({
         SetScale = function()
           error("甲板蛋仔必须保持原尺寸，不得缩放")
         end,
         PivotTo = function(self, cf)
           self.appliedPivot = cf
         end,
-      }
+      }, {
+        __newindex = function(self, key, value)
+          if key == "Scale" or key == "Size" then
+            error("甲板蛋仔必须保持原尺寸，不得缩放")
+          end
+          rawset(self, key, value)
+        end,
+      })
 
       install_host_stub({
         shipUnit = shipUnit,

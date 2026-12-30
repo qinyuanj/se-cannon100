@@ -99,7 +99,7 @@ local ok, result = pcall(function()
 
     phase = state .. ":scan"
     local count, mirrored, replaced = 0, 0, 0
-    local items = {}
+    local items, names = {}, {}
     for _, part in ipairs(root:GetDescendants()) do
       if part.RenderMeshId then
         local name = tostring(part.Name)
@@ -112,9 +112,17 @@ local ok, result = pcall(function()
         local ref = assert(rawRef[name], "missing_reference:" .. name)
         check(ref.mesh == part.RenderMeshId and ref.skin == part.SkinId, "mesh_skin", name)
         check(ref.colors == colors(part), "colors", name)
-        local delta = (scale - ref.scale * visualScale).Magnitude
+        check((scale.x < 0) == (ref.scale.x < 0)
+          and (scale.y < 0) == (ref.scale.y < 0)
+          and (scale.z < 0) == (ref.scale.z < 0), "mirror_axis", name)
+        local delta = math.max(
+          math.abs(scale.x - ref.scale.x * visualScale),
+          math.abs(scale.y - ref.scale.y * visualScale),
+          math.abs(scale.z - ref.scale.z * visualScale)
+        )
         check(delta < 3e-5, "scale", name .. " delta=" .. tostring(delta))
-        count, items[name] = count + 1, part
+        count = count + 1
+        items[name], names[count] = part, name
       end
     end
     check(count == expected, "model_count", count .. "/" .. expected)
@@ -127,7 +135,8 @@ local ok, result = pcall(function()
         * CFrame.FromEulerAnglesYXZ(0, math.rad(yaw), 0))
       local base = hull:GetPivot()
       adapter.follow(active, base)
-      for name, part in pairs(items) do
+      for _, name in ipairs(names) do
+        local part = items[name]
         local cf = base:ToObjectSpace(part:GetPivot())
         local ref = rawRef[name].localCF
         local posErr = (cf.Position - ref.Position * visualScale).Magnitude
@@ -148,7 +157,9 @@ local ok, result = pcall(function()
 
   local normal = runState(false)
   local scaled = runState(true)
-  hull:Destroy()
+  phase = "destroy"
+  local destroyedOk, destroyedErr = pcall(function() hull:Destroy() end)
+  check(destroyedOk, "destroy", tostring(destroyedErr))
   hull = nil
   return { normal = normal, scaled = scaled, expected = expected }
 end)
