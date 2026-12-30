@@ -209,7 +209,7 @@ local function parse_workflow(body)
         if uses == "./.github/actions/setup-toolchain" then
           current_job.uses_setup = true
         end
-        local tier = line:match("^%s+run:%s*%./tools/check%.ps1%s+%-Tier%s+([%w%.]+)%s+%-Fresh%s*$")
+        local tier = line:match("^%s+run:%s*%./tools/check%.ps1%s+%-Tier%s+([%w%.,]+)%s+%-Fresh%s*$")
         if tier then
           current_job.tier_runs[#current_job.tier_runs + 1] = tier
         end
@@ -488,11 +488,10 @@ describe("仓库机械契约", function()
     assert.are.equal("read", wf.permissions_contents)
 
     local expected_jobs = {
-      { id = "l0-static", tier = "l0", needs = {} },
-      { id = "l1-unit", tier = "l1", needs = { "l0-static" } },
-      { id = "l2-integration", tier = "l2", needs = { "l1-unit" } },
-      { id = "l2-5-formal", tier = "l2.5", needs = { "l1-unit" } },
-      { id = "l3-slow", tier = "l3", needs = { "l2-integration", "l2-5-formal" } },
+      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" }, needs = {} },
+      { id = "l2-integration", tier = "l2", tiers = { "l2" }, needs = { "fast-gate" } },
+      { id = "l2-5-formal", tier = "l2.5", tiers = { "l2.5" }, needs = { "fast-gate" } },
+      { id = "l3-slow", tier = "l3", tiers = { "l3" }, needs = { "fast-gate" } },
     }
     local expected_ids = {}
     local covered_tiers = {}
@@ -503,7 +502,9 @@ describe("仓库机械契约", function()
       assert.are.same(spec.needs, job.needs, spec.id .. " 的 needs 依赖图不匹配")
       assert.are.same({ spec.tier }, job.tier_runs,
         spec.id .. " 必须执行 ./tools/check.ps1 -Tier " .. spec.tier .. " -Fresh")
-      covered_tiers[spec.tier] = (covered_tiers[spec.tier] or 0) + 1
+      for _, tier in ipairs(spec.tiers) do
+        covered_tiers[tier] = (covered_tiers[tier] or 0) + 1
+      end
     end
     assert.are.same(expected_ids, wf.job_ids)
     for _, tier in ipairs(OFFLINE_TIERS) do
