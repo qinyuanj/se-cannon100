@@ -14,14 +14,20 @@ local MODEL_Y_OFFSET = 0.15
 local BEACON_CATALOG_KEY = { chest = "scene_chest_beacon", bottle = "scene_bottle_ring" }
 local BEACON_NAME_PREFIX = { chest = "fx_宝箱光柱_", bottle = "fx_漂流瓶水圈_" }
 local CHEST_BEACON_Y_OFFSET = MODEL_Y_OFFSET
+-- 实测 official://mesh/54531 在 Scale.y=1.508 时网格顶高达 17.0 m，严压在中央 17.5 m 石拱之下避免穿模抢主地标。
 local CHEST_BEACON_SCALE = { x = 0.56, y = 1.508, z = 0.56 }
 local CHEST_BEACON_ALPHA = 0.58
 local CHEST_BEACON_COLOR_RGB = { 255, 224, 132 }
 local BOTTLE_RING_Y = 0.20
 local BOTTLE_RING_SCALE = { x = 0.60, y = 0.08, z = 0.60 }
 local BOTTLE_RING_SKIN_NAME = "skin_漂流瓶水圈"
-local BOTTLE_RING_SKIN_ID = "official://skin/59269_0"
+local BOTTLE_RING_MESH_URI = official_catalog.get_entry(BEACON_CATALOG_KEY.bottle).assetUri
+local BOTTLE_RING_SKIN_ID = "official://skin/"
+    .. assert(BOTTLE_RING_MESH_URI and BOTTLE_RING_MESH_URI:match("^official://mesh/(%d+)$"),
+        "invalid scene_bottle_ring mesh uri")
+    .. "_0"
 local BOTTLE_RING_COLOR_RGB = { 212, 246, 236 }
+-- SE 引擎 MaterialParam.MaterialTransparentMode 枚举值：2 表示半透明混合模式（使 MaterialAlpha 生效）。
 local BOTTLE_RING_TRANSPARENT_MODE = 2
 local BOTTLE_RING_ALPHA = 0.46
 local BOTTLE_RING_EMISSIVE_INTENSITY_1 = 1.2
@@ -100,9 +106,8 @@ local function make_color3(rgb)
 end
 
 local function make_material_param(props)
-    local mpClass = rawget(_G, "MaterialParam")
-    if mpClass and type(mpClass.New) == "function" then
-        return mpClass.New(props)
+    if MaterialParam and type(MaterialParam.New) == "function" then
+        return MaterialParam.New(props)
     end
     return props
 end

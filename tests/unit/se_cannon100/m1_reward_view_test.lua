@@ -394,7 +394,8 @@ local function make_node(kind, props)
     return node
 end
 
-local function make_host(screenW, screenH)
+local function make_host(screenW, screenH, hostOpts)
+    hostOpts = hostOpts or {}
     local state = { serverNow = 100, units = {}, euiCalls = 0 }
     local world = { _children = {} }
     function world:GetServerTime() return state.serverNow end
@@ -430,19 +431,19 @@ local function make_host(screenW, screenH)
         Vector3 = { New = function(x, y, z) return { x = x, y = y, z = z } end },
         Color = { New = function(r, g, b, a) return { r = r, g = g, b = b, a = a } end },
         Color3 = { FromRGB = function(r, g, b) return { r = r, g = g, b = b, _kind = "Color3" } end },
-        MaterialParam = {
+        MaterialParam = not hostOpts.noMaterialParam and {
             New = function(props)
                 local copy = { _kind = "MaterialParam" }
                 for k, v in pairs(props or {}) do copy[k] = v end
                 return copy
             end,
-        },
+        } or nil,
         Enums = {
             EUITextHorizontalAlignment = { Left = 0, Center = 1 },
             EUITextVerticalAlignment = { Center = 1 },
         },
     }, { __index = _G })
-    env._G = env
+    env._G = hostOpts.isolateGlobalTable and {} or env
     env.require = function(name)
         if name:match("^client%.") then
             return assert(loadfile(name:gsub("%.", "/") .. ".lua", "t", env))()
@@ -785,6 +786,37 @@ describe("M1 奖励宿主表现与生命周期", function()
         hooks.onStop(h.runtime)
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
         assert.are.equal(0, alive_count(h.state, "SkinUnit"))
+    end)
+
+    it("漂流瓶水圈不依赖 rawget(_G) 读取 MaterialParam，缺失时安全降级且皮肤 URI 随目录推导", function()
+        local official_catalog = require("common.assets.official_catalog")
+        local ringMesh = official_catalog.get_entry("scene_bottle_ring").assetUri
+        local expectedSkin = "official://skin/" .. assert(ringMesh:match("^official://mesh/(%d+)$")) .. "_0"
+
+        local isolated = make_host(1280, 720, { isolateGlobalTable = true })
+        local hooks = isolated.hooks_with({})
+        apply_snapshot(isolated, hooks, { hp = 500 })
+        hooks.onAreaChanged(isolated.runtime, {
+            b1 = { kind = "pickup", id = "b1", item = "bottle", batch = 1, position = { x = 10, y = 0, z = 20 } },
+        }, nil)
+        local beacon = find_unit(isolated.state, "fx_漂流瓶水圈_b1")
+        local skin = assert(beacon and beacon:FindFirstChildOfClass("SkinUnit"))
+        assert.are.equal(expectedSkin, skin.SkinId)
+        assert.are.equal("MaterialParam", skin.MaterialParam._kind)
+        assert.are.equal(2, skin.MaterialParam.MaterialTransparentMode)
+        hooks.onStop(isolated.runtime)
+
+        local fallback = make_host(1280, 720, { noMaterialParam = true })
+        local fbHooks = fallback.hooks_with({})
+        apply_snapshot(fallback, fbHooks, { hp = 500 })
+        fbHooks.onAreaChanged(fallback.runtime, {
+            b2 = { kind = "pickup", id = "b2", item = "bottle", batch = 1, position = { x = 10, y = 0, z = 20 } },
+        }, nil)
+        local fbBeacon = find_unit(fallback.state, "fx_漂流瓶水圈_b2")
+        local fbSkin = assert(fbBeacon and fbBeacon:FindFirstChildOfClass("SkinUnit"))
+        assert.is_nil(fbSkin.MaterialParam._kind)
+        assert.are.equal(2, fbSkin.MaterialParam.MaterialTransparentMode)
+        fbHooks.onStop(fallback.runtime)
     end)
 
     it("伴生 beaconUnit 在切 scope、root.Destroying 与 stop 全路径零孤儿，伴生创建失败安全降级", function()
