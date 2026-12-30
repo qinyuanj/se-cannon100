@@ -24,14 +24,16 @@ local ARCH_BASE_YAW_DEG = -14
 local ARCH_YAW_DEG = 32
 local ARCH_HEIGHT_RATIO = 17.5 / 18.2
 
-local WATER_VISUAL_MARGIN = 500
-local MAX_RENDER_SCALE = 1000 -- SE 实测单轴 Scale 硬上限 1000 m，外海延伸后覆盖 ±500 m。
-local SEABED_MARGIN = 20
-local WATER_DEPTH = 4
-local SEABED_THICKNESS = 0.5
 local ISLAND_AG5_DESCENDANT_COUNT = 84
 local HARBOR_DIRECT_CHILD_COUNT = 8
 local SEA_ENV_CHILD_COUNT = 22
+
+local function copy_value(value)
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k, v in pairs(value) do out[copy_value(k)] = copy_value(v) end
+  return out
+end
 
 local HARBOR_ACCENT_RGB = {
   east = { 248, 192, 68 },
@@ -79,67 +81,30 @@ local function quat_yxz_deg(yawDeg, pitchDeg, rollDeg)
   return quat_norm(quat_mul(quat_mul(qy, qx), qz))
 end
 
-local function build_water_spec(sea)
+-- Apply 契约直接复用 tools.e2e.m1_scene 单一真源（WATER_CONTRACT / SEA_ENV_SEABED），避免双份漂移；
+-- Rollback 保留 #126 视觉层落地前的 Water-A 历史基线（#106/#108 时期海面尺寸与材质参数），用于整棵无痕回退。
+local function build_water_spec(sea, m1_scene)
+  local wc = assert(m1_scene.WATER_CONTRACT, "缺少 m1_scene.WATER_CONTRACT")
+  local seabed = assert(m1_scene.SEA_ENV_SEABED, "缺少 m1_scene.SEA_ENV_SEABED")
   local baseX, baseZ = sea.maxX - sea.minX, sea.maxZ - sea.minZ
-  local extX = math.min(MAX_RENDER_SCALE, baseX + WATER_VISUAL_MARGIN * 2)
-  local extZ = math.min(MAX_RENDER_SCALE, baseZ + WATER_VISUAL_MARGIN * 2)
-  local bedExtX = math.min(MAX_RENDER_SCALE, baseX + WATER_VISUAL_MARGIN * 2 + SEABED_MARGIN)
-  local bedExtZ = math.min(MAX_RENDER_SCALE, baseZ + WATER_VISUAL_MARGIN * 2 + SEABED_MARGIN)
+  local extX = math.min(wc.maxRenderScale, baseX + wc.visualMargin * 2)
+  local extZ = math.min(wc.maxRenderScale, baseZ + wc.visualMargin * 2)
+  local bedExtX = math.min(wc.maxRenderScale, baseX + wc.visualMargin * 2 + seabed.margin)
+  local bedExtZ = math.min(wc.maxRenderScale, baseZ + wc.visualMargin * 2 + seabed.margin)
   return {
-    waterName = "绕岛试航水面",
-    skinUnitName = "水体材质",
-    seabedName = "seabed_deep",
-    checkKeys = {
-      "MaterialDepthScale",
-      "MaterialDepthContrast",
-      "MaterialOpacityMax",
-      "MaterialRippleDensity",
-      "MaterialReflectStrength",
-      "MaterialWaveLightScale",
-      "MaterialWaveLightDensity",
-      "MaterialWaveLightScope",
-      "MaterialFoamWidth",
-      "MaterialFoamStep",
-      "MaterialFoamStrength",
-      "MaterialEnableTiling",
-    },
+    waterName = wc.waterName,
+    skinUnitName = wc.skinUnitName,
+    seabedName = seabed.name,
+    checkKeys = copy_value(wc.materialCheckKeys),
     apply = {
-      waterScale = { extX, WATER_DEPTH, extZ },
-      seabedScale = { bedExtX, SEABED_THICKNESS, bedExtZ },
-      colors = {
-        { 10, 56, 98 },
-        { 26, 118, 142 },
-        { 96, 138, 182 },
-        { 178, 206, 228 },
-      },
-      materialParam = {
-        MaterialDepthScale = 0.44,
-        MaterialDepthContrast = 0.42,
-        MaterialOpacityMax = 0.88,
-        MaterialRippleDensity = 0.55,
-        MaterialReflectStrength = 0.42,
-        MaterialReflectScope = 0.48,
-        MaterialWaveLightScale = 0.90,
-        MaterialWaveLightDensity = 0.28,
-        MaterialWaveLightScope = 0.36,
-        MaterialFoamWidth = 0.85,
-        MaterialFoamStep = 0.72,
-        MaterialFoamStrength = 0.42,
-        MaterialFoamSpeed = 2.0,
-        MaterialFoamEmis = 0.04,
-        MaterialEdgeWeaken = 0.65,
-        MaterialEdgeWidth = 0.58,
-        MaterialSFoamType = 0.0,
-        MaterialSFoamBrightness = 0.0,
-        MaterialSFoamContrast = 0.0,
-        MaterialSFoamTiling = 1.0,
-        MaterialEnableTiling = true,
-        MaterialEnableRipples = false,
-      },
+      waterScale = { extX, wc.depth, extZ },
+      seabedScale = { bedExtX, seabed.thickness, bedExtZ },
+      colors = copy_value(wc.colors),
+      materialParam = copy_value(wc.materialParam),
     },
     rollback = {
-      waterScale = { baseX, WATER_DEPTH, baseZ },
-      seabedScale = { baseX + SEABED_MARGIN, SEABED_THICKNESS, baseZ + SEABED_MARGIN },
+      waterScale = { baseX, wc.depth, baseZ },
+      seabedScale = { baseX + seabed.margin, seabed.thickness, baseZ + seabed.margin },
       colors = {
         { 8, 54, 96 },
         { 24, 134, 158 },
@@ -174,7 +139,8 @@ local function build_water_spec(sea)
   }
 end
 
-local function build_shoal_spec()
+local function build_shoal_spec(m1_scene)
+  local colors = assert(m1_scene.SEA_ENV_SHOAL_COLORS, "缺少 m1_scene.SEA_ENV_SHOAL_COLORS")
   local islandNames = {
     "shoal_island_ag5",
     "shoal_island_center",
@@ -192,9 +158,10 @@ local function build_shoal_spec()
     islandNames = islandNames,
     harborNames = harborNames,
     apply = {
-      islandColor = { 118, 134, 126 },
-      harborColor = { 110, 126, 120 },
+      islandColor = copy_value(colors.island),
+      harborColor = copy_value(colors.harbor),
     },
+    -- Water-A 历史基线浅滩高饱和砂色，用于整棵无痕回退。
     rollback = {
       islandColor = { 162, 154, 118 },
       harborColor = { 150, 144, 112 },
@@ -393,6 +360,7 @@ end
 
 function visual.plan()
   local map = require("common.domain.sea_map").get_scene()
+  local m1_scene = require("tools.e2e.m1_scene")
   local folders, items = {}, {}
   local function addFolder(parentPath, name, key)
     folders[#folders + 1] = { parentPath = parentPath, name = name, key = key }
@@ -443,8 +411,8 @@ function visual.plan()
     schema = SCHEMA_VERSION,
     groups = GROUPS,
     archYawDeg = ARCH_YAW_DEG,
-    water = build_water_spec(map.sea),
-    shoals = build_shoal_spec(),
+    water = build_water_spec(map.sea, m1_scene),
+    shoals = build_shoal_spec(m1_scene),
     fog = {
       name = "sea_atmospheric_fog",
       color = { 182, 212, 234, 255 },
@@ -608,9 +576,23 @@ local function find_fog(lighting)
   return found
 end
 
-function visual.run(editor, vector, quaternion, color3, color4, materialParam, plan, mode, batch)
-  assert(mode == "Plan" or mode == "Apply" or mode == "Check" or mode == "Rollback", "未知视觉层操作 " .. tostring(mode))
-  local activeBatch = (type(batch) == "string" and batch ~= "") and batch or DEFAULT_BATCH
+function visual.run(editor, vector, quaternion, color3, color4, materialParam, plan, mode, batchOrOpts, extraOpts)
+  assert(mode == "Plan" or mode == "Apply" or mode == "Check" or mode == "RollbackPlan" or mode == "Rollback",
+    "未知视觉层操作 " .. tostring(mode))
+  local opts = type(batchOrOpts) == "table" and batchOrOpts or (type(extraOpts) == "table" and extraOpts or {})
+  local batchArg = type(batchOrOpts) == "string" and batchOrOpts or opts.batch
+  local activeBatch = (type(batchArg) == "string" and batchArg ~= "") and batchArg or DEFAULT_BATCH
+  local batchExplicit = opts.batchExplicit == true
+  local allowDelete = opts.allowDelete == true
+  local targetGroup = (type(opts.group) == "string" and opts.group ~= "") and opts.group or nil
+  if targetGroup then
+    local knownGroup = false
+    for _, g in ipairs(plan.groups) do
+      if g == targetGroup then knownGroup = true break end
+    end
+    assert(knownGroup, "未知视觉层分组 " .. tostring(targetGroup))
+  end
+
   local world = assert(editor:GetService("World"), "缺少 World 服务")
   local lighting = assert(editor:GetService("Lighting"), "缺少 Lighting 服务")
   local selection = editor:GetService("Selection")
@@ -632,6 +614,11 @@ function visual.run(editor, vector, quaternion, color3, color4, materialParam, p
     waterChanged = 0,
     shoalChanged = 0,
   }
+
+  local function folder_in_group(key, group)
+    if not group then return true end
+    return key == group or key:sub(1, #group + 1) == group .. "/"
+  end
 
   local function sync_water_and_shoals(targetMode, write, check)
     local spec = targetMode == "rollback" and plan.water.rollback or plan.water.apply
@@ -697,12 +684,16 @@ function visual.run(editor, vector, quaternion, color3, color4, materialParam, p
     local fogSpec = plan.fog
     local fog = find_fog(lighting)
     local fogColor = makeColor4(fogSpec.color[1], fogSpec.color[2], fogSpec.color[3], fogSpec.color[4])
+    local createdFog = false
     if not fog then
       assert(not check, "缺少编辑态 Lighting/Fog")
+      createdFog = true
       stats.fogChanged = stats.fogChanged + 1
       if write then
         fog = assert(world:CreateUnit("Fog", { Name = fogSpec.name }), "创建 Fog 失败")
         fog:SetParent(lighting)
+        -- SE 实测 Lighting 下的 Fog 节点可能不支持自定义 Attribute，故写入失败时降级放行；
+        -- 回滚时结合唯一稳定名 sea_atmospheric_fog 与 VisualLayerOwner 双重安全判定，不误删外部 Fog。
         pcall(function() set_attr(fog, OWNER_ATTR, plan.owner) end)
       end
     end
@@ -735,7 +726,7 @@ function visual.run(editor, vector, quaternion, color3, color4, materialParam, p
           if write then assert(write_prop(fog, key, val), "写入 Fog 属性失败 " .. key) end
         end
       end
-      if dirty then stats.fogChanged = stats.fogChanged + 1 end
+      if dirty and not createdFog then stats.fogChanged = stats.fogChanged + 1 end
     end
     for _, child in ipairs(lighting:GetChildren()) do
       if is_sky_unit(child) then
@@ -794,222 +785,400 @@ function visual.run(editor, vector, quaternion, color3, color4, materialParam, p
     end
   end
 
+  local function assert_node_batch(node, path)
+    local b = get_attr(node, BATCH_ATTR)
+    assert(type(b) == "string" and b ~= "", "缺少 VisualLayerBatch " .. path)
+    if batchExplicit then
+      assert(b == activeBatch, "VisualLayerBatch 不符 " .. path .. "=" .. tostring(b))
+    end
+  end
+
   local function sync_visual_layer(write, check)
     local vlRoot = world:FindFirstChild(plan.rootName)
+    local createdRoot = false
     if vlRoot then
       assert_visual_root_owned(vlRoot)
+      if check then
+        assert(get_attr(vlRoot, SCHEMA_ATTR) == plan.schema,
+          "VisualLayerSchema 不符 " .. tostring(get_attr(vlRoot, SCHEMA_ATTR)))
+        if not targetGroup then
+          assert_node_batch(vlRoot, plan.rootName)
+        end
+      end
     else
       assert(not check, "缺少视觉层容器 " .. plan.rootName)
       if write then
         vlRoot = assert(world:CreateUnit("Folder", { Name = plan.rootName }), "创建 sea_visual_layer 失败")
+        createdRoot = true
         set_attr(vlRoot, OWNER_ATTR, plan.owner)
         set_attr(vlRoot, SCHEMA_ATTR, plan.schema)
         set_attr(vlRoot, BATCH_ATTR, activeBatch)
       end
     end
-    if vlRoot and write then
-      if set_attr(vlRoot, SCHEMA_ATTR, plan.schema) then stats.updated = stats.updated + 1 end
-      if set_attr(vlRoot, BATCH_ATTR, activeBatch) then stats.updated = stats.updated + 1 end
+    if vlRoot and not createdRoot and not targetGroup then
+      if get_attr(vlRoot, SCHEMA_ATTR) ~= plan.schema then
+        stats.updated = stats.updated + 1
+        if write then set_attr(vlRoot, SCHEMA_ATTR, plan.schema) end
+      end
+      if get_attr(vlRoot, BATCH_ATTR) ~= activeBatch then
+        stats.updated = stats.updated + 1
+        if write then set_attr(vlRoot, BATCH_ATTR, activeBatch) end
+      end
     end
 
     local expectedFolderKeys = {}
     local folderByPath = { [""] = vlRoot }
     for _, fSpec in ipairs(plan.folders) do
-      expectedFolderKeys[fSpec.key] = true
-      local parent = folderByPath[fSpec.parentPath]
-      local folder = parent and unique(parent, fSpec.name, "Folder") or nil
-      if not folder then
-        assert(not check, "缺少视觉分组 " .. fSpec.key)
-        if write then
-          folder = assert(world:CreateUnit("Folder", { Name = fSpec.name }), "创建分组失败 " .. fSpec.key)
-          folder:SetParent(parent)
-          set_attr(folder, OWNER_ATTR, plan.owner)
-          set_attr(folder, KEY_ATTR, fSpec.key)
+      if folder_in_group(fSpec.key, targetGroup) then
+        expectedFolderKeys[fSpec.key] = true
+        local parent = folderByPath[fSpec.parentPath]
+        local folder = parent and unique(parent, fSpec.name, "Folder") or nil
+        if not folder then
+          assert(not check, "缺少视觉分组 " .. fSpec.key)
+          if write then
+            folder = assert(world:CreateUnit("Folder", { Name = fSpec.name }), "创建分组失败 " .. fSpec.key)
+            folder:SetParent(parent)
+            set_attr(folder, OWNER_ATTR, plan.owner)
+            set_attr(folder, KEY_ATTR, fSpec.key)
+            set_attr(folder, BATCH_ATTR, activeBatch)
+          end
+        else
+          assert(get_attr(folder, OWNER_ATTR) == plan.owner and get_attr(folder, KEY_ATTR) == fSpec.key,
+            "视觉分组归属异常 " .. fSpec.key)
+          if check then
+            assert_node_batch(folder, plan.rootName .. "/" .. fSpec.key)
+          elseif get_attr(folder, BATCH_ATTR) ~= activeBatch then
+            stats.updated = stats.updated + 1
+            if write then set_attr(folder, BATCH_ATTR, activeBatch) end
+          end
         end
-      else
-        assert(get_attr(folder, OWNER_ATTR) == plan.owner and get_attr(folder, KEY_ATTR) == fSpec.key,
-          "视觉分组归属异常 " .. fSpec.key)
+        folderByPath[fSpec.key] = folder
       end
-      folderByPath[fSpec.key] = folder
     end
 
     local expectedItemKeys = {}
     for _, item in ipairs(plan.items) do
-      expectedItemKeys[item.key] = true
-      local fullPath = plan.rootName .. "/" .. item.key
-      assert_forbidden_name(item.name, fullPath)
-      local parent = folderByPath[item.parentPath]
-      local unit = parent and unique(parent, item.name, "RenderUnit") or nil
-      local targetPos = vector(item.pos[1], item.pos[2], item.pos[3])
-      local targetRot = quaternion(item.rot[1], item.rot[2], item.rot[3], item.rot[4])
-      local targetScale = vector(item.scale[1], item.scale[2], item.scale[3])
+      if not targetGroup or item.group == targetGroup then
+        expectedItemKeys[item.key] = true
+        local fullPath = plan.rootName .. "/" .. item.key
+        assert_forbidden_name(item.name, fullPath)
+        local parent = folderByPath[item.parentPath]
+        local unit = parent and unique(parent, item.name, "RenderUnit") or nil
+        local targetPos = vector(item.pos[1], item.pos[2], item.pos[3])
+        local targetRot = quaternion(item.rot[1], item.rot[2], item.rot[3], item.rot[4])
+        local targetScale = vector(item.scale[1], item.scale[2], item.scale[3])
 
-      if not unit then
-        assert(not check, "缺少视觉件 " .. item.key)
-        stats.create = stats.create + 1
-        if write then
-          unit = assert(world:CreateUnit("RenderUnit", { Name = item.name }), "创建视觉件失败 " .. item.key)
-          unit:SetParent(parent)
-          unit:SetProperty("RenderMeshId", item.meshId)
-          unit:SetProperty("SkinId", item.skinId)
-          unit:SetPosition(targetPos)
-          unit:SetRotation(targetRot)
-          unit:SetScale(targetScale)
-          unit:SetProperty("ModelColor1", makeColor3(item.color[1], item.color[2], item.color[3]))
-          unit:SetProperty("ModelAlpha", item.alpha)
-          unit:SetProperty("ModelVisible", true)
-          unit:SetProperty("CastShadow", false)
-          unit:SetProperty("IsStaticOptimization", true)
-          set_attr(unit, OWNER_ATTR, plan.owner)
-          set_attr(unit, KEY_ATTR, item.key)
-          assert_render_pure(unit, fullPath)
-          assert(unit:GetProperty("IsStaticOptimization") == true, "视觉件静态回读失败 " .. item.key)
-          stats.created = stats.created + 1
-        end
-      else
-        assert_render_pure(unit, fullPath)
-        assert(get_attr(unit, OWNER_ATTR) == plan.owner and get_attr(unit, KEY_ATTR) == item.key,
-          "视觉件归属异常 " .. item.key)
-        local dirty = false
-        if unit:GetProperty("RenderMeshId") ~= item.meshId then
-          assert(not check, "视觉件网格不符 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("RenderMeshId", item.meshId) end
-        end
-        if unit:GetProperty("SkinId") ~= item.skinId then
-          assert(not check, "视觉件皮肤不符 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("SkinId", item.skinId) end
-        end
-        if not near_vec(unit:GetPosition(), targetPos) then
-          assert(not check, "视觉件位置不符 " .. item.key)
-          dirty = true
-          if write then unit:SetPosition(targetPos) end
-        end
-        if not near_quat(unit:GetRotation(), targetRot) then
-          assert(not check, "视觉件旋转不符 " .. item.key)
-          dirty = true
-          if write then unit:SetRotation(targetRot) end
-        end
-        if not near_vec(unit:GetScale(), targetScale) then
-          assert(not check, "视觉件缩放不符 " .. item.key)
-          dirty = true
-          if write then unit:SetScale(targetScale) end
-        end
-        if not near_color(unit:GetProperty("ModelColor1"), item.color) then
-          assert(not check, "视觉件颜色不符 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("ModelColor1", makeColor3(item.color[1], item.color[2], item.color[3])) end
-        end
-        if not near_float(unit:GetProperty("ModelAlpha"), item.alpha) then
-          assert(not check, "视觉件透明度不符 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("ModelAlpha", item.alpha) end
-        end
-        if unit:GetProperty("ModelVisible") ~= true then
-          assert(not check, "视觉件不可见 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("ModelVisible", true) end
-        end
-        if unit:GetProperty("CastShadow") ~= false then
-          assert(not check, "视觉件未关闭阴影 " .. item.key)
-          dirty = true
-          if write then unit:SetProperty("CastShadow", false) end
-        end
-        if unit:GetProperty("IsStaticOptimization") ~= true then
-          assert(not check, "视觉件未开启静态优化 " .. item.key)
-          dirty = true
+        if not unit then
+          assert(not check, "缺少视觉件 " .. item.key)
+          stats.create = stats.create + 1
           if write then
+            unit = assert(world:CreateUnit("RenderUnit", { Name = item.name }), "创建视觉件失败 " .. item.key)
+            unit:SetParent(parent)
+            unit:SetProperty("RenderMeshId", item.meshId)
+            unit:SetProperty("SkinId", item.skinId)
+            unit:SetPosition(targetPos)
+            unit:SetRotation(targetRot)
+            unit:SetScale(targetScale)
+            unit:SetProperty("ModelColor1", makeColor3(item.color[1], item.color[2], item.color[3]))
+            unit:SetProperty("ModelAlpha", item.alpha)
+            unit:SetProperty("ModelVisible", true)
+            unit:SetProperty("CastShadow", false)
             unit:SetProperty("IsStaticOptimization", true)
+            set_attr(unit, OWNER_ATTR, plan.owner)
+            set_attr(unit, KEY_ATTR, item.key)
+            set_attr(unit, BATCH_ATTR, activeBatch)
+            assert_render_pure(unit, fullPath)
             assert(unit:GetProperty("IsStaticOptimization") == true, "视觉件静态回读失败 " .. item.key)
+            stats.created = stats.created + 1
           end
+        else
+          assert_render_pure(unit, fullPath)
+          assert(get_attr(unit, OWNER_ATTR) == plan.owner and get_attr(unit, KEY_ATTR) == item.key,
+            "视觉件归属异常 " .. item.key)
+          if check then
+            assert_node_batch(unit, fullPath)
+          end
+          local dirty = false
+          if not check and get_attr(unit, BATCH_ATTR) ~= activeBatch then
+            dirty = true
+            if write then set_attr(unit, BATCH_ATTR, activeBatch) end
+          end
+          if unit:GetProperty("RenderMeshId") ~= item.meshId then
+            assert(not check, "视觉件网格不符 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("RenderMeshId", item.meshId) end
+          end
+          if unit:GetProperty("SkinId") ~= item.skinId then
+            assert(not check, "视觉件皮肤不符 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("SkinId", item.skinId) end
+          end
+          if not near_vec(unit:GetPosition(), targetPos) then
+            assert(not check, "视觉件位置不符 " .. item.key)
+            dirty = true
+            if write then unit:SetPosition(targetPos) end
+          end
+          if not near_quat(unit:GetRotation(), targetRot) then
+            assert(not check, "视觉件旋转不符 " .. item.key)
+            dirty = true
+            if write then unit:SetRotation(targetRot) end
+          end
+          if not near_vec(unit:GetScale(), targetScale) then
+            assert(not check, "视觉件缩放不符 " .. item.key)
+            dirty = true
+            if write then unit:SetScale(targetScale) end
+          end
+          if not near_color(unit:GetProperty("ModelColor1"), item.color) then
+            assert(not check, "视觉件颜色不符 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("ModelColor1", makeColor3(item.color[1], item.color[2], item.color[3])) end
+          end
+          if not near_float(unit:GetProperty("ModelAlpha"), item.alpha) then
+            assert(not check, "视觉件透明度不符 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("ModelAlpha", item.alpha) end
+          end
+          if unit:GetProperty("ModelVisible") ~= true then
+            assert(not check, "视觉件不可见 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("ModelVisible", true) end
+          end
+          if unit:GetProperty("CastShadow") ~= false then
+            assert(not check, "视觉件未关闭阴影 " .. item.key)
+            dirty = true
+            if write then unit:SetProperty("CastShadow", false) end
+          end
+          if unit:GetProperty("IsStaticOptimization") ~= true then
+            assert(not check, "视觉件未开启静态优化 " .. item.key)
+            dirty = true
+            if write then
+              unit:SetProperty("IsStaticOptimization", true)
+              assert(unit:GetProperty("IsStaticOptimization") == true, "视觉件静态回读失败 " .. item.key)
+            end
+          end
+          if dirty then stats.updated = stats.updated + 1 end
         end
-        if dirty then stats.updated = stats.updated + 1 end
       end
     end
 
-    -- 校验视觉层内不存在多余旧件或外来对象
+    -- 校验视觉层内不存在多余旧件或外来对象；Apply 清理多余旧件须显式传 -AllowDelete。
     if vlRoot then
-      local obsolete = {}
-      local function scan(parent, prefix)
-        for _, child in ipairs(parent:GetChildren()) do
-          local path = prefix .. "/" .. child.Name
-          local kind = child:GetUnitType()
-          local owner = get_attr(child, OWNER_ATTR)
-          local key = get_attr(child, KEY_ATTR)
-          if kind == "SkinUnit" then
-            if check then
-              assert(child:GetProperty("IsStaticOptimization") == true, "视觉层伴随皮肤未静态优化 " .. path)
-            elseif write and child:GetProperty("IsStaticOptimization") ~= true then
-              child:SetProperty("IsStaticOptimization", true)
-              stats.updated = stats.updated + 1
-            end
-          elseif owner ~= plan.owner or type(key) ~= "string" then
-            error("视觉层存在无归属外来对象 " .. path)
-          elseif kind == "Folder" then
-            if expectedFolderKeys[key] then
-              scan(child, path)
+      local scanRoot = targetGroup and folderByPath[targetGroup] or vlRoot
+      local scanPrefix = targetGroup and (plan.rootName .. "/" .. targetGroup) or plan.rootName
+      if scanRoot then
+        local obsolete = {}
+        local function scan(parent, prefix)
+          for _, child in ipairs(parent:GetChildren()) do
+            local path = prefix .. "/" .. child.Name
+            local kind = child:GetUnitType()
+            local owner = get_attr(child, OWNER_ATTR)
+            local key = get_attr(child, KEY_ATTR)
+            if kind == "SkinUnit" then
+              if check then
+                assert(child:GetProperty("IsStaticOptimization") == true, "视觉层伴随皮肤未静态优化 " .. path)
+              elseif write and child:GetProperty("IsStaticOptimization") ~= true then
+                child:SetProperty("IsStaticOptimization", true)
+                stats.updated = stats.updated + 1
+              end
+            elseif owner ~= plan.owner or type(key) ~= "string" then
+              error("视觉层存在无归属外来对象 " .. path)
+            elseif kind == "Folder" then
+              if expectedFolderKeys[key] then
+                scan(child, path)
+              else
+                obsolete[#obsolete + 1] = { unit = child, path = path }
+              end
+            elseif kind == "RenderUnit" then
+              if not expectedItemKeys[key] then
+                obsolete[#obsolete + 1] = { unit = child, path = path }
+              else
+                scan(child, path)
+              end
             else
-              obsolete[#obsolete + 1] = { unit = child, path = path }
+              error("视觉层包含非法节点类型 " .. path .. " " .. kind)
             end
-          elseif kind == "RenderUnit" then
-            if not expectedItemKeys[key] then
-              obsolete[#obsolete + 1] = { unit = child, path = path }
-            else
-              scan(child, path)
-            end
-          else
-            error("视觉层包含非法节点类型 " .. path .. " " .. kind)
           end
         end
-      end
-      scan(vlRoot, plan.rootName)
-      if #obsolete > 0 then
-        assert(not check, "视觉层存在多余旧件 " .. obsolete[1].path)
-        for _, entry in ipairs(obsolete) do
-          stats.removed = stats.removed + 1
-          if write then entry.unit:Destroy() end
+        scan(scanRoot, scanPrefix)
+        if #obsolete > 0 then
+          assert(not check, "视觉层存在多余旧件 " .. obsolete[1].path)
+          if write then
+            assert(allowDelete, "视觉层清理多余旧件须显式传 -AllowDelete（待删 " .. #obsolete .. " 项，首项 " .. obsolete[1].path .. "）")
+          end
+          for _, entry in ipairs(obsolete) do
+            stats.removed = stats.removed + 1
+            if write then entry.unit:Destroy() end
+          end
         end
       end
     end
   end
 
-  if mode == "Rollback" then
-    local vlRoot = world:FindFirstChild(plan.rootName)
-    if vlRoot then
-      assert_visual_root_owned(vlRoot)
-      vlRoot:Destroy()
-      stats.removed = stats.removed + 1
-    end
-    local fog = find_fog(lighting)
-    if fog and (fog.Name == plan.fog.name or get_attr(fog, OWNER_ATTR) == plan.owner) then
-      fog:Destroy()
-      stats.fogChanged = stats.fogChanged + 1
-    end
-    for _, child in ipairs(lighting:GetChildren()) do
-      if is_sky_unit(child) and read_prop(child, "AffectedByFog") == true then
-        write_prop(child, "AffectedByFog", false)
-        stats.skyUpdated = stats.skyUpdated + 1
+  local function inspect_owned_subtree(node, prefix, filterBatch)
+    local matched, unmatched = 0, 0
+    local function walk(parent, pfx)
+      for _, child in ipairs(parent:GetChildren()) do
+        local path = pfx .. "/" .. child.Name
+        local kind = child:GetUnitType()
+        if kind ~= "SkinUnit" then
+          local owner = get_attr(child, OWNER_ATTR)
+          assert(owner == plan.owner, "视觉层存在无归属外来对象 " .. path)
+          local b = get_attr(child, BATCH_ATTR)
+          if kind == "RenderUnit" then
+            if not filterBatch or b == filterBatch then
+              matched = matched + 1
+            else
+              unmatched = unmatched + 1
+            end
+          elseif kind == "Folder" then
+            walk(child, path)
+          else
+            error("视觉层包含非法节点类型 " .. path .. " " .. kind)
+          end
+        end
       end
     end
-    sync_island_weeds(true, true, false)
-    sync_gate_shadows(true, true, false)
-    sync_water_and_shoals("rollback", true, false)
-    if selection then selection:Set({}) end
+    walk(node, prefix)
+    return matched, unmatched
+  end
+
+  local function prune_batch_nodes(node, targetBatch, doWrite)
+    local removed = 0
+    local function prune(parent)
+      local children = parent:GetChildren()
+      local copy = {}
+      for i = 1, #children do copy[i] = children[i] end
+      local kept = 0
+      for _, child in ipairs(copy) do
+        local kind = child:GetUnitType()
+        if kind == "SkinUnit" then
+          kept = kept + 1
+        elseif kind == "RenderUnit" then
+          if get_attr(child, BATCH_ATTR) == targetBatch then
+            removed = removed + 1
+            if doWrite then child:Destroy() end
+          else
+            kept = kept + 1
+          end
+        elseif kind == "Folder" then
+          local childKept = prune(child)
+          if childKept == 0 and get_attr(child, BATCH_ATTR) == targetBatch then
+            removed = removed + 1
+            if doWrite then child:Destroy() end
+          else
+            kept = kept + 1
+          end
+        end
+      end
+      return kept
+    end
+    prune(node)
+    return removed
+  end
+
+  if mode == "Rollback" or mode == "RollbackPlan" then
+    local doWrite = mode == "Rollback"
+    if doWrite then
+      assert(allowDelete, "执行 Rollback 删除视觉层节点须同时传 -AllowDelete")
+    end
+    local vlRoot = world:FindFirstChild(plan.rootName)
+    if vlRoot then assert_visual_root_owned(vlRoot) end
+
+    -- 判断整棵回滚还是分批/分组局部回滚：
+    -- 1) 指定 -Group 时始终局部回滚该分组（可选再按 -Batch 过滤），不触碰其余分组与水体/浅滩/雾；
+    -- 2) 未指定 -Group 但显式传 -Batch 时，若树中多批次混布则仅局部回滚该批次；若无匹配则报错拒绝误删；
+    -- 3) 整棵回滚同时恢复五岛碎花草、16 港门阴影、海面/深海床/浅滩回 #126 前的 Water-A 历史基线。
+    local partialScope
+    if targetGroup then
+      partialScope = "group:" .. targetGroup .. (batchExplicit and (":batch:" .. activeBatch) or "")
+      local groupFolder = vlRoot and unique(vlRoot, targetGroup, "Folder") or nil
+      if not groupFolder then
+        if batchExplicit then
+          error("视觉层分组不存在，无法回滚批次 " .. targetGroup .. "/" .. activeBatch)
+        end
+      else
+        local matched, unmatched = inspect_owned_subtree(groupFolder, plan.rootName .. "/" .. targetGroup,
+          batchExplicit and activeBatch or nil)
+        if batchExplicit then
+          assert(matched > 0, "分组 " .. targetGroup .. " 无匹配批次 " .. activeBatch)
+          if unmatched == 0 and get_attr(groupFolder, BATCH_ATTR) == activeBatch then
+            stats.removed = stats.removed + 1
+            if doWrite then groupFolder:Destroy() end
+          else
+            stats.removed = stats.removed + prune_batch_nodes(groupFolder, activeBatch, doWrite)
+          end
+        else
+          stats.removed = stats.removed + 1
+          if doWrite then groupFolder:Destroy() end
+        end
+      end
+    elseif batchExplicit and vlRoot then
+      local matched, unmatched = inspect_owned_subtree(vlRoot, plan.rootName, activeBatch)
+      local rootBatch = get_attr(vlRoot, BATCH_ATTR)
+      if matched == 0 and rootBatch ~= activeBatch then
+        error("视觉层批次不匹配，拒绝回滚（当前=" .. tostring(rootBatch) .. "，指定=" .. activeBatch .. "）")
+      end
+      if unmatched > 0 then
+        partialScope = "batch:" .. activeBatch
+        stats.removed = stats.removed + prune_batch_nodes(vlRoot, activeBatch, doWrite)
+      end
+    end
+
+    if partialScope then
+      if doWrite and selection then selection:Set({}) end
+      guard_core_scene(world, plan)
+      return {
+        string.format("mode=%s|scope=%s|removed=%d|fog=0|sky=0|gates=0|weeds=0|water=0|shoals=0",
+          mode, partialScope, stats.removed),
+      }
+    end
+
+    -- 整棵回滚：销毁视觉层容器与归属匹配的 Fog，并恢复至 #126 视觉层落地前的 Water-A 历史基线。
+    if vlRoot then
+      inspect_owned_subtree(vlRoot, plan.rootName, nil)
+      stats.removed = stats.removed + 1
+      if doWrite then vlRoot:Destroy() end
+    end
+    local fog = find_fog(lighting)
+    local ownedFog = false
+    if fog then
+      local fogOwner = get_attr(fog, OWNER_ATTR)
+      -- 仅当归属为本视觉层，或 SE 节点不支持 Attribute（fogOwner==nil）且稳定名精确匹配时才销毁，绝不误删外部归属 Fog。
+      ownedFog = (fogOwner == plan.owner) or (fogOwner == nil and fog.Name == plan.fog.name)
+      if ownedFog then
+        stats.fogChanged = stats.fogChanged + 1
+        if doWrite then fog:Destroy() end
+      end
+    end
+    -- 仅当销毁了本视觉层 Fog 或 Lighting 下本无外部 Fog 时重置天空 AffectedByFog，避免误关独立大气雾的天空联动。
+    if ownedFog or not fog then
+      for _, child in ipairs(lighting:GetChildren()) do
+        if is_sky_unit(child) and read_prop(child, "AffectedByFog") == true then
+          stats.skyUpdated = stats.skyUpdated + 1
+          if doWrite then write_prop(child, "AffectedByFog", false) end
+        end
+      end
+    end
+    sync_island_weeds(true, doWrite, false)
+    sync_gate_shadows(true, doWrite, false)
+    sync_water_and_shoals("rollback", doWrite, false)
+    if doWrite and selection then selection:Set({}) end
     guard_core_scene(world, plan)
     return {
-      string.format("mode=Rollback|removed=%d|fog=%d|sky=%d|gates=%d|weeds=%d|water=%d|shoals=%d",
-        stats.removed, stats.fogChanged, stats.skyUpdated, stats.gateShadowChanged,
+      string.format("mode=%s|scope=all|removed=%d|fog=%d|sky=%d|gates=%d|weeds=%d|water=%d|shoals=%d",
+        mode, stats.removed, stats.fogChanged, stats.skyUpdated, stats.gateShadowChanged,
         stats.weedChanged, stats.waterChanged, stats.shoalChanged),
     }
   end
 
   local write = mode == "Apply"
   local check = mode == "Check"
-  sync_water_and_shoals("apply", write, check)
-  sync_fog_and_sky(write, check)
-  sync_gate_shadows(false, write, check)
-  sync_island_weeds(false, write, check)
+  if not targetGroup then
+    sync_water_and_shoals("apply", write, check)
+    sync_fog_and_sky(write, check)
+    sync_gate_shadows(false, write, check)
+    sync_island_weeds(false, write, check)
+  end
   sync_visual_layer(write, check)
   if write and selection then selection:Set({}) end
   guard_core_scene(world, plan)

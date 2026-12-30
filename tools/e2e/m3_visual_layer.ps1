@@ -1,12 +1,16 @@
 # M3 五岛四港视觉层静态布景编辑态脚本。
-# 缺省 Plan 零写入；-Apply（或 -Action Apply）幂等落盘；-Check（或 -Action Check）只读校验；
-# -Rollback -AllowDelete（或 -Action Rollback -Apply -AllowDelete）无痕回滚；
-# -Action Snapshot / Verify 用于保存重开前后逐行全量比对与 Lighting/Fog 持久化核查。
+# 缺省 Plan 零写入；任何写操作须显式传 -Apply，任何删除须同时传 -AllowDelete：
+# -Apply（或 -Action Apply -Apply）幂等落盘（清理多余旧件须额外传 -AllowDelete）；
+# -Check（或 -Action Check）只读校验；
+# -Rollback / -Action Rollback 缺省只读回滚预演，显式传 -Apply -AllowDelete 执行回滚（支持 -Group / -Batch 局部回滚）；
+# -Action Snapshot / Verify 用于保存重开前后逐行全量比对（含 Lighting/Fog 持久化核查）。
 [CmdletBinding()]
 param(
   [ValidateSet("Plan","Apply","Check","Rollback","Snapshot","Verify")]
   [string]$Action = "Plan",
   [string]$Batch = "v1",
+  [ValidateSet("","harbor_markers","island_landmarks","sea_boundaries")]
+  [string]$Group = "",
   [string]$OutDir = "tmp/m3-visual-layer",
   [string]$EditorInstance = "百人海战大乱斗",
   [string]$CliPath = (Join-Path $env:USERPROFILE ".eggitor/cli/editor-cli.exe"),
@@ -24,18 +28,22 @@ if ($LASTEXITCODE -ne 0) { throw "请先绑定本图" }
 $project = Get-Content -Raw -LiteralPath (Join-Path $workspace "eggy.json") | ConvertFrom-Json
 $targetName = "百人海战大乱斗"
 $dir = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
+$batchExplicit = $PSBoundParameters.ContainsKey("Batch")
 
 $effectiveAction = $Action
 if ($Rollback) { $effectiveAction = "Rollback" }
 elseif ($Check) { $effectiveAction = "Check" }
 elseif ($Action -eq "Plan" -and $Apply) { $effectiveAction = "Apply" }
 
+# AGENTS.md 安全默认值：写操作必须显式传 -Apply，删除计划必须同时传 -AllowDelete。
+if ($effectiveAction -eq "Apply" -and !$Apply) {
+  $effectiveAction = "Plan"
+}
 if ($effectiveAction -eq "Rollback") {
-  if (!$AllowDelete) {
-    throw "回滚删除 sea_visual_layer 与 Lighting/Fog 须同时传 -AllowDelete"
-  }
-  if ($Action -eq "Rollback" -and !$Rollback -and !$Apply) {
-    throw "执行 Rollback 写操作须显式传 -Apply -AllowDelete（或 -Rollback -AllowDelete）"
+  if (!$Apply) {
+    $effectiveAction = "RollbackPlan"
+  } elseif (!$AllowDelete) {
+    throw "执行 Rollback 删除视觉层节点须同时传 -Apply -AllowDelete"
   }
 }
 
@@ -74,13 +82,22 @@ $scriptSource = Get-Content -Raw -LiteralPath "$PSScriptRoot/m3_visual_layer.lua
 function Invoke-Visual([string]$Mode) {
   Assert-Target
   $batchLiteral = $Batch.Replace('\', '\\').Replace('"', '\"')
+  $groupLiteral = $Group.Replace('\', '\\').Replace('"', '\"')
+  $allowDeleteFlag = if ($AllowDelete) { "true" } else { "false" }
+  $batchExplicitFlag = if ($batchExplicit) { "true" } else { "false" }
   $lua = @"
 local visual = (function()
 $scriptSource
 end)()
 local plan = $planLua
 local color4 = (Color and Color.New) or function(r, g, b, a) return Color3.FromRGB(r, g, b) end
-local rows = visual.run(editor, Vector3.New, Quaternion.New, Color3.FromRGB, color4, MaterialParam.New, plan, "$Mode", "$batchLiteral")
+local opts = {
+  batch = "$batchLiteral",
+  batchExplicit = $batchExplicitFlag,
+  group = "$groupLiteral" ~= "" and "$groupLiteral" or nil,
+  allowDelete = $allowDeleteFlag,
+}
+local rows = visual.run(editor, Vector3.New, Quaternion.New, Color3.FromRGB, color4, MaterialParam.New, plan, "$Mode", "$batchLiteral", opts)
 return table.concat(rows, "~")
 "@
   $file = Join-Path $dir "visual-run.lua"
@@ -123,7 +140,7 @@ function Read-FullSnapshot {
   & "$PSScriptRoot/m1_scene.ps1" -EditorInstance $EditorInstance -Action Check -OutDir "$dir/inventory" -CliPath $CliPath | Out-Null
   $inv = Get-Content -Raw -LiteralPath "$dir/inventory/Check.json" | ConvertFrom-Json
   if ($inv.prefabs.Count -lt 92 -or !$inv.objects) { throw "场景或预设基线异常" }
-  $geom = @(& "$PSScriptRoot/m3_scene.ps1" -Action Check -OutDir "$dir/m3-check" -CliPath $CliPath)
+  $geom = @(& "$PSScriptRoot/m3_scene.ps1" -EditorInstance $EditorInstance -Action Check -OutDir "$dir/m3-check" -CliPath $CliPath)
   $fog = @(Read-FogState)
   $inv | Add-Member projectID $project.projectID
   $inv | Add-Member geometry $geom
@@ -142,7 +159,7 @@ function Assert-Same($Old, $New, $Keys) {
 }
 
 Assert-Target
-if ($effectiveAction -in "Plan", "Apply", "Check", "Rollback") {
+if ($effectiveAction -in "Plan", "Apply", "Check", "RollbackPlan", "Rollback") {
   Invoke-Visual $effectiveAction
   return
 }
@@ -162,8 +179,8 @@ if ($effectiveAction -eq "Snapshot") {
 if (!(Test-Path -LiteralPath $snapshotFile)) { throw "缺少保存前快照 $snapshotFile" }
 $saved = Get-Content -Raw -LiteralPath $snapshotFile | ConvertFrom-Json
 if ($saved.projectID -ne $project.projectID) { throw "快照属于其他地图" }
-Assert-Same $saved $now @("objects", "prefabs", "roots", "poses", "checks", "geometry")
+Assert-Same $saved $now @("objects", "prefabs", "roots", "poses", "checks", "geometry", "fogState")
 if ($dirty -or $now.dirty) { throw "重开后地图有未保存修改" }
 Copy-Item -LiteralPath "$dir/current.json" -Destination "$dir/Verify-compared.json" -Force
-"差异 objects=0 prefabs=0 roots=0 poses=0 checks=0 geometry=0"
+"差异 objects=0 prefabs=0 roots=0 poses=0 checks=0 geometry=0 fogState=0"
 "Verify objects=$($now.objects.Count) roots=$($now.roots.Count) prefabs=$($now.prefabs.Count) dirty=$($now.dirty) $($now.fogState -join ' ')"

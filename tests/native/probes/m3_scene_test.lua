@@ -961,6 +961,16 @@ describe("M3 两阶段静态优化", function()
     local badSpawn = world:CreateUnit("SpawnLocationUnit", { Name = "bad_spawn" })
     badSpawn:SetParent(vlRoot)
     assert.has_error(function() static_row(world, plan, "PlanVisual") end, "视觉层禁止包含出生点 sea_visual_layer/bad_spawn")
+    badSpawn:SetParent(nil)
+
+    -- ADR-0009：视觉层仅允许 Folder、RenderUnit 及伴随 SkinUnit，禁止无物理 WorldUnit 混入。
+    local badWorldUnit = world:CreateUnit("WorldUnit", { Name = "pure_decor_world_unit" })
+    badWorldUnit:SetParent(vlRoot)
+    for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanQuery", "CanTouch", "CastShadow" }) do
+      badWorldUnit:SetProperty(key, false)
+    end
+    assert.has_error(function() static_row(world, plan, "PlanVisual") end,
+      "视觉层包含非法节点类型 sea_visual_layer/pure_decor_world_unit WorldUnit")
   end)
 end)
 

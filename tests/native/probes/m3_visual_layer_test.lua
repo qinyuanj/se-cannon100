@@ -410,12 +410,37 @@ describe("M3 五岛四港视觉层规划与施工", function()
     assert.matches("mode=Apply", apply1, 1, true)
     assert.matches("created=493", apply1, 1, true)
     assert.matches("removed=0", apply1, 1, true)
+    assert.matches("fog=1", apply1, 1, true)
     assert.are.equal(beforeRoots + 1, #env.world:GetChildren())
     assert.are.equal(1000, env.water:GetScale().x)
     assert.are.equal(1000, env.water:GetScale().z)
     assert.are.equal(1000, env.bed:GetScale().x)
     assert.are.equal(1000, env.bed:GetScale().z)
     assert.is_true(env.sky:GetProperty("AffectedByFog"))
+
+    -- 校验 VisualLayerBatch 同时写入根容器、全部 95 分组与全部 493 叶件
+    local vlRoot = env.world:FindFirstChild("sea_visual_layer")
+    assert.are.equal("v1", vlRoot:GetAttribute("VisualLayerSchema"))
+    assert.are.equal("b1", vlRoot:GetAttribute("VisualLayerBatch"))
+    local checkedFolders, checkedLeaves = 0, 0
+    for _, desc in ipairs(vlRoot:GetDescendants()) do
+      local kind = desc:GetUnitType()
+      if kind == "Folder" then
+        checkedFolders = checkedFolders + 1
+        assert.are.equal("b1", desc:GetAttribute("VisualLayerBatch"), desc.Name)
+      elseif kind == "RenderUnit" then
+        checkedLeaves = checkedLeaves + 1
+        assert.are.equal("b1", desc:GetAttribute("VisualLayerBatch"), desc.Name)
+      end
+    end
+    assert.are.equal(#plan.folders, checkedFolders)
+    assert.are.equal(493, checkedLeaves)
+
+    -- 校验 plan.water 与 m1_scene.WATER_CONTRACT 单一真源严格一致
+    local m1_scene = require("tools.e2e.m1_scene")
+    assert.are.same(m1_scene.WATER_CONTRACT.materialParam, plan.water.apply.materialParam)
+    assert.are.same(m1_scene.WATER_CONTRACT.materialCheckKeys, plan.water.checkKeys)
+    assert.are.same(m1_scene.WATER_CONTRACT.colors, plan.water.apply.colors)
 
     local fog = env.lighting:FindFirstChild("sea_atmospheric_fog")
     assert.is_not_nil(fog)
@@ -454,10 +479,11 @@ describe("M3 五岛四港视觉层规划与施工", function()
     assert.matches("created=0", apply2, 1, true)
     assert.matches("updated=0", apply2, 1, true)
     assert.matches("removed=0", apply2, 1, true)
+    assert.matches("fog=0", apply2, 1, true)
 
     -- Check 只读校验通过
     local checkText = table.concat(
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b1"), "~")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b1", { batchExplicit = true }), "~")
     assert.matches("mode=Check", checkText, 1, true)
     assert.matches("items=493", checkText, 1, true)
 
@@ -469,30 +495,72 @@ describe("M3 五岛四港视觉层规划与施工", function()
       staticText
     )
 
-    -- 归属清理与外来件保护
-    local vlRoot = env.world:FindFirstChild("sea_visual_layer")
+    -- 归属清理必须显式传 allowDelete=true，缺省拒绝删除；外来件继续拒绝
     local boundaries = vlRoot:FindFirstChild("sea_boundaries")
     local obsolete = env.world:CreateUnit("RenderUnit", { Name = "old_buoy" })
     obsolete:SetParent(boundaries)
     obsolete:AddAttribute("VisualLayerOwner", "sea_visual_layer")
     obsolete:AddAttribute("VisualLayerKey", "sea_boundaries/old_buoy")
+    obsolete:AddAttribute("VisualLayerBatch", "b1")
+    local okDel, errDel = pcall(visual.run, editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b1")
+    assert.is_false(okDel)
+    assert.matches("AllowDelete", tostring(errDel), 1, true)
+    assert.is_nil(obsolete.destroyed)
+
     local apply3 = table.concat(
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b1"), "~")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b1", { allowDelete = true }), "~")
     assert.matches("removed=1", apply3, 1, true)
     assert.is_true(obsolete.destroyed)
 
     local foreign = env.world:CreateUnit("RenderUnit", { Name = "foreign_prop" })
     foreign:SetParent(boundaries)
     assert.has_error(function()
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b1")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b1", { allowDelete = true })
     end, "视觉层存在无归属外来对象 sea_visual_layer/sea_boundaries/foreign_prop")
     foreign:Destroy()
   end)
 
-  it("Check 拒绝任意漂移，Rollback 无痕恢复原图并保护无归属容器或出生点", function()
+  it("Check 拒绝 Water-B 全 16 项参数、Schema/Batch 与任意漂移，Rollback 守卫删除且支持分批/分组回滚", function()
     local editor, env = build_mock_editor()
     local plan = visual.plan()
     visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b2")
+
+    -- 校验新增补齐的 5 项 Water-B 数值参数与 MaterialEnableRipples 漂移均被拒绝
+    local mp = env.waterSkin:GetProperty("MaterialParam")
+    for _, drift in ipairs({
+      { "MaterialReflectScope", 0.65, 0.48 },
+      { "MaterialFoamSpeed", 2.4, 2.0 },
+      { "MaterialFoamEmis", 0.10, 0.04 },
+      { "MaterialEdgeWeaken", 0.50, 0.65 },
+      { "MaterialEdgeWidth", 0.45, 0.58 },
+      { "MaterialEnableRipples", true, false },
+    }) do
+      mp[drift[1]] = drift[2]
+      assert.has_error(function()
+        visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b2")
+      end, "水体材质参数不符 " .. drift[1] .. "=" .. tostring(drift[2]))
+      mp[drift[1]] = drift[3]
+    end
+
+    -- Schema 与 Batch 校验拒绝缺失与不匹配
+    local vlRoot = env.world:FindFirstChild("sea_visual_layer")
+    vlRoot:AddAttribute("VisualLayerSchema", "v0")
+    assert.has_error(function()
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b2")
+    end, "VisualLayerSchema 不符 v0")
+    vlRoot:AddAttribute("VisualLayerSchema", "v1")
+
+    assert.has_error(function()
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "wrong-batch", { batchExplicit = true })
+    end, "VisualLayerBatch 不符 sea_visual_layer=b2")
+
+    local arch = vlRoot:FindFirstChild("island_landmarks"):FindFirstChild("island_center_arch")
+    local pillar = arch:FindFirstChild("center_arch_pillar_nw")
+    pillar:RemoveAttribute("VisualLayerBatch")
+    assert.has_error(function()
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b2")
+    end, "缺少 VisualLayerBatch sea_visual_layer/island_landmarks/island_center_arch/center_arch_pillar_nw")
+    pillar:AddAttribute("VisualLayerBatch", "b2")
 
     -- 篡改校验拒绝
     local gate1 = env.world:FindFirstChild("harbor_east"):FindFirstChild("harbor_east_gate_1")
@@ -502,33 +570,96 @@ describe("M3 五岛四港视觉层规划与施工", function()
     end)
     gate1:SetProperty("CastShadow", false)
 
-    local vlRoot = env.world:FindFirstChild("sea_visual_layer")
-    local arch = vlRoot:FindFirstChild("island_landmarks"):FindFirstChild("island_center_arch")
-    local pillar = arch:FindFirstChild("center_arch_pillar_nw")
     pillar:SetProperty("IsStaticOptimization", false)
     assert.has_error(function()
       visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Check", "b2")
     end)
     pillar:SetProperty("IsStaticOptimization", true)
 
-    -- 混入出生点拒绝回滚
+    -- Rollback 未传 allowDelete=true 拒绝删除；RollbackPlan 只读零写入
+    assert.has_error(function()
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2")
+    end, "执行 Rollback 删除视觉层节点须同时传 -AllowDelete")
+    assert.is_not_nil(env.world:FindFirstChild("sea_visual_layer"))
+
+    local rbPlan = table.concat(
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "RollbackPlan", "b2"), "~")
+    assert.matches("mode=RollbackPlan", rbPlan, 1, true)
+    assert.is_not_nil(env.world:FindFirstChild("sea_visual_layer"))
+    assert.are.equal(1000, env.water:GetScale().x)
+
+    -- 整棵回滚显式传入不匹配 Batch 拒绝误删
+    assert.has_error(function()
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "other-batch",
+        { batchExplicit = true, allowDelete = true })
+    end, "视觉层批次不匹配，拒绝回滚（当前=b2，指定=other-batch）")
+    assert.is_not_nil(env.world:FindFirstChild("sea_visual_layer"))
+
+    -- 分组局部回滚：只删 sea_boundaries，保留其余分组及水体/浅滩/雾/碎花草/门墙阴影
+    local partialGroup = table.concat(
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2",
+        { group = "sea_boundaries", allowDelete = true }), "~")
+    assert.matches("scope=group:sea_boundaries", partialGroup, 1, true)
+    assert.is_not_nil(env.world:FindFirstChild("sea_visual_layer"))
+    assert.is_nil(vlRoot:FindFirstChild("sea_boundaries"))
+    assert.is_not_nil(vlRoot:FindFirstChild("harbor_markers"))
+    assert.is_not_nil(vlRoot:FindFirstChild("island_landmarks"))
+    assert.are.equal(1000, env.water:GetScale().x)
+    assert.is_not_nil(env.lighting:FindFirstChild("sea_atmospheric_fog"))
+    assert.is_false(gate1:GetProperty("CastShadow"))
+
+    -- 局部补建 sea_boundaries 为新批次 b3，再按 -Batch b3 局部回滚仅删 b3 不影响 b2 与环境
+    local partialApply = table.concat(
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b3",
+        { group = "sea_boundaries", batchExplicit = true }), "~")
+    assert.matches("created=136", partialApply, 1, true)
+    assert.is_not_nil(vlRoot:FindFirstChild("sea_boundaries"))
+    assert.are.equal("b3", vlRoot:FindFirstChild("sea_boundaries"):GetAttribute("VisualLayerBatch"))
+    assert.are.equal("b2", vlRoot:GetAttribute("VisualLayerBatch"))
+
+    local partialBatch = table.concat(
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b3",
+        { batchExplicit = true, allowDelete = true }), "~")
+    assert.matches("scope=batch:b3", partialBatch, 1, true)
+    assert.is_not_nil(env.world:FindFirstChild("sea_visual_layer"))
+    assert.is_nil(vlRoot:FindFirstChild("sea_boundaries"))
+    assert.is_not_nil(vlRoot:FindFirstChild("harbor_markers"))
+    assert.is_not_nil(vlRoot:FindFirstChild("island_landmarks"))
+    assert.are.equal(1000, env.water:GetScale().x)
+    assert.is_not_nil(env.lighting:FindFirstChild("sea_atmospheric_fog"))
+
+    -- 补全回 b2 后校验混入出生点与无归属拒绝回滚
+    visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b2")
     local badSpawn = env.world:CreateUnit("SpawnLocationUnit", { Name = "误入出生点" })
     badSpawn:SetParent(vlRoot)
     assert.has_error(function()
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2", { allowDelete = true })
     end, "视觉层禁止包含出生点")
     badSpawn:Destroy()
 
-    -- 无归属拒绝回滚
     vlRoot:RemoveAttribute("VisualLayerOwner")
     assert.has_error(function()
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2", { allowDelete = true })
     end, "视觉层容器缺少归属 sea_visual_layer")
     vlRoot:AddAttribute("VisualLayerOwner", "sea_visual_layer")
 
-    -- 正常 Rollback 无痕恢复
+    -- 外部归属的同名 Fog 在整棵回滚中不被误删，且不误关天空 AffectedByFog
+    local fog = env.lighting:FindFirstChild("sea_atmospheric_fog")
+    fog:AddAttribute("VisualLayerOwner", "other_owner")
+    local rbForeignFog = table.concat(
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2",
+        { batchExplicit = true, allowDelete = true }), "~")
+    assert.matches("fog=0", rbForeignFog, 1, true)
+    assert.matches("sky=0", rbForeignFog, 1, true)
+    assert.is_not_nil(env.lighting:FindFirstChild("sea_atmospheric_fog"))
+    assert.is_true(env.sky:GetProperty("AffectedByFog"))
+
+    -- 恢复视觉层归属后，正常整棵 Rollback 无痕恢复
+    fog:AddAttribute("VisualLayerOwner", "sea_visual_layer")
+    visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Apply", "b2")
     local rbText = table.concat(
-      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2"), "~")
+      visual.run(editor, vector, quaternion, color3, color4, material_param, plan, "Rollback", "b2",
+        { batchExplicit = true, allowDelete = true }), "~")
     assert.matches("mode=Rollback", rbText, 1, true)
     assert.is_nil(env.world:FindFirstChild("sea_visual_layer"))
     assert.is_nil(env.lighting:FindFirstChild("sea_atmospheric_fog"))
@@ -546,7 +677,7 @@ describe("M3 五岛四港视觉层规划与施工", function()
     assert.is_near(162 / 255, shoal:GetProperty("ModelColor1").r, 1e-3)
   end)
 
-  it("m3_visual_layer.ps1 缺省 Plan 零写入，Rollback 未传 -AllowDelete 被拒绝", function()
+  it("m3_visual_layer.ps1 强制 -Apply/-AllowDelete 守卫、透传 -EditorInstance 且 Verify 必比 fogState", function()
     local dir = fs.temp_dir()
     local ok, err = pcall(function()
       local workspace = dir .. "/workspace"
@@ -556,12 +687,21 @@ describe("M3 五岛四港视觉层规划与施工", function()
       fs.write_file(fake, [=[
 local args = { ... }
 local logPath = os.getenv("VL_FAKE_LOG")
-local cmd, file
+local fogState = os.getenv("VL_FAKE_FOG") or "fog_count=1~sea_atmospheric_fog|enabled=true|density=6|start=150|end=480"
+local cmd, file, instance
 for i = 1, #args do
   if args[i] == "--file" then file = args[i + 1] end
+  if args[i] == "--editor-instance" then instance = args[i + 1] end
   if args[i] == "status" or args[i] == "map" or args[i] == "exec" then cmd = args[i] end
 end
+local function log_line(line)
+  if not logPath then return end
+  local f = assert(io.open(logPath, "a"))
+  f:write(line, "\n")
+  f:close()
+end
 if cmd == "status" then
+  log_line("status:" .. tostring(instance))
   print('{"success":true,"map_id":"test-map","map_name":"\\u767e\\u4eba\\u6d77\\u6218\\u5927\\u4e71\\u6597","is_se_mode":true,"edit_mode":true,"in_game_runtime":false,"editor_state":"idle"}')
   os.exit(0)
 elseif cmd == "map" then
@@ -571,12 +711,43 @@ end
 local h = assert(io.open(file, "rb"))
 local body = h:read("*a")
 h:close()
-local mode = body:match('MaterialParam%.New, plan, "([^"]+)",')
-if logPath then
-  local f = assert(io.open(logPath, "a"))
-  f:write(tostring(mode), "\n")
-  f:close()
+if body:find("fog_count=", 1, true) then
+  log_line("fog:" .. tostring(instance))
+  print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"' .. fogState .. '"}')
+  os.exit(0)
 end
+if body:find("local run = (function()", 1, true) then
+  local m1mode = body:match('return run%(editor,.-, "([^"]+)", %[%[')
+  log_line("m1:" .. tostring(m1mode) .. ":" .. tostring(instance))
+  if m1mode == "roots" then
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"Folder|sea_visual_layer"}')
+  elseif m1mode == "prefabs" then
+    local p = {}
+    for i = 1, 92 do p[i] = "map://p" .. i .. "|p" .. i end
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"' .. table.concat(p, "~") .. '"}')
+  elseif m1mode == "poses" then
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"island|0,0,0"}')
+  elseif m1mode and m1mode:match("^objects%d+$") then
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"1~Folder|sea_visual_layer"}')
+  else
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"check_ok"}')
+  end
+  os.exit(0)
+end
+if body:find("scene.check(", 1, true) or body:find("scene.inspect(", 1, true) then
+  local m3mode = body:match('local requireStatic = "([^"]+)"')
+  log_line("m3:" .. tostring(m3mode) .. ":" .. tostring(instance))
+  if m3mode == "Sites" then
+    local s = {}
+    for i = 1, 7 do s[i] = "s" .. i .. "|owned" end
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"' .. table.concat(s, "~") .. '"}')
+  else
+    print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"m3_ok"}')
+  end
+  os.exit(0)
+end
+local mode = body:match('MaterialParam%.New, plan, "([^"]+)",')
+log_line("visual:" .. tostring(mode) .. ":" .. tostring(instance))
 print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"result":"mode=' .. tostring(mode) .. '|ok=true"}')
 ]=])
       local cli = dir .. "/editor.cmd"
@@ -585,6 +756,7 @@ print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"re
       local log = dir .. "/calls.log"
       local env = { EGGY_WORKSPACE = workspace, VL_FAKE_LOG = log }
 
+      -- 1) 缺省 Plan 零写入
       local code, output = seam.capture({
         argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
           "-OutDir", out, "-CliPath", cli },
@@ -592,8 +764,33 @@ print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"re
         env = env,
       })
       assert.are.equal(0, code, output)
-      assert.matches("Plan", fs.slurp(log) or "", 1, true)
+      assert.matches("visual:Plan:", fs.slurp(log) or "", 1, true)
 
+      -- 2) -Action Apply 省略 -Apply 强制退化为只读 Plan
+      os.remove(log)
+      local codeNoApply, outNoApply = seam.capture({
+        argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
+          "-Action", "Apply", "-OutDir", out, "-CliPath", cli },
+        cwd = fs.repo_root(),
+        env = env,
+      })
+      assert.are.equal(0, codeNoApply, outNoApply)
+      assert.matches("visual:Plan:", fs.slurp(log) or "", 1, true)
+      assert.is_nil((fs.slurp(log) or ""):find("visual:Apply:", 1, true))
+
+      -- 3) -Rollback -AllowDelete 省略 -Apply 退化为只读 RollbackPlan 绝不写入
+      os.remove(log)
+      local codeRbNoApply, outRbNoApply = seam.capture({
+        argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
+          "-Rollback", "-AllowDelete", "-OutDir", out, "-CliPath", cli },
+        cwd = fs.repo_root(),
+        env = env,
+      })
+      assert.are.equal(0, codeRbNoApply, outRbNoApply)
+      assert.matches("visual:RollbackPlan:", fs.slurp(log) or "", 1, true)
+      assert.is_nil((fs.slurp(log) or ""):find("visual:Rollback:", 1, true))
+
+      -- 4) -Action Rollback -Apply 缺 -AllowDelete 被拒绝
       os.remove(log)
       local rbCode, rbOutput = seam.capture({
         argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
@@ -603,6 +800,37 @@ print('{"success":true,"execution_mode":"sync_eval","result_truncated":false,"re
       })
       assert.not_equal(0, rbCode, rbOutput)
       assert.matches("AllowDelete", rbOutput, 1, true)
+
+      -- 5) Snapshot + Verify 透传自定义 -EditorInstance，且 fogState 漂移导致 Verify 失败
+      os.remove(log)
+      local snapCode, snapOut = seam.capture({
+        argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
+          "-Action", "Snapshot", "-EditorInstance", "19858", "-OutDir", out, "-CliPath", cli },
+        cwd = fs.repo_root(),
+        env = env,
+      })
+      assert.are.equal(0, snapCode, snapOut)
+      local snapLog = fs.slurp(log) or ""
+      assert.matches("m1:check:19858", snapLog, 1, true)
+      assert.matches("m3:Check:19858", snapLog, 1, true)
+
+      local verifyOkCode, verifyOkOut = seam.capture({
+        argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
+          "-Action", "Verify", "-EditorInstance", "19858", "-OutDir", out, "-CliPath", cli },
+        cwd = fs.repo_root(),
+        env = env,
+      })
+      assert.are.equal(0, verifyOkCode, verifyOkOut)
+      assert.matches("fogState=0", verifyOkOut, 1, true)
+
+      local verifyFailCode, verifyFailOut = seam.capture({
+        argv = { "pwsh", "-NoProfile", "-File", "tools/e2e/m3_visual_layer.ps1",
+          "-Action", "Verify", "-EditorInstance", "19858", "-OutDir", out, "-CliPath", cli },
+        cwd = fs.repo_root(),
+        env = { EGGY_WORKSPACE = workspace, VL_FAKE_LOG = log, VL_FAKE_FOG = "fog_count=0" },
+      })
+      assert.not_equal(0, verifyFailCode, verifyFailOut)
+      assert.matches("fogState", verifyFailOut, 1, true)
     end)
     fs.rmrf(dir)
     assert.is_true(ok, tostring(err))

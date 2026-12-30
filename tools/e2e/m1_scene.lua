@@ -1,5 +1,93 @@
 -- 由 m1_scene.ps1 向当前地图编辑态注入配置。每批重新按父级和名称查找，重开后无需沿用 UnitID。
-return function(editor, vector, quaternion, scene, assets, mode, restore, owned, color3, materialParam, m3)
+-- 水体、深海床与浅滩契约置顶导出，作为 m1_scene 与 m3_visual_layer 的单一真源。
+local WATER_CONTRACT = {
+  waterName = "绕岛试航水面",
+  meshId = "official://mesh/250173",
+  skinId = "official://skin/250173_12",
+  skinUnitName = "水体材质",
+  surfaceOffsetY = 0.005,
+  depth = 4,
+  visualMargin = 500, -- 每边纯视觉外海延伸目标 500 m，受 SE 单轴 Scale 硬上限 1000 m 钳位（覆盖 ±500 m，不改 sea_map 逻辑边界）。
+  maxRenderScale = 1000,
+  alpha = 1,
+  castShadow = false,
+  colors = {
+    { 10, 56, 98 },
+    { 26, 118, 142 },
+    { 96, 138, 182 },
+    { 178, 206, 228 },
+  },
+  materialParam = {
+    MaterialDepthScale = 0.44,
+    MaterialDepthContrast = 0.42,
+    MaterialOpacityMax = 0.88,
+    MaterialRippleDensity = 0.55,
+    MaterialReflectStrength = 0.42,
+    MaterialReflectScope = 0.48,
+    MaterialWaveLightScale = 0.90,
+    MaterialWaveLightDensity = 0.28,
+    MaterialWaveLightScope = 0.36,
+    MaterialFoamWidth = 0.85,
+    MaterialFoamStep = 0.72,
+    MaterialFoamStrength = 0.42,
+    MaterialFoamSpeed = 2.0,
+    MaterialFoamEmis = 0.04,
+    MaterialEdgeWeaken = 0.65,
+    MaterialEdgeWidth = 0.58,
+    MaterialSFoamType = 0.0,
+    MaterialSFoamBrightness = 0.0,
+    MaterialSFoamContrast = 0.0,
+    MaterialSFoamTiling = 1.0,
+    MaterialEnableTiling = true,
+    MaterialEnableRipples = false,
+  },
+  -- 覆盖全部 16 项 Water-B 规格数值参数与 2 项布尔开关（零漏检）。
+  materialCheckKeys = {
+    "MaterialDepthScale",
+    "MaterialDepthContrast",
+    "MaterialOpacityMax",
+    "MaterialRippleDensity",
+    "MaterialReflectStrength",
+    "MaterialReflectScope",
+    "MaterialWaveLightScale",
+    "MaterialWaveLightDensity",
+    "MaterialWaveLightScope",
+    "MaterialFoamWidth",
+    "MaterialFoamStep",
+    "MaterialFoamStrength",
+    "MaterialFoamSpeed",
+    "MaterialFoamEmis",
+    "MaterialEdgeWeaken",
+    "MaterialEdgeWidth",
+    "MaterialEnableTiling",
+    "MaterialEnableRipples",
+  },
+}
+local SEA_ENV_FOLDER = "sea_environment"
+local SEA_ENV_SEABED = {
+  name = "seabed_deep",
+  meshId = "official://mesh/20201038",
+  skinId = "official://skin/20201038_0",
+  margin = 20,
+  y = -4.3,
+  thickness = 0.5,
+  color = { 8, 24, 42 },
+}
+local SEA_ENV_SHOAL_MESH = "official://mesh/59275"
+local SEA_ENV_SHOAL_SKIN = "official://skin/59275_0"
+local SEA_ENV_SHOAL_COLORS = {
+  island = { 118, 134, 126 },
+  harbor = { 110, 126, 120 },
+}
+local SEA_ENV_SHOALS = {
+  { name = "shoal_island_ag5", pos = { 150, -3.9, 150 }, scale = { 14.667, 2.067, 14.667 }, color = SEA_ENV_SHOAL_COLORS.island },
+  { name = "shoal_harbor_1", pos = { 187.5, -3.9, 27 }, scale = { 10.0, 2.033, 10.0 }, color = SEA_ENV_SHOAL_COLORS.harbor },
+  { name = "shoal_harbor_2", pos = { 214.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = SEA_ENV_SHOAL_COLORS.harbor },
+  { name = "shoal_harbor_3", pos = { 187.5, -3.9, -27 }, scale = { 10.0, 2.033, 10.0 }, color = SEA_ENV_SHOAL_COLORS.harbor },
+  { name = "shoal_harbor_4", pos = { 160.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = SEA_ENV_SHOAL_COLORS.harbor },
+}
+
+local function run(editor, vector, quaternion, scene, assets, mode, restore, owned, color3, materialParam, m3)
   local world = editor:GetService("World")
   local layout = m3 and m3.sample_layout(world)
   local service = editor:GetService("PrefabService")
@@ -13,80 +101,6 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
     FilmicTonemapEnabled = true,
     Intensity = 1.60,
     AmbientIntensity = 0.35,
-  }
-  local WATER_CONTRACT = {
-    meshId = "official://mesh/250173",
-    skinId = "official://skin/250173_12",
-    skinUnitName = "水体材质",
-    surfaceOffsetY = 0.005,
-    depth = 4,
-    visualMargin = 500, -- 每边纯视觉外海延伸目标 500 m，受 SE 单轴 Scale 硬上限 1000 m 钳位（覆盖 ±500 m，不改 sea_map 逻辑边界）。
-    maxRenderScale = 1000,
-    alpha = 1,
-    castShadow = false,
-    colors = {
-      { 10, 56, 98 },
-      { 26, 118, 142 },
-      { 96, 138, 182 },
-      { 178, 206, 228 },
-    },
-    materialParam = {
-      MaterialDepthScale = 0.44,
-      MaterialDepthContrast = 0.42,
-      MaterialOpacityMax = 0.88,
-      MaterialRippleDensity = 0.55,
-      MaterialReflectStrength = 0.42,
-      MaterialReflectScope = 0.48,
-      MaterialWaveLightScale = 0.90,
-      MaterialWaveLightDensity = 0.28,
-      MaterialWaveLightScope = 0.36,
-      MaterialFoamWidth = 0.85,
-      MaterialFoamStep = 0.72,
-      MaterialFoamStrength = 0.42,
-      MaterialFoamSpeed = 2.0,
-      MaterialFoamEmis = 0.04,
-      MaterialEdgeWeaken = 0.65,
-      MaterialEdgeWidth = 0.58,
-      MaterialSFoamType = 0.0,
-      MaterialSFoamBrightness = 0.0,
-      MaterialSFoamContrast = 0.0,
-      MaterialSFoamTiling = 1.0,
-      MaterialEnableTiling = true,
-      MaterialEnableRipples = false,
-    },
-    materialCheckKeys = {
-      "MaterialDepthScale",
-      "MaterialDepthContrast",
-      "MaterialOpacityMax",
-      "MaterialRippleDensity",
-      "MaterialReflectStrength",
-      "MaterialWaveLightScale",
-      "MaterialWaveLightDensity",
-      "MaterialWaveLightScope",
-      "MaterialFoamWidth",
-      "MaterialFoamStep",
-      "MaterialFoamStrength",
-      "MaterialEnableTiling",
-    },
-  }
-  local SEA_ENV_FOLDER = "sea_environment"
-  local SEA_ENV_SEABED = {
-    name = "seabed_deep",
-    meshId = "official://mesh/20201038",
-    skinId = "official://skin/20201038_0",
-    margin = 20,
-    y = -4.3,
-    thickness = 0.5,
-    color = { 8, 24, 42 },
-  }
-  local SEA_ENV_SHOAL_MESH = "official://mesh/59275"
-  local SEA_ENV_SHOAL_SKIN = "official://skin/59275_0"
-  local SEA_ENV_SHOALS = {
-    { name = "shoal_island_ag5", pos = { 150, -3.9, 150 }, scale = { 14.667, 2.067, 14.667 }, color = { 118, 134, 126 } },
-    { name = "shoal_harbor_1", pos = { 187.5, -3.9, 27 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
-    { name = "shoal_harbor_2", pos = { 214.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
-    { name = "shoal_harbor_3", pos = { 187.5, -3.9, -27 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
-    { name = "shoal_harbor_4", pos = { 160.5, -3.9, 0 }, scale = { 10.0, 2.033, 10.0 }, color = { 110, 126, 120 } },
   }
   local makeColor = color3 or function(r, g, b) return { r = r / 255, g = g / 255, b = b / 255 } end
   local makeMaterialParam = materialParam or function() return {} end
@@ -708,3 +722,15 @@ return function(editor, vector, quaternion, scene, assets, mode, restore, owned,
   table.sort(rows)
   return table.concat(rows, "~")
 end
+
+return setmetatable({
+  WATER_CONTRACT = WATER_CONTRACT,
+  SEA_ENV_SEABED = SEA_ENV_SEABED,
+  SEA_ENV_SHOAL_COLORS = SEA_ENV_SHOAL_COLORS,
+  SEA_ENV_SHOALS = SEA_ENV_SHOALS,
+  run = run,
+}, {
+  __call = function(_, ...)
+    return run(...)
+  end,
+})

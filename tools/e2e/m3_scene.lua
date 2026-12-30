@@ -531,21 +531,26 @@ local function static_targets(world, plan)
     assert_visual_layer_name(unit.Name, path)
     local kind = unit:GetUnitType()
     assert(kind ~= "SpawnLocationUnit", "视觉层禁止包含出生点 " .. path)
-    if kind == "RenderUnit" then
+    -- ADR-0009：独立视觉层仅允许 Folder、纯渲染 RenderUnit 及伴随 SkinUnit，禁止 WorldUnit 等其他节点。
+    if kind == "Folder" then
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
+      end
+    elseif kind == "RenderUnit" then
       for _, key in ipairs(RENDER_FORBIDDEN_FIELDS) do
         assert(unit:GetProperty(key) == nil, path .. " 非纯渲染 " .. key)
       end
       assert(unit:GetProperty("CastShadow") == false, path .. " CastShadow 未关闭")
       add("visual_layer", unit, path)
-    elseif kind == "WorldUnit" then
-      assert(unit.Name ~= "大地板", "视觉层禁止包含大地板 " .. path)
-      for _, key in ipairs({ "PhysicsActive", "CanCollide", "CanQuery", "CanTouch", "CastShadow" }) do
-        assert(unit:GetProperty(key) == false, path .. " 视觉件开关未关闭 " .. key)
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
       end
-      add("visual_layer", unit, path)
-    end
-    for _, child in ipairs(unit:GetChildren()) do
-      visit_visual_layer(child, path .. "/" .. child.Name)
+    elseif kind == "SkinUnit" then
+      for _, child in ipairs(unit:GetChildren()) do
+        visit_visual_layer(child, path .. "/" .. child.Name)
+      end
+    else
+      error("视觉层包含非法节点类型 " .. path .. " " .. kind)
     end
   end
   local function visit(unit, path, inSite)
@@ -741,8 +746,8 @@ function scene.static_optimize(world, plan, mode)
     return string.format("|visual_layer=%d/%d", current, visualLayerTotal)
   end
 
-  local function assert_visual_ready(currentVisual, currentLayer)
-    assert(currentVisual == #targets.visual, "第一阶段未完成 " .. currentVisual .. "/" .. #targets.visual)
+  local function assert_visual_ready(currentVisual, currentLayer, visualPrefix)
+    assert(currentVisual == #targets.visual, (visualPrefix or "第一阶段未完成 ") .. currentVisual .. "/" .. #targets.visual)
     guard_visual_skins(targets.visual)
     if visualLayerTotal > 0 then
       assert(currentLayer == visualLayerTotal, "视觉层未完成 " .. currentLayer .. "/" .. visualLayerTotal)
@@ -799,12 +804,7 @@ function scene.static_optimize(world, plan, mode)
       return { string.format("Visual|targets=%d|written=%d|skins=%d|static=%d|obstacles=%d|spawn_query=%d|floor_static=%s%s",
         #targets.visual, written, skins, visual, obstacles, queries, floor_static, suffix) }
     end
-    assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
-    guard_visual_skins(targets.visual)
-    if visualLayerTotal > 0 then
-      assert(visualLayer == visualLayerTotal, "视觉层未完成 " .. visualLayer .. "/" .. visualLayerTotal)
-      guard_visual_skins(targets.visual_layer)
-    end
+    assert_visual_ready(visual, visualLayer, "须先完成第一阶段 ")
     guard_spawns(targets.spawns, true)
     local written = write_static(targets.obstacles, true)
     guard_spawns(targets.spawns, false)
@@ -828,14 +828,7 @@ function scene.static_optimize(world, plan, mode)
         #targets.visual, visual, obstacles, queries, floor_static, vl_ratio_suffix(visualLayer)) }
     end
     assert(obstacles == 0, "须先回退第二阶段")
-    local cleared = 0
-    for _, entry in ipairs(targets.visual) do
-      if static_value(entry.unit) then cleared = cleared + 1 end
-    end
-    local vlCleared = 0
-    for _, entry in ipairs(targets.visual_layer) do
-      if static_value(entry.unit) then vlCleared = vlCleared + 1 end
-    end
+    local cleared, vlCleared = visual, visualLayer
     for _, entry in ipairs(targets.visual) do clear_visual_tree(entry.unit) end
     for _, entry in ipairs(targets.visual_layer) do clear_visual_tree(entry.unit) end
     visual = static_count(targets.visual)
@@ -848,17 +841,12 @@ function scene.static_optimize(world, plan, mode)
       #targets.visual, cleared, visual, obstacles, queries, floor_static, suffix) }
   end
   if action == "Check" then
-    assert(visual == #targets.visual and visualLayer == visualLayerTotal and obstacles == #targets.obstacles,
-      "全阶段状态不符")
-    guard_visual_skins(targets.visual)
-    guard_visual_skins(targets.visual_layer)
+    assert_visual_ready(visual, visualLayer)
+    assert(obstacles == #targets.obstacles, "全阶段状态不符")
     return { string.format("Obstacles|targets=%d|static=%d|visual=%d|spawn_query=%d|floor_static=%s%s",
       #targets.obstacles, obstacles, visual, queries, floor_static, vl_ratio_suffix(visualLayer)) }
   end
-  assert(visual == #targets.visual, "须先完成第一阶段 " .. visual .. "/" .. #targets.visual)
-  if visualLayerTotal > 0 then
-    assert(visualLayer == visualLayerTotal, "视觉层未完成 " .. visualLayer .. "/" .. visualLayerTotal)
-  end
+  assert_visual_ready(visual, visualLayer, "须先完成第一阶段 ")
   local cleared = write_static(targets.obstacles, false)
   visual = static_count(targets.visual)
   visualLayer = static_count(targets.visual_layer)
