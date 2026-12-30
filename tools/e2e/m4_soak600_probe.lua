@@ -1094,6 +1094,13 @@ end
 
 function probe.start()
   assert(not batch and not stopped, "M4 soak 已启动")
+  -- 关测模式下主入口 botRunner 默认 autoAutonomous=true，会自行拉起 bot_auto_1 并攻击名册机器人。
+  -- 先停用并销毁它，保证 100+10 名册机器人是场上唯一的本地机器人来源。
+  if main.botRunner and type(main.botRunner.stop) == "function" then
+    main.botRunner.autoAutonomous = false
+    main.botRunner.autoDrill = false
+    main.botRunner:stop()
+  end
   local runner = runnerLib.new(main, { testEnabled = true, logRosterOnChange = false })
   assert(runner.enabled, runner.gateReason or "bot_runner_disabled")
   local release = registry.open_bot_slots(reg, 110)
