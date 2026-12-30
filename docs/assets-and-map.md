@@ -234,6 +234,31 @@ pwsh -NoProfile -File tools/e2e/m3_scene.ps1 -Action Verify -OutDir 'D:/path/to/
 
 从已保存的一岛一港样板首次扩建时，先用 `-Action Before` 盘点。各批沿用同一 `-OutDir`，逐站执行 `-Action Place -Site island_center -Apply`（替换为计划中缺失的站点），复跑时按归属补齐缺件。清场后执行 `-Action Check` 和 `-Action Snapshot`，确认原物一致，再保存、核对 `dirty=false`、重开同一草稿并执行 `-Action Verify`。
 
+### M3 视觉层静态布景与双桶静态优化回执（#126）
+
+2026-12-30，在绑定草稿完成 #106 修订与两阶段静态优化的基线上（`16` 根、`2,142` 对象，含 #108 的 16 块浅滩），经幂等脚本 [m3_visual_layer.ps1](../tools/e2e/m3_visual_layer.ps1) 完成五岛四港视觉层静态布景并执行保存重开核查与双桶回读（详见 [m3-scene-receipt.json](m3-scene-receipt.json) 的 `visualLayer` 段）。
+
+| 核对范围 | 视觉层前（含 #108） | 施工并保存前 | 保存重开后 | 重开差异 |
+| --- | ---: | ---: | ---: | ---: |
+| 场景根 | 16 | 17 | 17 | 0 |
+| 全图对象（含重名项） | 2,142 | 2,730 | 2,730 | 0 |
+| 预设 URI 和名称（本单零新增） | 133 | 133 | 133 | 0 |
+| 原物位姿 | 31 | 31 | 31 | 0 |
+| M1 样板检查 | 26 | 26 | 26 | 0 |
+| M3 全量几何与双桶静态检查 | 114 | 114 | 114 | 0 |
+
+- **唯一独立容器 `World/sea_visual_layer`**：顶层仅新增 1 个 `Folder`（挂 `VisualLayerOwner="sea_visual_layer"`、`VisualLayerSchema="v1"`、`VisualLayerBatch="v1"`），下设 `harbor_markers`（352 `RenderUnit`：32 根灯柱含四港 `CB_accent` 方位副色小旗与顶环 + 16 道门顶双层细光带 + 16 礁 `D2_scaled` 港岸）、`island_landmarks`（5 `RenderUnit`：中央岛 `17.5 m` `32°` 海蚀石拱）与 `sea_boundaries`（136 `RenderUnit`：34 枚 `2.7 m × 1.5 m` 红白航海浮标），全子树共 95 容器 + 493 叶 `RenderUnit` = 588 对象。全部为无碰撞纯静态件（`CastShadow=false`、`IsStaticOptimization=true`、无物理/查询/触碰字段），连续二次 `-Apply` 零漂移（`created=0 / updated=0 / removed=0`）。
+- **海面 `Water-B`、21 块柔浅滩与 SE 单轴 Scale 硬上限**：`绕岛试航水面` 与 `seabed_deep` 外海延伸实测受 SE 引擎单个 `RenderUnit` 单轴 `Scale` 硬上限 `1000 m` 钳位，落盘并回读为 `(1000, 4, 1000)` 与 `(1000, 0.5, 1000)`（覆盖 `±500 m`，较逻辑可航行海域 `[-300, 300] × [-262.5, 262.5]` 东西外扩 `200 m`、南北外扩 `237.5 m`，`common/domain/sea_map.lua` 逻辑边界零改动）；21 块浅滩几何零改动，仅调柔和低饱和色（5 岛 `RGB(118,134,126)`、16 港礁 `RGB(110,126,120)`）；16 道门墙关闭 `CastShadow`；五岛宝箱正南 20 株碎花草仅设 `ModelVisible=false` + `CastShadow=false`（不删节点，保留 `IsStaticOptimization=true` 与 `AG5` 84 后代）。
+- **编辑态 `Lighting/Fog` 持久化实测结论**：编辑态在 `Lighting` 下创建 `sea_atmospheric_fog`（`Enabled=true`、`AtmosphericColor=RGBA(182,212,234,255)`、`Brightness=1.0`、`Density=6.0`、`Start=150.0`、`End=480.0`、`HeightFogDensity=0.0`），**保存并重开绑定地图后 100% 持久化**（重开回读 `fog_count=1` 全部参数一致），进入试玩运行态后 #125 客户端 `sea_fog_fallback` 直接命中 `reused` 原样复用。
+- **双桶静态优化契约**：[m3_scene.lua](../tools/e2e/m3_scene.lua) 升级为双桶逐件回读，重开后复查 `All|visual=394|obstacles=649|spawns=2|spawn_query=0|floor_static=false|visual_layer=493/493` 全绿（核心桶 394 + 649 + 黑名单 2 出生点保持不变，扩展视觉桶 493 叶件及伴随皮肤全量静态化）。
+
+```powershell
+$env:EGGY_WORKSPACE = 'D:/path/to/LuaSource_<你的地图名>'
+pwsh -NoProfile -File tools/e2e/m3_visual_layer.ps1 -EditorInstance 百人海战大乱斗
+pwsh -NoProfile -File tools/e2e/m3_visual_layer.ps1 -Check -EditorInstance 百人海战大乱斗
+pwsh -NoProfile -File tools/e2e/m3_scene.ps1 -Action Check
+```
+
 ### 四港分流
 
 首次入场、正式重进与复活共用四港，短时重连沿用原船。服务端先筛选存在合法空位的港口，再按港内舰船数加已预留数从少到多分配，同数轮换。分配时按实际船体与朝向预留水面，避开门线、转弯航道、已有船与其他预留，建船成功转占用，失败或离场立即释放。四港全满时按到达顺序等待，已结算复活沿用新出船编号，实际出船后起算护盾。扩建五岛四港后须完成以下验收项。
