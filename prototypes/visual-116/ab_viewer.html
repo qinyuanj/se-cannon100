@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>#116 东港力场门与港岸语义分化 A/B 审图拍板（附 #118 标定初览）</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #121c2e; --panel2: #18253d; --border: #263654;
+    --text: #e6eefb; --muted: #93a7c6; --accent: #38bdf8; --gold: #f5b942;
+    --ok: #34d399; --warn: #fb923c; --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); background: linear-gradient(180deg,#111b2e,#0d1526); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .2px; }
+  header .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); }
+  .badge.ok { border-color: rgba(52,211,153,.4); color: var(--ok); }
+  .badge.gold { border-color: rgba(245,185,66,.45); color: var(--gold); }
+  nav.tabs { display: flex; gap: 6px; padding: 10px 24px; background: #0e1729; border-bottom: 1px solid var(--border); overflow-x: auto; position: sticky; top: 0; z-index: 20; }
+  nav.tabs button { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; white-space: nowrap; transition: .15s; }
+  nav.tabs button:hover { color: var(--text); background: var(--panel); }
+  nav.tabs button.active { background: var(--panel2); color: var(--accent); border-color: rgba(56,189,248,.45); font-weight: 600; }
+  main { max-width: 1520px; margin: 0 auto; padding: 18px 24px 110px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; }
+  .grp { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .grp label { font-size: 12px; color: var(--muted); margin-right: 4px; }
+  .pill { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 6px 11px; border-radius: 7px; font-size: 12px; cursor: pointer; transition: .12s; }
+  .pill:hover { border-color: var(--accent); }
+  .pill.active { background: rgba(56,189,248,.18); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .pill.rec::after { content: " ★推荐"; color: var(--gold); font-weight: 600; }
+  .pill.bad { border-color: rgba(248,113,113,.35); color: #fecaca; }
+  .note { background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.28); border-radius: 9px; padding: 10px 14px; font-size: 13px; line-height: 1.55; margin-bottom: 14px; color: #dbeafe; }
+  .note.warn { background: rgba(251,146,60,.09); border-color: rgba(251,146,60,.35); color: #ffedd5; }
+  .grid { display: grid; gap: 14px; }
+  .grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
+  .grid.cols-3 { grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+  .card.rec { border-color: rgba(245,185,66,.55); box-shadow: 0 0 0 1px rgba(245,185,66,.2) inset; }
+  .card-hd { padding: 9px 13px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--panel2); }
+  .card-hd strong { font-size: 13px; }
+  .card-hd span { font-size: 11px; color: var(--muted); }
+  .img-wrap { position: relative; background: #050912; cursor: zoom-in; aspect-ratio: 16/9; overflow: hidden; }
+  .img-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .card-ft { padding: 9px 13px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  /* Slider compare */
+  .slider-box { position: relative; width: 100%; max-width: 1160px; margin: 0 auto; aspect-ratio: 16/9; background: #050912; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; user-select: none; }
+  .slider-box img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .slider-top { position: absolute; inset: 0; overflow: hidden; }
+  .slider-line { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--gold); box-shadow: 0 0 8px rgba(0,0,0,.9); pointer-events: none; }
+  .slider-knob { position: absolute; top: 50%; transform: translate(-50%,-50%); width: 34px; height: 34px; border-radius: 50%; background: var(--gold); color: #111; font-weight: 800; display: grid; place-items: center; font-size: 13px; pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,.6); }
+  .slider-tag { position: absolute; top: 10px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; background: rgba(11,18,32,.82); border: 1px solid var(--border); pointer-events: none; }
+  .slider-tag.left { left: 10px; }
+  .slider-tag.right { right: 10px; }
+  .swatches { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 14px; }
+  .swatch { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); font-size: 12px; }
+  .swatch i { width: 18px; height: 18px; border-radius: 5px; display: inline-block; border: 1px solid rgba(255,255,255,.35); }
+  .audit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 11px 14px; }
+  .kpi .v { font-size: 19px; font-weight: 700; color: var(--ok); }
+  .kpi .k { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  /* Decision bar */
+  .dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: rgba(11,18,32,.96); backdrop-filter: blur(8px); border-top: 1px solid var(--border); padding: 10px 24px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+  .dock .picks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+  .dock select { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+  .dock button.copy { background: var(--accent); color: #06131f; border: 0; border-radius: 7px; padding: 7px 14px; font-weight: 700; font-size: 12px; cursor: pointer; }
+  .dock button.copy:hover { filter: brightness(1.1); }
+  /* Lightbox */
+  .lb { position: fixed; inset: 0; background: rgba(4,7,14,.92); z-index: 100; display: none; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }
+  .lb.open { display: flex; }
+  .lb img { max-width: 96vw; max-height: 84vh; border-radius: 8px; border: 1px solid var(--border); }
+  .lb .cap { margin-top: 10px; font-size: 13px; color: var(--text); text-align: center; }
+  .lb .close { position: absolute; top: 14px; right: 18px; background: var(--panel2); color: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>#116 东港力场门俯视补强与港岸语义分化 A/B 审图拍板</h1>
+    <div class="sub">Wayfinder #112 前沿离线审图 · 基于 #115 定案 Water-B 海面 · 1280×720 实机原图（附 #118 造型标定初览）</div>
+  </div>
+  <div class="badges">
+    <span class="badge ok">87 张原图已落盘</span>
+    <span class="badge ok">harbor_east = 8 子节点</span>
+    <span class="badge ok">88/88 IsStaticOptimization=true</span>
+    <span class="badge gold">已无痕回滚 · 零触碰编辑器</span>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs"></nav>
+<main id="app"></main>
+
+<div class="dock">
+  <div class="picks">
+    <strong style="color:var(--gold)">#116 拍板速选：</strong>
+    <label>门墙黑带
+      <select id="d-shadow">
+        <option value="G1_noshadow (16道50258 CastShadow=false, ModelAlpha=1.0)" selected>G1 关阴影（推荐）</option>
+        <option value="G2_tuned (CastShadow=false + ModelAlpha=0.72)">G2 关阴影+降透明</option>
+        <option value="G0_base (保持现状)">G0 保持现状</option>
+      </select>
+    </label>
+    <label>门柱与光带
+      <select id="d-gate">
+        <option value="S2_balanced (56709宽1.2m顶4.5m + 55709油灯 + 双层浅青门顶细光带, 淘汰4174/286)" selected>S2 均衡（推荐）</option>
+        <option value="S1_compact (紧凑矮柱)">S1 紧凑</option>
+        <option value="S3_prominent (高大粗柱)">S3 突出</option>
+      </select>
+    </label>
+    <label>灯柱前后偏移
+      <select id="d-offset">
+        <option value="沿门线居中/微外偏0m（避免门外视角被水幕叠白）" selected>对齐门线居中（修叠白）</option>
+        <option value="保持原型港内偏0.65m">保持港内偏 0.65m</option>
+      </select>
+    </label>
+    <label>港岸密度
+      <select id="d-shore">
+        <option value="D2_standard (每礁10件纯静态木桩/矮灯/板条箱/木桶)" selected>D2 标准（推荐）</option>
+        <option value="D1_minimal (每礁5件极简)">D1 极简</option>
+        <option value="D0_none (不加港岸布景)">D0 不加</option>
+        <option value="D3_dense (每礁21件密集)">D3 密集</option>
+      </select>
+    </label>
+    <label>四港副色
+      <select id="d-color">
+        <option value="CB_accent (青门不变，灯柱顶环+小旗<10%做四港低冲突方位编码)" selected>CB 方位副色（推荐）</option>
+        <option value="CA_unified (四港统一青门暖白灯)">CA 四港统一</option>
+      </select>
+    </label>
+  </div>
+  <button class="copy" id="copyBtn">复制 #116 拍板文本</button>
+</div>
+
+<div class="lb" id="lb">
+  <button class="close" id="lbClose">关闭 (ESC)</button>
+  <img id="lbImg" src="" alt="" />
+  <div class="cap" id="lbCap"></div>
+</div>
+
+<script>
+const SECTIONS = [
+  {
+    id: "shadow", title: "① 门墙黑带消除", mode: "compare",
+    note: "<strong>实机锁定根因：</strong>现状 16 道 <code>50258</code> 门墙默认 <code>CastShadow=true</code>，主光源斜照在深水 2.0 水面上直接投出锐利黑带并切黑沙滩。切至 <strong>G1_noshadow（推荐）</strong> 100% 根治黑带且零契约改动；<code>G2_tuned</code> 改 <code>ModelAlpha=0.72</code> 对自定义水幕 Shader 无明显收益。",
+    cams: [
+      { id: "cam2_gate_out_in", label: "机位② 门外 12m 望港内（最明显）" },
+      { id: "cam4_gate_close", label: "近景斜视门墙与沙滩" },
+      { id: "cam1_berth", label: "机位① 东港泊位望西北门" },
+      { id: "cam3_overview", label: "东港总览高俯视" }
+    ],
+    variants: [
+      { id: "G0_base", label: "G0 现状基线 (CastShadow=true)", rec: false, desc: "门外深水出现明显黑色矩形带状阴影，压黑礁岛白沙岸沿。" },
+      { id: "G1_noshadow", label: "G1 关阴影 (CastShadow=false)", rec: true, desc: "水面黑带 100% 消除，焦散与柔浅滩通透，零改动位姿与契约。" },
+      { id: "G2_tuned", label: "G2 关阴影+ModelAlpha=0.72", rec: false, desc: "与 G1 观感几乎一致，无需额外调整 ModelAlpha。" }
+    ],
+    path: (v, c) => `shots/116/01_shadow_${v}_${c}.png`,
+    defaultPair: ["G0_base", "G1_noshadow"]
+  },
+  {
+    id: "gate", title: "② 门柱与门顶细光带", mode: "compare",
+    note: "<strong>门柱 + 细光带尺度 A/B：</strong>全部挂于 <code>sea_visual_layer/proto_ab</code>，柱间内缘净宽 <code>23.60 m</code>（高于物理门宽 <code>22.80/20.12 m</code> 与双船需求 <code>12.65 m</code>），预留 <code>#108</code> 端头 <code>2 m</code> 锚固空间。<strong>推荐 S2_balanced</strong>（暖棕木柱 4.5m + 油灯总高 5.5m + 双层浅青门顶细光带）；<code>effect/4174</code>（科技黑蓝方框）与 <code>286</code>（海星漩涡）实拍明确淘汰。",
+    cams: [
+      { id: "cam1_berth", label: "机位① 东港泊位" },
+      { id: "cam2_gate_out_in", label: "机位② 门外 12m" },
+      { id: "cam3_overview", label: "东港总览高俯视" },
+      { id: "tri_front", label: "1×1×1m 尺·正面" },
+      { id: "tri_side", label: "1×1×1m 尺·侧视(#108锚固)" },
+      { id: "tri_top", label: "1×1×1m 尺·俯视" }
+    ],
+    variants: [
+      { id: "S1", label: "S1 紧凑 (高4.2m)", rec: false, desc: "偏矮小，高俯视下存在感偏弱。" },
+      { id: "S2", label: "S2 均衡 (高5.5m+双层细光带)", rec: true, desc: "黄金比例，暖木柱+金铜油灯+浅青门顶框，泊位与总览皆 1 秒辨识。" },
+      { id: "S3", label: "S3 突出 (高7.2m)", rec: false, desc: "高出 6.4m 门墙，柱径偏粗略显厚重。" },
+      { id: "S3_fx4174", label: "淘汰: effect/4174", rec: false, bad: true, desc: "不透明深蓝科幻方框遮挡门洞视线，画风严重割裂。" },
+      { id: "S3_fx286", label: "淘汰: effect/286", rec: false, bad: true, desc: "圆形海星漩涡特效，不适配 25.46m 狭长港门。" }
+    ],
+    path: (v, c) => `shots/116/02_gate_${v}_${c}.png`,
+    defaultPair: ["S2", "S3_fx4174"]
+  },
+  {
+    id: "shore", title: "③ 港岸语义分化密度", mode: "compare",
+    note: "<strong>港岸礁岛 vs 野外宝箱岛：</strong>面向港心岸脚摆放纯静态无碰撞 <code>RenderUnit</code>（木桩 <code>57068/57069</code>、矮柱油灯、板条箱 <code>57189</code>、地灯 <code>7000091</code>、橡木桶 <code>55078</code>）。<strong>推荐 D2_standard</strong>（每礁 2 组 10 件），对比右侧野外宝箱岛参照图可 1 秒辨识港口语义；<code>D3</code> 连续排桩呈栅栏感淘汰。",
+    cams: [
+      { id: "cam5_reef1_shore", label: "港岸环礁特写 (对比野岛)" },
+      { id: "cam1_berth", label: "机位① 东港泊位" },
+      { id: "cam3_overview", label: "东港总览高俯视" }
+    ],
+    variants: [
+      { id: "D0", label: "D0 无港岸布景 (0件)", rec: false, desc: "与野外宝箱岛同质化严重。" },
+      { id: "D1", label: "D1 极简 (每礁5件)", rec: false, desc: "仅单侧 1 小簇，总览视角略稀疏。" },
+      { id: "D2", label: "D2 标准 (每礁10件)", rec: true, desc: "组团舒朗、1 秒区分港岸与野岛，不遮泊位与航道。" },
+      { id: "D3", label: "D3 密集 (每礁21件)", rec: false, bad: true, desc: "沿岸排桩呈栅栏墙感，拥挤杂乱且渲染件翻倍。" }
+    ],
+    extraRef: { title: "对照组：东北野外宝箱岛（同俯角）", src: "shots/116/03_shore_D2_cam6_wild_island_ref.png", desc: "纯自然椰树花草无人工设施，与 D2 港岸（木桩/货箱/暖灯/木桶）形成 1 秒级语义分化。" },
+    path: (v, c) => `shots/116/03_shore_${v}_${c}.png`,
+    defaultPair: ["D0", "D2"]
+  },
+  {
+    id: "color", title: "④ 四港方位副色", mode: "compare",
+    note: "<strong>四港方位编码 A/B：</strong>青色安全门幕与暖白油灯主调保持统一；<strong>推荐 CB_accent</strong> 在灯柱顶环 + 侧向小旗（&lt;10% 面积）引入四港低冲突副色（全避敌方红/红名色相），提升高速绕战跨港撤离时的方位直觉且零阵营误解。",
+    swatches: [
+      { name: "东港（本轮实拍）", hex: "#f8c044", rgb: "旭日琥珀金 (248,192,68)" },
+      { name: "北港（建议）", hex: "#60bcff", rgb: "极光冰蓝 (96,188,255)" },
+      { name: "南港（建议）", hex: "#f4844a", rgb: "珊瑚暖橙 (244,132,74)" },
+      { name: "西港（建议）", hex: "#4cce96", rgb: "海松翠绿 (76,206,150)" }
+    ],
+    cams: [
+      { id: "cam1_berth", label: "机位① 东港泊位" },
+      { id: "cam2_gate_out_in", label: "机位② 门外 12m" },
+      { id: "cam3_overview", label: "东港总览高俯视" },
+      { id: "cam5_pillar_accent_close", label: "灯柱顶环+小旗特写" }
+    ],
+    variants: [
+      { id: "CA_unified", label: "CA 四港统一青门暖白灯", rec: false, desc: "极简克制，但跨港逃生时单看灯柱无法区分东南西北港。" },
+      { id: "CB_accent", label: "CB 方位副色小旗+顶环 (<10%)", rec: true, desc: "琥珀金小旗与浅青门幕冷暖和谐，一眼辨方位且全避敌红。" }
+    ],
+    path: (v, c) => `shots/116/04_color_${v}_${c}.png`,
+    defaultPair: ["CA_unified", "CB_accent"]
+  },
+  {
+    id: "ships", title: "⑤ 实船过 4 门 & 契约审计", mode: "gallery",
+    note: "<strong>Lv1 与 Lv7 十杀（<code>×1.144714</code>）实船过东港全部 4 门复核：</strong>全部 4 门双 Lv7 交会充裕无遮挡；88 件纯静态 <code>RenderUnit</code> 全部通过 <code>IsStaticOptimization=true</code> 回读与 0 违规审计。<br><strong>审图实话提示：</strong>① 见 <code>g1/g2</code> 门外视角，因原型将灯柱放于门线内侧 <code>0.65 m</code>，门外透视穿过半透明 <code>50258</code> 水墙会把柱身略微叠白——建议正式落地时将灯柱微调至<strong>门线居中（0 m 偏移）</strong>以兼顾门内外色彩一致；② <code>g2/all4_top</code> 背景部分静态环礁刚重开编辑器未完成 LOD 刷新，不影响港门/灯柱/双船几何净宽核验。",
+    kpis: [
+      { v: "8 / 8", k: "harbor_east 直接子节点硬锁" },
+      { v: "23.60 m", k: "灯柱内缘净宽 (>22.80m 物理门宽)" },
+      { v: "88 / 88", k: "IsStaticOptimization=true 回读" },
+      { v: "0 / 0", k: "物理/查询/阴影 & 命名黑名单违规" },
+      { v: "CLEAN", k: "RESTORE 回滚 & git status 零差异" }
+    ],
+    items: [
+      { title: "g1 西北门 · 双 Lv7 十杀并排 + 1m 尺", src: "shots/116/05_ships_ship_g1_front.png", desc: "物理净宽 22.80m / 扫球 19.94m；双 Lv7（宽 3.66m）并排两侧至灯柱仍有 >7m 宽阔水面。" },
+      { title: "g2 东北门（最窄斜坡门）· 双 Lv7 并排", src: "shots/116/05_ships_ship_g2_front.png", desc: "物理净宽 20.12m / 扫球 17.80m（双船需 12.65m）；顺带验证修正后 D2 矮柱油灯完整露出。" },
+      { title: "g3 东南门 · 单 Lv7 十杀居中出港", src: "shots/116/05_ships_ship_g3_front.png", desc: "门洞与港内航道一眼通透，无压迫感。" },
+      { title: "g4 西南门 · Lv1 基础船 vs Lv7 十杀同框", src: "shots/116/05_ships_ship_g4_front.png", desc: "直观看清 Lv1 与 Lv7 十杀体量差，港岸与灯柱均留出充裕净空。" },
+      { title: "东港 4 门高俯视总览（7 艘正式实船）", src: "shots/116/05_ships_ship_all4_top.png", desc: "8 根灯柱与 4 组港岸布景严格贴岸，零侵入可通航航道。" }
+    ]
+  },
+  {
+    id: "p118", title: "⑥ #118 造型标定初览（暂不拍板）", mode: "gallery",
+    warn: true,
+    note: "<strong>仅作阶段预览，待编辑器空闲补拍 187.5 m 远望与 36 m 四象限实船遮挡后再正式拍板 #118：</strong>已实测中央岛最高树冠 <code>11.11 m</code>，淘汰斑马纹 <code>7000099</code>，锁定干净低模切面 <code>55308</code>；A/B/C 三方案均已通过 <code>649</code> 碰撞体、<code>shots[1..3]</code> 射界与 <code>IsStaticOptimization=true</code> 实机回读。",
+    items: [
+      { title: "方案 A（基线 11.11m）· 南侧标尺", src: "shots/118/calib_A_calib_south_elev.png", desc: "无额外地标，仅现有中央岛椰树冠（11.11 m），远望与四角宝箱岛等高。" },
+      { title: "方案 B（18.2m = 1.64× 石拱）· 南侧标尺", src: "shots/118/calib_B_calib_south_elev.png", desc: "5 块 55308 天然海蚀石拱，落地占地 ~6% 远低于内环 1/3。" },
+      { title: "方案 C（29.5m = 2.66× 巨峰）· 南侧标尺", src: "shots/118/calib_C_calib_south_elev.png", desc: "3 块巨型实心礁峰，高度超 2.5×，体量压迫感强。" },
+      { title: "方案 A（基线）· 东侧标尺", src: "shots/118/calib_A_calib_east_elev.png", desc: "中央岛东向视角树冠基线。" },
+      { title: "方案 B（18.2m 石拱）· 东侧标尺", src: "shots/118/calib_B_calib_east_elev.png", desc: "东向清晰呈现中央镂空拱洞（净宽 ~6.4m / 净高 ~11.5m），透光减遮挡。" },
+      { title: "方案 C（29.5m 巨峰）· 东侧标尺", src: "shots/118/calib_C_calib_east_elev.png", desc: "实心巨峰几乎完全遮蔽背侧视线。" }
+    ]
+  }
+];
+
+let curTab = "shadow";
+const state = {};
+SECTIONS.forEach(s => {
+  if (s.mode === "compare") {
+    state[s.id] = { cam: s.cams[0].id, view: "grid", left: s.defaultPair[0], right: s.defaultPair[1], pct: 50 };
+  }
+});
+
+const tabsEl = document.getElementById("tabs");
+const appEl = document.getElementById("app");
+
+function renderTabs() {
+  tabsEl.innerHTML = SECTIONS.map(s =>
+    `<button class="${s.id===curTab?'active':''}" data-id="${s.id}">${s.title}</button>`
+  ).join("");
+  tabsEl.querySelectorAll("button").forEach(b => b.onclick = () => { curTab = b.dataset.id; render(); });
+}
+
+function openLb(src, cap) {
+  document.getElementById("lbImg").src = src;
+  document.getElementById("lbCap").textContent = cap;
+  document.getElementById("lb").classList.add("open");
+}
+document.getElementById("lbClose").onclick = () => document.getElementById("lb").classList.remove("open");
+document.getElementById("lb").onclick = e => { if (e.target.id === "lb") document.getElementById("lb").classList.remove("open"); };
+window.addEventListener("keydown", e => { if (e.key === "Escape") document.getElementById("lb").classList.remove("open"); });
+
+function bindSlider(box, st) {
+  const top = box.querySelector(".slider-top");
+  const line = box.querySelector(".slider-line");
+  const knob = box.querySelector(".slider-knob");
+  const setPct = p => {
+    st.pct = Math.max(2, Math.min(98, p));
+    top.style.clipPath = `inset(0 ${100 - st.pct}% 0 0)`;
+    line.style.left = st.pct + "%";
+    knob.style.left = st.pct + "%";
+  };
+  setPct(st.pct);
+  let drag = false;
+  const move = clientX => {
+    const r = box.getBoundingClientRect();
+    setPct(((clientX - r.left) / r.width) * 100);
+  };
+  box.onpointerdown = e => { drag = true; box.setPointerCapture(e.pointerId); move(e.clientX); };
+  box.onpointermove = e => { if (drag) move(e.clientX); };
+  box.onpointerup = () => { drag = false; };
+}
+
+function render() {
+  renderTabs();
+  const s = SECTIONS.find(x => x.id === curTab);
+  let html = `<div class="note ${s.warn?'warn':''}">${s.note}</div>`;
+
+  if (s.swatches) {
+    html += `<div class="swatches">` + s.swatches.map(w =>
+      `<div class="swatch"><i style="background:${w.hex}"></i><strong>${w.name}</strong><span style="color:var(--muted)">${w.rgb}</span></div>`
+    ).join("") + `</div>`;
+  }
+  if (s.kpis) {
+    html += `<div class="audit-grid">` + s.kpis.map(k =>
+      `<div class="kpi"><div class="v">${k.v}</div><div class="k">${k.k}</div></div>`
+    ).join("") + `</div>`;
+  }
+
+  if (s.mode === "compare") {
+    const st = state[s.id];
+    html += `<div class="controls">
+      <div class="grp"><label>机位：</label>${s.cams.map(c =>
+        `<button class="pill ${st.cam===c.id?'active':''}" data-cam="${c.id}">${c.label}</button>`
+      ).join("")}</div>
+      <div class="grp"><label>模式：</label>
+        <button class="pill ${st.view==='grid'?'active':''}" data-view="grid">全部并排</button>
+        <button class="pill ${st.view==='slider'?'active':''}" data-view="slider">卷帘精确对比</button>
+      </div>
+    </div>`;
+
+    if (st.view === "slider") {
+      const lv = s.variants.find(v => v.id === st.left) || s.variants[0];
+      const rv = s.variants.find(v => v.id === st.right) || s.variants[1];
+      html += `<div class="controls">
+        <div class="grp"><label>左侧图：</label>${s.variants.map(v =>
+          `<button class="pill ${st.left===v.id?'active':''} ${v.rec?'rec':''} ${v.bad?'bad':''}" data-left="${v.id}">${v.label}</button>`
+        ).join("")}</div>
+        <div class="grp"><label>右侧图：</label>${s.variants.map(v =>
+          `<button class="pill ${st.right===v.id?'active':''} ${v.rec?'rec':''} ${v.bad?'bad':''}" data-right="${v.id}">${v.label}</button>`
+        ).join("")}</div>
+      </div>
+      <div class="slider-box" id="sliderBox">
+        <img src="${s.path(rv.id, st.cam)}" alt="${rv.label}" />
+        <div class="slider-top"><img src="${s.path(lv.id, st.cam)}" alt="${lv.label}" /></div>
+        <div class="slider-line"></div>
+        <div class="slider-knob">⇄</div>
+        <div class="slider-tag left">左：${lv.label}</div>
+        <div class="slider-tag right">右：${rv.label}</div>
+      </div>`;
+    } else {
+      const cols = s.variants.length <= 2 ? "cols-2" : "cols-3";
+      html += `<div class="grid ${cols}">` + s.variants.map(v => {
+        const src = s.path(v.id, st.cam);
+        return `<div class="card ${v.rec?'rec':''}">
+          <div class="card-hd"><strong>${v.label}${v.rec?' ★ 推荐':''}</strong><span>${st.cam}</span></div>
+          <div class="img-wrap" data-src="${src}" data-cap="${v.label} · ${st.cam}"><img src="${src}" loading="lazy" alt="${v.label}" /></div>
+          <div class="card-ft">${v.desc}</div>
+        </div>`;
+      }).join("") + (s.extraRef ? `<div class="card">
+        <div class="card-hd"><strong>${s.extraRef.title}</strong><span>对照组</span></div>
+        <div class="img-wrap" data-src="${s.extraRef.src}" data-cap="${s.extraRef.title}"><img src="${s.extraRef.src}" loading="lazy" alt="" /></div>
+        <div class="card-ft">${s.extraRef.desc}</div>
+      </div>` : "") + `</div>`;
+    }
+  } else {
+    html += `<div class="grid cols-3">` + s.items.map(it =>
+      `<div class="card">
+        <div class="card-hd"><strong>${it.title}</strong><span>1280×720</span></div>
+        <div class="img-wrap" data-src="${it.src}" data-cap="${it.title} — ${it.desc}"><img src="${it.src}" loading="lazy" alt="${it.title}" /></div>
+        <div class="card-ft">${it.desc}</div>
+      </div>`
+    ).join("") + `</div>`;
+  }
+
+  appEl.innerHTML = html;
+  appEl.querySelectorAll("[data-cam]").forEach(b => b.onclick = () => { state[s.id].cam = b.dataset.cam; render(); });
+  appEl.querySelectorAll("[data-view]").forEach(b => b.onclick = () => { state[s.id].view = b.dataset.view; render(); });
+  appEl.querySelectorAll("[data-left]").forEach(b => b.onclick = () => { state[s.id].left = b.dataset.left; render(); });
+  appEl.querySelectorAll("[data-right]").forEach(b => b.onclick = () => { state[s.id].right = b.dataset.right; render(); });
+  appEl.querySelectorAll(".img-wrap").forEach(w => w.onclick = () => openLb(w.dataset.src, w.dataset.cap));
+  const sb = document.getElementById("sliderBox");
+  if (sb) bindSlider(sb, state[s.id]);
+}
+
+document.getElementById("copyBtn").onclick = () => {
+  const txt = [
+    "#116 维护者拍板定案：",
+    `1. 门墙黑带消除：${document.getElementById("d-shadow").value}`,
+    `2. 门柱与门顶光带：${document.getElementById("d-gate").value}`,
+    `3. 灯柱前后偏移：${document.getElementById("d-offset").value}`,
+    `4. 港岸语义分化：${document.getElementById("d-shore").value}`,
+    `5. 四港方位副色：${document.getElementById("d-color").value}`
+  ].join("\n");
+  navigator.clipboard?.writeText(txt).then(() => {
+    const btn = document.getElementById("copyBtn");
+    btn.textContent = "已复制！回聊天粘贴即可";
+    setTimeout(() => btn.textContent = "复制 #116 拍板文本", 2000);
+  }).catch(() => prompt("复制以下拍板文本：", txt));
+};
+
+render();
+</script>
+</body>
+</html>
+

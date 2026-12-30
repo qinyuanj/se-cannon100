@@ -1,0 +1,805 @@
+{
+  "issue": 116,
+  "parentMap": 112,
+  "status": "completed_with_scaled_refinement",
+  "editorInstancesUsed": [
+    "19857 (pre-maintenance)",
+    "19858 (post-reopen pid=39148)"
+  ],
+  "mapName": "百人海战大乱斗",
+  "mapSaved": false,
+  "finalSpec": {
+    "gateShadow": "CastShadow=false, ModelAlpha=1.0",
+    "pillarPreset": "S2_refined (56709 scale=0.48/1.00/0.48 width=0.96m top=4.50m + 55709 scale=0.54 totalHeight=5.2m)",
+    "pillarPlacement": "alongDist=12.40m, outBias=0.00m (centered on gate line, zero whitewash on both sides, zero z-fighting)",
+    "pillarClearInnerWidthMeters": 23.84,
+    "shorePreset": "D2_scaled (~0.68x: barrel 0.72m / crate 0.95m / stakes 1.3m / lowLamp 2.04m < 3.1m HP bar)",
+    "colorAccent": "CB_accent (east amber-gold RGB 248,192,68)"
+  },
+  "contractAudit": {
+    "harborEastChildren": 8,
+    "addedRenderUnits": 88,
+    "addedEffectUnits": 0,
+    "addedWorldUnits": 0,
+    "physicsViolations": 0,
+    "namingViolations": 0,
+    "staticOptimizationReadbackOk": 88,
+    "staticOptimizationReadbackFail": 0,
+    "outBiasMeters": 0.0,
+    "pillarCenterToCenterMeters": 24.8,
+    "pillarInnerClearWidthMeters": 23.84
+  },
+  "restoreVerification": {
+    "fogsCleared": 0,
+    "roots": 16,
+    "hasVisualLayer": false,
+    "harborEastChildren": 8,
+    "gate1CastShadow": true,
+    "waterScale": "600x525",
+    "waterRippleDensity": 1.15,
+    "waterReflectStrength": 0.68,
+    "seaEnvironmentChildren": 22,
+    "gitTrackedChanges": 0
+  },
+  "completedStages": [
+    "Inspect",
+    "Calib",
+    "Shadow",
+    "GateScale",
+    "Shore",
+    "Color",
+    "Ships",
+    "Audit",
+    "ScaledFinal",
+    "Restore"
+  ],
+  "pendingStages": [],
+  "shotCount": 93,
+  "shots": [
+    {
+      "stage": "Calib",
+      "variant": "CALIB",
+      "cam": "calib_fx_front",
+      "file": "00_calib_calib_fx_front.png",
+      "path": "tmp/proto-116/shots/00_calib_calib_fx_front.png",
+      "bytes": 651546
+    },
+    {
+      "stage": "Calib",
+      "variant": "CALIB",
+      "cam": "calib_row1_front",
+      "file": "00_calib_calib_row1_front.png",
+      "path": "tmp/proto-116/shots/00_calib_calib_row1_front.png",
+      "bytes": 841425
+    },
+    {
+      "stage": "Calib",
+      "variant": "CALIB",
+      "cam": "calib_row2_front",
+      "file": "00_calib_calib_row2_front.png",
+      "path": "tmp/proto-116/shots/00_calib_calib_row2_front.png",
+      "bytes": 658757
+    },
+    {
+      "stage": "Calib",
+      "variant": "CALIB",
+      "cam": "calib_top",
+      "file": "00_calib_calib_top.png",
+      "path": "tmp/proto-116/shots/00_calib_calib_top.png",
+      "bytes": 605410
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G0_base",
+      "cam": "cam1_berth",
+      "file": "01_shadow_G0_base_cam1_berth.png",
+      "path": "tmp/proto-116/shots/01_shadow_G0_base_cam1_berth.png",
+      "bytes": 818480
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G0_base",
+      "cam": "cam2_gate_out_in",
+      "file": "01_shadow_G0_base_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/01_shadow_G0_base_cam2_gate_out_in.png",
+      "bytes": 953732
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G0_base",
+      "cam": "cam3_overview",
+      "file": "01_shadow_G0_base_cam3_overview.png",
+      "path": "tmp/proto-116/shots/01_shadow_G0_base_cam3_overview.png",
+      "bytes": 969272
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G0_base",
+      "cam": "cam4_gate_close",
+      "file": "01_shadow_G0_base_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/01_shadow_G0_base_cam4_gate_close.png",
+      "bytes": 892484
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G1_noshadow",
+      "cam": "cam1_berth",
+      "file": "01_shadow_G1_noshadow_cam1_berth.png",
+      "path": "tmp/proto-116/shots/01_shadow_G1_noshadow_cam1_berth.png",
+      "bytes": 790402
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G1_noshadow",
+      "cam": "cam2_gate_out_in",
+      "file": "01_shadow_G1_noshadow_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/01_shadow_G1_noshadow_cam2_gate_out_in.png",
+      "bytes": 976528
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G1_noshadow",
+      "cam": "cam3_overview",
+      "file": "01_shadow_G1_noshadow_cam3_overview.png",
+      "path": "tmp/proto-116/shots/01_shadow_G1_noshadow_cam3_overview.png",
+      "bytes": 975751
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G1_noshadow",
+      "cam": "cam4_gate_close",
+      "file": "01_shadow_G1_noshadow_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/01_shadow_G1_noshadow_cam4_gate_close.png",
+      "bytes": 889123
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G2_tuned",
+      "cam": "cam1_berth",
+      "file": "01_shadow_G2_tuned_cam1_berth.png",
+      "path": "tmp/proto-116/shots/01_shadow_G2_tuned_cam1_berth.png",
+      "bytes": 825103
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G2_tuned",
+      "cam": "cam2_gate_out_in",
+      "file": "01_shadow_G2_tuned_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/01_shadow_G2_tuned_cam2_gate_out_in.png",
+      "bytes": 993701
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G2_tuned",
+      "cam": "cam3_overview",
+      "file": "01_shadow_G2_tuned_cam3_overview.png",
+      "path": "tmp/proto-116/shots/01_shadow_G2_tuned_cam3_overview.png",
+      "bytes": 974713
+    },
+    {
+      "stage": "Shadow",
+      "variant": "G2_tuned",
+      "cam": "cam4_gate_close",
+      "file": "01_shadow_G2_tuned_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/01_shadow_G2_tuned_cam4_gate_close.png",
+      "bytes": 934943
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "cam1_berth",
+      "file": "02_gate_S1_cam1_berth.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_cam1_berth.png",
+      "bytes": 793957
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "cam2_gate_out_in",
+      "file": "02_gate_S1_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_cam2_gate_out_in.png",
+      "bytes": 977409
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "cam3_overview",
+      "file": "02_gate_S1_cam3_overview.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_cam3_overview.png",
+      "bytes": 986431
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "cam4_gate_close",
+      "file": "02_gate_S1_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_cam4_gate_close.png",
+      "bytes": 922617
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "tri_front",
+      "file": "02_gate_S1_tri_front.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_tri_front.png",
+      "bytes": 614003
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "tri_side",
+      "file": "02_gate_S1_tri_side.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_tri_side.png",
+      "bytes": 940589
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S1",
+      "cam": "tri_top",
+      "file": "02_gate_S1_tri_top.png",
+      "path": "tmp/proto-116/shots/02_gate_S1_tri_top.png",
+      "bytes": 427891
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "cam1_berth",
+      "file": "02_gate_S2_cam1_berth.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_cam1_berth.png",
+      "bytes": 820910
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "cam2_gate_out_in",
+      "file": "02_gate_S2_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_cam2_gate_out_in.png",
+      "bytes": 1000539
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "cam3_overview",
+      "file": "02_gate_S2_cam3_overview.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_cam3_overview.png",
+      "bytes": 990275
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "cam4_gate_close",
+      "file": "02_gate_S2_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_cam4_gate_close.png",
+      "bytes": 941392
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "tri_front",
+      "file": "02_gate_S2_tri_front.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_tri_front.png",
+      "bytes": 635699
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "tri_side",
+      "file": "02_gate_S2_tri_side.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_tri_side.png",
+      "bytes": 928600
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S2",
+      "cam": "tri_top",
+      "file": "02_gate_S2_tri_top.png",
+      "path": "tmp/proto-116/shots/02_gate_S2_tri_top.png",
+      "bytes": 402611
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "cam1_berth",
+      "file": "02_gate_S3_cam1_berth.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_cam1_berth.png",
+      "bytes": 804194
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "cam2_gate_out_in",
+      "file": "02_gate_S3_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_cam2_gate_out_in.png",
+      "bytes": 981719
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "cam3_overview",
+      "file": "02_gate_S3_cam3_overview.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_cam3_overview.png",
+      "bytes": 979775
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "cam4_gate_close",
+      "file": "02_gate_S3_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_cam4_gate_close.png",
+      "bytes": 910555
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "cam1_berth",
+      "file": "02_gate_S3_fx286_cam1_berth.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_cam1_berth.png",
+      "bytes": 813278
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "cam2_gate_out_in",
+      "file": "02_gate_S3_fx286_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_cam2_gate_out_in.png",
+      "bytes": 989560
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "cam3_overview",
+      "file": "02_gate_S3_fx286_cam3_overview.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_cam3_overview.png",
+      "bytes": 995461
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "cam4_gate_close",
+      "file": "02_gate_S3_fx286_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_cam4_gate_close.png",
+      "bytes": 904632
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "tri_front",
+      "file": "02_gate_S3_fx286_tri_front.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_tri_front.png",
+      "bytes": 829986
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "tri_side",
+      "file": "02_gate_S3_fx286_tri_side.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_tri_side.png",
+      "bytes": 826089
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx286",
+      "cam": "tri_top",
+      "file": "02_gate_S3_fx286_tri_top.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx286_tri_top.png",
+      "bytes": 420645
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "cam1_berth",
+      "file": "02_gate_S3_fx4174_cam1_berth.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_cam1_berth.png",
+      "bytes": 802818
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "cam2_gate_out_in",
+      "file": "02_gate_S3_fx4174_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_cam2_gate_out_in.png",
+      "bytes": 917157
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "cam3_overview",
+      "file": "02_gate_S3_fx4174_cam3_overview.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_cam3_overview.png",
+      "bytes": 999641
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "cam4_gate_close",
+      "file": "02_gate_S3_fx4174_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_cam4_gate_close.png",
+      "bytes": 743610
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "tri_front",
+      "file": "02_gate_S3_fx4174_tri_front.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_tri_front.png",
+      "bytes": 764470
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "tri_side",
+      "file": "02_gate_S3_fx4174_tri_side.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_tri_side.png",
+      "bytes": 814535
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3_fx4174",
+      "cam": "tri_top",
+      "file": "02_gate_S3_fx4174_tri_top.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_fx4174_tri_top.png",
+      "bytes": 454992
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "tri_front",
+      "file": "02_gate_S3_tri_front.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_tri_front.png",
+      "bytes": 644605
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "tri_side",
+      "file": "02_gate_S3_tri_side.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_tri_side.png",
+      "bytes": 908488
+    },
+    {
+      "stage": "GateScale",
+      "variant": "S3",
+      "cam": "tri_top",
+      "file": "02_gate_S3_tri_top.png",
+      "path": "tmp/proto-116/shots/02_gate_S3_tri_top.png",
+      "bytes": 437948
+    },
+    {
+      "stage": "Shore",
+      "variant": "D0",
+      "cam": "cam1_berth",
+      "file": "03_shore_D0_cam1_berth.png",
+      "path": "tmp/proto-116/shots/03_shore_D0_cam1_berth.png",
+      "bytes": 813420
+    },
+    {
+      "stage": "Shore",
+      "variant": "D0",
+      "cam": "cam2_gate_out_in",
+      "file": "03_shore_D0_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/03_shore_D0_cam2_gate_out_in.png",
+      "bytes": 984170
+    },
+    {
+      "stage": "Shore",
+      "variant": "D0",
+      "cam": "cam3_overview",
+      "file": "03_shore_D0_cam3_overview.png",
+      "path": "tmp/proto-116/shots/03_shore_D0_cam3_overview.png",
+      "bytes": 983585
+    },
+    {
+      "stage": "Shore",
+      "variant": "D0",
+      "cam": "cam4_gate_close",
+      "file": "03_shore_D0_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/03_shore_D0_cam4_gate_close.png",
+      "bytes": 909288
+    },
+    {
+      "stage": "Shore",
+      "variant": "D0",
+      "cam": "cam5_reef1_shore",
+      "file": "03_shore_D0_cam5_reef1_shore.png",
+      "path": "tmp/proto-116/shots/03_shore_D0_cam5_reef1_shore.png",
+      "bytes": 832382
+    },
+    {
+      "stage": "Shore",
+      "variant": "D1",
+      "cam": "cam1_berth",
+      "file": "03_shore_D1_cam1_berth.png",
+      "path": "tmp/proto-116/shots/03_shore_D1_cam1_berth.png",
+      "bytes": 831934
+    },
+    {
+      "stage": "Shore",
+      "variant": "D1",
+      "cam": "cam2_gate_out_in",
+      "file": "03_shore_D1_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/03_shore_D1_cam2_gate_out_in.png",
+      "bytes": 986218
+    },
+    {
+      "stage": "Shore",
+      "variant": "D1",
+      "cam": "cam3_overview",
+      "file": "03_shore_D1_cam3_overview.png",
+      "path": "tmp/proto-116/shots/03_shore_D1_cam3_overview.png",
+      "bytes": 986003
+    },
+    {
+      "stage": "Shore",
+      "variant": "D1",
+      "cam": "cam4_gate_close",
+      "file": "03_shore_D1_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/03_shore_D1_cam4_gate_close.png",
+      "bytes": 930566
+    },
+    {
+      "stage": "Shore",
+      "variant": "D1",
+      "cam": "cam5_reef1_shore",
+      "file": "03_shore_D1_cam5_reef1_shore.png",
+      "path": "tmp/proto-116/shots/03_shore_D1_cam5_reef1_shore.png",
+      "bytes": 850994
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam1_berth",
+      "file": "03_shore_D2_cam1_berth.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam1_berth.png",
+      "bytes": 848694
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam2_gate_out_in",
+      "file": "03_shore_D2_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam2_gate_out_in.png",
+      "bytes": 980398
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam3_overview",
+      "file": "03_shore_D2_cam3_overview.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam3_overview.png",
+      "bytes": 986727
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam4_gate_close",
+      "file": "03_shore_D2_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam4_gate_close.png",
+      "bytes": 912268
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam5_reef1_shore",
+      "file": "03_shore_D2_cam5_reef1_shore.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam5_reef1_shore.png",
+      "bytes": 864141
+    },
+    {
+      "stage": "Shore",
+      "variant": "D2",
+      "cam": "cam6_wild_island_ref",
+      "file": "03_shore_D2_cam6_wild_island_ref.png",
+      "path": "tmp/proto-116/shots/03_shore_D2_cam6_wild_island_ref.png",
+      "bytes": 808331
+    },
+    {
+      "stage": "Shore",
+      "variant": "D3",
+      "cam": "cam1_berth",
+      "file": "03_shore_D3_cam1_berth.png",
+      "path": "tmp/proto-116/shots/03_shore_D3_cam1_berth.png",
+      "bytes": 851904
+    },
+    {
+      "stage": "Shore",
+      "variant": "D3",
+      "cam": "cam2_gate_out_in",
+      "file": "03_shore_D3_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/03_shore_D3_cam2_gate_out_in.png",
+      "bytes": 989092
+    },
+    {
+      "stage": "Shore",
+      "variant": "D3",
+      "cam": "cam3_overview",
+      "file": "03_shore_D3_cam3_overview.png",
+      "path": "tmp/proto-116/shots/03_shore_D3_cam3_overview.png",
+      "bytes": 1000624
+    },
+    {
+      "stage": "Shore",
+      "variant": "D3",
+      "cam": "cam4_gate_close",
+      "file": "03_shore_D3_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/03_shore_D3_cam4_gate_close.png",
+      "bytes": 896285
+    },
+    {
+      "stage": "Shore",
+      "variant": "D3",
+      "cam": "cam5_reef1_shore",
+      "file": "03_shore_D3_cam5_reef1_shore.png",
+      "path": "tmp/proto-116/shots/03_shore_D3_cam5_reef1_shore.png",
+      "bytes": 864554
+    },
+    {
+      "stage": "Color",
+      "variant": "CA_unified",
+      "cam": "cam1_berth",
+      "file": "04_color_CA_unified_cam1_berth.png",
+      "path": "tmp/proto-116/shots/04_color_CA_unified_cam1_berth.png",
+      "bytes": 850034
+    },
+    {
+      "stage": "Color",
+      "variant": "CA_unified",
+      "cam": "cam2_gate_out_in",
+      "file": "04_color_CA_unified_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/04_color_CA_unified_cam2_gate_out_in.png",
+      "bytes": 990734
+    },
+    {
+      "stage": "Color",
+      "variant": "CA_unified",
+      "cam": "cam3_overview",
+      "file": "04_color_CA_unified_cam3_overview.png",
+      "path": "tmp/proto-116/shots/04_color_CA_unified_cam3_overview.png",
+      "bytes": 998306
+    },
+    {
+      "stage": "Color",
+      "variant": "CA_unified",
+      "cam": "cam4_gate_close",
+      "file": "04_color_CA_unified_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/04_color_CA_unified_cam4_gate_close.png",
+      "bytes": 946299
+    },
+    {
+      "stage": "Color",
+      "variant": "CA_unified",
+      "cam": "cam5_pillar_accent_close",
+      "file": "04_color_CA_unified_cam5_pillar_accent_close.png",
+      "path": "tmp/proto-116/shots/04_color_CA_unified_cam5_pillar_accent_close.png",
+      "bytes": 631957
+    },
+    {
+      "stage": "Color",
+      "variant": "CB_accent",
+      "cam": "cam1_berth",
+      "file": "04_color_CB_accent_cam1_berth.png",
+      "path": "tmp/proto-116/shots/04_color_CB_accent_cam1_berth.png",
+      "bytes": 844407
+    },
+    {
+      "stage": "Color",
+      "variant": "CB_accent",
+      "cam": "cam2_gate_out_in",
+      "file": "04_color_CB_accent_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/04_color_CB_accent_cam2_gate_out_in.png",
+      "bytes": 994649
+    },
+    {
+      "stage": "Color",
+      "variant": "CB_accent",
+      "cam": "cam3_overview",
+      "file": "04_color_CB_accent_cam3_overview.png",
+      "path": "tmp/proto-116/shots/04_color_CB_accent_cam3_overview.png",
+      "bytes": 1003018
+    },
+    {
+      "stage": "Color",
+      "variant": "CB_accent",
+      "cam": "cam4_gate_close",
+      "file": "04_color_CB_accent_cam4_gate_close.png",
+      "path": "tmp/proto-116/shots/04_color_CB_accent_cam4_gate_close.png",
+      "bytes": 919983
+    },
+    {
+      "stage": "Color",
+      "variant": "CB_accent",
+      "cam": "cam5_pillar_accent_close",
+      "file": "04_color_CB_accent_cam5_pillar_accent_close.png",
+      "path": "tmp/proto-116/shots/04_color_CB_accent_cam5_pillar_accent_close.png",
+      "bytes": 632015
+    },
+    {
+      "stage": "Ships",
+      "variant": "SHIPS",
+      "cam": "ship_all4_top",
+      "file": "05_ships_ship_all4_top.png",
+      "path": "tmp/proto-116/shots/05_ships_ship_all4_top.png",
+      "bytes": 714485
+    },
+    {
+      "stage": "Ships",
+      "variant": "SHIPS",
+      "cam": "ship_g1_front",
+      "file": "05_ships_ship_g1_front.png",
+      "path": "tmp/proto-116/shots/05_ships_ship_g1_front.png",
+      "bytes": 995299
+    },
+    {
+      "stage": "Ships",
+      "variant": "SHIPS",
+      "cam": "ship_g2_front",
+      "file": "05_ships_ship_g2_front.png",
+      "path": "tmp/proto-116/shots/05_ships_ship_g2_front.png",
+      "bytes": 926093
+    },
+    {
+      "stage": "Ships",
+      "variant": "SHIPS",
+      "cam": "ship_g3_front",
+      "file": "05_ships_ship_g3_front.png",
+      "path": "tmp/proto-116/shots/05_ships_ship_g3_front.png",
+      "bytes": 778495
+    },
+    {
+      "stage": "Ships",
+      "variant": "SHIPS",
+      "cam": "ship_g4_front",
+      "file": "05_ships_ship_g4_front.png",
+      "path": "tmp/proto-116/shots/05_ships_ship_g4_front.png",
+      "bytes": 866211
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "cam1_berth",
+      "file": "06_scaled_cam1_berth.png",
+      "path": "tmp/proto-116/shots/06_scaled_cam1_berth.png",
+      "bytes": 758391
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "cam2_gate_out_in",
+      "file": "06_scaled_cam2_gate_out_in.png",
+      "path": "tmp/proto-116/shots/06_scaled_cam2_gate_out_in.png",
+      "bytes": 898617
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "cam3_overview",
+      "file": "06_scaled_cam3_overview.png",
+      "path": "tmp/proto-116/shots/06_scaled_cam3_overview.png",
+      "bytes": 890233
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "cam5_reef1_shore",
+      "file": "06_scaled_cam5_reef1_shore.png",
+      "path": "tmp/proto-116/shots/06_scaled_cam5_reef1_shore.png",
+      "bytes": 662333
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "ship_g4_front",
+      "file": "06_scaled_ship_g4_front.png",
+      "path": "tmp/proto-116/shots/06_scaled_ship_g4_front.png",
+      "bytes": 857017
+    },
+    {
+      "stage": "ScaledFinal",
+      "variant": "S2_refined_D2_scaled_outBias0",
+      "cam": "tri_side",
+      "file": "06_scaled_tri_side.png",
+      "path": "tmp/proto-116/shots/06_scaled_tri_side.png",
+      "bytes": 673001
+    }
+  ]
+}
+
