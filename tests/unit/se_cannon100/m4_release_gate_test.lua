@@ -599,16 +599,26 @@ describe("common.domain.release_manifest (M4-B1 发布版本唯一真源)", func
     assert.are.equal(4, docCount)
 
     local receipt = assert(json.decode(read("docs/m3-scene-receipt.json")))
+    -- 守卫 #75 历史段与同级重开回执完全自洽，禁止改写历史段。
+    assert.are.equal(92, receipt.applied.prefabs)
+    assert.are.equal(16, receipt.applied.roots)
+    assert.are.equal(2126, receipt.applied.objects)
+    assert.are.equal(receipt.applied.prefabs, receipt.reopen.prefabs)
+    assert.are.equal(receipt.applied.roots, receipt.reopen.roots)
+    assert.are.equal(receipt.applied.objects, receipt.reopen.objects)
+
+    -- 当前发布聚合基线取自最新 #126 visualLayer.reopen 实测回执。
     local baseline = release_manifest.SCENE_RECEIPT_BASELINE
+    local latestReopen = assert(receipt.visualLayer and receipt.visualLayer.reopen)
     assert.are.equal("docs/m3-scene-receipt.json", baseline.source)
-    assert.are.equal(92, baseline.prefabs)
+    assert.are.equal(133, baseline.prefabs)
     assert.are.equal(17, baseline.roots)
     assert.are.equal(2730, baseline.objects)
     assert.are.equal(5, baseline.islands)
     assert.are.equal(4, baseline.harbors)
-    assert.are.equal(baseline.prefabs, receipt.applied.prefabs)
-    assert.are.equal(baseline.roots, receipt.applied.roots)
-    assert.are.equal(baseline.objects, receipt.applied.objects)
+    assert.are.equal(baseline.prefabs, latestReopen.prefabs)
+    assert.are.equal(baseline.roots, latestReopen.roots)
+    assert.are.equal(baseline.objects, latestReopen.objects)
     assert.are.equal(baseline.islands, receipt.geometry.islands)
     assert.are.equal(baseline.harbors, receipt.geometry.harbors)
 

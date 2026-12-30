@@ -10,8 +10,8 @@
     "dirty": false
   },
   "applied": {
-    "roots": 17,
-    "objects": 2730,
+    "roots": 16,
+    "objects": 2126,
     "prefabs": 92,
     "originalObjectDiff": 0,
     "originalPrefabDiff": 0,
@@ -21,7 +21,7 @@
     "temporaryObjects": 0,
     "spawnCount": 2,
     "spawnCapacity": [1, 1],
-    "addedRoots": ["中央宝箱岛", "左上宝箱岛", "左下宝箱岛", "右下宝箱岛", "harbor_north", "harbor_south", "harbor_west", "sea_visual_layer"]
+    "addedRoots": ["中央宝箱岛", "左上宝箱岛", "左下宝箱岛", "右下宝箱岛", "harbor_north", "harbor_south", "harbor_west"]
   },
   "repeatedApply": {
     "island_center": {
