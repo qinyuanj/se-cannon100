@@ -61,6 +61,19 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 
 **本轮缺口。** `all_passed=true` 是入口对退出、日志、清场、60 段开火命中与 100 名机器人操船开火的通过标记，不替代 #86 全部验收项：`godlike=0`、`maxStreak=9` 未实测十杀；`chests=0` 未实测宝箱争抢；7 张截图因 `PivotTo` 缺失未摆到预设机位，完整海域近远景、树干遮挡与 32/100 船混战关键帧的视觉层复核仍缺证。补齐这些缺口需单独安排实机复核。
 
+### 32/100 船混战副场实拍（2026-12-31，独立于 600 秒主场）
+
+同一绑定宿主实例 `19857` 上另做满阶 `autoaim` 副场，候选 `003614e`（`worktree_dirty=false`），使用独立 Snapshot 隔离域与显式隔离测试开关（`TEST_GATE_MODE=test`、`LOCAL_BOT_AUTO_MODE=off`，`server/host/boot_context.lua` 保持仓库原样），每局 1 名实连玩家加本地机器人，未改冻结玩法与正式档。驱动为 `tmp/m4-86-sub/run-m3-capture.ps1`（`-EditorInstance 19857 -Size 32,100 -RunDir tmp/m4-86-sub/evidence-m3 -Apply`；32 补拍 `-Size 32 -RunDir tmp/m4-86-sub/evidence-m3b -Apply`），原始回执留存忽略目录 `tmp/m4-86-sub/evidence-m3/` 与 `tmp/m4-86-sub/evidence-m3b/`；每局含 `summary.json`、`closed-trace.json`、`play.log` 及 `c3_formed.png`、`c3_volley.png`、`c3_impact.png`、`c3_midFight.png`、`c3_cleared.png`。32 船首轮 20 秒阈值时编队已散，补拍仅把 `midFight` 阈值提前到 2 秒；最终 32 船使用 `tmp/m4-86-sub/evidence-m3b/32-autoaim-lv7-Snapshot-9458a63440c2/`，100 船使用 `tmp/m4-86-sub/evidence-m3/100-autoaim-lv7-Snapshot-e2bf111a8b8f/`。
+
+| 档位（最终局） | 运行编号 | 集结 / 齐射 | 观察窗与命中 | 客户端 / 服务端帧耗 |
+| --- | --- | --- | --- | --- |
+| 32 船（`m3b`） | 服务端 `srv-2f65902e-4b42-4d7d-b8e6-398a7686c8f5`，客户端 `cli-db388f0d-2edd-48a7-8bff-add0776747fd`，会话 `0a5dc0d`，隔离域 `m1_contest_load9458a63440c2` | `formed=65.323` 秒；首发炮/雷 `576/64`、在途 `640`、提交 `22.086` ms | 窗 `60.024` 秒，窗内实发 `7,728`，收尾累计命中 `6,366`（观察时点 `6,200`）；复活 `64`、再出港 `42` | 客户端 `sailing/volley/autoAim` FPS `47.091/39.429/48.580`，`low1=4.134`，最长帧 `3,232 ms`，`>50 ms` 38 帧；autoAim 窗口 P95 `step/battle=5.318/15.035 ms` |
+| 100 船（`m3`） | 服务端 `srv-1c45023b-6b77-4a2a-af9c-f3af619dfd39`，客户端 `cli-b9019f07-77c7-442b-8c80-96ec73cd216f`，会话 `cc87c79`，隔离域 `m1_contest_loade2bf111a8b8f` | `formed=224.431` 秒；首发炮/雷 `1,800/200`、在途 `2,000`、提交 `67.520` ms | 窗 `60.182` 秒，窗内实发 `17,866`，收尾累计命中 `23,006`（观察时点 `22,567`）；复活 `260`、再出港 `4` | 客户端 `sailing/volley/autoAim` FPS `32.018/28.298/25.672`，`low1=0.778`，最长帧 `12,891.314 ms`，`>50 ms` 127 帧；autoAim 窗口 P95 `step/battle=65.166/194.025 ms` |
+
+**副场目视与缺口。** 两局各 5 张截图均 `valid=true`、`reason_code=FRAME_VALID`、`attempts=1`；原始尺寸在同局不同阶段亦波动于 `936×702～1345×1009`，不能当作固定视口。32 船 `formed` 仅见局部编队，`volley`/`impact` 有弹体、伤害数字与爆炸，`midFight` 有近船交火和 `-720` 飘字但同屏仅少数船、两船带蓝色护盾特效（与 `vfx_shield` 表现一致，不按截图故障）；不足以证明全部 32 船在视野内。100 船 `formed`/`volley` 编队标签与血条重叠，`midFight` 可见近岛多船与 `-720/-1120` 飘字，但标签、伤害与特效密集且部分船被边缘裁切，视觉噪声明显；同样不能证明全部 100 船无遮挡同屏。100 船 `autoAim` 帧率、P95 `battle` 与最长帧显著高于 32 船（约 `25.7` FPS 对 `48.6` FPS；P95 `194.0 ms` 对 `15.0 ms`），但窗口包含截图/主线程停顿且未做逐帧剖面，不能唯一归因；32 船首轮 `tmp/m4-86-sub/evidence-m3/32-autoaim-lv7-Snapshot-abb8de76dba7/` 的 autoAim FPS 为 `46.047`，与补拍 `48.580` 的差异表明单次采样有波动。
+
+两局 `all_passed=true`，`exitCheck` 均为 `FRESH_COMPLETE`、0 错误、0 警告、`dirty=false`、代码差异 `differs/only-on-map/only-local=0/0/0`；清场后仅剩玩家船，客户端 `cleaned=true` 且 `spawned=removed`（32：`1,072/1,072`；100：`4,414/4,414`），远程船/弹体/飘字/特效/血条/护盾均为 0。恢复后宿主回到 `idle`、地图未脏，`push --dry-run --show-diff` 审阅 `created/updated/deleted=0/0/0`。**限定：** 这是独立 `autoaim` 副场（Snapshot 隔离、显式测试开关、1 实连 + 本地机器人），不同于上文 600 秒主场；不覆盖 600 秒 soak、五类恢复、正式/持久档、固定机位全海域或 `1920×1080` 原始像素，不能替代 #86 全项验收。
+
 ## M3 五岛四港视觉层与动态信标实机回归（#126）
 
 2026-12-30 在 SE Studio PC 对已保存并重开的绑定草稿（含 #124 服务端 `rawequal` 修复、#125 客户端宝箱光柱/漂流瓶水圈/大气雾兜底、#126 五岛四港独立静态视觉层与双桶静态优化）执行单次正常入口 PC 试玩回归，会话 `99ce69a`，代码同步核验 `differs/only-local/only-on-map=0/0/0`（`unchanged=158`），本机原始回执与 12 张 `1185×889` 实拍原图留存忽略目录 `tmp/visual-126/live/`，脱敏汇总见 [M3 场景回执的 `visualLayer`](m3-scene-receipt.json)。
