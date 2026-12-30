@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l2"],
   "help": "L2 防重、旧包拒绝与账本重放的定向变异",
   "prune": false
 }

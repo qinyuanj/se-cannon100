@@ -96,6 +96,105 @@ local function path_in_inputs(file, inputs)
   return included and not excluded
 end
 
+local OFFLINE_TIERS = { "l0", "l1", "l2", "l2.5", "l3" }
+local OFFLINE_TIER_SET = {}
+for _, tier in ipairs(OFFLINE_TIERS) do OFFLINE_TIER_SET[tier] = true end
+
+local function parse_gate_frontmatter(path, body)
+  local start = body:find("%S")
+  if not start or body:sub(start, start) ~= "{" then
+    return nil, path .. "：缺少开头的 JSON frontmatter"
+  end
+  local depth, in_str, escaped, finish = 0, false, false, nil
+  for i = start, #body do
+    local ch = body:sub(i, i)
+    if in_str then
+      if escaped then
+        escaped = false
+      elseif ch == "\\" then
+        escaped = true
+      elseif ch == '"' then
+        in_str = false
+      end
+    else
+      if ch == '"' then
+        in_str = true
+      elseif ch == "{" then
+        depth = depth + 1
+      elseif ch == "}" then
+        depth = depth - 1
+        if depth == 0 then
+          finish = i
+          break
+        end
+      end
+    end
+  end
+  if not finish then return nil, path .. "：JSON frontmatter 未闭合" end
+  local meta, _, err = json.decode(body:sub(start, finish))
+  if err or type(meta) ~= "table" then
+    return nil, path .. "：JSON frontmatter 解析失败：" .. tostring(err)
+  end
+  return meta
+end
+
+local function parse_workflow(body)
+  local section, current_job, in_needs_list = nil, nil, false
+  local result = { permissions_contents = nil, jobs = {}, job_ids = {} }
+  for line in (body .. "\n"):gmatch("(.-)\n") do
+    local top_key = line:match("^([%a_][%w_-]*):%s*$") or line:match("^([%a_][%w_-]*):%s+%S")
+    if top_key then
+      section = top_key
+      current_job = nil
+      in_needs_list = false
+    elseif section == "permissions" then
+      local contents = line:match("^  contents:%s*(%S+)")
+      if contents then result.permissions_contents = contents end
+    elseif section == "jobs" then
+      local job_id = line:match("^  ([%w_-]+):%s*$")
+      if job_id then
+        assert.is_nil(result.jobs[job_id], "重复定义 CI job：" .. job_id)
+        current_job = { needs = {}, uses_setup = false, tier_runs = {} }
+        result.jobs[job_id] = current_job
+        result.job_ids[#result.job_ids + 1] = job_id
+        in_needs_list = false
+      elseif current_job then
+        if in_needs_list then
+          local dep = line:match("^      %-%s*(%S+)")
+          if dep then
+            current_job.needs[#current_job.needs + 1] = dep
+          elseif not (line:match("^%s*$") or line:match("^%s*#")) then
+            in_needs_list = false
+          end
+        end
+        if not in_needs_list then
+          local bracket = line:match("^    needs:%s*%[([^%]]*)%]")
+          local single = not bracket and line:match("^    needs:%s*(%S+)")
+          if bracket then
+            for item in bracket:gmatch("[^,]+") do
+              local dep = item:match("^%s*(.-)%s*$")
+              if dep ~= "" then current_job.needs[#current_job.needs + 1] = dep end
+            end
+          elseif single then
+            current_job.needs[#current_job.needs + 1] = single
+          elseif line:match("^    needs:%s*$") then
+            in_needs_list = true
+          end
+        end
+        local uses = line:match("^%s+uses:%s*(%S+)")
+        if uses == "./.github/actions/setup-toolchain" then
+          current_job.uses_setup = true
+        end
+        local tier = line:match("^%s+run:%s*%./tools/check%.ps1%s+%-Tier%s+([%w%.]+)%s+%-Fresh%s*$")
+        if tier then
+          current_job.tier_runs[#current_job.tier_runs + 1] = tier
+        end
+      end
+    end
+  end
+  return result
+end
+
 describe("仓库机械契约", function()
   it("地图描述、UML 根与测试车道互相对齐", function()
     assert.are.same({ isSEMap = true }, assert(json.decode(read("eggy.json"))))
@@ -190,6 +289,83 @@ describe("仓库机械契约", function()
       end
     end
     assert.are.same({}, hits, table.concat(hits, "\n"))
+  end)
+
+  it("AgNesse 门禁页面具备合法层级标签且 slow 与 l3 一一对应", function()
+    local pages, hits, tier_counts = {}, {}, {}
+    walk("tools/agnesse/AgNesseRoot/Gates", pages)
+    assert.is_true(#pages > 0)
+    for _, page in ipairs(pages) do
+      local meta, err = parse_gate_frontmatter(page, read(page))
+      if not meta then
+        hits[#hits + 1] = err
+      elseif type(meta.tags) ~= "table" then
+        hits[#hits + 1] = page .. "：frontmatter 缺少 tags 数组"
+      else
+        local tiers, has_slow, seen = {}, false, {}
+        for _, raw_tag in ipairs(meta.tags) do
+          if type(raw_tag) ~= "string" then
+            hits[#hits + 1] = page .. "：tags 含非字符串元素"
+          else
+            local tag = raw_tag:lower()
+            if seen[tag] then hits[#hits + 1] = page .. "：tags 含重复项 " .. raw_tag end
+            seen[tag] = true
+            if OFFLINE_TIER_SET[tag] then
+              tiers[#tiers + 1] = tag
+            elseif tag == "slow" then
+              has_slow = true
+            else
+              hits[#hits + 1] = page .. "：未知标签 " .. raw_tag
+            end
+          end
+        end
+        if #tiers ~= 1 then
+          hits[#hits + 1] = page .. "：必须恰好声明 1 个合法层级标签，实际 " .. #tiers
+        else
+          local tier = tiers[1]
+          tier_counts[tier] = (tier_counts[tier] or 0) + 1
+          if (tier == "l3") ~= has_slow then
+            hits[#hits + 1] = page .. "：slow 标签必须当且仅当层级为 l3 时存在"
+          end
+        end
+      end
+    end
+    for _, tier in ipairs(OFFLINE_TIERS) do
+      if (tier_counts[tier] or 0) < 1 then
+        hits[#hits + 1] = "缺少层级 " .. tier .. " 的门禁页面"
+      end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+  end)
+
+  it("CI 工作流与五层测试金字塔及工具链动作对齐", function()
+    assert.is_true(fs.exists(ROOT .. "/.github/actions/setup-toolchain/action.yml"),
+      "缺少共享工具链复合动作 .github/actions/setup-toolchain/action.yml")
+    local wf = parse_workflow(read(".github/workflows/test.yml"))
+    assert.are.equal("read", wf.permissions_contents)
+
+    local expected_jobs = {
+      { id = "l0-static", tier = "l0", needs = {} },
+      { id = "l1-unit", tier = "l1", needs = { "l0-static" } },
+      { id = "l2-integration", tier = "l2", needs = { "l1-unit" } },
+      { id = "l2-5-formal", tier = "l2.5", needs = { "l1-unit" } },
+      { id = "l3-slow", tier = "l3", needs = { "l2-integration", "l2-5-formal" } },
+    }
+    local expected_ids = {}
+    local covered_tiers = {}
+    for _, spec in ipairs(expected_jobs) do
+      expected_ids[#expected_ids + 1] = spec.id
+      local job = assert(wf.jobs[spec.id], "CI 缺少金字塔作业：" .. spec.id)
+      assert.is_true(job.uses_setup, spec.id .. " 必须复用 ./.github/actions/setup-toolchain")
+      assert.are.same(spec.needs, job.needs, spec.id .. " 的 needs 依赖图不匹配")
+      assert.are.same({ spec.tier }, job.tier_runs,
+        spec.id .. " 必须执行 ./tools/check.ps1 -Tier " .. spec.tier .. " -Fresh")
+      covered_tiers[spec.tier] = (covered_tiers[spec.tier] or 0) + 1
+    end
+    assert.are.same(expected_ids, wf.job_ids)
+    for _, tier in ipairs(OFFLINE_TIERS) do
+      assert.are.equal(1, covered_tiers[tier], "离线层级 " .. tier .. " 在 CI 中必须恰好覆盖 1 次")
+    end
   end)
 
   it("玩法测试目录（tests/unit/se_cannon100/**）禁止反向依赖 tools/", function()

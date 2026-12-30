@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": ["slow"],
+  "tags": ["l3", "slow"],
   "help": "L3 720 组复活重放矩阵",
   "prune": false
 }

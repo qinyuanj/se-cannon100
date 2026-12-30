@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": ["slow"],
+  "tags": ["l3", "slow"],
   "help": "L3 真实 Git、CLI 子进程与传输集成测试",
   "prune": false
 }

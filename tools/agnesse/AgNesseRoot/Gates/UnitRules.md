@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l1"],
   "help": "L1 纯规则与视图快速单测（零 tools 依赖）",
   "prune": false
 }

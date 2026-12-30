@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l0"],
   "help": "L0 仓库机械契约：目录、分层架构、编码与 spoke 校验",
   "prune": false
 }

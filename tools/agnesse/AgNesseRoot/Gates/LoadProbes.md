@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": ["slow"],
+  "tags": ["l3", "slow"],
   "help": "L3 M2 百船压测探针与客户端帧率日志回归",
   "prune": false
 }

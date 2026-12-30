@@ -1,7 +1,7 @@
 {
   "type": "test",
-  "tags": ["slow"],
-  "help": "300 钻石 720 组补发重放",
+  "tags": ["l3", "slow"],
+  "help": "L3 300 钻石 720 组补发重放",
   "prune": false
 }
 

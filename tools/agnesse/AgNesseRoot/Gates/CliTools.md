@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": [],
+  "tags": ["l1"],
   "help": "L1 CLI 与工程工具单测（与业务代码及 E2E 探针解耦）",
   "prune": false
 }

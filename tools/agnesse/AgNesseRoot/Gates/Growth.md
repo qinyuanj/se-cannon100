@@ -1,6 +1,6 @@
 {
   "type": "test",
-  "tags": ["slow"],
+  "tags": ["l3", "slow"],
   "help": "L3 选技能 209,764 状态全量枚举",
   "prune": false
 }

@@ -19,7 +19,7 @@
   luarocks install luacheck 1.2.0-1
   ```
 
-  CI 用 hererocks 安装 Lua 5.4.6 与 LuaRocks 3.12.2，完整步骤见 `.github/workflows/test.yml`。
+  CI 用 hererocks 安装 Lua 5.4.6 与 LuaRocks 3.12.2，完整步骤见 `.github/actions/setup-toolchain/action.yml` 与 `.github/workflows/test.yml`。
 - **`emmylua_check` 0.25.1**（只有 `lua tools/cli.lua emmylua` 需要）：从 [emmylua-analyzer-rust 0.25.1](https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/tag/0.25.1) 下载 `emmylua_check-win32-x64.zip`，解压后把 `emmylua_check.exe` 所在目录加入 PATH；或 `cargo install emmylua_check --version 0.25.1 --locked`。版本不符时 `emmylua` 以退出码 3 报错。
 - **外部工具（按需）**：`editor-cli`（`editor`、`screenshot` 的 editor-cli 后端、`deploy --apply` 的编辑器收尾），`curl`（`docs sync`），`pwsh`（`screenshot`）。缺失时对应命令以退出码 3 报「外部工具不可用」。
 
@@ -72,8 +72,9 @@ lua tools/cli.lua deploy
 
 ```sh
 pwsh -NoProfile -File tools/check.ps1                    # 提交前门禁（10 个默认页增量并行）
-pwsh -NoProfile -File tools/check.ps1 -All               # 补跑 4 个慢页（LoadProbes/Transport/Revive/Growth）
-pwsh -NoProfile -File tools/check.ps1 -Fresh             # PR CI 与里程碑收口，14 页全量冷跑
+pwsh -NoProfile -File tools/check.ps1 -Tier l0,l1        # 按金字塔层级筛选运行（可与 -Fresh 组合）
+pwsh -NoProfile -File tools/check.ps1 -All               # 补跑 5 个慢页（LoadProbes/Transport/Revive/Growth/RepairMatrix）
+pwsh -NoProfile -File tools/check.ps1 -Fresh             # 里程碑收口全量冷跑 15 页（PR CI 按层级分作业跑 -Tier <tier> -Fresh）
 pwsh -NoProfile -File tools/check.ps1 -Page Gameplay     # 只跑指定一页
 lua tools/cli.lua test                        # 缺省 fast
 lua tools/cli.lua test fast --compact         # L0 契约+语法/Lint + L1 纯规则单测
@@ -87,13 +88,13 @@ lua tools/cli.lua test fast --compact -- --filter=<用例名>
 lua tools/cli.lua emmylua
 ```
 
-- **统一入口**：[check.ps1](tools/check.ps1) 用 [AgNesse](https://github.com/unclebob/agnesse) 并行执行 `tools/agnesse/AgNesseRoot/Gates/` 的 14 个分级页面，每页写明最小输入闭包（支持 `:(exclude)<path>`）、一条命令与期望退出码。每个测试文件只归一页，且玩法测试目录禁止反向依赖 `tools/`，均由 [仓库契约](tests/native/repo_contracts_test.lua) 守卫。页面缺失、无断言、异常或退出码不符都算失败，日志在 `tmp/agnesse/<运行号>/`。
+- **统一入口**：[check.ps1](tools/check.ps1) 用 [AgNesse](https://github.com/unclebob/agnesse) 并行执行 `tools/agnesse/AgNesseRoot/Gates/` 的 15 个分级页面，每页在 frontmatter `tags` 中声明唯一金字塔层级（`l0`、`l1`、`l2`、`l2.5`、`l3`，其中 `l3` 同步标 `slow`），并写明最小输入闭包（支持 `:(exclude)<path>`）、一条命令与期望退出码。每个测试文件只归一页，且玩法测试目录禁止反向依赖 `tools/`，均由 [仓库契约](tests/native/repo_contracts_test.lua) 守卫。页面缺失、无断言、异常或退出码不符都算失败，日志在 `tmp/agnesse/<运行号>/`。
 - **结果复用**：页面通过后按命令、工具版本和 `inputs` 文件内容记回执，存主检出的 `.toolcache/receipts/`，全部一致时显示「未变」。失败不记回执。Luacheck 与 TLC 另按单文件源码、模型和 Lua 导出表复用，存 `tmp/`。`-Fresh` 忽略以上全部。
 - **门禁依赖**：需要 PowerShell 7 与 PATH 中的 Python 3。AgNesse 固定到 `tools/check.ps1` 里的 master commit，首次运行时从源码构建到主检出的 `.toolcache/`，各 worktree 共用。未设 `JAVA_HOME_21_X64` 时下载并校验 Temurin JDK 21（约 205 MB）。升级时改 `agnesseCommit`。
 - **L0 静态与契约**：[repo_contracts_test.lua](tests/native/repo_contracts_test.lua)（`Contracts` 页）核验架构分层、目录与编码契约；[lint_test.lua](tests/native/lint_test.lua)（`Lint` 页）编译加载全仓 `.lua` 并按 `.luacheckrc` 要求 Luacheck 零告警；`emmylua`（`Emmy` 页）用 `emmylua_check` 0.25.1 扫描三端，超出 `tools/emmylua_baseline.txt` 即失败。
 - **L1/L2 车道**：`fast` 跑 L1 纯规则单测（`tests/unit/se_cannon100/`）加 `Contracts` 与 `Lint`；`game` 在 `fast` 上加跑 `integration/`（宿主集成）与 `slow/`（矩阵/枚举）；`tools` 跑 `tests/native/` 下的契约、Lint、`cli/`、`probes/`、`load/` 与 `slow/` 传输集成；`full` 合并 `game` 与 `tools`，裸跑 `busted` 亦使用此档。`--compact` 通过时只输出末行汇总，失败时保留完整详情；`--` 之后的参数原样追加给 busted。
 - **TLA+ 与定向变异**：`Gameplay` 用 Java 21 运行 [TLC](tools/check_gameplay.ps1)（首次自动下载并校验 `tla2tools.jar`，反例在 `tmp/tlc/<运行号>/`）；`Mutations` 在临时副本中分别破坏 `ship_control` 的重复输入与过期连接守卫、`profile_store` 的账本重放守卫，要求杀除率 100%。
-- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`）运行 `tools/check.ps1 -Fresh`。
+- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`，共享复合动作 `.github/actions/setup-toolchain/action.yml`）按 `L0 → L1 → L2 ∥ L2.5 → L3` 分 5 个作业分别执行 `./tools/check.ps1 -Tier <tier> -Fresh`，覆盖全部 15 个门禁页。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
 
 新增测试夹具或依赖外部资料时，用 `--tracked-only` 在临时目录中测试当前 Git 索引。先暂存需要验证的修改，工作区中尚未暂存的修改和被忽略的本地资料不参与该轮检查。
