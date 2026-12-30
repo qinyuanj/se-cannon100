@@ -1,6 +1,7 @@
 local constants = require("common.core.constants")
 local protocol = require("common.protocol.protocol")
 local ship_control = require("server.rules.ship_control")
+local migrated_manifest = require("common.assets.migrated_manifest")
 
 describe("服务端实船扫掠", function()
   local function vector(x, y, z)
@@ -151,6 +152,7 @@ describe("服务端实船扫掠", function()
 
   it("同船升阶换肤后第十杀等比扩大实船、扫岸和站位，复活复原", function()
     local scale = 1.5 ^ (1 / 3)
+    local visual = migrated_manifest.SHIP_VISUAL_SCALE
     local body, sender, physics = create_body({}, 2.5 * scale)
     sender.shipPosition = vector(0, 0, 0)
     sender.combat = { hullTier = 1 }
@@ -163,7 +165,7 @@ describe("服务端实船扫掠", function()
     update(7, nil, 9)
     local size = hull.Scale
     assert.is_true(size.z > 5.6)
-    assert.is_near(1.65, body.deckOffsets["1"].y, 1e-6)
+    assert.is_near(1.65 * visual, body.deckOffsets["1"].y, 1e-6)
     update(7, "skin_01", 9)
     assert.are.equal(hull, body:get_ship_unit("1"))
     assert.are.same(size, hull.Scale)
@@ -174,7 +176,7 @@ describe("服务端实船扫掠", function()
     for _, axis in ipairs({ "x", "y", "z" }) do
       assert.is_near(scale, hull.Scale[axis] / size[axis], 1e-6)
     end
-    assert.is_near(1.2 * scale, body.deckOffsets["1"].y, 1e-6)
+    assert.is_near(1.2 * visual * scale, body.deckOffsets["1"].y, 1e-6)
     assert.is_near(2.5 * scale, submit_and_step(body, sender, 0, 1).radius, 1e-6)
     assert.is_true(physics.scaledSweep)
     sender.voyageId = "v2"

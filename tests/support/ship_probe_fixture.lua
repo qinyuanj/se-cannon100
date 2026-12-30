@@ -102,6 +102,7 @@ function unit_methods:GetDescendants() return self:GetChildren() end
 function unit_methods:IsA(className) return rawget(self, "_className") == className end
 function unit_methods:Destroy()
   if rawget(self, "_destroyed") then return end
+  if rawget(self, "_failDestroy") then error("simulated destroy failure", 0) end
   for _, child in ipairs(self:GetChildren()) do child:Destroy() end
   rawset(self, "_destroyed", true)
   rawset(self, "Parent", nil)
@@ -160,10 +161,14 @@ local function make_game(options)
     if className == "RenderUnit" and props.Parent == world then
       local created = unit(registry, props, className)
       rawset(created, "ModelVisible", true)
+      if options.failDestroy then rawset(created, "_failDestroy", true) end
       hulls[#hulls + 1] = created
       return created
     end
-    if className == "RenderUnit" and options.failReplacement == props.Name then return nil end
+    if className == "RenderUnit" and options.failReplacement == props.Name
+      and (options.failReplacementOnLoad == nil or loadCount == options.failReplacementOnLoad) then
+      return nil
+    end
     local created = unit(registry, props, className)
     if className == "RenderUnit" and rawget(created, "ModelVisible") == nil then rawset(created, "ModelVisible", true) end
     return created

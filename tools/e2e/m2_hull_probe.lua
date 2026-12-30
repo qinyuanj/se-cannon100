@@ -183,6 +183,8 @@ local function run_case()
   local modelKey = skinKey ~= "" and skinKey or ("ship_lv" .. tostring(targetTier))
   local baseKey = "ship_lv" .. tostring(targetTier)
   local k = tenKillScaled and manifest_module.TEN_KILL_LINEAR_SCALE or 1
+  local visualScale = manifest_module.SHIP_VISUAL_SCALE * k
+  local streak = tenKillScaled and require("common.domain.bounty_rules").GODLIKE_STREAK or 0
   local skinLabel = skinKey ~= "" and skinKey or "base"
 
   phase = "manifest"
@@ -261,7 +263,9 @@ local function run_case()
   verify_follow(check_attachment("from"))
 
   phase = "target_plan"
-  ownSnapshot.combat = { hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey }
+  ownSnapshot.combat = {
+    hp = ship.maxHp, hullTier = ship.hullTier, skin = ship.skinKey, streak = streak,
+  }
   presentation.hooks.onSnapshotApplied({}, ownSnapshot)
   local targetAdapter = presentation:get_appearance_adapter()
   local targetHandle = check_attachment("target")
@@ -284,15 +288,15 @@ local function run_case()
     and plan.presetUri == expectedPresetUri, "target_plan_mismatch",
     tostring(plan.mode) .. "/" .. tostring(plan.resolvedKey))
   check(plan.tenKillScaled == tenKillScaled
-    and math.abs(plan.scaleMultiplier - k) <= 1e-6
-    and math.abs(plan.scale - entry.calibration.uniformScale * k) <= 1e-5, "plan_scale")
+    and math.abs(plan.scaleMultiplier - visualScale) <= 1e-6
+    and math.abs(plan.scale - entry.calibration.uniformScale * visualScale) <= 1e-5, "plan_scale")
   check(near_vec(plan.localOffset, {
-    x = entry.calibration.localOffset.x * k,
-    y = (entry.calibration.localOffset.y + entry.calibration.waterlineOffsetY) * k,
-    z = entry.calibration.localOffset.z * k,
+    x = entry.calibration.localOffset.x * visualScale,
+    y = (entry.calibration.localOffset.y + entry.calibration.waterlineOffsetY) * visualScale,
+    z = entry.calibration.localOffset.z * visualScale,
   }, 1e-4), "plan_local_offset")
-  local expectedDeck = scale_vec(entry.calibration.deckOffset, k)
-  local expectedMuzzle = scale_vec(entry.calibration.muzzleOffset, k)
+  local expectedDeck = scale_vec(entry.calibration.deckOffset, visualScale)
+  local expectedMuzzle = scale_vec(entry.calibration.muzzleOffset, visualScale)
   check(near_vec(plan.deckOffset, expectedDeck, 1e-4)
     and near_vec(targetAdapter.deckOffset, expectedDeck, 1e-4)
     and near_vec(plan.muzzleOffset, expectedMuzzle, 1e-4)

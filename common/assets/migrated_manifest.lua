@@ -38,6 +38,8 @@ migrated_manifest.DEFAULT_SHIP_KEY = "ship_lv1"
 migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS = 1.6
 migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER = 1.5
 migrated_manifest.TEN_KILL_LINEAR_SCALE = migrated_manifest.TEN_KILL_VOLUME_MULTIPLIER ^ (1 / 3)
+-- #130 纯表现层船模倍率：使外观船宽与权威受击盒对齐，蛋仔保持 1:1 原尺寸；不参与碰撞与弹道真值。
+migrated_manifest.SHIP_VISUAL_SCALE = 1.5
 
 function migrated_manifest.ten_kill_scaled(streak)
   return (streak or 0) >= 10
@@ -799,10 +801,28 @@ local function preset_problem(entry)
   end
 end
 
+function migrated_manifest.resolve_simplified_ship_appearance(key, options)
+  local opts = type(options) == "table" and options or {}
+  local tenKillScaled = opts.tenKillScaled == true
+  local tenKillFactor = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+  local requestedKey = is_non_empty_string(key) and key or migrated_manifest.DEFAULT_SHIP_KEY
+  return {
+    mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
+    key = requestedKey,
+    requestedKey = requestedKey,
+    fallbackShipKey = opts.fallbackShipKey,
+    reason = opts.reason or "preset_unavailable",
+    tenKillScaled = tenKillScaled,
+    scaleMultiplier = tenKillFactor,
+    calibration = default_ship_calibration(tenKillFactor),
+  }
+end
+
 function migrated_manifest.resolve_ship_appearance(key, options)
   local opts = type(options) == "table" and options or {}
   local tenKillScaled = opts.tenKillScaled == true
-  local factor = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+  local tenKillFactor = tenKillScaled and migrated_manifest.TEN_KILL_LINEAR_SCALE or 1
+  local factor = migrated_manifest.SHIP_VISUAL_SCALE * tenKillFactor
   local entry = find_entry(key, opts.manifest)
   local reason = preset_problem(entry)
   local fallbackReason
@@ -816,16 +836,11 @@ function migrated_manifest.resolve_ship_appearance(key, options)
   end
 
   if reason then
-    return {
-      mode = migrated_manifest.APPEARANCE_MODES.FALLBACK_SIMPLIFIED,
-      key = key,
-      requestedKey = key,
+    return migrated_manifest.resolve_simplified_ship_appearance(key, {
       fallbackShipKey = opts.fallbackShipKey,
       reason = reason,
       tenKillScaled = tenKillScaled,
-      scaleMultiplier = factor,
-      calibration = default_ship_calibration(factor),
-    }
+    })
   end
 
   return {

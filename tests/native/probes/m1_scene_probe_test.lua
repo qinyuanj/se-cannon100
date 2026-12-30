@@ -1,6 +1,7 @@
 local fixture = require("tests.support.scene_probe_fixture")
 local make_client = require("tests.support.m0_client_fixture")
 local ship = require("tests.support.ship_probe_fixture")
+local manifest = require("common.assets.migrated_manifest")
 
 describe("一岛一港服务端探针", function()
   it("从三处固定基准炮口按抛物线查询，甲乙到箱，第三条先遇 AB36", function()
@@ -48,9 +49,15 @@ describe("一岛一港服务端探针", function()
 end)
 
 describe("试航客户端炮口校准", function()
-  it("船体转向后右舷中炮与挂点重合，前炮与基准炮口相差一毫米", function()
+  it("船体转向后右舷中炮与挂点重合，前炮与基准炮口相差一点五毫米", function()
     local client = make_client()
-    assert.matches("muzzle=0.000000 front=0.001000", client.read_voyage(), 1, true)
+    assert.matches("muzzle=0.000000 front=0.001500", client.read_voyage(), 1, true)
+  end)
+
+  it("十杀尺寸下炮口校准只叠乘一次体积线性倍率", function()
+    local client = make_client({ combat = { hullTier = 1, streak = 10 } })
+    local front = string.format("%.6f", 0.0015 * manifest.TEN_KILL_LINEAR_SCALE)
+    assert.matches("muzzle=0.000000 front=" .. front, client.read_voyage(), 1, true)
   end)
 
   it("右舷中炮或前炮单独偏移超过五毫米时指出具体炮位", function()

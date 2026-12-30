@@ -5,6 +5,7 @@ local spoke = require("common.packages.spoke.api")
 local ballistics = require("common.domain.ballistics")
 local sea_map = require("common.domain.sea_map")
 local combat_view = require("client.rules.combat_view")
+local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 local combat_vfx = require("client.host.combat_vfx")
 local sea_hud = require("client.host.sea_hud")
 local widgets = require("client.host.hud_widgets")
@@ -1046,9 +1047,11 @@ function Methods:_resume_area(runtimeInstance)
     local area = syncState.area
     self.lastAreaObjects = area and type(area.objects) == "table" and area.objects or {}
     local now = self:_now(runtimeInstance)
+    local snapshot = self:_current_snapshot(runtimeInstance)
+    self.vfx:prepare_ship_appearances(self.lastAreaObjects, snapshot, self.shipPresentation, now)
     self.vfx:sync_salvos(self.lastAreaObjects, now)
     self.vfx:update_ships(
-        self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, now
+        self.lastAreaObjects, snapshot, self.shipPresentation, now
     )
 end
 
@@ -1076,6 +1079,9 @@ function Methods:on_area_changed(runtimeInstance, objects, hit, first, last)
         self:_check_scope(runtimeInstance, self:_current_snapshot(runtimeInstance))
         self.areaNeedsResync = false
         self.lastAreaObjects = objects or {}
+        self.vfx:prepare_ship_appearances(
+            self.lastAreaObjects, self:_current_snapshot(runtimeInstance), self.shipPresentation, self.areaPacketNow
+        )
         self.vfx:sync_salvos(self.lastAreaObjects, self.areaPacketNow)
     end
     local now = self.areaPacketNow or self:_now(runtimeInstance)
@@ -1105,7 +1111,13 @@ function Methods:on_receipt(runtimeInstance, msg)
     end
     local now = self:_now(runtimeInstance)
     if msg.accepted and msg.salvo then
-        self.vfx:observe_salvo(msg.salvo, now, snapshot and snapshot.combat and snapshot.combat.skin)
+        local presented = self.shipPresentation and self.shipPresentation.get_visible_appearance
+            and self.shipPresentation:get_visible_appearance() or nil
+        self.vfx:observe_salvo(msg.salvo, now, {
+            skin = snapshot and snapshot.combat and snapshot.combat.skin,
+            forceSimplified = presented ~= nil
+                and presented.adapterKind ~= ship_appearance_resolver.ADAPTER_KINDS.PRESET,
+        })
     end
 
     if msg.action == "sprint" then
