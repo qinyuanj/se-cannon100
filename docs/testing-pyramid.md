@@ -32,7 +32,7 @@ lua tools/cli.lua test fast -- --filter=<名>       # 定向单测迭代
 pwsh -NoProfile -File tools/check.ps1              # pre-commit 同款：10 个默认页并行增量检查（≤ 30s 预算）
 pwsh -NoProfile -File tools/check.ps1 -Tier l0,l1  # 按金字塔层级筛选运行（支持 l0/l1/l2/l2.5/l3，可与 -Fresh 组合）
 pwsh -NoProfile -File tools/check.ps1 -All         # 补跑 5 个 slow 页（LoadProbes/Transport/Revive/Growth/RepairMatrix）
-pwsh -NoProfile -File tools/check.ps1 -Page <页>   # 单跑指定 Gate 页（不可与 -Tier 同用）
+pwsh -NoProfile -File tools/check.ps1 -Page <页1,页2> # 定向并行跑指定 Gate 页（不可与 -Tier/-All 同用；日常勿加 -Fresh）
 pwsh -NoProfile -File tools/check.ps1 -Fresh       # 里程碑收口：15 页全量冷跑，忽略全部回执与二级缓存
 lua tools/cli.lua test game --compact              # 全玩法回归（含 integration 与 slow 矩阵）
 lua tools/cli.lua test tools --compact             # 全工程工具与探针回归（含 load 与 slow 传输）

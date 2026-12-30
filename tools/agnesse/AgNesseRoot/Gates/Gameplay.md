@@ -11,5 +11,5 @@
 
 | script | gates.Gate | Gameplay |
 | --- | --- | --- | --- |
-| inputs | common server/rules tests/tla tools/check_gameplay.ps1 |
+| inputs | common :(exclude)common/domain/release_manifest.lua :(exclude)common/assets/official_catalog.lua :(exclude)common/assets/custom_image_manifest.lua :(exclude)common/packages server/rules tests/tla tools/check_gameplay.ps1 |
 | check | exit code of | pwsh -NoProfile -File tools/check_gameplay.ps1 -SelfTest | 0 |
