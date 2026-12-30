@@ -1,0 +1,117 @@
+{
+  "ticket": 118,
+  "parent_issue": 112,
+  "status": "completed",
+  "editor_instance": "19858",
+  "map_name": "百人海战大乱斗",
+  "overlay_baseline": "Water-B (deep calm water + 21 soft shoals) + Combo-CB (1600x1525 extended sea + Fog 150..480m density=6.0)",
+  "restore_verification": {
+    "status": "PASS",
+    "roots": 16,
+    "sea_env": 22,
+    "has_layer": false,
+    "has_fog": false,
+    "water_scale": [600, 4, 525],
+    "seabed_scale": [620, 0.5, 545],
+    "ripple_density": 1.15,
+    "reflect_strength": 0.68,
+    "edit_mode": true,
+    "editor_state": "idle",
+    "map_saved": false,
+    "git_tracked_changes": 0
+  },
+  "measured_baseline": {
+    "total_obstacles": 649,
+    "center_island_rocks": 5,
+    "center_island_trunks": 40,
+    "center_island_decor": 23,
+    "center_max_trunk_top_y_m": 8.71,
+    "center_max_crown_top_y_m": 11.11,
+    "center_tallest_tree": "06_椰子树76",
+    "inner_ring_radius_m": 6.71,
+    "inner_ring_area_m2": 141.37,
+    "island_diameter_m": 24.0,
+    "shots_regression": {
+      "shot1_gap_m": 1.513,
+      "shot1_nearest": "06_椰子树76_树干_2",
+      "shot2_gap_m": 1.955,
+      "shot2_nearest": "09_椰子树78_树干_3",
+      "shot3_gap_m": -0.447,
+      "shot3_blocker": "06_椰子树76_树干_3"
+    }
+  },
+  "recommendation": {
+    "selected_variant": "B",
+    "summary": "采纳方案 B（17.5 m = 1.58× 最高树冠 11.11 m，严格 <= 18.0 m = 0.75 × 24 m 岛径）干净天然海蚀石拱（5 块 official://mesh/55308 纯静态 RenderUnit），正式落地建议将石拱朝向偏转至 ~30°~35° 或做微错位三向轮廓以均衡南北向与东西向远望剪影。",
+    "rejected_variants": {
+      "A": "187.5 m 远距大气雾下与四角宝箱岛及东港岸高度趋同，无全图视觉锚点",
+      "C": "29.5 m（2.66× 树冠、1.23× 岛径）在中距与 36 m 四象限巡航下严重视觉压迫，100% 吞没岛心宝箱并遮断正背侧交战视野"
+    }
+  },
+  "variants": {
+    "A": {
+      "label": "Baseline (No Landmark)",
+      "max_height_m": 11.11,
+      "ratio_to_crown": 1.0,
+      "ratio_to_island_diameter": 0.46,
+      "added_nodes": 0,
+      "verify": "VERIFY=PASS|variant=A|obs=649|center=5/40/23|shot1=1.513,shot2=1.955,shot3=-0.447|landmark_nodes=0"
+    },
+    "B": {
+      "label": "Natural Sea-Arch (5x 55308 RenderUnit, Refined Crown)",
+      "max_height_m": 17.5,
+      "ratio_to_crown": 1.58,
+      "ratio_to_island_diameter": 0.73,
+      "arch_opening_width_m": 6.4,
+      "arch_opening_height_m": 11.0,
+      "footprint_area_m2": 8.4,
+      "footprint_inner_ring_pct": 5.9,
+      "added_nodes": 5,
+      "verify": "VERIFY=PASS|variant=B|obs=649|center=5/40/23|shot1=1.513,shot2=1.955,shot3=-0.447|landmark_nodes=5(static=true,no_collide=true,no_query=true)"
+    },
+    "C": {
+      "label": "Tall Reef Peak Cluster (3x 55308 RenderUnit)",
+      "max_height_m": 29.5,
+      "ratio_to_crown": 2.66,
+      "ratio_to_island_diameter": 1.23,
+      "added_nodes": 3,
+      "verify": "VERIFY=PASS|variant=C|obs=649|center=5/40/23|shot1=1.513,shot2=1.955,shot3=-0.447|landmark_nodes=3(static=true,no_collide=true,no_query=true)"
+    }
+  },
+  "shots_count": 32,
+  "shots": [
+    { "file": "probe_asset_probe_lineup.png", "variant": "PROBE", "group": "asset_probe", "path": "tmp/proto-118/shots/probe_asset_probe_lineup.png" },
+    { "file": "probe_center_baseline_ruler.png", "variant": "PROBE", "group": "asset_probe", "path": "tmp/proto-118/shots/probe_center_baseline_ruler.png" },
+    { "file": "calib_A_calib_south_elev.png", "variant": "A", "group": "calib", "path": "tmp/proto-118/shots/calib_A_calib_south_elev.png" },
+    { "file": "calib_A_calib_east_elev.png", "variant": "A", "group": "calib", "path": "tmp/proto-118/shots/calib_A_calib_east_elev.png" },
+    { "file": "view_A_far_gate2_center_187m.png", "variant": "A", "group": "far_mid", "path": "tmp/proto-118/shots/view_A_far_gate2_center_187m.png" },
+    { "file": "view_A_far_trio_order.png", "variant": "A", "group": "far_mid", "path": "tmp/proto-118/shots/view_A_far_trio_order.png" },
+    { "file": "view_A_far_harbor_center_187m.png", "variant": "A", "group": "far_mid", "path": "tmp/proto-118/shots/view_A_far_harbor_center_187m.png" },
+    { "file": "view_A_mid_approach_80m.png", "variant": "A", "group": "far_mid", "path": "tmp/proto-118/shots/view_A_mid_approach_80m.png" },
+    { "file": "orbit_A_orbit_east.png", "variant": "A", "group": "orbit_east", "path": "tmp/proto-118/shots/orbit_A_orbit_east.png" },
+    { "file": "orbit_A_orbit_south.png", "variant": "A", "group": "orbit_south", "path": "tmp/proto-118/shots/orbit_A_orbit_south.png" },
+    { "file": "orbit_A_orbit_west.png", "variant": "A", "group": "orbit_west", "path": "tmp/proto-118/shots/orbit_A_orbit_west.png" },
+    { "file": "orbit_A_orbit_north.png", "variant": "A", "group": "orbit_north", "path": "tmp/proto-118/shots/orbit_A_orbit_north.png" },
+    { "file": "calib_B_calib_south_elev.png", "variant": "B", "group": "calib", "path": "tmp/proto-118/shots/calib_B_calib_south_elev.png" },
+    { "file": "calib_B_calib_east_elev.png", "variant": "B", "group": "calib", "path": "tmp/proto-118/shots/calib_B_calib_east_elev.png" },
+    { "file": "view_B_far_gate2_center_187m.png", "variant": "B", "group": "far_mid", "path": "tmp/proto-118/shots/view_B_far_gate2_center_187m.png" },
+    { "file": "view_B_far_trio_order.png", "variant": "B", "group": "far_mid", "path": "tmp/proto-118/shots/view_B_far_trio_order.png" },
+    { "file": "view_B_far_harbor_center_187m.png", "variant": "B", "group": "far_mid", "path": "tmp/proto-118/shots/view_B_far_harbor_center_187m.png" },
+    { "file": "view_B_mid_approach_80m.png", "variant": "B", "group": "far_mid", "path": "tmp/proto-118/shots/view_B_mid_approach_80m.png" },
+    { "file": "orbit_B_orbit_east.png", "variant": "B", "group": "orbit_east", "path": "tmp/proto-118/shots/orbit_B_orbit_east.png" },
+    { "file": "orbit_B_orbit_south.png", "variant": "B", "group": "orbit_south", "path": "tmp/proto-118/shots/orbit_B_orbit_south.png" },
+    { "file": "orbit_B_orbit_west.png", "variant": "B", "group": "orbit_west", "path": "tmp/proto-118/shots/orbit_B_orbit_west.png" },
+    { "file": "orbit_B_orbit_north.png", "variant": "B", "group": "orbit_north", "path": "tmp/proto-118/shots/orbit_B_orbit_north.png" },
+    { "file": "calib_C_calib_south_elev.png", "variant": "C", "group": "calib", "path": "tmp/proto-118/shots/calib_C_calib_south_elev.png" },
+    { "file": "calib_C_calib_east_elev.png", "variant": "C", "group": "calib", "path": "tmp/proto-118/shots/calib_C_calib_east_elev.png" },
+    { "file": "view_C_far_gate2_center_187m.png", "variant": "C", "group": "far_mid", "path": "tmp/proto-118/shots/view_C_far_gate2_center_187m.png" },
+    { "file": "view_C_far_trio_order.png", "variant": "C", "group": "far_mid", "path": "tmp/proto-118/shots/view_C_far_trio_order.png" },
+    { "file": "view_C_far_harbor_center_187m.png", "variant": "C", "group": "far_mid", "path": "tmp/proto-118/shots/view_C_far_harbor_center_187m.png" },
+    { "file": "view_C_mid_approach_80m.png", "variant": "C", "group": "far_mid", "path": "tmp/proto-118/shots/view_C_mid_approach_80m.png" },
+    { "file": "orbit_C_orbit_east.png", "variant": "C", "group": "orbit_east", "path": "tmp/proto-118/shots/orbit_C_orbit_east.png" },
+    { "file": "orbit_C_orbit_south.png", "variant": "C", "group": "orbit_south", "path": "tmp/proto-118/shots/orbit_C_orbit_south.png" },
+    { "file": "orbit_C_orbit_west.png", "variant": "C", "group": "orbit_west", "path": "tmp/proto-118/shots/orbit_C_orbit_west.png" },
+    { "file": "orbit_C_orbit_north.png", "variant": "C", "group": "orbit_north", "path": "tmp/proto-118/shots/orbit_C_orbit_north.png" }
+  ]
+}
+
