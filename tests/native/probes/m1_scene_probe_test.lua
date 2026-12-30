@@ -50,7 +50,7 @@ end)
 describe("试航客户端炮口校准", function()
   it("船体转向后右舷中炮与挂点重合，前炮与基准炮口相差一毫米", function()
     local client = make_client()
-    assert.matches("muzzle=0.000000 front=0.001000", client.read_voyage(), 1, true)
+    assert.matches("muzzle=0.000000 front=0.001500", client.read_voyage(), 1, true)
   end)
 
   it("右舷中炮或前炮单独偏移超过五毫米时指出具体炮位", function()

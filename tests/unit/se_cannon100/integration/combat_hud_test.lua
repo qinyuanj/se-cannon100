@@ -3,6 +3,7 @@ local ship_fixture = require("tests.support.ship_probe_fixture")
 local constants = require("common.core.constants")
 local ballistics = require("common.domain.ballistics")
 local ship_stats = require("common.domain.ship_stats")
+local migrated_manifest = require("common.assets.migrated_manifest")
 
 local vec = ship_fixture.vector
 local scene = require("tests.support.combat_scene")
@@ -706,6 +707,26 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(0, s.input.InputBegan:listener_count())
   end)
 
+  it("船模放大后血条与头顶称号按表现倍率上移，十杀称号再叠乘体积线性倍率", function()
+    local s = make_scene()
+    local visual = migrated_manifest.SHIP_VISUAL_SCALE
+    local ship = {
+      kind = "ship", id = "v2", position = vec(1, 0, 2), hp = 400, maxHp = 500,
+      overhead = { playerId = "two", displayName = "海星", streak = 4, alive = true, leaderBoards = {} },
+    }
+    s.hooks.onAreaChanged(s.runtime, { v2 = ship })
+    local root = assert(find_scene_node(s.state, "panel_overhead_v2"))
+    local bar = assert(find_scene_node(s.state, "hud_舰船血条"))
+    assert.is_near(4.5 * visual, root.Position.y, 1e-6)
+    assert.is_near(3.1 * visual, bar.Position.y, 1e-6)
+
+    ship.tenKillScaled = true
+    ship.overhead = { playerId = "two", displayName = "海星", streak = 10, alive = true, leaderBoards = {} }
+    ship.position = vec(3, 0, 4)
+    s.hooks.onAreaChanged(s.runtime, { v2 = ship })
+    assert.is_near(4.5 * visual * migrated_manifest.TEN_KILL_LINEAR_SCALE, root.Position.y, 1e-6)
+  end)
+
   it("船体销毁和阵亡快照无论谁先到都立即解绑，旧区域包不会复原尾迹或护盾", function()
     for _, destroyFirst in ipairs({ true, false }) do
       local s = make_scene()
@@ -893,11 +914,16 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     d = s.combatHud:get_debug_snapshot()
     assert.are.equal(3, d.vfx.activeProjectileCount)
     assert.are.equal(1, d.vfx.stats.muzzleFlashes)
+    local visual = migrated_manifest.SHIP_VISUAL_SCALE
+    local mount = migrated_manifest.get_entry("ship_lv1").calibration.muzzleOffset
+    local launchWeight = 0.5
+    local launchShiftX = (mount.x * visual - mount.x) * launchWeight
+    local launchShiftY = (mount.y * visual - mount.y) * launchWeight
     for index = 1, 3 do
       local pose = d.vfx.projectiles["multi:" .. index].position
       local expectedPose = ballistics.sample(salvo, index, 101.1)
-      assert.is_near(expectedPose.x, pose.x, 1e-6)
-      assert.is_near(expectedPose.y, pose.y, 1e-6)
+      assert.is_near(expectedPose.x + launchShiftX, pose.x, 1e-6)
+      assert.is_near(expectedPose.y + launchShiftY, pose.y, 1e-6)
       assert.is_near(expectedPose.z, pose.z, 1e-6)
     end
     local p1, p2 = d.vfx.projectiles["multi:1"].position, d.vfx.projectiles["multi:2"].position
@@ -979,7 +1005,8 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       s.hooks.onAreaChanged(s.runtime, { [id] = salvo })
       local root = assert(s.world:FindFirstChild("弹体_" .. weapon .. "_1"))
       assert.is_true(root.Parent == s.world)
-      assert.is_near(x, root:GetPivot().Position.x, 1e-6)
+      assert.is_near(x + (weapon == "cannon" and 1.1 * (migrated_manifest.SHIP_VISUAL_SCALE - 1) or 0),
+        root:GetPivot().Position.x, 1e-6)
       return root
     end
     local cannon = fire("a", "cannon", 10)
@@ -1417,7 +1444,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       if node.Visible then
         assert.is_true(label.Visible)
         assert.are.equal("-40", label.Text)
-        assert.is_near(0, (node.Position - vec(44, 5.1, 9)).Magnitude, 1e-6)
+        assert.is_near(0, (node.Position - vec(44, 2 + 3.1 * migrated_manifest.SHIP_VISUAL_SCALE, 9)).Magnitude, 1e-6)
         assert.are.equal(1, node.Opacity)
         assert.are.equal(16, label.Position.y)
         visible[#visible + 1] = label

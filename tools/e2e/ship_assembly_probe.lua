@@ -48,6 +48,7 @@ local ok, result = pcall(function()
   local function runState(scaled)
     local state = scaled and "scaled" or "normal"
     local k = scaled and manifest.TEN_KILL_LINEAR_SCALE or 1
+    local visualScale = manifest.SHIP_VISUAL_SCALE * k
     phase = state .. ":plan"
     hull:PivotTo(CFrame.New(-72, 5, 90))
     local initial = hull:GetPivot()
@@ -56,11 +57,11 @@ local ok, result = pcall(function()
     check(plan.mode == "preset" and plan.adapterKind == "preset" and plan.resolvedKey == shipKey
       and plan.presetUri == entry.prefabUri and plan.adapterId == "ship_preset:" .. shipKey
       and plan.tenKillScaled == scaled, "plan", tostring(plan.mode) .. "/" .. tostring(plan.resolvedKey))
-    check(math.abs(plan.scale - calibration.uniformScale * k) <= 1e-5
+    check(math.abs(plan.scale - calibration.uniformScale * visualScale) <= 1e-5
       and math.abs(plan.localYawDeg - calibration.forwardYawDeg) <= 1e-5, "plan_calibration")
-    local localOffset = { x = calibration.localOffset.x * k, y = (calibration.localOffset.y + calibration.waterlineOffsetY) * k, z = calibration.localOffset.z * k }
-    local deck = { x = calibration.deckOffset.x * k, y = calibration.deckOffset.y * k, z = calibration.deckOffset.z * k }
-    local muzzle = { x = calibration.muzzleOffset.x * k, y = calibration.muzzleOffset.y * k, z = calibration.muzzleOffset.z * k }
+    local localOffset = { x = calibration.localOffset.x * visualScale, y = (calibration.localOffset.y + calibration.waterlineOffsetY) * visualScale, z = calibration.localOffset.z * visualScale }
+    local deck = { x = calibration.deckOffset.x * visualScale, y = calibration.deckOffset.y * visualScale, z = calibration.deckOffset.z * visualScale }
+    local muzzle = { x = calibration.muzzleOffset.x * visualScale, y = calibration.muzzleOffset.y * visualScale, z = calibration.muzzleOffset.z * visualScale }
     check(near(plan.localOffset, localOffset) and near(plan.deckOffset, deck) and near(plan.muzzleOffset, muzzle)
       and near(adapter.deckOffset, deck) and near(adapter.muzzleOffset, muzzle), "grip_offset")
     check(type(adapter.attach) == "function" and type(adapter.follow) == "function" and type(adapter.detach) == "function", "adapter_api")

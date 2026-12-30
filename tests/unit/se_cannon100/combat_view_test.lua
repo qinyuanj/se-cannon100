@@ -109,6 +109,35 @@ describe("战斗 HUD 纯视图与预览", function()
 end)
 
 describe("齐射回放状态机", function()
+  it("船体表现放大后，普通船与皮肤船的离膛火光对齐放大后的炮口挂点", function()
+    local manifest = require("common.assets.migrated_manifest")
+    local visual = manifest.SHIP_VISUAL_SCALE
+    local base = manifest.get_entry("ship_lv1").calibration.muzzleOffset
+
+    local replay = salvo_replay.new()
+    local actions = replay:observe_salvo(make_salvo("scaled-base", { 1 }, 5), 5, false, nil)
+    local muzzle
+    for _, action in ipairs(actions) do
+      if action.type == "muzzle" then muzzle = action end
+    end
+    assert.is_not_nil(muzzle)
+    assert.is_near(10 + base.x * (visual - 1), muzzle.position.x, 1e-9)
+    assert.is_near(0.4 + base.y * (visual - 1), muzzle.position.y, 1e-9)
+    assert.is_near(20, muzzle.position.z, 1e-9)
+
+    local skin = manifest.get_entry("skin_01").calibration.muzzleOffset
+    local skinReplay = salvo_replay.new()
+    local skinActions = skinReplay:observe_salvo(make_salvo("scaled-skin", { 1 }, 5), 5, false, "skin_01")
+    local skinMuzzle
+    for _, action in ipairs(skinActions) do
+      if action.type == "muzzle" then skinMuzzle = action end
+    end
+    assert.is_not_nil(skinMuzzle)
+    assert.is_near(10 + (math.abs(skin.x) * visual - base.x), skinMuzzle.position.x, 1e-9)
+    assert.is_near(0.4 + (skin.y * visual - base.y), skinMuzzle.position.y, 1e-9)
+    assert.is_near(20 + (skin.z * visual - base.z), skinMuzzle.position.z, 1e-9)
+  end)
+
   it("0.5 秒后进入视野只按原序号补现 inFlight，约在 40% 位置且无炮口火光", function()
     local replay = salvo_replay.new()
     local salvo = make_salvo("late", { 2, 3 }, 5)

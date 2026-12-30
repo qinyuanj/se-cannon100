@@ -2,6 +2,8 @@
 local ship = require("tests.support.ship_probe_fixture")
 local vector = ship.vector
 local make_cframe = ship.cframe
+local manifest = require("common.assets.migrated_manifest")
+local SHIP_VISUAL_SCALE = manifest.SHIP_VISUAL_SCALE
 
 local function make_part(name, pivot)
   return {
@@ -122,7 +124,7 @@ local function make_fixture()
       ((index - 1) % 7 - 3) * 0.45
     )
     if rightGunZ[index] then
-      localPosition = vector(0.795, 0.16, rightGunZ[index])
+      localPosition = vector(0.795 * SHIP_VISUAL_SCALE, 0.16 * SHIP_VISUAL_SCALE, rightGunZ[index] * SHIP_VISUAL_SCALE)
     end
     parts[index] = make_part(string.format("%02d_中式龙炮炮身", index),
       shipPivot * make_cframe(localPosition.x, localPosition.y, localPosition.z))
@@ -145,7 +147,11 @@ local function make_fixture()
     end,
   }
   local presetUri = "map://preset/1a8bb20849a34b45875609a3889ef5d8"
-  local adapter = { id = "ship_preset:ship_lv1", presetUri = presetUri, muzzleOffset = vector(1.10, 0.32, 0) }
+  local adapter = {
+    id = "ship_preset:ship_lv1",
+    presetUri = presetUri,
+    muzzleOffset = vector(1.10 * SHIP_VISUAL_SCALE, 0.32 * SHIP_VISUAL_SCALE, 0),
+  }
   local handle = {
     adapterId = adapter.id,
     presetUri = presetUri,
@@ -172,7 +178,8 @@ local function make_fixture()
     shipPresentation = {
       state = {
         shipUnit = shipUnit,
-        character = make_part("角色", shipPivot * make_cframe(0, 0.60, -1.57)),
+        character = make_part("角色",
+          shipPivot * make_cframe(0, 0.60 * SHIP_VISUAL_SCALE, -1.57 * SHIP_VISUAL_SCALE)),
         boundVoyageId = "voyage-1",
         controllable = true,
         appearanceAdapter = adapter,

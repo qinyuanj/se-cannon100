@@ -19,20 +19,29 @@ local function copy_position(point)
     return { x = point.x, y = point.y, z = point.z }
 end
 
--- ADR 0002/0003：仅离膛表现随皮肤平移，两舷沿同阶阵列展开，弹道和鱼雷管沿用权威参数。
+-- ADR 0002/0003：仅离膛表现随皮肤与船体表现倍率平移，两舷沿同阶阵列展开，弹道和鱼雷管沿用权威参数。
 local function launch_shift(salvo, skin)
-    if salvo.weapon ~= "cannon" or not skin then return nil end
-    local entry = manifest.get_entry(skin)
-    if not entry or entry.shipKind ~= "skin" then return nil end
-    local base = manifest.get_entry("ship_lv" .. salvo.hullTier).calibration.muzzleOffset
-    local art = entry.calibration.muzzleOffset
-    local across = (math.abs(art.x) - base.x) * (salvo.side == "left" and -1 or 1)
-    local along = art.z - base.z
+    if salvo.weapon ~= "cannon" then return nil end
+    local baseEntry = manifest.get_entry("ship_lv" .. salvo.hullTier)
+    if not baseEntry or not baseEntry.calibration or not baseEntry.calibration.muzzleOffset then return nil end
+    local base = baseEntry.calibration.muzzleOffset
+    local art = base
+    if type(skin) == "string" then
+        local entry = manifest.get_entry(skin)
+        if entry and entry.shipKind == "skin" then
+            art = entry.calibration.muzzleOffset
+        end
+    end
+    local visualScale = manifest.SHIP_VISUAL_SCALE
+    local across = (math.abs(art.x) * visualScale - base.x) * (salvo.side == "left" and -1 or 1)
+    local along = art.z * visualScale - base.z
+    local height = art.y * visualScale - base.y
+    if across == 0 and along == 0 and height == 0 then return nil end
     local yaw = math.rad(salvo.shipHeadingDeg or 0)
     local scale = salvo.scale or 1
     return {
         x = (across * math.cos(yaw) + along * math.sin(yaw)) * scale,
-        y = (art.y - base.y) * scale,
+        y = height * scale,
         z = (along * math.cos(yaw) - across * math.sin(yaw)) * scale,
     }
 end

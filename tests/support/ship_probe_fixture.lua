@@ -163,7 +163,10 @@ local function make_game(options)
       hulls[#hulls + 1] = created
       return created
     end
-    if className == "RenderUnit" and options.failReplacement == props.Name then return nil end
+    if className == "RenderUnit" and options.failReplacement == props.Name
+      and (not options.failReplacementAfter or loadCount >= options.failReplacementAfter) then
+      return nil
+    end
     local created = unit(registry, props, className)
     if className == "RenderUnit" and rawget(created, "ModelVisible") == nil then rawset(created, "ModelVisible", true) end
     return created

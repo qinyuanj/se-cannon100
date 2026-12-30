@@ -4,7 +4,10 @@ assert(run:IsStudio(), "仅允许 Studio 试玩")
 local manifest = require("common.assets.migrated_manifest")
 local function appearance_for(combat)
   local base = string.format("ship_lv%d", combat.hullTier or 1)
-  return manifest.resolve_ship_appearance(combat.skin or base, { fallbackShipKey = base })
+  return manifest.resolve_ship_appearance(combat.skin or base, {
+    fallbackShipKey = base,
+    tenKillScaled = manifest.ten_kill_scaled(combat.streak),
+  })
 end
 local POSE_TOLERANCE = 0.005
 local BERTH_TOLERANCE_METERS = 0.05
@@ -32,6 +35,8 @@ if run:IsClient() then
   local combat = snapshot.combat or {}
   local appearance = appearance_for(combat)
   local calibration = appearance.calibration
+  local visualScale = manifest.SHIP_VISUAL_SCALE
+    * (manifest.ten_kill_scaled(combat.streak) and manifest.TEN_KILL_LINEAR_SCALE or 1)
   local deckError = check_deck(ship, state.character, calibration)
   local model = ship:ToObjectSpace(root:GetPivot())
   assert(model.Position.Magnitude < POSE_TOLERANCE and (model.LookVector - Vector3.New(0, 0, 1)).Magnitude < POSE_TOLERANCE,
@@ -43,10 +48,10 @@ if run:IsClient() then
   local function gun_error(name, index)
     local gun = assert(root:FindFirstChild(name), "缺少样船右舷炮 " .. name)
     local expected = ballistics.sample(salvo, index, 0)
-    local muzzle = ship * CFrame.New(expected.x, expected.y, expected.z)
-    -- Lv1 右舷端面相对炮身枢轴的实测位置，独立于清单里的船心偏移。
+    local muzzle = ship * CFrame.New(expected.x * visualScale, expected.y * visualScale, expected.z * visualScale)
+    -- Lv1 右舷端面相对炮身枢轴的实测位置，独立于清单里的船心偏移，随表现倍率缩放。
     local tip = gun:GetPivot():ToObjectSpace(muzzle).Position
-    return (tip - Vector3.New(0.305, 0.16, -0.001)).Magnitude
+    return (tip - Vector3.New(0.305, 0.16, -0.001) * visualScale).Magnitude
   end
   local offset = state.appearanceAdapter.muzzleOffset
   local mountError = (vector(calibration.muzzleOffset) - vector(offset)).Magnitude
@@ -62,7 +67,8 @@ if run:IsClient() then
     local front = vector(ballistics.sample(salvo, 1, 0))
     local rear = vector(ballistics.sample(salvo, stats.columns, 0))
     local base = manifest.get_entry("ship_lv" .. stats.hullTier).calibration
-    local centerError = ((front + rear) * 0.5 - vector(base.muzzleOffset)).Magnitude
+    local authorityScale = stats.scale or 1
+    local centerError = ((front + rear) * 0.5 - vector(base.muzzleOffset) * authorityScale).Magnitude
     assert(centerError < POSE_TOLERANCE, "炮列中心偏离当前舰体标定")
     detail = string.format("mount=%.6f gunCenter=%.6f", mountError, centerError)
   end
