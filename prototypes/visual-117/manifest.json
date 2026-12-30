@@ -1,0 +1,360 @@
+{
+  "ticket": "#117",
+  "parent": "#112",
+  "editorInstance": "19858",
+  "mapName": "百人海战大乱斗",
+  "mapId": "6b2a3110ee61587710523611",
+  "studioVersion": "1.0.43 (SDK 10.0.404)",
+  "waterBaseline": "Water-B (#115 approved: deep calm -35% noise + 21 soft shoals)",
+  "totalScreenshots": 54,
+  "shotsRegression": "shot1|free=0.444|gap=1.513|blocker=06_椰子树76_树干_2;shot2|free=0.444|gap=1.955|blocker=09_椰子树78_树干_3;shot3|free=3.754|gap=-0.447|blocker=06_椰子树76_树干_3;counts|rocks=5|stems=40|crowns=8|flowers=15|ag5_desc=84|proto_nodes=5|tree7=06_椰子树76",
+  "playtestSession": "a7d400f",
+  "playtestTraceFreshness": "FRESH_COMPLETE",
+  "playtestClientErrors": 0,
+  "playtestMainlineServerBootError": "server/host/boot_context.lua:84 attempt to call a nil value (global rawequal) introduced by SE 1.0.43 sandbox",
+  "editorRestore": "RESTORED=true|roots=16|has_visual=false|ag5_desc=84|vis_flowers=15/15|sea_env=22|ripple=1.15|reflect=0.68",
+  "codeDiffBefore": {
+    "differs": 0,
+    "only_local": 0,
+    "only_on_map": 0,
+    "unchanged": 157
+  },
+  "codeDiffAfter": {
+    "differs": 0,
+    "only_local": 0,
+    "only_on_map": 0,
+    "unchanged": 157
+  },
+  "recommendations": {
+    "chestBeam": "BEAM_A_refined: RenderUnit official://mesh/54531, baseY=chest.y+0.15, topY=17.0m (visible feathered top ~15.5-16.5m, +4.5~5.5m above 11.11m crown, strictly below #118 17.5m center arch), ModelAlpha=0.58 (visual ~0.30 softness), single RenderUnit 1:1 on model.beaconUnit",
+    "islandClutter": "LIGHT (recommended) or FULL: pure ModelVisible=false + CastShadow=false (zero deletions, keep IsStaticOptimization=true, ag5_desc=84 unchanged, 8 crowns untouched). LIGHT hides 4/15 south-center noise flowers (08_玫瑰花丛1, 11_三叶草0, 03_高草丛643, 08_尖草丛142); FULL hides all 9/15 south-half flowers.",
+    "bottleRing": "RING_B: RenderUnit official://mesh/59269 flattened single ring, diameter 1.80m (Scale 0.60, 0.08, 0.60), Y=0.20, SkinUnit translucent ModelColor1 RGB(212,246,236) ModelAlpha=0.46 Emissive=1.2, 1:1 on model.beaconUnit"
+  },
+  "screenshots": [
+    {
+      "name": "bottle_ring_a_dist15.png",
+      "category": "bottle_ring_static",
+      "bytes": 459165,
+      "path": "tmp/proto-117/shots/bottle_ring_a_dist15.png"
+    },
+    {
+      "name": "bottle_ring_a_dist40.png",
+      "category": "bottle_ring_static",
+      "bytes": 605038,
+      "path": "tmp/proto-117/shots/bottle_ring_a_dist40.png"
+    },
+    {
+      "name": "bottle_ring_a_dist60.png",
+      "category": "bottle_ring_static",
+      "bytes": 680877,
+      "path": "tmp/proto-117/shots/bottle_ring_a_dist60.png"
+    },
+    {
+      "name": "bottle_ring_b_dist15.png",
+      "category": "bottle_ring_static",
+      "bytes": 453396,
+      "path": "tmp/proto-117/shots/bottle_ring_b_dist15.png"
+    },
+    {
+      "name": "bottle_ring_b_dist40.png",
+      "category": "bottle_ring_static",
+      "bytes": 590722,
+      "path": "tmp/proto-117/shots/bottle_ring_b_dist40.png"
+    },
+    {
+      "name": "bottle_ring_b_dist60.png",
+      "category": "bottle_ring_static",
+      "bytes": 644566,
+      "path": "tmp/proto-117/shots/bottle_ring_b_dist60.png"
+    },
+    {
+      "name": "bottle_ring_c_dist15.png",
+      "category": "bottle_ring_static",
+      "bytes": 436465,
+      "path": "tmp/proto-117/shots/bottle_ring_c_dist15.png"
+    },
+    {
+      "name": "bottle_ring_c_dist40.png",
+      "category": "bottle_ring_static",
+      "bytes": 576137,
+      "path": "tmp/proto-117/shots/bottle_ring_c_dist40.png"
+    },
+    {
+      "name": "bottle_ring_c_dist60.png",
+      "category": "bottle_ring_static",
+      "bytes": 658944,
+      "path": "tmp/proto-117/shots/bottle_ring_c_dist60.png"
+    },
+    {
+      "name": "calib_calib_beam_assets.png",
+      "category": "calib",
+      "bytes": 576532,
+      "path": "tmp/proto-117/shots/calib_calib_beam_assets.png"
+    },
+    {
+      "name": "calib_calib_island_ruler.png",
+      "category": "calib",
+      "bytes": 756465,
+      "path": "tmp/proto-117/shots/calib_calib_island_ruler.png"
+    },
+    {
+      "name": "calib_calib_ring_assets.png",
+      "category": "calib",
+      "bytes": 541459,
+      "path": "tmp/proto-117/shots/calib_calib_ring_assets.png"
+    },
+    {
+      "name": "chest_beam_0_cam2_gate_out.png",
+      "category": "chest_beam_static",
+      "bytes": 937674,
+      "path": "tmp/proto-117/shots/chest_beam_0_cam2_gate_out.png"
+    },
+    {
+      "name": "chest_beam_0_cam3_approach60.png",
+      "category": "chest_beam_static",
+      "bytes": 994876,
+      "path": "tmp/proto-117/shots/chest_beam_0_cam3_approach60.png"
+    },
+    {
+      "name": "chest_beam_0_cam4_orbit36.png",
+      "category": "chest_beam_static",
+      "bytes": 953927,
+      "path": "tmp/proto-117/shots/chest_beam_0_cam4_orbit36.png"
+    },
+    {
+      "name": "chest_beam_0_cam4b_chest_close.png",
+      "category": "chest_beam_static",
+      "bytes": 1162163,
+      "path": "tmp/proto-117/shots/chest_beam_0_cam4b_chest_close.png"
+    },
+    {
+      "name": "chest_beam_a_cam2_gate_out.png",
+      "category": "chest_beam_static",
+      "bytes": 688205,
+      "path": "tmp/proto-117/shots/chest_beam_a_cam2_gate_out.png"
+    },
+    {
+      "name": "chest_beam_a_cam3_approach60.png",
+      "category": "chest_beam_static",
+      "bytes": 691236,
+      "path": "tmp/proto-117/shots/chest_beam_a_cam3_approach60.png"
+    },
+    {
+      "name": "chest_beam_a_cam4_orbit36.png",
+      "category": "chest_beam_static",
+      "bytes": 710057,
+      "path": "tmp/proto-117/shots/chest_beam_a_cam4_orbit36.png"
+    },
+    {
+      "name": "chest_beam_a_cam4b_chest_close.png",
+      "category": "chest_beam_static",
+      "bytes": 1025010,
+      "path": "tmp/proto-117/shots/chest_beam_a_cam4b_chest_close.png"
+    },
+    {
+      "name": "chest_beam_a_ruler.png",
+      "category": "chest_beam_static",
+      "bytes": 724532,
+      "path": "tmp/proto-117/shots/chest_beam_a_ruler.png"
+    },
+    {
+      "name": "chest_beam_b_cam2_gate_out.png",
+      "category": "chest_beam_static",
+      "bytes": 936608,
+      "path": "tmp/proto-117/shots/chest_beam_b_cam2_gate_out.png"
+    },
+    {
+      "name": "chest_beam_b_cam3_approach60.png",
+      "category": "chest_beam_static",
+      "bytes": 997868,
+      "path": "tmp/proto-117/shots/chest_beam_b_cam3_approach60.png"
+    },
+    {
+      "name": "chest_beam_b_cam4_orbit36.png",
+      "category": "chest_beam_static",
+      "bytes": 966157,
+      "path": "tmp/proto-117/shots/chest_beam_b_cam4_orbit36.png"
+    },
+    {
+      "name": "chest_beam_b_cam4b_chest_close.png",
+      "category": "chest_beam_static",
+      "bytes": 1164281,
+      "path": "tmp/proto-117/shots/chest_beam_b_cam4b_chest_close.png"
+    },
+    {
+      "name": "chest_beam_b_ruler.png",
+      "category": "chest_beam_static",
+      "bytes": 913244,
+      "path": "tmp/proto-117/shots/chest_beam_b_ruler.png"
+    },
+    {
+      "name": "chest_beam_c_cam2_gate_out.png",
+      "category": "chest_beam_static",
+      "bytes": 937808,
+      "path": "tmp/proto-117/shots/chest_beam_c_cam2_gate_out.png"
+    },
+    {
+      "name": "chest_beam_c_cam3_approach60.png",
+      "category": "chest_beam_static",
+      "bytes": 995354,
+      "path": "tmp/proto-117/shots/chest_beam_c_cam3_approach60.png"
+    },
+    {
+      "name": "chest_beam_c_cam4_orbit36.png",
+      "category": "chest_beam_static",
+      "bytes": 980584,
+      "path": "tmp/proto-117/shots/chest_beam_c_cam4_orbit36.png"
+    },
+    {
+      "name": "chest_beam_c_cam4b_chest_close.png",
+      "category": "chest_beam_static",
+      "bytes": 1156256,
+      "path": "tmp/proto-117/shots/chest_beam_c_cam4b_chest_close.png"
+    },
+    {
+      "name": "chest_beam_c_ruler.png",
+      "category": "chest_beam_static",
+      "bytes": 909445,
+      "path": "tmp/proto-117/shots/chest_beam_c_ruler.png"
+    },
+    {
+      "name": "clutter_full_cam2_gate_out.png",
+      "category": "island_clutter_static",
+      "bytes": 672126,
+      "path": "tmp/proto-117/shots/clutter_full_cam2_gate_out.png"
+    },
+    {
+      "name": "clutter_full_cam3_approach60.png",
+      "category": "island_clutter_static",
+      "bytes": 712172,
+      "path": "tmp/proto-117/shots/clutter_full_cam3_approach60.png"
+    },
+    {
+      "name": "clutter_full_cam4_orbit36.png",
+      "category": "island_clutter_static",
+      "bytes": 703027,
+      "path": "tmp/proto-117/shots/clutter_full_cam4_orbit36.png"
+    },
+    {
+      "name": "clutter_full_cam4b_chest_close.png",
+      "category": "island_clutter_static",
+      "bytes": 1020519,
+      "path": "tmp/proto-117/shots/clutter_full_cam4b_chest_close.png"
+    },
+    {
+      "name": "clutter_light_cam2_gate_out.png",
+      "category": "island_clutter_static",
+      "bytes": 687601,
+      "path": "tmp/proto-117/shots/clutter_light_cam2_gate_out.png"
+    },
+    {
+      "name": "clutter_light_cam3_approach60.png",
+      "category": "island_clutter_static",
+      "bytes": 699496,
+      "path": "tmp/proto-117/shots/clutter_light_cam3_approach60.png"
+    },
+    {
+      "name": "clutter_light_cam4_orbit36.png",
+      "category": "island_clutter_static",
+      "bytes": 719372,
+      "path": "tmp/proto-117/shots/clutter_light_cam4_orbit36.png"
+    },
+    {
+      "name": "clutter_light_cam4b_chest_close.png",
+      "category": "island_clutter_static",
+      "bytes": 1011425,
+      "path": "tmp/proto-117/shots/clutter_light_cam4b_chest_close.png"
+    },
+    {
+      "name": "clutter_none_cam2_gate_out.png",
+      "category": "island_clutter_static",
+      "bytes": 704271,
+      "path": "tmp/proto-117/shots/clutter_none_cam2_gate_out.png"
+    },
+    {
+      "name": "clutter_none_cam3_approach60.png",
+      "category": "island_clutter_static",
+      "bytes": 710776,
+      "path": "tmp/proto-117/shots/clutter_none_cam3_approach60.png"
+    },
+    {
+      "name": "clutter_none_cam4_orbit36.png",
+      "category": "island_clutter_static",
+      "bytes": 725562,
+      "path": "tmp/proto-117/shots/clutter_none_cam4_orbit36.png"
+    },
+    {
+      "name": "clutter_none_cam4b_chest_close.png",
+      "category": "island_clutter_static",
+      "bytes": 1015216,
+      "path": "tmp/proto-117/shots/clutter_none_cam4b_chest_close.png"
+    },
+    {
+      "name": "dyn_bottle_ring_b_dist15.png",
+      "category": "bottle_ring_playtest",
+      "bytes": 578863,
+      "path": "tmp/proto-117/shots/dyn_bottle_ring_b_dist15.png"
+    },
+    {
+      "name": "dyn_bottle_ring_b_dist40.png",
+      "category": "bottle_ring_playtest",
+      "bytes": 726952,
+      "path": "tmp/proto-117/shots/dyn_bottle_ring_b_dist40.png"
+    },
+    {
+      "name": "dyn_bottle_ring_b_dist60.png",
+      "category": "bottle_ring_playtest",
+      "bytes": 875772,
+      "path": "tmp/proto-117/shots/dyn_bottle_ring_b_dist60.png"
+    },
+    {
+      "name": "dyn_bottle_vs_splash_2638.png",
+      "category": "bottle_ring_playtest",
+      "bytes": 657152,
+      "path": "tmp/proto-117/shots/dyn_bottle_vs_splash_2638.png"
+    },
+    {
+      "name": "dyn_chest_01_lit.png",
+      "category": "chest_lifecycle_playtest",
+      "bytes": 772481,
+      "path": "tmp/proto-117/shots/dyn_chest_01_lit.png"
+    },
+    {
+      "name": "dyn_chest_02_extinguished.png",
+      "category": "chest_lifecycle_playtest",
+      "bytes": 778216,
+      "path": "tmp/proto-117/shots/dyn_chest_02_extinguished.png"
+    },
+    {
+      "name": "dyn_chest_03_relit.png",
+      "category": "chest_lifecycle_playtest",
+      "bytes": 809614,
+      "path": "tmp/proto-117/shots/dyn_chest_03_relit.png"
+    },
+    {
+      "name": "dyn_clutter_full_ne_close.png",
+      "category": "island_clutter_playtest",
+      "bytes": 1055674,
+      "path": "tmp/proto-117/shots/dyn_clutter_full_ne_close.png"
+    },
+    {
+      "name": "dyn_clutter_light_center_close.png",
+      "category": "island_clutter_playtest",
+      "bytes": 1118093,
+      "path": "tmp/proto-117/shots/dyn_clutter_light_center_close.png"
+    },
+    {
+      "name": "dyn_island2_clutter_none_close.png",
+      "category": "island_clutter_playtest",
+      "bytes": 1202269,
+      "path": "tmp/proto-117/shots/dyn_island2_clutter_none_close.png"
+    },
+    {
+      "name": "dyn_stress50_ring_b.png",
+      "category": "stress50_playtest",
+      "bytes": 809092,
+      "path": "tmp/proto-117/shots/dyn_stress50_ring_b.png"
+    }
+  ]
+}
+
