@@ -853,17 +853,25 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
 
   $script:report.phase = "forming"
   $startFields = Read-M4Probe "start()"
-  if ($startFields.phase -notin @("forming", "arming", "ready")) { throw "探针启动阶段异常 $($startFields.phase)" }
+  if ($startFields.phase -notin @("forming", "arming", "ready", "soaking")) { throw "探针启动阶段异常 $($startFields.phase)" }
   $formationDeadline = [DateTime]::UtcNow.AddSeconds(480)
   $formation = $null
+  $aimArmed = $false
   while ([DateTime]::UtcNow -lt $formationDeadline) {
     $sample = Read-M4Probe "read()"
     $formation = $sample
-    if ($sample.phase -eq "ready") { break }
+    if ($sample.phase -in @("ready", "soaking")) { break }
     if ($sample.phase -eq "failed" -or $sample.error -ne "none") { throw "集结失败 $($sample.error)" }
-    Start-Sleep -Milliseconds 1500
+    if ($sample.phase -eq "formed" -and -not $aimArmed) {
+      $armFields = Read-M4Probe "arm()"
+      $aimArmed = $true
+      $formation = $armFields
+      if ($armFields.error -ne "none") { throw "自瞄开启失败 $($armFields.error)" }
+      continue
+    }
+    Start-Sleep -Milliseconds 600
   }
-  if (-not $formation -or $formation.phase -ne "ready") { throw "集结或自瞄开启超时" }
+  if (-not $formation -or $formation.phase -notin @("ready", "soaking")) { throw "集结或自瞄开启超时" }
   $script:report.formation = [ordered]@{
     spawned = [int]$formation.spawned
     departed = [int]$formation.departed

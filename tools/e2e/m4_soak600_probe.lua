@@ -442,7 +442,7 @@ end
 
 local batch, soak, started, readyAt, windowStart, stopped, failure, finalSample
 local phaseIndex, finalEval
-local aimQueue, aimRetries, aimStartedAt, aimDeadline, rampStart
+local aimQueue, aimRetries, aimPending, aimStartedAt, aimDeadline, rampStart
 local reviveQueue, nextReviveAt, nextRepairAt, nextAmmoAt
 local stepMs, battleMs = {}, {}
 local segExtra, segStepMs, segBattleMs = {}, {}, {}
@@ -597,9 +597,7 @@ local function enable_aim(session)
       failure = "aim_failed:" .. tostring(reason)
       return
     end
-    registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
-    runtime:send_snapshot(session.accountKey)
-    stats.enabled = stats.enabled + 1
+    aimPending[session.accountKey] = { session = session, data = data }
   end)
 end
 
@@ -638,7 +636,7 @@ local function start_aim_for_all(at)
     end
   end
   assert(#list == ROBOT_COUNT, "aim_fleet_incomplete:" .. tostring(#list))
-  aimRetries = {}
+  aimRetries, aimPending = {}, {}
   aimQueue, stats.requested = list, 0
   aimStartedAt = at
   aimDeadline = at + AIM_TIMEOUT
@@ -1026,6 +1024,40 @@ local function finish_window(at, eval)
     runtime.banner.runId, eval.state, eval.attemptCount, at - (windowStart or at), missingFire, missingHit, inactive))
 end
 
+-- 100 份自瞄权益全部落盘后一次性生效，避免先启用者开火击沉后启用者的船。
+local function flush_pending_aim()
+  local pending = 0
+  for _ in pairs(aimPending) do pending = pending + 1 end
+  if pending == 0 or stats.enabled + pending < ROBOT_COUNT then return end
+  for _, item in pairs(aimPending) do
+    registry.update_progress_and_entitlements(reg, item.session.accountKey, item.data.confirmedProgress, item.data.entitlements)
+    runtime:send_snapshot(item.session.accountKey)
+    stats.enabled = stats.enabled + 1
+  end
+  aimPending = {}
+end
+
+local function start_window(at)
+  local outsideCount = 0
+  for _, boat in ipairs(batch.mainBoats) do
+    local session = reg.sessionsByAccount[boat.key]
+    if session and session.shipPosition and not fleetGeometry.in_harbor(scene, session.shipPosition) then
+      outsideCount = outsideCount + 1
+      soak:set_bot_harbor_state(boat.key, true, at)
+    end
+  end
+  local eval = soak:evaluate(at)
+  if not (eval.ok and eval.state == soakLib.STATES.RUNNING) then
+    return false, string.format("state=%s outside=%d/%d", tostring(eval.state), outsideCount, ROBOT_COUNT)
+  end
+  windowStart = eval.windowStartSeconds
+  phaseIndex = 1
+  batch.phase = "soaking"
+  print(string.format("M4_SOAK BEGIN run=%s attempt=%d windowStart=%.3f roster=%d capacity=%d",
+    runtime.banner.runId, eval.attemptCount, windowStart, #rosterIds, registry.get_total_capacity(reg)))
+  return true, eval
+end
+
 local function tick(at)
   if not batch or stopped or failure then return end
   refresh_voyage_owners()
@@ -1062,6 +1094,7 @@ local function tick(at)
     process_revive_queue(at)
   elseif batch.phase == "arming" then
     advance_aim(at)
+    flush_pending_aim()
     for _, boat in ipairs(batch.mainBoats) do
       local session = reg.sessionsByAccount[boat.key]
       drive_boat(boat, session, at, 1)
@@ -1074,6 +1107,8 @@ local function tick(at)
       stats.aimSeconds = stats.aimSeconds or (readyAt - (aimStartedAt or readyAt))
       print(string.format("M4_SOAK READY run=%s formed=%.3f aimEnabled=%d aimWait=%.3f",
         runtime.banner.runId, readyAt - started, stats.enabled, stats.aimWaitSeconds or 0))
+      local startedOk, reason = start_window(at)
+      if not startedOk then error("soak_window_start_failed:" .. tostring(reason)) end
     elseif at >= aimDeadline then
       error("aim_timeout:enabled=" .. tostring(stats.enabled))
     end
@@ -1513,8 +1548,9 @@ function probe.start(targetBots, targetWindowSeconds)
 end
 
 function probe.arm()
-  assert(batch and (batch.phase == "formed" or batch.phase == "arming" or batch.phase == "ready")
-    and not stopped and not failure, "尚未完成集结")
+  assert(batch and not stopped and not failure, "探针未启动或已停止")
+  if batch.phase == "soaking" or batch.phase == "completed" then return probe.read() end
+  assert(batch.phase == "formed" or batch.phase == "arming" or batch.phase == "ready", "尚未完成集结")
   if batch.phase == "formed" then
     batch.phase = "arming"
     start_aim_for_all(now())
@@ -1523,24 +1559,11 @@ function probe.arm()
 end
 
 function probe.begin()
-  assert(batch and batch.phase == "ready" and not stopped and not failure, "未完成集结或自瞄未开启")
-  local at = now()
-  local outsideCount = 0
-  for _, boat in ipairs(batch.mainBoats) do
-    local session = reg.sessionsByAccount[boat.key]
-    if session and session.shipPosition and not fleetGeometry.in_harbor(scene, session.shipPosition) then
-      outsideCount = outsideCount + 1
-      soak:set_bot_harbor_state(boat.key, true, at)
-    end
-  end
-  local eval = soak:evaluate(at)
-  assert(eval.ok and eval.state == soakLib.STATES.RUNNING,
-    string.format("soak 窗口未启动:state=%s outside=%d/%d", tostring(eval.state), outsideCount, ROBOT_COUNT))
-  windowStart = eval.windowStartSeconds
-  phaseIndex = 1
-  batch.phase = "soaking"
-  print(string.format("M4_SOAK BEGIN run=%s attempt=%d windowStart=%.3f roster=%d capacity=%d",
-    runtime.banner.runId, eval.attemptCount, windowStart, #rosterIds, registry.get_total_capacity(reg)))
+  assert(batch and not stopped and not failure, "探针未启动或已停止")
+  if batch.phase == "soaking" or batch.phase == "completed" then return probe.read() end
+  assert(batch.phase == "ready", "未完成集结或自瞄未开启")
+  local startedOk, reason = start_window(now())
+  assert(startedOk, "soak 窗口未启动:" .. tostring(reason))
   return probe.read()
 end
 
@@ -1552,7 +1575,7 @@ function probe.stop()
       if eval.ok then finalEval = eval end
     end
     if bridge.setLoadReadPhase then bridge.setLoadReadPhase("cleanup") end
-    aimQueue, aimRetries = nil, {}
+    aimQueue, aimRetries, aimPending = nil, {}, {}
     runtime.hooks.onSimulationStep, battle.advance = simulate, advance
     runtime.submit_weapon_intent = submitIntent
     for _, boat in ipairs(batch.mainBoats) do
