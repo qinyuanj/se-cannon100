@@ -1017,4 +1017,83 @@ describe("M3 客户端表现", function()
     assert.matches("#f(c:FF4D4F)鲸#l", text.Text, 1, true)
     s.runtime:stop()
   end)
+
+  it("完整装配下宝箱光柱与漂流瓶水圈随区域同步、换批、阵亡复活与停机零孤儿回收", function()
+    local s = scene.start()
+    local function count_world(kind, prefix)
+      local count = 0
+      for _, child in ipairs(s.world:GetDescendants()) do
+        if not child._destroyed and child.Kind == kind
+          and (prefix == nil or (type(child.Name) == "string" and child.Name:sub(1, #prefix) == prefix)) then
+          count = count + 1
+        end
+      end
+      return count
+    end
+    local chest = {
+      kind = "pickup", id = "c1", item = "chest", batch = 1,
+      position = { x = 150, y = 1.2, z = 150 },
+    }
+    local bottle = {
+      kind = "pickup", id = "b1", item = "bottle", batch = 1,
+      position = { x = 175, y = 0, z = 75 },
+    }
+    s.runtime.syncState.area = { objects = { c1 = chest, b1 = bottle } }
+    s.runtime.hooks.onAreaChanged(s.runtime, s.runtime.syncState.area.objects)
+
+    assert.are.equal(2, #s.main.rewardPresenter:get_models())
+    assert.are.equal(2, count_world("RenderUnit", "pickup_"))
+    assert.are.equal(1, count_world("RenderUnit", "fx_宝箱光柱_"))
+    assert.are.equal(1, count_world("RenderUnit", "fx_漂流瓶水圈_"))
+    assert.are.equal(1, count_world("SkinUnit", "skin_漂流瓶水圈"))
+
+    local chestBeacon = assert(s.world:FindFirstChild("fx_宝箱光柱_c1"))
+    local bottleBeacon = assert(s.world:FindFirstChild("fx_漂流瓶水圈_b1"))
+    assert.is_near(1.35, chestBeacon.Position.y, 1e-6)
+    assert.is_near(0.20, bottleBeacon.Position.y, 1e-6)
+
+    -- 位移同步不重建
+    chest.position = { x = 152, y = 1.2, z = 148 }
+    bottle.position = { x = 178, y = 0.4, z = 72 }
+    s.runtime.hooks.onAreaChanged(s.runtime, s.runtime.syncState.area.objects)
+    assert.are.equal(chestBeacon, s.world:FindFirstChild("fx_宝箱光柱_c1"))
+    assert.are.equal(bottleBeacon, s.world:FindFirstChild("fx_漂流瓶水圈_b1"))
+    assert.is_near(152, chestBeacon.Position.x, 1e-6)
+    assert.is_near(178, bottleBeacon.Position.x, 1e-6)
+    assert.is_near(0.20, bottleBeacon.Position.y, 1e-6)
+
+    -- 换 batch 重建与击破移除
+    local nextChest = {
+      kind = "pickup", id = "c1", item = "chest", batch = 2,
+      position = { x = 152, y = 1.2, z = 148 },
+    }
+    s.runtime.syncState.area.objects = { c1 = nextChest }
+    s.runtime.hooks.onAreaChanged(s.runtime, s.runtime.syncState.area.objects)
+    assert.is_true(chestBeacon._destroyed)
+    assert.is_true(bottleBeacon._destroyed)
+    assert.are.equal(1, count_world("RenderUnit", "fx_宝箱光柱_"))
+    assert.are.equal(0, count_world("RenderUnit", "fx_漂流瓶水圈_"))
+    assert.are.equal(0, count_world("SkinUnit", "skin_漂流瓶水圈"))
+
+    -- 阵亡清零、复活重建
+    s.snapshot.combat.hp = 0
+    s.snapshot.combat.death = { id = "d-beacon", reviveAt = s.state.serverNow + 5 }
+    s:apply()
+    assert.are.equal(0, count_world("RenderUnit", "pickup_"))
+    assert.are.equal(0, count_world("RenderUnit", "fx_宝箱光柱_"))
+
+    s.snapshot.voyageId = "v2"
+    s.snapshot.combat.hp = 500
+    s.snapshot.combat.death = nil
+    s:apply()
+    assert.are.equal(1, count_world("RenderUnit", "pickup_"))
+    assert.are.equal(1, count_world("RenderUnit", "fx_宝箱光柱_"))
+
+    -- 停机彻底回收零孤儿
+    s.runtime:stop()
+    assert.are.equal(0, count_world("RenderUnit", "pickup_"))
+    assert.are.equal(0, count_world("RenderUnit", "fx_宝箱光柱_"))
+    assert.are.equal(0, count_world("RenderUnit", "fx_漂流瓶水圈_"))
+    assert.are.equal(0, count_world("SkinUnit", "skin_漂流瓶水圈"))
+  end)
 end)
