@@ -61,6 +61,29 @@ local function dependency_violations(path, src, hits)
   end
 end
 
+-- SE 1.0.43 服务端沙箱裁剪了全局 rawequal（值为 nil），三端源码禁止无守卫的裸全局 rawequal( 调用。
+local function bare_rawequal_violations(path, src, hits)
+  local toks = arch_scan.tokenize(src)
+  for i = 1, #toks do
+    local tok = toks[i]
+    if tok.kind == "ident" and tok.value == "rawequal" then
+      local next_tok = toks[i + 1]
+      local prev = toks[i - 1]
+      local prev2 = toks[i - 2]
+      local is_global_env_field = prev and prev.kind == "punct" and prev.value == "."
+        and prev2 and prev2.kind == "ident" and (prev2.value == "_G" or prev2.value == "_ENV")
+      local is_member_or_decl = prev and (
+        (prev.kind == "punct" and (prev.value == "." or prev.value == ":"))
+        or (prev.kind == "ident" and prev.value == "function")
+      )
+      local is_direct_call = next_tok and next_tok.kind == "punct" and next_tok.value == "("
+      if is_direct_call and (is_global_env_field or not is_member_or_decl) then
+        hits[#hits + 1] = string.format("%s:%d：禁止无守卫的裸全局 rawequal( 调用", path, tok.line)
+      end
+    end
+  end
+end
+
 -- 玩法单测目录（tests/unit/se_cannon100/**）禁止反向耦合 tools/（含 require 与 loadfile/dofile）。
 local function strip_comments(src)
   local out = src:gsub("%-%-%[(=*)%[.-%]%1%]", "")
@@ -407,6 +430,42 @@ return ok, require -- 行注释不改变调用
       "common/sample.lua：禁止 require debug",
       "common/sample.lua：禁止 require server.real",
     }, hits)
+  end)
+
+  it("三端源码禁止无守卫的裸全局 rawequal( 调用且守卫区分注释、字符串与受控探测", function()
+    local files, hits = {}, {}
+    for _, realm in ipairs(REALMS) do
+      walk(realm, files, generated)
+    end
+    for _, path in ipairs(files) do
+      if path:match("%.lua$") then
+        bare_rawequal_violations(path, read(path), hits)
+      end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+
+    local sample_hits = {}
+    local sample = [==[
+-- rawequal(a, b)
+local literal = "rawequal(a, b)"
+local rawEqualFn = rawequal
+if type(rawEqualFn) == "function" then
+  local _ = rawEqualFn(a, b)
+end
+local obj = { rawequal = function() return false end }
+local ok1 = obj.rawequal(a, b)
+local bad1 = rawequal(a, b)
+local bad2 = _G.rawequal(a, b)
+local bad3 = _ENV.rawequal -- 注释不阻断调用识别
+  (a, b)
+return literal, ok1, bad1, bad2, bad3
+]==]
+    bare_rawequal_violations("server/host/sample.lua", sample, sample_hits)
+    assert.are.same({
+      "server/host/sample.lua:9：禁止无守卫的裸全局 rawequal( 调用",
+      "server/host/sample.lua:10：禁止无守卫的裸全局 rawequal( 调用",
+      "server/host/sample.lua:11：禁止无守卫的裸全局 rawequal( 调用",
+    }, sample_hits)
   end)
 
   it("受管 Lua、文档、配置使用 LF、无 BOM，非空文件以换行结尾", function()
