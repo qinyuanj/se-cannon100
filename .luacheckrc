@@ -50,6 +50,7 @@ local se_engine_globals = {
   "Vector3",
   "Vector4",
   "CFrame",
+  "Quaternion",
   "Color",
   "Color3",
   "MaterialParam",

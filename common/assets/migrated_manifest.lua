@@ -112,6 +112,21 @@ local function clone_calibration(category, calibration)
   return out
 end
 
+local function clone_vfx_bounds(bounds)
+  if type(bounds) ~= "table" then
+    return nil
+  end
+  return {
+    scaleMultiplier = bounds.scaleMultiplier or 1,
+    waterlineCenter = { x = bounds.waterlineCenter.x, z = bounds.waterlineCenter.z },
+    waterlineSize = { x = bounds.waterlineSize.x, z = bounds.waterlineSize.z },
+    fullCenter = copy_vec3(bounds.fullCenter, 0),
+    fullSize = copy_vec3(bounds.fullSize, 0),
+    sternZ = bounds.sternZ,
+    bowZ = bounds.bowZ,
+  }
+end
+
 local function clone_source_baseline(baseline)
   if type(baseline) ~= "table" then
     return {}
@@ -148,6 +163,7 @@ local function clone_entry(entry)
     collisionCleaned = entry.collisionCleaned,
     sourceBaseline = clone_source_baseline(entry.sourceBaseline),
     calibration = clone_calibration(entry.category, entry.calibration),
+    vfxBounds = clone_vfx_bounds(entry.vfxBounds),
     appearanceGaps = clone_gaps(entry.appearanceGaps),
   }
 end
@@ -175,6 +191,26 @@ local function make_entry(category, spec)
   }
 end
 
+local SHIP_VFX_BOUNDS = {
+  ship_lv1 = { waterlineCenter = { x = 0.004499753, z = -0.003570557 }, waterlineSize = { x = 2.45974795, z = 4.944132487 }, fullCenter = { x = 0.730721951, y = 1.220225016, z = -0.003570557 }, fullSize = { x = 3.912192345, y = 5.250150045, z = 4.944132487 }, sternZ = -2.4756368, bowZ = 2.468495687 },
+  ship_lv2 = { waterlineCenter = { x = 0.004499753, z = 0.529871623 }, waterlineSize = { x = 2.45974795, z = 6.011016846 }, fullCenter = { x = 0.730721951, y = 1.220225016, z = 0.608484904 }, fullSize = { x = 3.912192345, y = 5.250150045, z = 6.168243408 }, sternZ = -2.4756368, bowZ = 3.535380046 },
+  ship_lv3 = { waterlineCenter = { x = -0.024000168, z = 0.529871623 }, waterlineSize = { x = 2.402748108, z = 6.011016846 }, fullCenter = { x = 0.730721951, y = 1.220225016, z = 0.608484904 }, fullSize = { x = 3.912192345, y = 5.250150045, z = 6.168243408 }, sternZ = -2.4756368, bowZ = 3.535380046 },
+  ship_lv4 = { waterlineCenter = { x = -0.024000168, z = 0.440856934 }, waterlineSize = { x = 2.402748108, z = 6.189046224 }, fullCenter = { x = 0.730721951, y = 1.220225016, z = -0.010116577 }, fullSize = { x = 3.912192345, y = 5.250150045, z = 7.40544637 }, sternZ = -2.653666178, bowZ = 3.535380046 },
+  ship_lv5 = { waterlineCenter = { x = 0.525491238, z = 0.440856934 }, waterlineSize = { x = 3.501730919, z = 6.189046224 }, fullCenter = { x = 0.731221994, y = 1.220225016, z = -0.010116577 }, fullSize = { x = 3.913192431, y = 5.250150045, z = 7.40544637 }, sternZ = -2.653666178, bowZ = 3.535380046 },
+  ship_lv6 = { waterlineCenter = { x = 0.453133424, z = 0.440856934 }, waterlineSize = { x = 3.646446546, z = 6.189046224 }, fullCenter = { x = 0.65886418, y = 1.220225016, z = -0.010116577 }, fullSize = { x = 4.057908058, y = 5.250150045, z = 7.40544637 }, sternZ = -2.653666178, bowZ = 3.535380046 },
+  ship_lv7 = { waterlineCenter = { x = 0.440633138, z = 0.38067627 }, waterlineSize = { x = 3.621447245, z = 6.309407552 }, fullCenter = { x = 0.683863799, y = 1.575156093, z = -0.010116577 }, fullSize = { x = 4.107908567, y = 5.416287343, z = 7.40544637 }, sternZ = -2.774027507, bowZ = 3.535380046 },
+  skin_01 = { waterlineCenter = { x = -0.065151374, z = 0.276774089 }, waterlineSize = { x = 2.418001493, z = 5.636352539 }, fullCenter = { x = 0.929787954, y = 1.596065243, z = 0.276774089 }, fullSize = { x = 5.034192403, y = 5.09639287, z = 5.636352539 }, sternZ = -2.541402181, bowZ = 3.094950358 },
+  skin_02 = { waterlineCenter = { x = -0.004378637, z = 0.286387126 }, waterlineSize = { x = 2.992893219, z = 6.156697591 }, fullCenter = { x = 1.097369194, y = 2.945439577, z = 0.015274048 }, fullSize = { x = 5.494304021, y = 9.013354143, z = 6.698923747 }, sternZ = -2.79196167, bowZ = 3.364735921 },
+  skin_03 = { waterlineCenter = { x = 0.024499893, z = 0.262639364 }, waterlineSize = { x = 3.048114777, z = 7.603302002 }, fullCenter = { x = -0.474510511, y = 1.581174294, z = 0.262639364 }, fullSize = { x = 4.046135585, y = 7.673560937, z = 7.603302002 }, sternZ = -3.539011637, bowZ = 4.064290365 },
+  skin_04 = { waterlineCenter = { x = -0.085500081, z = -0.715515137 }, waterlineSize = { x = 2.504511515, z = 6.584309896 }, fullCenter = { x = -0.879743099, y = 1.845517, z = -0.715515137 }, fullSize = { x = 4.657502174, y = 7.58839639, z = 6.584309896 }, sternZ = -4.007670085, bowZ = 2.576639811 },
+  skin_05 = { waterlineCenter = { x = 0.011384805, z = -0.421106974 }, waterlineSize = { x = 3.512492816, z = 5.828216553 }, fullCenter = { x = -0.74510018, y = 1.5151395, z = -0.332107544 }, fullSize = { x = 5.025462786, y = 7.025877794, z = 6.006215413 }, sternZ = -3.335215251, bowZ = 2.493001302 },
+  skin_06 = { waterlineCenter = { x = 0.033843517, z = 0.935531616 }, waterlineSize = { x = 2.49674511, z = 8.19640096 }, fullCenter = { x = -0.717744986, y = 1.443771164, z = 0.935531616 }, fullSize = { x = 4.043994586, y = 5.378151973, z = 8.19640096 }, sternZ = -3.162668864, bowZ = 5.033732096 },
+  skin_07 = { waterlineCenter = { x = -0.027541955, z = 1.697036743 }, waterlineSize = { x = 2.289132754, z = 10.379425049 }, fullCenter = { x = -0.589132945, y = 2.814339479, z = 1.697036743 }, fullSize = { x = 4.237236023, y = 7.409091632, z = 10.379425049 }, sternZ = -3.492675781, bowZ = 6.886749268 },
+  skin_08 = { waterlineCenter = { x = -0.058887959, z = -0.057642619 }, waterlineSize = { x = 2.131720543, z = 6.757598877 }, fullCenter = { x = -0.797408422, y = 1.912708839, z = -0.045873006 }, fullSize = { x = 4.492647807, y = 6.770509879, z = 6.781138102 }, sternZ = -3.436442057, bowZ = 3.32115682 },
+  skin_09 = { waterlineCenter = { x = 0.009999911, z = 0.787297567 }, waterlineSize = { x = 1.798134486, z = 5.746022542 }, fullCenter = { x = -0.5777812, y = 1.506251295, z = 1.213653564 }, fullSize = { x = 3.188262622, y = 5.652431568, z = 6.611836751 }, sternZ = -2.085713704, bowZ = 3.660308838 },
+  skin_10 = { waterlineCenter = { x = -0.188895861, z = 0.832829793 }, waterlineSize = { x = 2.5944767, z = 7.062062581 }, fullCenter = { x = -0.797408422, y = 1.911708752, z = 0.88424174 }, fullSize = { x = 4.492647807, y = 6.770509879, z = 7.164886475 }, sternZ = -2.698201497, bowZ = 4.363861084 },
+}
+
 local function make_ship_entry(spec)
   local entry = make_entry(migrated_manifest.CATEGORIES.SHIP, spec)
   entry.sourceBaseline = {
@@ -187,6 +223,7 @@ local function make_ship_entry(spec)
   entry.calibration.waterlineOffsetY = 0
   entry.calibration.deckOffset = copy_vec3(spec.deckOffset, migrated_manifest.DEFAULT_DECK_OFFSET_Y_METERS)
   entry.calibration.muzzleOffset = copy_vec3(spec.muzzleOffset, 0)
+  entry.vfxBounds = clone_vfx_bounds(spec.vfxBounds or SHIP_VFX_BOUNDS[spec.key])
   if spec.splineRecordCount then
     entry.appearanceGaps[1] = {
       partName = "样条帆面",
@@ -598,6 +635,60 @@ function migrated_manifest.get_entry(key, manifest)
   return clone_entry(find_entry(key, manifest))
 end
 
+local function scale_vfx_bounds(bounds, scaleMultiplier)
+  local factor = scaleMultiplier or 1
+  local out = clone_vfx_bounds(bounds)
+  out.scaleMultiplier = factor
+  out.waterlineCenter.x = bounds.waterlineCenter.x * factor
+  out.waterlineCenter.z = bounds.waterlineCenter.z * factor
+  out.waterlineSize.x = bounds.waterlineSize.x * factor
+  out.waterlineSize.z = bounds.waterlineSize.z * factor
+  out.fullCenter.x = bounds.fullCenter.x * factor
+  out.fullCenter.y = bounds.fullCenter.y * factor
+  out.fullCenter.z = bounds.fullCenter.z * factor
+  out.fullSize.x = bounds.fullSize.x * factor
+  out.fullSize.y = bounds.fullSize.y * factor
+  out.fullSize.z = bounds.fullSize.z * factor
+  out.sternZ = bounds.sternZ * factor
+  out.bowZ = bounds.bowZ * factor
+  return out
+end
+
+local function simplified_vfx_bounds(hullSize, scaleMultiplier)
+  local factor = scaleMultiplier or 1
+  local width = (hullSize and hullSize.x or 3.2) * factor
+  local height = (hullSize and hullSize.y or 1.4) * factor
+  local length = (hullSize and hullSize.z or 5.6) * factor
+  return {
+    scaleMultiplier = factor,
+    waterlineCenter = { x = 0, z = 0 },
+    waterlineSize = { x = width, z = length },
+    fullCenter = { x = 0, y = height * 0.5, z = 0 },
+    fullSize = { x = width, y = height, z = length },
+    sternZ = -length * 0.5,
+    bowZ = length * 0.5,
+    simplified = true,
+  }
+end
+
+function migrated_manifest.get_vfx_bounds(key, scaleMultiplier, manifest)
+  local entry = find_entry(key, manifest)
+  if not entry or type(entry.vfxBounds) ~= "table" then
+    return nil
+  end
+  return scale_vfx_bounds(entry.vfxBounds, scaleMultiplier or 1)
+end
+
+function migrated_manifest.resolve_vfx_bounds(key, options)
+  local opts = type(options) == "table" and options or {}
+  local factor = opts.scaleMultiplier or 1
+  local bounds = migrated_manifest.get_vfx_bounds(key, factor, opts.manifest)
+  if bounds then
+    return bounds
+  end
+  return simplified_vfx_bounds(opts.hullSize, factor)
+end
+
 local MIGRATED_READY_STATUSES = {
   [migrated_manifest.STATUSES.MIGRATED] = true,
   [migrated_manifest.STATUSES.MIGRATED_WITH_GAPS] = true,
@@ -815,6 +906,7 @@ function migrated_manifest.resolve_simplified_ship_appearance(key, options)
     tenKillScaled = tenKillScaled,
     scaleMultiplier = tenKillFactor,
     calibration = default_ship_calibration(tenKillFactor),
+    vfxBounds = simplified_vfx_bounds(opts.hullSize, tenKillFactor),
   }
 end
 
@@ -856,6 +948,7 @@ function migrated_manifest.resolve_ship_appearance(key, options)
     tenKillScaled = tenKillScaled,
     scaleMultiplier = factor,
     calibration = scale_ship_calibration(entry.calibration, factor),
+    vfxBounds = scale_vfx_bounds(entry.vfxBounds, factor),
   }
 end
 

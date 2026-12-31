@@ -37,19 +37,21 @@
 
 ## 3. 核心战斗特效（9 项）与音效（5 项）选配
 
-### 战斗特效（9 项）
+### 战斗特效（11 项）
 
 | 业务键 | 表现用途 | 主选官方 URI | 官方名称 | CSV 复核 | 备选与挂接要点 |
 | --- | --- | --- | --- | --- | --- |
-| `vfx_muzzle_flash` | 炮口火光 | `official://effect/2273` | 火光闪现 | `effectunit.csv#2273` | 备选 `2612`、`3985`；挂接齐射炮口点单次触发 |
-| `vfx_hit_explosion` | 命中爆炸 | `official://effect/1288` | 爆炸-烈焰 | `effectunit.csv#1288` | 备选 `1405`、`2270`；爆破弹按爆炸半径比例缩放 |
+| `vfx_muzzle_flash` | 炮口火光 | `official://effect/2273` | 火光闪现 | `effectunit.csv#2273` | 备选 `2612`、`3985`；挂接物理船壳局部炮口偏移，仅火炮齐射单次触发 |
+| `vfx_hit_explosion` | 命中爆炸 | `official://effect/1405` | 火箭小爆炸 | `effectunit.csv#1405` | 备选 `2270`；纯火球默认 `1405`，校准曲线 `0.58 + 0.14 * sqrt(radius)`（钳制 `0.60~0.95`，可配置切换 `2270` 与校准系数，不静默回退 `1288`）；`grape` 固定 `0.28 * distFactor` |
 | `vfx_water_splash` | 水花溅射 | `official://effect/2638` | 水花-炸开 | `effectunit.csv#2638` | 备选 `498`、`3402`；落水未命中或沉船溅水触发 |
 | `vfx_torpedo_trail` | 鱼雷尾迹 | `official://effect/500` | 拖尾-小水滴 | `effectunit.csv#500` | 备选 `2508`、`2291`；挂接水下鱼雷尾部持续播放 |
 | `vfx_ship_wake` | 船体航迹 | `official://effect/2246` | 水面波动-小 | `effectunit.csv#2246` | 备选 `3556`、`2171`；挂接船尾水线，随航速显隐 |
-| `vfx_damage_control_heal` | 损管恢复 | `official://effect/2220` | 治愈光环 | `effectunit.csv#2220` | 备选 `2400`、`3292`；损管 10 次回血期间环绕船体 |
-| `vfx_shield` | 护盾 | `official://effect/3290` | 护盾 | `effectunit.csv#3290` | 备选 `713`、`4645`；复活盾与漂流瓶无敌盾共用，随十杀倍率缩放 |
-| `vfx_rain` | 大风暴暴雨 | `official://effect/1850` | 暴雨 | `effectunit.csv#1850` | 拾取者与被减速的舰船各播放 2 秒 |
-| `vfx_burn_dot` | 点燃持续效果 | `official://effect/786` | 火焰1 | `effectunit.csv#786` | 备选 `2433`（DUP）、`2578`；挂接甲板中心，损管清层即停 |
+| `vfx_damage_control_heal` | 损管恢复 | `official://effect/2220` | 治愈光环 | `effectunit.csv#2220` | 备选 `2400`、`3292`；损管回血期间挂接物理船壳，`repairUntil` 到期归池 |
+| `vfx_shield` | 护盾 | `official://effect/2728` | 水环环绕 | `effectunit.csv#2728` | 备选 `713`、`4645`；复活盾与漂流瓶无敌盾共用，按水线包络非均匀缩放（长宽比 `<= 1.45`） |
+| `vfx_shield_ripple` | 护盾受击波纹 | `official://effect/3290` | 护盾 | `effectunit.csv#3290` | 护盾拦截与港门拦截闪现球罩波纹，按受击舰水线跨度缩放，同船/同港门 `150ms` 合并 |
+| `vfx_rain` | 大风暴暴雨 | `official://effect/1850` | 暴雨 | `effectunit.csv#1850` | 仅本船物理船壳父跟随播放（尺度 `2.0`，逻辑时长不超过 `2s`） |
+| `vfx_burn_dot` | 点燃持续效果 | `official://effect/786` | 火焰1 | `effectunit.csv#786` | 备选 `2433`（DUP）、`2578`；挂接甲板中部、恒静音，损管清层或到期即停 |
+| `vfx_chain_slow` | 链弹减速持续效果 | `official://effect/2989` | 寒冰环绕 | `effectunit.csv#2989` | 挂接船舷高度，按水线跨度缩放，随公域 `chainStacks` 生灭 |
 
 ### 战斗与界面音效（5 项）
 

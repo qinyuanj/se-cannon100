@@ -13,6 +13,22 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 - **证据汇总**默认扫描 `tmp/asset-previews`，可用 `-PreviewDir` 指定目录。按[命名规范](asset-official-selection.md#65-文件命名与存放路径约定)核对 PNG 文件头和宽高。可用 `-ReopenDir` 指向对应批次的历史回执目录，其中 `sessions.json` 记录不同的 `oldPid`、`newPid` 及 `cleanBefore`、`cleanAfter`，`saved.json` 和 `reopened.json` 的 `prefabs` 按 URI 映射名称。缺少回执时 `reopen` 标为 `pending`。图像或重开证据缺失时 `assets.evidence_complete` 为假。美术验收按[资产流程](assets-and-map.md#混合搬迁流水线与保底重组)审图。
 - **`-Voyage`** 使用正常键盘输入，要求单人单船、位于东港泊位的新航次。从西北门出港，沿岛西侧抵达北检查点，依次经过东、南、西，再回北岸。完成绕岛会按正常记账链路增加测试进度。重复完整试航需重开试玩。
 
+## #137/#144 VFX 对象池、父跟随与纯火球阶段实测（部分完成，2026-12-31）
+
+本节记录 `integration/vfx-137`（含 #141、#142、#143 及 #144 部分验收修复）在绑定草稿《百人海战大乱斗》（SE Studio PC，编辑器/CLI 0.24.2）上的阶段性实机核对。实机在隔离 Snapshot 测试域 stage 中运行，使用服务端真实发射与结算链路，未伪造客户端命中参数；测试应用户要求提前停止，未完成的验收项见本节末尾，`#144` 保持开启。
+
+### 已实测通过
+
+- **EffectUnit 属性契约与修复验证**：实机确认 `EffectUnit.Rotation` 与 `PivotLocalRotation` 必须赋 `Quaternion`（旧实现 `CFrame.Angles` 导致属性写入报错并令客户端命中特效静默失败），颜色字段应为 `DiffuseColor`（类型 `Color`，与 `EnableColor` 配合）。改为 `Quaternion.FromEulerAngles`（参数单位弧度，已与 `EggyAPI.lua` 核对）与 `Color.New` 后，客户端命中特效恢复播放。`tools/e2e/m2_load_client.lua` 同步在 `M2_VIEW` 回执中补充 `peakActive`、`loopReused`、`loopCreated`、`loopReuseRate`、`p0HardDropped` 与 `statuses` 字段（`cleaned` 保持原有清场语义不变）。
+- **D4-A 纯火球初步缩放与四类弹药自然命中**：`official://effect/1405` 非霰弹曲线定为 `clamp(0.58 + 0.14 * sqrt(radius), 0.60, 0.95) * distFactor`，`grape` 固定 `0.28 * distFactor`。固定机位下实心弹、爆破弹、鱼雷、霰弹均由服务端真实发射并命中靶船（飞行约 `1002–1035ms`，服务端 `surface="ship"`，靶船 HP 分别结算至 `260 / 290 / 400 / 380`），截图中无 `1288` 漫画字涂鸦，船体与头顶血条清晰可见。原始回执在本机忽略目录 `tmp/issue144/receipts/d4a_*_peak.json`，截图在 `tmp/issue144/shots/d4a_*_peak.png`。
+- **漂流瓶盾自然链路**：靶船持有漂流瓶盾时本船实弹直击，服务端回报 `surface="shield"` 与 `shieldedVoyageId`、不填 `targetVoyageId/hp/deathId`（靶船 HP 保持 `500`），客户端 `shieldRipples` 计数增（回执累计 `12`）、`waterSplashes` 为 `0`、常驻水环 `official://effect/2728` 保持挂载。回执 `tmp/issue144/receipts/b_bottle_shield.json`，截图 `tmp/issue144/shots/b_bottle_shield.png`。
+
+### 未完成的实机边界（#144 继续跟踪）
+
+- D4-A 截图回执只记录 `play test` 步骤耗时，未记录截图引擎帧相对服务端命中的精确毫秒偏移，故严格的“命中后 `250~300ms` 峰值帧”时间标定与量化 `>=60%` 可见比例冷眼审图尚未闭环。
+- 复活盾独立对比、港门/地形/宝箱/海面/边界五类非船表面实弹核对、燃烧/链弹/损管全周期、无畏撞击、大风暴仅本船暴雨、升级/购买音效去抖、十杀高速急转弯换肤（`skin_01/07/10`）均未完成本轮实机回执。
+- `32 / 64 / 100` 满阶舰自瞄压测实机回执（最高活跃 `<= 96`、循环池复用率 `>= 90%`、P0 硬丢弃 `= 0`、清场后活跃/闲置/在途弹体/待销毁均为 `0`、日志零错误零警告）尚未执行。
+
 ## 地图百人规则配置修正与重开回读（#134）
 
 2026-12-31 在 SE Studio PC 的绑定草稿《百人海战大乱斗》完成出生点容量修正、保存重开落盘核验与单实例正常入口启动核验。修改前解码编辑器落盘数据，`campspawn.max_player_count=2`，同阵营两处 `SpawnLocationUnit` 的 `capacity` 均为 `1`，`desc.min_play_num_new=1`；原始落盘备份见忽略目录 `tmp/issue134/campspawn.mm`、`tmp/issue134/desc.mm`，前后数值摘要见 `tmp/issue134/before-after.json`。
@@ -568,7 +584,7 @@ pwsh -NoProfile -File tools/e2e/m0_smoke.ps1 -EditorInstance $target -Duel -Grow
 - **分泊与拖瞄**　会话 `0212008` 中两艘船在东港相距 12 米。玩家出港后边拖瞄边转向，航行 4.002 米。左舷 17 帧、右舷 319 帧的可见标记与落点水平偏差小于 0.002 米。门线挡下鱼雷后，玩家返回试射点。脚本核对停船朝向，必要时短按 `D` 向北纠偏。机器人驶至玩家前方 30.6546 米。见[拖瞄落点](m1-playtest/duel-aiming.png)。
 - **双船交火**　玩家和机器人各发三炮，对方生命均为 500 → 460 → 420。还击重放沿用原齐射号。玩家再发鱼雷，机器人生命降到 320。七发弹体均有屏内网格采样，五次扣血各显示一次。全局共生成和移除 13 发弹体，清场后附近血条、飘字与特效均为 0。见[三炮齐射](m1-playtest/duel-salvo.png)、[装填提示与分列伤害](m1-playtest/duel-reload.png)、[回收后画面](m1-playtest/duel-cleanup.png)。
 - **迟到补现**　客户端探针构造已飞行 0.5 秒的齐射，仅第 2、3 发从 40% 进度出现。炮口火光、重复飘字和旧回执新增弹体均为 0。三处试射点由服务端场景探针另验，两处畅通，一处命中树干，八处树冠可穿过。
-- **界面资源**　火炮、鱼雷用 `icon_accessory_14` 和 `icon_accessory_20`，落点用 `icon_goods_auto_aim`。炮口、爆炸、水花、鱼雷尾迹、船尾航迹与护盾分别使用官方特效 2273、1288、2638、500、2246、3290。见[官方资源目录](../common/assets/official_catalog.lua)。
+- **界面资源**　火炮、鱼雷用 `icon_accessory_14` 和 `icon_accessory_20`，落点用 `icon_goods_auto_aim`。炮口、爆炸、水花、鱼雷尾迹、船尾航迹与护盾分别使用官方特效 2273、1405、2638、500、2246、3290。见[官方资源目录](../common/assets/official_catalog.lua)。
 - **旧档迁移**　主档格式 1 → 2。释放租约、重建存储句柄后，进度 7、钻石 275、永久自瞄、关闭偏好、两份钻石商品记录和未知字段均保留。两轮领奖、重复投递、买弹和装配后读回 500 万贝里、50 经验、实心弹。服务端用隔离档生成商店快照，回执为 `M1_PROFILE_SHOP valid=true autoAim=1 packs=2 diamond=275`。实际商品交付另验。
 - **隔离交接**　`source=m1_ledger rewards=simulated`。按宝箱第 2 行、买实心弹和两次击沉逐笔入账，余额依次为 300、200、260、320 万贝里。学完 10、19 后为 2 级、0/150 经验。M2 连读两次再重放旧奖励，修订号均为 10。海上争宝、击沉和复活由探针提供事件或直接调用规则，正式主线及换边交接见[准出条件](roadmap.md#双人争宝与反杀验收)。
 - **重进建船**　两笔 25% 宝箱经验使本级经验依次为 37.5、75，累计 175。升 3 级选 27 后花 300 万贝里买前桅横帆，余额 20。重放购买仍为修订号 15。降阶和重学后各从读回的隔离档建船，按 0.1 秒位移测得航速分别为 10 和 13，单舷发数分别为 3 和 4，每发伤害 80，装填 5 秒。恢复后的 2 阶船生命上限 700，与客户端预览一致。

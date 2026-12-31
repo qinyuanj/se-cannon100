@@ -7,6 +7,7 @@ local sea_map = require("common.domain.sea_map")
 local combat_view = require("client.rules.combat_view")
 local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 local combat_vfx = require("client.host.combat_vfx")
+local local_sfx = require("client.host.local_sfx")
 local sea_hud = require("client.host.sea_hud")
 local widgets = require("client.host.hud_widgets")
 local hud_layout = require("client.rules.hud_layout")
@@ -116,6 +117,7 @@ function combat_hud.new(options)
         world = world,
         sceneGui = sceneGui,
         vfx = options.vfx or combat_vfx.new({ world = world, sceneGui = sceneGui }),
+        sfx = options.sfx or local_sfx.new({ soundService = options.soundService }),
         shipPresentation = options.shipPresentation,
         scene = options.scene or sea_map.get_scene(),
         uiBuilt = false,
@@ -1063,6 +1065,7 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
     self.runtimeInstance = runtimeInstance
     if snapshot then self.lastSnapshot = snapshot end
     self:_check_scope(runtimeInstance, snapshot)
+    self:_check_upgrade_sfx(runtimeInstance, snapshot)
     if self.pendingAmmo and snapshot and snapshot.combat and snapshot.combat.ammoId == self.pendingAmmo.ammoId then
         self.pendingAmmo = nil
     end
@@ -1070,6 +1073,25 @@ function Methods:on_snapshot(runtimeInstance, snapshot)
     if not self.uiBuilt then self:_ensure_ui() end
     if self.sea then self.sea:sync(runtimeInstance, snapshot) end
     self:_render_now()
+end
+
+function Methods:_check_upgrade_sfx(runtimeInstance, snapshot)
+    local combat = type(snapshot) == "table" and type(snapshot.combat) == "table" and snapshot.combat or {}
+    local growth = type(combat.growth) == "table" and combat.growth or {}
+    local level = tonumber(growth.level or combat.level) or nil
+    local hullTier = tonumber(combat.hullTier) or nil
+    local key = tostring(snapshot and snapshot.entryId or "") .. "|" .. tostring(snapshot and snapshot.voyageId or "")
+    local baseline = self.upgradeBaseline
+    if not baseline or baseline.key ~= key then
+        self.upgradeBaseline = { key = key, level = level or 1, hullTier = hullTier or 1 }
+        return
+    end
+    local nextLevel = level or baseline.level
+    local nextTier = hullTier or baseline.hullTier
+    if nextLevel > baseline.level or nextTier > baseline.hullTier then
+        self.sfx:play("sfx_level_up", self:_now(runtimeInstance))
+    end
+    baseline.level, baseline.hullTier = nextLevel, nextTier
 end
 
 function Methods:on_area_changed(runtimeInstance, objects, hit, first, last)
@@ -1095,6 +1117,14 @@ function Methods:on_area_changed(runtimeInstance, objects, hit, first, last)
     self.areaShipsAt, self.areaSnapshot = now, snapshot
     if not self.uiBuilt then self:_ensure_ui() end
     self:render(snapshot, now)
+end
+
+function Methods:on_area_ram(runtimeInstance, rams)
+    self.runtimeInstance = runtimeInstance
+    local now = self:_now(runtimeInstance)
+    for _, ram in ipairs(rams or {}) do
+        self.vfx:ram(ram, now)
+    end
 end
 
 function Methods:on_receipt(runtimeInstance, msg)
@@ -1317,6 +1347,10 @@ function combat_hud.compose_runtime_hooks(hud, baseHooks)
     composed.onAreaChanged = function(runtimeInstance, objects, hit, first, last)
         safe_call(base.onAreaChanged, runtimeInstance, objects, hit, first, last)
         hud:on_area_changed(runtimeInstance, objects, hit, first, last)
+    end
+    composed.onAreaRam = function(runtimeInstance, rams)
+        safe_call(base.onAreaRam, runtimeInstance, rams)
+        hud:on_area_ram(runtimeInstance, rams)
     end
     composed.onWeaponReceipt = function(runtimeInstance, msg)
         hud:on_receipt(runtimeInstance, msg)

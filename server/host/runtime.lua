@@ -457,7 +457,7 @@ function runtime.start(hooks, bootContextInput)
     end
   end
 
-  local pendingHits, pendingClaims = {}, {}
+  local pendingHits, pendingClaims, pendingRams = {}, {}, {}
   local simulatedThrough
   local aiFrameSeq = 0
   local activeAiFrameId = nil
@@ -468,13 +468,13 @@ function runtime.start(hooks, bootContextInput)
   local function flush_area(now, checkVersions)
     local changed = area.take_changes(field, simulatedThrough)
     if not changed and not checkVersions then return end
-    local hits, claims = pendingHits, pendingClaims
-    pendingHits, pendingClaims = {}, {}
+    local hits, claims, rams = pendingHits, pendingClaims, pendingRams
+    pendingHits, pendingClaims, pendingRams = {}, {}, {}
     for accountKey in pairs(instance.playersByAccount) do
       local session = session_registry.get_session(registry, accountKey)
       if session and session.state == constants.SESSION_STATE.ACTIVE and session.lastRequestId then
         if changed then
-          fire_to_account(accountKey, area.refresh(field, session, now, nil, hits, claims))
+          fire_to_account(accountKey, area.refresh(field, session, now, nil, hits, claims, rams))
         end
         if checkVersions then
           -- 最后一条增量也可能漏收，定期告知接收者自己的两个版本。
@@ -492,7 +492,7 @@ function runtime.start(hooks, bootContextInput)
       return session_registry.fail_spawn(registry, session.accountKey, session.voyageId, server_now())
     end
     rankings:enter(session, server_now())
-    area.publish_ship(field, session.voyageId, session.shipPosition, session.combat)
+    area.publish_ship(field, session.voyageId, session.shipPosition, session.combat, server_now())
     return result
   end
 
@@ -515,6 +515,7 @@ function runtime.start(hooks, bootContextInput)
         local extra = combat.copy(hit)
         local victim = impact.victims[i]
         extra.targetVoyageId, extra.hp, extra.deathId = victim.targetVoyageId, victim.hp, victim.deathId
+        extra.surface, extra.shieldedVoyageId = "ship", nil
         pendingHits[#pendingHits + 1] = extra
       end
     end
@@ -525,10 +526,10 @@ function runtime.start(hooks, bootContextInput)
     personalMessages[#personalMessages + 1] = { accountKey = accountKey, message = message }
   end
 
-  function instance:update_combat_state(session, value, defer)
+  function instance:update_combat_state(session, value, defer, now)
     local message = session_registry.update_combat_state(self.registry, session, session.entryId, session.voyageId, value)
     if message then
-      area.publish_ship(field, message.voyageId, message.shipPosition, message.combat)
+      area.publish_ship(field, message.voyageId, message.shipPosition, message.combat, now or server_now())
       if defer then
         queue_personal(session.accountKey, message)
       else
@@ -551,17 +552,17 @@ function runtime.start(hooks, bootContextInput)
       if result.previousVoyageId then area.remove(field, result.previousVoyageId) end
       local ship = result.session
       rankings:revive(ship, now)
-      area.publish_ship(field, ship.voyageId, ship.shipPosition, ship.combat)
+      area.publish_ship(field, ship.voyageId, ship.shipPosition, ship.combat, now)
       queue_personal(ship.accountKey, result.message)
     end
     return result
   end
 
-  local function publish_ship_update(accountKey, message)
+  local function publish_ship_update(accountKey, message, now)
     local id = message.voyageId
     if not id then return end
     local previous = field.objects[id]
-    if area.publish_ship(field, id, message.shipPosition, message.combat) then
+    if area.publish_ship(field, id, message.shipPosition, message.combat, now or server_now()) then
       local current = field.objects[id]
       if not previous or previous.hullTier ~= current.hullTier or previous.skin ~= current.skin
         or previous.tenKillScaled ~= current.tenKillScaled then
@@ -575,7 +576,7 @@ function runtime.start(hooks, bootContextInput)
     if not message then return end
     if fields.bountyEarned then rankings.board:confirm_earned_bounty(accountKey, fields.bountyEarned, server_now()) end
     if fields.streak and not combat.is_sunk(message.combat) then
-      publish_ship_update(accountKey, message)
+      publish_ship_update(accountKey, message, server_now())
     end
     self:send_message(accountKey, message)
   end
@@ -665,7 +666,7 @@ function runtime.start(hooks, bootContextInput)
     if not message then return end
     if profile.growth then rankings.board:set_player_level(session.accountKey, profile.growth.level, server_now()) end
     if newSpeed then safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed) end
-    publish_ship_update(session.accountKey, message)
+    publish_ship_update(session.accountKey, message, server_now())
     queue_personal(session.accountKey, message)
     if profile.growth and self.playersByAccount[session.accountKey] then
       safe_call(activeHooks.onGrowthApplied, self, session, profile.growth)
@@ -740,7 +741,17 @@ function runtime.start(hooks, bootContextInput)
       end
     end
     for _, session in ipairs(frame.changes) do
-      instance:update_combat_state(session, session.combat, true)
+      instance:update_combat_state(session, session.combat, true, now)
+    end
+    for _, ram in ipairs(frame.rams) do
+      if ram.position and ram.firstVoyageId and ram.secondVoyageId then
+        pendingRams[#pendingRams + 1] = {
+          voyageId = ram.firstVoyageId,
+          targetVoyageId = ram.secondVoyageId,
+          position = combat.copy(ram.position),
+        }
+        field.dirty = true
+      end
     end
     for _, request in ipairs(repairs) do
       local decision = frame.repairs[request.accountKey][request.operationId]

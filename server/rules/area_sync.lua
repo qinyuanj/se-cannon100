@@ -53,17 +53,31 @@ local function same_public_ship(previous, current)
     and previous.skin == current.skin and previous.maxHp == current.maxHp
     and previous.tenKillScaled == current.tenKillScaled
     and previous.shieldUntil == current.shieldUntil
+    and previous.igniteStacks == current.igniteStacks
+    and previous.chainStacks == current.chainStacks
+    and previous.repairUntil == current.repairUntil
     and same_overhead(previous.overhead, current.overhead)
 end
 
 -- 只把当前船公开的状态变化放入视野。本人余额、学习顺序和冷却不会触发区域更新。
-function area.publish_ship(field, voyageId, position, state)
+function area.publish_ship(field, voyageId, position, state, now)
   local public = {
     kind = "ship", id = voyageId, position = position, hp = state.hp, hullTier = state.hullTier, skin = state.skin,
     maxHp = state.maxHp, shieldUntil = state.shieldUntil,
     tenKillScaled = manifest.ten_kill_scaled(state.streak) or nil,
     overhead = field.objects[voyageId] and field.objects[voyageId].overhead,
   }
+  local ignite = state.igniteStacks
+  if type(ignite) == "number" and ignite >= 1 and ignite <= 10 and ignite == math.floor(ignite) then
+    public.igniteStacks = ignite
+  end
+  local chain = state.chainStacks
+  if type(chain) == "number" and chain >= 1 and chain <= 3 and chain == math.floor(chain) then
+    public.chainStacks = chain
+  end
+  if type(now) == "number" and type(state.repairUntil) == "number" and state.repairUntil > now then
+    public.repairUntil = state.repairUntil
+  end
   if same_public_ship(field.objects[voyageId], public) then
     area.move_ship(field, voyageId, position)
     return false
@@ -117,6 +131,22 @@ end
 -- 仅清理已完成物理步的到期弹。区域查询可隐藏弹体，结算仍能逐发提交终点命中。
 function area.take_changes(field, simulatedThrough)
   if simulatedThrough then expire(field, simulatedThrough) end
+  if simulatedThrough then
+    local expiredRepairs = {}
+    for id, obj in pairs(field.objects) do
+      if obj.kind == "ship" and obj.repairUntil ~= nil and simulatedThrough >= obj.repairUntil then
+        expiredRepairs[#expiredRepairs + 1] = id
+      end
+    end
+    for _, id in ipairs(expiredRepairs) do
+      local current = field.objects[id]
+      if current then
+        local updated = combat.copy(current)
+        updated.repairUntil = nil
+        area.publish(field, updated)
+      end
+    end
+  end
   local changed = field.dirty or field.nextExpiry ~= nil
   field.dirty = false
   return changed
@@ -133,6 +163,7 @@ function area.finish_shot(field, id, index, impact)
           salvoId = id, voyageId = salvo.voyageId, shotIndex = index,
           targetVoyageId = impact.targetVoyageId, position = combat.copy(impact.position), radius = impact.radius,
           hp = impact.hp, deathId = impact.deathId,
+          surface = impact.surface, shieldedVoyageId = impact.shieldedVoyageId,
         }
         if not combat.valid_hit(hit) then return false end
       end
@@ -177,8 +208,26 @@ local function visible_events(events, field, session, now)
   local relevant = {}
   for _, event in ipairs(events or {}) do
     if session.voyageId == event.voyageId or session.voyageId == event.targetVoyageId
+      or session.voyageId == event.shieldedVoyageId
       or nearby(session.shipPosition, event, field.distance, now) then
       relevant[#relevant + 1] = event
+    end
+  end
+  return relevant
+end
+
+local function visible_rams(events, session)
+  local relevant = {}
+  for _, event in ipairs(events or {}) do
+    local related = session.voyageId == event.voyageId or session.voyageId == event.targetVoyageId
+    if related then
+      relevant[#relevant + 1] = event
+    elseif session.shipPosition and event.position then
+      local dx = (session.shipPosition.x or 0) - (event.position.x or 0)
+      local dz = (session.shipPosition.z or 0) - (event.position.z or 0)
+      if dx * dx + dz * dz <= 35 * 35 then
+        relevant[#relevant + 1] = event
+      end
     end
   end
   return relevant
@@ -221,7 +270,7 @@ local function missed_claims(view, appliedVersion, now)
   return missed
 end
 
-function area.refresh(field, session, now, request, hits, claims)
+function area.refresh(field, session, now, request, hits, claims, rams)
   if not session.shipPosition or not session.voyageId then return nil end
   local view = field.views[session.entryId]
   local existing = view ~= nil and view.voyageId == session.voyageId
@@ -253,7 +302,8 @@ function area.refresh(field, session, now, request, hits, claims)
   end
   local relevant = visible_events(not request and hits, field, session, now)
   local pickups = visible_events(not request and claims, field, session, now)
-  if next(changes) or #removed > 0 or #relevant > 0 or #pickups > 0 then
+  local ramEvents = visible_rams(not request and rams, session)
+  if next(changes) or #removed > 0 or #relevant > 0 or #pickups > 0 or #ramEvents > 0 then
     view.version = view.version + 1
     view.visible = visible
     if not request and #pickups > 0 then remember_claims(view, pickups, now) end
@@ -264,7 +314,7 @@ function area.refresh(field, session, now, request, hits, claims)
     pickups = missed_claims(view, request.appliedAreaVersion, now)
   end
   return combat.build_area_message(
-    session, view.version, request, request and visible or changes, removed, relevant, pickups
+    session, view.version, request, request and visible or changes, removed, relevant, pickups, ramEvents
   )
 end
 

@@ -518,6 +518,9 @@ describe("M2 持续效果与撞击实弹结算", function()
       { x = 5 * math.sin(math.rad(60)), z = 5 * math.cos(math.rad(60)), headingDeg = 180 }
     )
     assert.are.equal(1, #inside.rams)
+    local contact = assert(inside.rams[1].position)
+    assert.is_near(5 * math.sin(math.rad(60)) * 0.5, contact.x, 1e-6)
+    assert.is_near(5 * math.cos(math.rad(60)) * 0.5, contact.z, 1e-6)
     assert.are.same({ 400, 300 }, {
       inside.rams[1].outgoing[1].damage, inside.rams[1].outgoing[1].selfDamage,
     })

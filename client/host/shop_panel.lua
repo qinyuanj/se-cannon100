@@ -9,6 +9,7 @@ local hasAssets, assets = pcall(require, "data.CustomAsset")
 local customImages = hasAssets and assets.image
 
 local market = require("client.host.market")
+local local_sfx = require("client.host.local_sfx")
 local shop_panel = {}
 local PanelMethods = {}
 PanelMethods.__index = PanelMethods
@@ -122,6 +123,7 @@ function shop_panel.create()
     ammoShopWidgets = nil,
     ammoShopUiBuilt = false,
     lastSnapshot = nil,
+    sfx = local_sfx.new(),
   }
   return setmetatable(panel, PanelMethods)
 end
@@ -638,11 +640,21 @@ function PanelMethods:handle_weapon_receipt(runtimeInstance, msg)
     self.runtimeInstance = runtimeInstance
   end
   local res = ammo_shop_rules.apply_receipt(self.ammoShopState, msg, self:_get_clock())
+  if res.action == "applied" and msg.accepted == true
+    and (msg.action == "purchase_ammo" or msg.action == "purchase_equipment") then
+    self:_play_purchase_sfx()
+  end
   self:_sync_ammo_from_snapshot()
   if res.action ~= "unhandled" then
     self:_render_ammo_shop()
   end
   return res
+end
+
+function PanelMethods:_play_purchase_sfx()
+  if self.sfx then
+    self.sfx:play("sfx_shop_purchase", self:_get_clock())
+  end
 end
 
 function PanelMethods:get_ammo_shop_state()
@@ -724,7 +736,24 @@ function PanelMethods:handle_server_message(runtimeInstance, payload)
     -- 新客户端没有上局入场的历史，只有本人快照能确认当前入场。
     local snapshot = self:_current_snapshot()
     if snapshot and snapshot.entryId ~= payload.entryId then return true end
-    shop_view.apply_shop_state_sync(self.viewState, payload)
+    local previous
+    if self.viewState.hasShopSync and self.viewState.entryId == payload.entryId then
+      previous = {}
+      for id, item in pairs(self.viewState.rawItems or {}) do
+        previous[id] = { owned = item.owned == true, creditedCount = item.creditedCount or 0 }
+      end
+    end
+    local result = shop_view.apply_shop_state_sync(self.viewState, payload)
+    if result.action == "applied" and previous then
+      for _, item in ipairs(payload.items or {}) do
+        local old = previous[item.businessId]
+        if old and ((item.owned == true and not old.owned)
+          or (type(item.creditedCount) == "number" and item.creditedCount > old.creditedCount)) then
+          self:_play_purchase_sfx()
+          break
+        end
+      end
+    end
     self:_ensure_ui()
     self:render()
     return true

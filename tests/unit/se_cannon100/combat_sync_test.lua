@@ -375,6 +375,39 @@ describe("本人战斗同步", function()
     assert.are.same({}, client.area.objects)
   end)
 
+  it("护盾命中经协议保留 surface/shieldedVoyageId 并投递给受击舰观察者", function()
+    local area = require("server.rules.area_sync")
+    local combat = require("common.protocol.combat_protocol")
+    local field = area.new(10)
+    local protected = {
+      entryId = "protected-entry", voyageId = "protected-voyage", connectionEpoch = 1,
+      shipPosition = { x = 500, y = 0, z = 0 },
+    }
+    local stranger = {
+      entryId = "stranger-entry", voyageId = "stranger-voyage", connectionEpoch = 1,
+      shipPosition = { x = 600, y = 0, z = 0 },
+    }
+    assert.is_not_nil(area.refresh(field, protected, 1, combat.build_area_request(protected, "r1")))
+    assert.is_not_nil(area.refresh(field, stranger, 1, combat.build_area_request(stranger, "r2")))
+    local volley = salvo()
+    volley.inFlight = { 1 }
+    area.publish(field, volley)
+    local finished, hit = area.finish_shot(field, volley.id, 1, {
+      position = { x = 0, y = 0.5, z = 0 }, radius = 2,
+      surface = "shield", shieldedVoyageId = protected.voyageId,
+    })
+    assert.is_true(finished)
+    assert.are.equal("shield", hit.surface)
+    assert.are.equal(protected.voyageId, hit.shieldedVoyageId)
+    assert.is_nil(hit.targetVoyageId)
+    local delta = area.refresh(field, protected, 1.1, nil, { hit })
+    assert.is_not_nil(delta)
+    assert.are.equal(1, #delta.hits)
+    assert.are.equal("shield", delta.hits[1].surface)
+    assert.are.equal(protected.voyageId, delta.hits[1].shieldedVoyageId)
+    assert.is_nil(area.refresh(field, stranger, 1.1, nil, { hit }))
+  end)
+
   it("宝箱移除随同一增量公布胜者，附近可见，远处与重发不重复播报", function()
     local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
@@ -695,5 +728,170 @@ describe("本人战斗同步", function()
     sync.handle_server_message(client, old, 2)
     assert.is_true(sync.get_status_summary(client).awaitingSnapshot)
     assert.are.equal(current.requestId, sync.tick(client, 3).message.requestId)
+  end)
+
+  it("命中表面字段向后兼容，仅接纳合法表面与护盾组合", function()
+    local combat = require("common.protocol.combat_protocol")
+    local base = {
+      salvoId = "burst", voyageId = "winner", shotIndex = 1,
+      position = { x = 1, y = 0, z = 2 }, radius = 2,
+    }
+    assert.is_true(combat.valid_hit(base))
+    local function with(extra)
+      local hit = combat.copy(base)
+      for key, value in pairs(extra) do hit[key] = value end
+      return hit
+    end
+    for _, surface in ipairs({ "ship", "chest", "terrain", "gate", "boundary", "water" }) do
+      local hit = with({ surface = surface })
+      if surface == "ship" then hit.targetVoyageId, hit.hp = "victim", 350 end
+      assert.is_true(combat.valid_hit(hit), surface)
+    end
+    assert.is_true(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected",
+    })))
+    assert.is_true(combat.valid_hit(with({
+      surface = "ship", targetVoyageId = "victim", hp = 0, deathId = "victim:death",
+    })))
+    assert.is_false(combat.valid_hit(with({ surface = "island" })))
+    assert.is_false(combat.valid_hit(with({ surface = 3 })))
+    assert.is_false(combat.valid_hit(with({ shieldedVoyageId = "protected" })))
+    assert.is_false(combat.valid_hit(with({ surface = "ship", shieldedVoyageId = "protected" })))
+    assert.is_false(combat.valid_hit(with({ surface = "shield" })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", targetVoyageId = "victim",
+    })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", hp = 500,
+    })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", deathId = "victim:death",
+    })))
+    assert.is_false(combat.valid_hit(with({ surface = "ship", extra = true })))
+
+    local session = { entryId = "entry", voyageId = "winner", connectionEpoch = 1 }
+    local delta = combat.build_area_message(
+      session, 2, nil, {}, {}, { with({ surface = "shield", shieldedVoyageId = "protected" }) }
+    )
+    assert.is_true(combat.valid_area_message(delta))
+    delta.hits[1].shieldedVoyageId = nil
+    assert.is_false(combat.valid_area_message(delta))
+  end)
+
+  it("公域战舰可选持续状态字段接纳旧报文，非法层数/额外 rainUntil 与 ram 被协议拒绝", function()
+    local combat = require("common.protocol.combat_protocol")
+    local base = { kind = "ship", id = "s1", position = { x = 0, y = 0, z = 0 }, hp = 500 }
+    assert.is_true(combat.valid_object(base))
+    local withState = combat.copy(base)
+    withState.igniteStacks, withState.chainStacks, withState.repairUntil = 10, 3, 123.5
+    assert.is_true(combat.valid_object(withState))
+    for _, fields in ipairs({
+      { igniteStacks = 0 }, { igniteStacks = 11 }, { igniteStacks = 1.5 },
+      { chainStacks = 0 }, { chainStacks = 4 }, { chainStacks = 2.5 },
+      { repairUntil = "12" }, { repairUntil = 0 / 0 }, { rainUntil = 10 },
+    }) do
+      local bad = combat.copy(base)
+      for key, value in pairs(fields) do bad[key] = value end
+      assert.is_false(combat.valid_object(bad))
+    end
+    local session = { entryId = "entry", voyageId = "winner", connectionEpoch = 1 }
+    local old = combat.build_area_message(session, 1, nil, { s1 = base }, {}, nil, nil)
+    assert.is_true(combat.valid_area_message(old))
+    assert.is_nil(old.rams)
+    local ram = { voyageId = "a", targetVoyageId = "b", position = { x = 1, y = 0, z = 2 } }
+    local delta = combat.build_area_message(session, 2, nil, {}, {}, nil, nil, { ram })
+    assert.is_true(combat.valid_area_message(delta))
+    assert.are.equal(1, #delta.rams)
+    assert.is_false(combat.valid_area_message(combat.build_area_message(
+      session, 2, nil, {}, {}, nil, nil, { { voyageId = "a", targetVoyageId = "a", position = ram.position } }
+    )))
+    assert.is_false(combat.valid_area_message(combat.build_area_message(
+      session, 2, nil, {}, {}, nil, nil, { { voyageId = "a", targetVoyageId = "b", position = ram.position, extra = true } }
+    )))
+    local snapshot = combat.build_area_message(session, 1, { requestId = "area-1" }, {}, {}, nil, nil)
+    snapshot.rams = { ram }
+    assert.is_false(combat.valid_area_message(snapshot))
+  end)
+
+  it("公域战舰仅层数与损管起止触发差量，归零/过期立即省略且普通巡航稳态零增发", function()
+    local combat = require("common.protocol.combat_protocol")
+    local area = require("server.rules.area_sync")
+    local field = area.new(100)
+    local session = {
+      entryId = "entry", voyageId = "watcher", connectionEpoch = 1,
+      shipPosition = { x = 0, y = 0, z = 0 },
+    }
+    local request = combat.build_area_request(session, "area-state", nil)
+    local state = { hp = 500, maxHp = 500, hullTier = 1, streak = 0 }
+    assert.is_true(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 10))
+    local snapshot = area.refresh(field, session, 10, request)
+    assert.is_not_nil(snapshot)
+    assert.is_nil(snapshot.objects.s1.igniteStacks)
+    assert.is_true(area.take_changes(field, 10))
+    assert.is_nil(area.refresh(field, session, 10))
+    assert.is_false(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 10))
+
+    state.igniteStacks = 3
+    assert.is_true(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 10))
+    local ignited = area.refresh(field, session, 10)
+    assert.are.equal(3, ignited.objects.s1.igniteStacks)
+    assert.is_nil(ignited.objects.s1.chainStacks)
+    assert.is_nil(ignited.objects.s1.repairUntil)
+    assert.is_false(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 10))
+
+    state.chainStacks, state.repairUntil = 2, 20
+    assert.is_true(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 10))
+    local both = area.refresh(field, session, 10)
+    assert.are.equal(2, both.objects.s1.chainStacks)
+    assert.are.equal(20, both.objects.s1.repairUntil)
+
+    assert.is_true(area.take_changes(field, 20))
+    local expired = area.refresh(field, session, 20)
+    assert.is_nil(expired.objects.s1.repairUntil)
+    assert.are.equal(3, expired.objects.s1.igniteStacks)
+    assert.are.equal(2, expired.objects.s1.chainStacks)
+
+    state.igniteStacks, state.chainStacks = 0, 0
+    assert.is_true(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 20))
+    local cleared = area.refresh(field, session, 20)
+    assert.is_nil(cleared.objects.s1.igniteStacks)
+    assert.is_nil(cleared.objects.s1.chainStacks)
+    state.repairUntil = 20
+    assert.is_false(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 20))
+    state.repairUntil = 21
+    assert.is_true(area.publish_ship(field, "s1", { x = 1, y = 0, z = 0 }, state, 20))
+    local active = area.refresh(field, session, 20)
+    assert.are.equal(21, active.objects.s1.repairUntil)
+  end)
+
+  it("无畏撞击经区域增量仅投递给当事双方与 35m 内近战观察者，客户端透传且快照不含", function()
+    local area = require("server.rules.area_sync")
+    local combat = require("common.protocol.combat_protocol")
+    local server = registry.new({ runId = "sea", spawnPoints = { { capacity = 4 } } })
+    local function join_at(accountKey, x)
+      local joined = registry.register_player(server, { accountKey = accountKey }, 0).session
+      joined.shipPosition.x = x
+      return joined
+    end
+    local actor = join_at("actor", 500)
+    local victim = join_at("victim", -3)
+    local near = join_at("near", 30)
+    local far = join_at("far", 40)
+    local field = area.new(100)
+    for _, session in ipairs({ actor, victim, near, far }) do
+      assert.is_not_nil(area.refresh(field, session, 1, combat.build_area_request(session, "area-" .. session.entryId)))
+    end
+    local ram = {
+      voyageId = actor.voyageId, targetVoyageId = victim.voyageId, position = { x = 0, y = 0, z = 0 },
+    }
+    local forNear = area.refresh(field, near, 2, nil, nil, nil, { ram })
+    assert.are.equal(1, #forNear.rams)
+    assert.are.equal(actor.voyageId, forNear.rams[1].voyageId)
+    assert.is_nil(area.refresh(field, far, 2, nil, nil, nil, { ram }))
+    local forActor = area.refresh(field, actor, 2, nil, nil, nil, { ram })
+    assert.are.equal(victim.voyageId, forActor.rams[1].targetVoyageId)
+    local forVictim = area.refresh(field, victim, 2, nil, nil, nil, { ram })
+    assert.are.equal(actor.voyageId, forVictim.rams[1].voyageId)
+    assert.is_nil(area.refresh(field, near, 3, combat.build_area_request(near, "area-again")).rams)
   end)
 end)

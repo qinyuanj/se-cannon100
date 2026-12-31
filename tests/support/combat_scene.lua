@@ -36,6 +36,16 @@ local function make_node(kind, props)
   if kind:match("^EUI") and not node.Anchor then
     node.Anchor = vec(0.5, 0.5)
   end
+  if kind == "EffectUnit" then
+    node.Duration = node.Duration or 0
+    node.ForceLoop = node.ForceLoop == true
+    node.PlayRate = node.PlayRate or 1
+    node.IsMute = node.IsMute == true
+    node.Volume = node.Volume or 100
+    node.EnableColor = node.EnableColor == true
+    node.PivotLocalOffset = node.PivotLocalOffset or { x = 0, y = 0, z = 0 }
+    node.bindClears = 0
+  end
   node.Position = node.Position or (kind == "EUISceneNode" and vec(0, 0, 0) or vec(0, 0, 0))
 
   local methods = {}
@@ -120,6 +130,12 @@ local function make_node(kind, props)
   function methods.Restart(target)
     assert(target.Kind == "EffectUnit" and not target._destroyed)
     target.restarts = (target.restarts or 0) + 1
+  end
+  function methods.SetMute(target, muted)
+    target.IsMute = muted == true
+  end
+  function methods.ClearBindData(target)
+    target.bindClears = (target.bindClears or 0) + 1
   end
   function methods.Destroy(target)
     if target._destroyed then return end

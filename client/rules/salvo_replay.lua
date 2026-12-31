@@ -359,11 +359,20 @@ function salvo_replay.new()
             if now - salvo.firedAt <= FRESH_MUZZLE_SECONDS and now - salvo.firedAt >= -0.2
                 and muzzleCache.values[salvo.id] == nil then
                 muzzleCache:remember(salvo.id, salvo.firedAt, now)
-                actions[#actions + 1] = {
-                    type = "muzzle",
-                    salvo = entry.salvo,
-                    position = visual_point(entry.salvo, salvo.firedAt),
-                }
+                if entry.salvo.weapon == "cannon" then
+                    actions[#actions + 1] = {
+                        type = "muzzle",
+                        salvo = entry.salvo,
+                        position = visual_point(entry.salvo, salvo.firedAt),
+                    }
+                elseif entry.salvo.weapon == "torpedo" then
+                    local origin = entry.salvo.origin
+                    actions[#actions + 1] = {
+                        type = "torpedo_launch",
+                        salvo = entry.salvo,
+                        position = { x = origin.x, y = 0.12, z = origin.z },
+                    }
+                end
             end
         elseif fromArea then
             entry.seenInArea = true
@@ -464,10 +473,15 @@ function salvo_replay.new()
 
         if impactedCache.values[key] == nil then
             impactedCache:remember(key, true, now)
+            local salvo = entry and entry.salvo
             actions[#actions + 1] = {
                 type = "impact",
                 hit = hit,
-                weapon = entry and entry.salvo.weapon or hit.weapon,
+                voyageId = salvo and salvo.voyageId or hit.voyageId,
+                weapon = salvo and salvo.weapon or hit.weapon,
+                ammo = salvo and salvo.ammo or hit.ammo,
+                ammoId = salvo and salvo.ammoId or hit.ammoId,
+                radius = salvo and salvo.radius or hit.radius,
             }
         end
 
@@ -479,7 +493,13 @@ function salvo_replay.new()
         end
         if hit.deathId and not sinkCache.values[hit.deathId] then
             sinkCache:remember(hit.deathId, true, now)
-            actions[#actions + 1] = { type = "sink", hit = hit }
+            actions[#actions + 1] = {
+                type = "sink",
+                hit = hit,
+                voyageId = entry and entry.salvo.voyageId or hit.voyageId,
+                radius = entry and entry.salvo.radius or hit.radius,
+                ammo = entry and entry.salvo.ammo or hit.ammo,
+            }
         end
         return actions, duplicate
     end

@@ -265,6 +265,9 @@ function runtime.start(hooks)
         else
           safe_call(instance.hooks.onAreaChanged, instance, res.area.objects, nil, true, true)
         end
+        if res.rams and #res.rams > 0 then
+          safe_call(instance.hooks.onAreaRam, instance, res.rams)
+        end
         for _, claim in ipairs(res.claims or {}) do
           safe_call(instance.hooks.onPickupClaim, instance, claim)
         end

@@ -800,13 +800,15 @@ local function projectile_damage(frame, event, ship, eventOrder)
     return nil
   end
   local pose = runtime_pose(ship, event.ratio)
-  if geometry.in_harbor(frame.scene, pose.position)
-    or continuous_effects.is_shielded(combat, event.time) then
-    return nil
-  end
   if ship ~= event.target
     and geometry.hull_distance_squared(event.position, pose, ship.hull.size) > shot.radius ^ 2 then
     return nil
+  end
+  if geometry.in_harbor(frame.scene, pose.position) then
+    return nil, "gate"
+  end
+  if continuous_effects.is_shielded(combat, event.time) then
+    return nil, "shield"
   end
 
   combat.hp = math.max(0, combat.hp - shot.damage)
@@ -834,19 +836,55 @@ local function resolve_projectile(frame, event, eventOrder)
     or (event.shot.weapon == "cannon" and event.kind ~= "gate" and event.kind ~= "boundary")
   event.radius = explosive and event.shot.radius or 0
   event.victims = {}
+  local shielded, harborBlocked = {}, false
   if explosive then
     local point = event.position
     local nearby = ship_grid.query(frame.grid, point.x, point.x, point.z, point.z, event.radius)
     for _, ship in ipairs(nearby) do
-      local result = projectile_damage(frame, event, ship, eventOrder)
+      local result, protection = projectile_damage(frame, event, ship, eventOrder)
       if result then
         if ship == event.target then
           table.insert(event.victims, 1, result)
         else
           event.victims[#event.victims + 1] = result
         end
+      elseif protection == "shield" then
+        shielded[#shielded + 1] = ship
+      elseif protection == "gate" then
+        harborBlocked = true
       end
     end
+  end
+  if #event.victims > 0 then
+    event.surface = "ship"
+    event.shieldedVoyageId = nil
+  elseif #shielded > 0 then
+    local chosen
+    for _, ship in ipairs(shielded) do
+      if ship == event.target then
+        chosen = ship
+        break
+      end
+    end
+    if not chosen then
+      local bestDistance, bestId
+      for _, ship in ipairs(shielded) do
+        local pose = runtime_pose(ship, event.ratio)
+        local dx, dz = pose.position.x - event.position.x, pose.position.z - event.position.z
+        local distance = dx * dx + dz * dz
+        local id = tostring(ship.session.voyageId)
+        if not chosen or distance < bestDistance - 1e-9
+          or (math.abs(distance - bestDistance) <= 1e-9 and id < bestId) then
+          chosen, bestDistance, bestId = ship, distance, id
+        end
+      end
+    end
+    event.surface = "shield"
+    event.shieldedVoyageId = chosen.session.voyageId
+  elseif harborBlocked then
+    event.surface = "gate"
+  else
+    event.surface = event.kind == "range" and "water" or event.kind
   end
   frame.impacts[#frame.impacts + 1] = event
 end
@@ -1015,12 +1053,29 @@ local function resolve_ram(state, frame, candidate, rammedThisFrame, eventOrder)
       cooldownUntil = attack.cooldownUntil,
     }
   end
+  local firstRadius = first.hull and first.hull.radius or 0
+  local dx = secondPose.position.x - firstPose.position.x
+  local dz = secondPose.position.z - firstPose.position.z
+  local length = math.sqrt(dx * dx + dz * dz)
+  local contactX, contactZ
+  if length > 1e-9 then
+    contactX = firstPose.position.x + dx / length * firstRadius
+    contactZ = firstPose.position.z + dz / length * firstRadius
+  else
+    contactX = (firstPose.position.x + secondPose.position.x) * 0.5
+    contactZ = (firstPose.position.z + secondPose.position.z) * 0.5
+  end
   frame.rams[#frame.rams + 1] = {
     time = candidate.time,
     ratio = candidate.ratio,
     firstVoyageId = first.session.voyageId,
     secondVoyageId = second.session.voyageId,
     stunnedUntil = stunUntil,
+    position = {
+      x = contactX,
+      y = (firstPose.position.y + secondPose.position.y) * 0.5,
+      z = contactZ,
+    },
     outgoing = publicOutgoing,
   }
 end
