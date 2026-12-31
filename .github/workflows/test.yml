@@ -14,12 +14,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci-full') && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fast-gate:
-    if: &regular github.event.action != 'labeled' || github.event.label.name == 'ci-full'
     name: L0+L1 静态契约与纯规则
     runs-on: windows-latest
     timeout-minutes: 10
@@ -37,8 +36,7 @@ jobs:
         run: ./tools/check.ps1 -Tier l0,l1 -Fresh
 
   l2-integration:
-    name: L2 离线宿主集成与守卫
-    if: *regular
+    name: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')) && 'L2 离线宿主集成与守卫' || 'Windows 场景与发布审计探针' }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -50,13 +48,23 @@ jobs:
       - name: 配置工具链与缓存
         uses: ./.github/actions/setup-toolchain
 
+      - name: 运行场景与发布审计探针
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci-full')
+        shell: pwsh
+        run: |
+          busted --run=full tests/native/probes/m3_scene_test.lua tests/native/probes/m4_fault_and_audit_probe_test.lua | Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0 -or -not ($output -match '^[1-9][0-9]* successes / 0 failures / 0 errors / 0 pending')) {
+            throw '定向回归未全部通过或未执行用例'
+          }
+
       - name: 运行 L2 离线宿主集成与守卫门禁
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
         shell: pwsh
         run: ./tools/check.ps1 -Tier l2 -Fresh
 
   l2-5-formal:
     name: L2.5 形式化模型
-    if: &full (github.event.action != 'labeled' || github.event.label.name == 'ci-full') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    if: &full github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

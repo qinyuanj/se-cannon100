@@ -5,7 +5,7 @@
 ## 验证
 
 - 测试金字塔分层、目录归位、门禁触发时机与实机 E2E 边界的单一真源见 `docs/testing-pyramid.md`；CLI 命令与参数的单一真源为 `lua tools/cli.lua --help` 与 `lua tools/cli.lua <子命令> --help`。
-- 日常 Inner Loop 运行 `lua tools/cli.lua test fast --compact`（L0 仓库机械契约与语法/Luacheck + L1 纯规则单测）。完整玩法回归运行 `lua tools/cli.lua test game`。改动工具、探针或工程配置时运行 `lua tools/cli.lua test tools`。[PR 门禁](docs/testing-pyramid.md)并行检查 L0+L1 和 L2。加 `ci-full` 标签、手动运行、主线推送和夜间运行另查 L2.5、L3，覆盖全部 15 页。本地全量冷跑可运行 `tools/check.ps1 -Fresh`。
+- 日常 Inner Loop 运行 `lua tools/cli.lua test fast --compact`（L0 仓库机械契约与语法/Luacheck + L1 纯规则单测）。完整玩法回归运行 `lua tools/cli.lua test game`。改动工具、探针或工程配置时运行 `lua tools/cli.lua test tools`。[PR 门禁](docs/testing-pyramid.md)并行检查 L0+L1 和场景、发布审计探针。加 `ci-full` 标签、手动运行、主线推送和夜间运行另查 L2.5、L3，覆盖全部 15 页。本地全量冷跑可运行 `tools/check.ps1 -Fresh`。
 - 提交前在仓库根运行 `pwsh -NoProfile -File tools/check.ps1`，经 AgNesse 并行执行 10 个默认页，输入未变的页面复用上次通过的结果，全部须通过。pre-commit 运行同一命令，安装后无需再手工重跑。日常定向联跑多页用 `tools/check.ps1 -Page Contracts,Lint,E2EProbes`（单次 JVM 并行），不要循环调用或加 `-Fresh`；`-Fresh` 仅用于 CI 与里程碑收口。
 - 缺省跳过的 5 个 `slow` 页（`l3`）为 `LoadProbes`、`Transport`、`Revive`、`Growth`、`RepairMatrix`。改动复活/存档/补发、技能成长表、百船压测探针或 CLI/Git 传输工具时，补跑 `tools/check.ps1 -All`、`-Tier l3` 或单页 `-Page <页名>`。前置依赖与参数见 `README.md` 与 `docs/testing-pyramid.md`。
 - 以上门禁只证明静态、离线测试、模型检查与诊断基线通过，不代表编辑器试玩、地图可运行或玩法验收。未实际执行的验证不得写进回复、文档或提交信息。

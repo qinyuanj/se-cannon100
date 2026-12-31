@@ -527,13 +527,14 @@ describe("仓库机械契约", function()
     assert.is_truthy(body:find("workflow_dispatch:", 1, true))
     assert.is_truthy(body:find("types: [opened, synchronize, reopened, labeled]", 1, true))
     assert.is_truthy(body:find("  schedule:\n    - cron:", 1, true))
-    assert.is_truthy(body:find("if: &regular github.event.action != 'labeled' || github.event.label.name == 'ci-full'", 1, true))
-    assert.is_truthy(body:find("if: &full (github.event.action != 'labeled' || github.event.label.name == 'ci-full') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full'))", 1, true))
+    assert.is_truthy(body:find("if: &full github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')", 1, true))
     assert.are.equal("read", wf.permissions_contents)
 
+    assert.is_truthy(body:find("busted --run=full tests/native/probes/m3_scene_test.lua tests/native/probes/m4_fault_and_audit_probe_test.lua", 1, true))
+    assert.is_truthy(body:find("        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')\n        shell: pwsh\n        run: ./tools/check.ps1 -Tier l2 -Fresh", 1, true))
     local expected_jobs = {
-      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" }, condition = "&regular" },
-      { id = "l2-integration", tier = "l2", tiers = { "l2" }, condition = "*regular" },
+      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" } },
+      { id = "l2-integration", tier = "l2", tiers = { "l2" } },
       { id = "l2-5-formal", tier = "l2.5", tiers = { "l2.5" }, condition = "&full" },
       { id = "l3-slow", tier = "l3", tiers = { "l3" }, condition = "*full" },
     }
