@@ -589,4 +589,114 @@ describe("纯规则 EffectSpec 解析器", function()
     local acceleratedGrape = assert(crowdShot(16, "grape"))
     assert.are.equal(1.25, acceleratedGrape.playRate)
   end)
+
+  it("三类 status_loop 按甲板/水线/船舷公式挂船壳并区分静音与资源，本船最多 2 个且他船受 40m 限制", function()
+    local manifest = require("common.assets.migrated_manifest")
+    local r = resolver.new()
+    local ctx = observer()
+    local function bounds(key, factor)
+      return manifest.resolve_vfx_bounds(key, {
+        scaleMultiplier = factor,
+        hullSize = require("common.domain.ship_stats").hull(1, 0).size,
+      })
+    end
+    local ignite = assert(r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "ignite", stacks = 4,
+      isSelf = true, voyageId = "self", hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1.5,
+      position = { x = 0, y = 0, z = 0 },
+    }, ctx))
+    local b15 = bounds("ship_lv1", 1.5)
+    assert.are.equal("official://effect/786", ignite.effectUri)
+    assert.are.equal("official://effect/786|loop", ignite.bucketKey)
+    assert.are.equal("hull_local", ignite.anchorMode)
+    assert.is_near(b15.waterlineCenter.x, ignite.localOffset.x, 1e-6)
+    assert.is_near(1.05 * 1.5 + 0.7, ignite.localOffset.y, 1e-6)
+    assert.is_near(b15.waterlineCenter.z, ignite.localOffset.z, 1e-6)
+    local igniteScale = math.max(0.95, math.min(1.70, (1.05 + 0.06 * 4) * (1.5 / 1.5)))
+    assert.is_near(igniteScale, ignite.scale.x, 1e-6)
+    assert.is_true(ignite.mute)
+    assert.are.equal(0, ignite.volume)
+
+    local repair = assert(r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "repair", isSelf = true,
+      voyageId = "self", hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1,
+      position = { x = 0, y = 0, z = 0 },
+    }, ctx))
+    local b1 = bounds("ship_lv1", 1)
+    local span = math.max(b1.waterlineSize.x, b1.waterlineSize.z)
+    assert.are.equal("official://effect/2220", repair.effectUri)
+    assert.is_near(0.65 + 0.7, repair.localOffset.y, 1e-6)
+    assert.is_near(math.max(1.45, math.min(2.70, 1.85 * (span / 7.42))), repair.scale.x, 1e-6)
+    assert.is_false(repair.mute)
+
+    local capped, capReason = r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "chain", isSelf = true,
+      voyageId = "self", hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1,
+      position = { x = 0, y = 0, z = 0 },
+    }, ctx)
+    assert.is_nil(capped)
+    assert.are.equal("merged", capReason)
+
+    local enemy = assert(r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "chain", voyageId = "enemy",
+      hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1,
+      position = { x = 35, y = 0, z = 0 },
+    }, ctx))
+    assert.are.equal("official://effect/2989", enemy.effectUri)
+    assert.is_near(0.75 + 0.7, enemy.localOffset.y, 1e-6)
+    assert.is_near(math.max(1.25, math.min(2.35, 1.60 * (span / 7.42))), enemy.scale.x, 1e-6)
+    local far, farReason = r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "chain", voyageId = "far",
+      position = { x = 41, y = 0, z = 0 },
+    }, ctx)
+    assert.is_nil(far)
+    assert.are.equal("out_of_range", farReason)
+
+    for index = 1, 5 do
+      assert.is_truthy(r:resolve({
+        group = "status_loop", isLooping = true, statusKind = "ignite", voyageId = "near" .. index,
+        position = { x = index * 5, y = 0, z = 0 },
+      }, ctx))
+    end
+    assert.are.equal(8, r:count_active())
+    local closer = assert(r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "ignite", voyageId = "closer",
+      position = { x = 2, y = 0, z = 0 },
+    }, ctx))
+    assert.is_truthy(closer)
+    assert.are.equal(8, r:count_active())
+  end)
+
+  it("换肤/升阶刷新保留 status_loop 类型与层数，撞击固定尺度走微火花与水花池", function()
+    local r = resolver.new()
+    local ctx = observer()
+    local spec = assert(r:resolve({
+      group = "status_loop", isLooping = true, statusKind = "ignite", stacks = 2,
+      isSelf = true, voyageId = "self", hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1,
+      position = { x = 0, y = 0, z = 0 },
+    }, ctx))
+    assert.is_near(0.95, spec.scale.x, 1e-6)
+    r:refresh_owner("self", {
+      appearance = { key = "ship_lv1", hullTier = 1, scaleMultiplier = 1.5 },
+      hullKey = "ship_lv1", hullTier = 1, scaleMultiplier = 1.5, pivotYOffset = 0.7,
+    })
+    assert.are.equal("ignite", spec.statusKind)
+    assert.are.equal(2, spec.stacks)
+    assert.are.equal("official://effect/786", spec.effectUri)
+    assert.is_near(1.05 * 1.5 + 0.7, spec.localOffset.y, 1e-6)
+    assert.is_near(1.17, spec.scale.x, 1e-6)
+
+    local spark = assert(r:resolve({
+      surface = "ship", voyageId = "self", targetVoyageId = "enemy",
+      position = { x = 1, y = 0, z = 1 }, scaleOverride = 0.34, now = 100,
+    }, ctx))
+    assert.are.equal("hit_explosion", spark.group)
+    assert.is_near(0.34, spark.scale.x, 1e-6)
+    local splash = assert(r:resolve({
+      group = "surface_hit", voyageId = "self", targetVoyageId = "enemy",
+      position = { x = 1, y = 0, z = 1 }, scaleOverride = 0.85, now = 100,
+    }, ctx))
+    assert.are.equal("surface_hit", splash.group)
+    assert.is_near(0.85, splash.scale.x, 1e-6)
+  end)
 end)

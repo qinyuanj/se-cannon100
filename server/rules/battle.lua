@@ -1053,12 +1053,29 @@ local function resolve_ram(state, frame, candidate, rammedThisFrame, eventOrder)
       cooldownUntil = attack.cooldownUntil,
     }
   end
+  local firstRadius = first.hull and first.hull.radius or 0
+  local dx = secondPose.position.x - firstPose.position.x
+  local dz = secondPose.position.z - firstPose.position.z
+  local length = math.sqrt(dx * dx + dz * dz)
+  local contactX, contactZ
+  if length > 1e-9 then
+    contactX = firstPose.position.x + dx / length * firstRadius
+    contactZ = firstPose.position.z + dz / length * firstRadius
+  else
+    contactX = (firstPose.position.x + secondPose.position.x) * 0.5
+    contactZ = (firstPose.position.z + secondPose.position.z) * 0.5
+  end
   frame.rams[#frame.rams + 1] = {
     time = candidate.time,
     ratio = candidate.ratio,
     firstVoyageId = first.session.voyageId,
     secondVoyageId = second.session.voyageId,
     stunnedUntil = stunUntil,
+    position = {
+      x = contactX,
+      y = (firstPose.position.y + secondPose.position.y) * 0.5,
+      z = contactZ,
+    },
     outgoing = publicOutgoing,
   }
 end

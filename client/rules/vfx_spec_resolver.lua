@@ -138,6 +138,20 @@ local URI_KEYS = {
   rain = "vfx_rain",
 }
 
+local STATUS_URI_KEYS = {
+  ignite = "vfx_burn_dot",
+  repair = "vfx_damage_control_heal",
+  chain = "vfx_chain_slow",
+}
+
+local function status_kind_of(event)
+  local kind = event and (event.statusKind or event.status)
+  if kind == "ignite" or kind == "repair" or kind == "chain" then
+    return kind
+  end
+  return "ignite"
+end
+
 local function clamp(value, low, high)
   return math.max(low, math.min(high, value))
 end
@@ -146,8 +160,8 @@ local function copy_vec3(x, y, z)
   return { x = x or 0, y = y or 0, z = z or 0 }
 end
 
-local function uri_for(group)
-  local key = URI_KEYS[group]
+local function uri_for(group, statusKind)
+  local key = group == "status_loop" and STATUS_URI_KEYS[statusKind or "ignite"] or URI_KEYS[group]
   local entry = key and official_catalog.get_entry(key)
   return entry and entry.assetUri or nil
 end
@@ -273,6 +287,10 @@ local function apply_geometry(spec, event, ctx, bounds, factor, anchor, explosio
         clamp(1.95 * (span / vfx_spec_resolver.REF_SPAN), 1.50, 3.10))
     end
   elseif group == "hit_explosion" then
+    if type(event.scaleOverride) == "number" then
+      uniform_spec(spec, event.scaleOverride * spec.distanceFactor)
+      return spec
+    end
     local radius = event.radius or 2.2
     local amount
     if spec.surface == "terrain" then
@@ -288,6 +306,10 @@ local function apply_geometry(spec, event, ctx, bounds, factor, anchor, explosio
     end
     uniform_spec(spec, amount * spec.distanceFactor)
   elseif group == "surface_hit" then
+    if type(event.scaleOverride) == "number" then
+      uniform_spec(spec, event.scaleOverride * spec.distanceFactor)
+      return spec
+    end
     local radius = event.radius or (event.launch and 0.45 or 1.0)
     local amount = event.launch and (0.45 * spec.distanceFactor)
       or clamp(0.48 + 0.08 * math.sqrt(math.max(0, radius)), 0.50, 0.72) * spec.distanceFactor
@@ -296,6 +318,23 @@ local function apply_geometry(spec, event, ctx, bounds, factor, anchor, explosio
     local amount = clamp(1.80 * (span / vfx_spec_resolver.REF_SPAN), 1.40, 2.50) * spec.distanceFactor
     if spec.distance > 50 then amount = amount * 0.70 end
     uniform_spec(spec, amount)
+  elseif group == "status_loop" then
+    local kind = status_kind_of(event)
+    local stacks = event.stacks
+    if type(stacks) ~= "number" then
+      stacks = kind == "ignite" and event.igniteStacks or (kind == "chain" and event.chainStacks or nil)
+    end
+    if type(stacks) ~= "number" or stacks < 1 then stacks = 1 end
+    if kind == "ignite" then
+      spec.localOffset = copy_vec3(wlCenter.x, 1.05 * factor + dy, wlCenter.z)
+      uniform_spec(spec, clamp((1.05 + 0.06 * stacks) * (factor / 1.5), 0.95, 1.70))
+    elseif kind == "repair" then
+      spec.localOffset = copy_vec3(wlCenter.x, 0.65 * factor + dy, wlCenter.z)
+      uniform_spec(spec, clamp(1.85 * (span / vfx_spec_resolver.REF_SPAN), 1.45, 2.70))
+    else
+      spec.localOffset = copy_vec3(wlCenter.x, 0.75 * factor + dy, wlCenter.z)
+      uniform_spec(spec, clamp(1.60 * (span / vfx_spec_resolver.REF_SPAN), 1.25, 2.35))
+    end
   else
     local amount = event.scale or 1
     uniform_spec(spec, amount * spec.distanceFactor)
@@ -513,6 +552,7 @@ function vfx_spec_resolver.new(settings)
     local pos = position_of(event) or copy_vec3(0, 0, 0)
     local anchor = event.anchorPosition or ctx.observerPosition or copy_vec3(0, 0, 0)
     local distance = event.distance or (not selfOwned and distance_between(pos, anchor) or 0)
+    local statusKind = group == "status_loop" and status_kind_of(event) or nil
     local priority = event.priority
     if not priority then
       if attackerSelf and (surface == "water" or surface == "gate" or surface == "terrain") then
@@ -545,7 +585,21 @@ function vfx_spec_resolver.new(settings)
       enableColor = false,
       color = nil,
     }
-    spec.effectUri = group == "hit_explosion" and instance.explosion.uri or uri_for(group)
+    if statusKind then
+      spec.statusKind = statusKind
+      local stacks = event.stacks
+      if type(stacks) ~= "number" then
+        stacks = statusKind == "ignite" and event.igniteStacks
+          or (statusKind == "chain" and event.chainStacks or nil)
+      end
+      spec.stacks = type(stacks) == "number" and stacks or 1
+      spec.selfOwned = selfOwned == true
+      if statusKind == "ignite" then
+        spec.mute = true
+        spec.volume = 0
+      end
+    end
+    spec.effectUri = group == "hit_explosion" and instance.explosion.uri or uri_for(group, statusKind)
     if not spec.effectUri then return nil, "missing_asset" end
     spec.bucketKey = spec.effectUri .. "|" .. (spec.isLooping and "loop" or "once")
     spec.distanceFactor = DECAY[priority]
@@ -585,11 +639,17 @@ function vfx_spec_resolver.new(settings)
     end
     if spec.isLooping then
       if group == "status_loop" then
-        local slots = 0
+        local selfSlots = 0
         for _, entry in pairs(instance.entries) do
-          if entry.spec.group == group and entry.spec.ownerKey == ownerKey then slots = slots + 1 end
+          if entry.spec.group == group then
+            if entry.spec.selfOwned then selfSlots = selfSlots + 1 end
+            if entry.spec.ownerKey == ownerKey and entry.spec.statusKind == statusKind then
+              instance.stats.merged = instance.stats.merged + 1
+              return nil, "merged"
+            end
+          end
         end
-        if slots >= 2 then
+        if selfOwned and selfSlots >= 2 then
           instance.stats.rejected = instance.stats.rejected + 1
           return nil, "merged"
         end
@@ -683,6 +743,8 @@ function vfx_spec_resolver.new(settings)
           hullTier = options and options.hullTier,
           scaleMultiplier = options and options.scaleMultiplier,
           pivotYOffset = options and options.pivotYOffset,
+          statusKind = spec.statusKind,
+          stacks = spec.stacks,
         }
         local bounds, factor = bounds_for(event, options or {})
         apply_geometry(spec, event, options or {}, bounds, factor, spec.anchorMode, instance.explosion)
@@ -720,6 +782,34 @@ function vfx_spec_resolver.new(settings)
       remove(id, 0, false)
     end
     return #ids
+  end
+
+  function instance:release_status(ownerKey, statusKind)
+    if self ~= instance then error("resolver method receiver mismatch") end
+    local owner = tostring(ownerKey)
+    local ids = {}
+    for id, entry in pairs(instance.entries) do
+      if entry.spec.group == "status_loop" and entry.spec.ownerKey == owner
+        and entry.spec.statusKind == statusKind then
+        ids[#ids + 1] = id
+      end
+    end
+    for _, id in ipairs(ids) do
+      remove(id, 0, false)
+    end
+    return #ids
+  end
+
+  function instance:has_status(ownerKey, statusKind)
+    if self ~= instance then error("resolver method receiver mismatch") end
+    local owner = tostring(ownerKey)
+    for _, entry in pairs(instance.entries) do
+      if entry.spec.group == "status_loop" and entry.spec.ownerKey == owner
+        and entry.spec.statusKind == statusKind then
+        return true
+      end
+    end
+    return false
   end
 
   function instance:expire(now)

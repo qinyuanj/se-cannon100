@@ -347,10 +347,13 @@ function combat.valid_object(obj)
   if obj.kind == "ship" then
     return only_fields(obj, {
       kind = true, id = true, position = true, hp = true, hullTier = true, skin = true, maxHp = true, shieldUntil = true,
-      tenKillScaled = true, overhead = true,
+      tenKillScaled = true, overhead = true, igniteStacks = true, chainStacks = true, repairUntil = true,
     })
       and (obj.overhead == nil or sea.valid_overhead(obj.overhead))
       and (obj.tenKillScaled == nil or type(obj.tenKillScaled) == "boolean")
+      and (obj.igniteStacks == nil or (integer(obj.igniteStacks) and obj.igniteStacks >= 1 and obj.igniteStacks <= 10))
+      and (obj.chainStacks == nil or (integer(obj.chainStacks) and obj.chainStacks >= 1 and obj.chainStacks <= 3))
+      and (obj.repairUntil == nil or finite(obj.repairUntil))
       and position(obj.position) and public_ship_fields(obj)
   end
   return only_fields(obj, { kind = true, id = true, position = true, batch = true, item = true })
@@ -378,6 +381,13 @@ function combat.valid_hit(hit)
     and (hit.shieldedVoyageId == nil or identifier(hit.shieldedVoyageId))
     and (hit.shieldedVoyageId == nil or surface == "shield")
     and (surface ~= "shield" or (hit.shieldedVoyageId ~= nil and not damageVictim))
+end
+
+function combat.valid_ram(ram)
+  return type(ram) == "table" and only_fields(ram, {
+    voyageId = true, targetVoyageId = true, position = true,
+  }) and identifier(ram.voyageId) and identifier(ram.targetVoyageId)
+    and ram.voyageId ~= ram.targetVoyageId and position(ram.position)
 end
 
 function combat.build_versions(session, areaVersion)
@@ -426,7 +436,7 @@ local function valid_events(events, validate)
   return count == #events
 end
 
-function combat.build_area_message(session, version, request, objects, removed, hits, claims)
+function combat.build_area_message(session, version, request, objects, removed, hits, claims, rams)
   local kind = request and types.AREA_SNAPSHOT or types.AREA_DELTA
   local msg = header(kind, session, request and request.requestId)
   msg.areaVersion = version
@@ -437,6 +447,7 @@ function combat.build_area_message(session, version, request, objects, removed, 
     msg.claims = copy(claims)
     if request and request.appliedAreaVersion ~= nil then msg.claimReplay = true end
   end
+  if not request and rams and #rams > 0 then msg.rams = copy(rams) end
   return msg
 end
 
@@ -446,6 +457,7 @@ function combat.valid_area_message(msg)
   local replay = false
   if msg.type == types.AREA_SNAPSHOT then
     if not identifier(msg.requestId) or next(msg.removed) or msg.hits ~= nil
+      or msg.rams ~= nil
       or (msg.claimReplay ~= nil and msg.claimReplay ~= true) then return false end
     replay = msg.claimReplay == true
     if replay ~= (msg.claims ~= nil) then return false end
@@ -455,7 +467,8 @@ function combat.valid_area_message(msg)
     return false
   end
   if msg.hit ~= nil or not valid_events(msg.hits, combat.valid_hit)
-    or not valid_events(msg.claims, valid_claim) then return false end
+    or not valid_events(msg.claims, valid_claim)
+    or not valid_events(msg.rams, combat.valid_ram) then return false end
   if replay and #msg.claims == 0 then return false end
   for id, object in pairs(msg.objects) do
     if not combat.valid_object(object) or id ~= object.id then return false end

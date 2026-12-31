@@ -575,15 +575,13 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function ensure_ship_fx(visual, shieldActive, wakeActive, speed)
-        local host = visual.vfxHost or pool_host(visual.hull)
-        visual.vfxHost = host
+    local function ship_base_event(visual, speed)
         local appearance = {
             key = visual.vfxHullKey or visual.appearanceKey or ("ship_lv" .. tostring(visual.hullTier or 1)),
             scaleMultiplier = visual.scaleMultiplier or 1,
             hullTier = visual.hullTier or 1,
         }
-        local baseEvent = {
+        return {
             voyageId = visual.voyageId,
             isSelf = visual.isSelf == true,
             position = visual.lastPos or { x = 0, y = 0, z = 0 },
@@ -595,6 +593,96 @@ function combat_vfx.new(deps)
             speed = speed,
             inCombat = true,
         }
+    end
+
+    local function refresh_status_nodes(visual)
+        for _, item in pairs(visual.statusFx or {}) do
+            local entry = instance.effectPool.entries[item.node]
+            if entry then
+                instance.effectPool:refresh(item.node, entry.spec)
+                item.spec = entry.spec
+            end
+        end
+    end
+
+    local function reconcile_status_nodes()
+        for _, visual in pairs(instance.shipVisuals) do
+            for kind, item in pairs(visual.statusFx or {}) do
+                if not instance.vfxResolver:has_status(visual.voyageId, kind) then
+                    release_effect(item.node)
+                    visual.statusFx[kind] = nil
+                end
+            end
+        end
+    end
+
+    local function sync_status_fx(visual, host, baseEvent)
+        local status = visual.status or {}
+        visual.statusFx = visual.statusFx or {}
+        local desired = {
+            ignite = status.igniteStacks,
+            chain = status.chainStacks,
+            repair = status.repairUntil,
+        }
+        for _, kind in ipairs({ "ignite", "chain", "repair" }) do
+            local item = visual.statusFx[kind]
+            if item and not instance.vfxResolver:has_status(visual.voyageId, kind) then
+                release_effect(item.node)
+                visual.statusFx[kind] = nil
+                item = nil
+            end
+            if item and not instance.effectPool.entries[item.node] then
+                instance.vfxResolver:release_status(visual.voyageId, kind)
+                visual.statusFx[kind] = nil
+                item = nil
+            end
+            local active = desired[kind] ~= nil
+            if active and not item then
+                local event = {}
+                for key, value in pairs(baseEvent) do event[key] = value end
+                event.group = "status_loop"
+                event.statusKind = kind
+                event.isLooping = true
+                event.id = "status_loop|" .. tostring(visual.voyageId) .. "|" .. kind
+                event.stacks = kind == "ignite" and desired.ignite
+                    or (kind == "chain" and desired.chain or 1)
+                local node, _, spec = acquire_effect(event, host)
+                if node and spec then
+                    visual.statusFx[kind] = { node = node, spec = spec }
+                end
+                reconcile_status_nodes()
+            elseif not active and item then
+                instance.vfxResolver:release_status(visual.voyageId, kind)
+                release_effect(item.node)
+                visual.statusFx[kind] = nil
+            elseif active and item and kind ~= "repair" then
+                local wanted = desired[kind]
+                if item.spec and item.spec.stacks ~= wanted then
+                    item.spec.stacks = wanted
+                    if host then
+                        instance.vfxResolver:refresh_owner(visual.voyageId, {
+                            appearance = {
+                                key = visual.vfxHullKey or visual.appearanceKey or ("ship_lv" .. tostring(visual.hullTier or 1)),
+                                scaleMultiplier = visual.scaleMultiplier or 1,
+                                hullTier = visual.hullTier or 1,
+                            },
+                            hullKey = visual.vfxHullKey,
+                            hullTier = visual.hullTier,
+                            scaleMultiplier = visual.scaleMultiplier,
+                            pivotYOffset = visual.pivotYOffset,
+                            selfVoyageId = instance.selfVoyageId,
+                        })
+                        refresh_status_nodes(visual)
+                    end
+                end
+            end
+        end
+    end
+
+    local function ensure_ship_fx(visual, shieldActive, wakeActive, speed)
+        local host = visual.vfxHost or pool_host(visual.hull)
+        visual.vfxHost = host
+        local baseEvent = ship_base_event(visual, speed)
         if visual.shieldFx and not instance.effectPool.entries[visual.shieldFx] then
             instance.vfxResolver:release_owner_group(visual.voyageId, "shield_aura")
             visual.shieldFx = nil
@@ -627,6 +715,7 @@ function combat_vfx.new(deps)
             release_effect(visual.wakeFx)
             visual.wakeFx = nil
         end
+        sync_status_fx(visual, host, baseEvent)
     end
 
     local function remove_ship_visual(key)
@@ -646,8 +735,11 @@ function combat_vfx.new(deps)
         end
         release_effect(visual.shieldFx)
         release_effect(visual.wakeFx)
+        for _, item in pairs(visual.statusFx or {}) do
+            release_effect(item.node)
+        end
         instance.vfxResolver:release_owner(key)
-        visual.shieldFx, visual.wakeFx = nil, nil
+        visual.shieldFx, visual.wakeFx, visual.statusFx = nil, nil, {}
         instance.shipVisuals[key] = nil
         instance.shieldUntilById[key] = nil
         if not instance.pendingTargets[key] then instance.lastHp[key] = nil end
@@ -1169,6 +1261,43 @@ function combat_vfx.new(deps)
         end
     end
 
+    function instance:ram(ram, serverNow)
+        if self.destroyed or type(ram) ~= "table" or type(ram.position) ~= "table" then
+            return false
+        end
+        self.currentNow = serverNow
+        local first = ram.voyageId
+        local second = ram.targetVoyageId or ram.otherVoyageId
+        local selfId = self.selfVoyageId
+        local involved = selfId ~= nil and (tostring(first) == tostring(selfId) or tostring(second) == tostring(selfId))
+        local observer = self.observerPosition or self.currentPosition
+        local distance = 0
+        if not involved then
+            if not observer then return false end
+            local dx = (observer.x or 0) - (ram.position.x or 0)
+            local dz = (observer.z or 0) - (ram.position.z or 0)
+            distance = math.sqrt(dx * dx + dz * dz)
+            if distance > 35 then return false end
+        end
+        local function feedback(group, scaleOverride)
+            return acquire_effect({
+                group = group,
+                voyageId = first,
+                targetVoyageId = second,
+                position = ram.position,
+                isSelf = involved,
+                distance = distance,
+                scaleOverride = scaleOverride,
+                inCombat = true,
+            }, nil)
+        end
+        feedback("hit_explosion", 0.34)
+        feedback("surface_hit", 0.85)
+        play_sound("sfx_cannon_hit", 48)
+        self.stats.ramFeedbacks = (self.stats.ramFeedbacks or 0) + 1
+        return true
+    end
+
     local function find_ship_unit(shipPresentation, voyageId, isSelf, boundUnit)
         if isSelf and shipPresentation and shipPresentation.get_bound_ship_unit then
             return shipPresentation:get_bound_ship_unit()
@@ -1226,7 +1355,18 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
+    local function status_values(source, serverNow)
+        source = type(source) == "table" and source or {}
+        local ignite = source.igniteStacks
+        if type(ignite) ~= "number" or ignite < 1 then ignite = nil end
+        local chain = source.chainStacks
+        if type(chain) ~= "number" or chain < 1 then chain = nil end
+        local repairUntil = source.repairUntil
+        if type(repairUntil) ~= "number" or repairUntil <= serverNow then repairUntil = nil end
+        return { igniteStacks = ignite, chainStacks = chain, repairUntil = repairUntil }
+    end
+
+    local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar, status)
         local speed = 0
         if visual.lastPos and serverNow > visual.lastAt then
             local dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
@@ -1238,6 +1378,7 @@ function combat_vfx.new(deps)
         end
         visual.lastAt = serverNow
         instance.shieldUntilById[visual.voyageId] = shieldUntil
+        visual.status = status or visual.status or {}
 
         if showBar then
             ensure_ship_bar(visual)
@@ -1276,6 +1417,7 @@ function combat_vfx.new(deps)
             if visual.wakeFx and updated.ship_wake then
                 instance.effectPool:refresh(visual.wakeFx, updated.ship_wake)
             end
+            refresh_status_nodes(visual)
         end
     end
 
@@ -1396,13 +1538,16 @@ function combat_vfx.new(deps)
                         self.lastHp[voyageId] = hp
                     end
                     update_overhead(visual, position, object and object.overhead)
+                    local statusSource = isSelf and combat or object
                     update_one_ship(
                         visual, position, hp, maxHp, shieldUntil,
-                        serverNow, object ~= nil and not isSelf
+                        serverNow, object ~= nil and not isSelf,
+                        status_values(statusSource, serverNow)
                     )
                 else
                     remove_ship_bar(visual)
                     remove_overhead(visual)
+                    visual.status = {}
                     ensure_ship_fx(visual, false, false)
                 end
             end
@@ -1575,6 +1720,15 @@ function combat_vfx.new(deps)
         self.effectPool:expire(serverNow)
         self.vfxResolver:expire(serverNow)
 
+        for _, visual in pairs(self.shipVisuals) do
+            local status = visual.status
+            if status and status.repairUntil and serverNow >= status.repairUntil then
+                status.repairUntil = nil
+                local host = visual.vfxHost or pool_host(visual.hull)
+                sync_status_fx(visual, host, ship_base_event(visual, 0))
+            end
+        end
+
         update_damage_texts(serverNow)
     end
 
@@ -1651,7 +1805,7 @@ function combat_vfx.new(deps)
         local idleEffects = poolSnapshot.idle
         local pendingDestroy = 0
         for _ in pairs(self.pendingDestroy) do pendingDestroy = pendingDestroy + 1 end
-        local shieldCount, wakeCount, activeRemoteShips = 0, 0, 0
+        local shieldCount, wakeCount, statusCount, activeRemoteShips = 0, 0, 0, 0
         for _, visual in pairs(self.shipVisuals) do
             if visual.handle then activeRemoteShips = activeRemoteShips + 1 end
             if visual.barNode then
@@ -1659,6 +1813,7 @@ function combat_vfx.new(deps)
             end
             if visual.shieldFx then shieldCount = shieldCount + 1 end
             if visual.wakeFx then wakeCount = wakeCount + 1 end
+            for _ in pairs(visual.statusFx or {}) do statusCount = statusCount + 1 end
         end
         return {
             idleCannon = idle.cannon.tail - idle.cannon.head + 1,
@@ -1679,6 +1834,7 @@ function combat_vfx.new(deps)
             nearbyHpBars = barCount,
             shieldEffectCount = shieldCount,
             wakeEffectCount = wakeCount,
+            statusEffectCount = statusCount,
             activeEffectCount = effectCount,
             effectPool = poolSnapshot,
             effectResolver = resolverSnapshot,

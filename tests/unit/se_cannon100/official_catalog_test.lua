@@ -188,7 +188,7 @@ describe("common.assets.official_catalog", function()
     local ok, errCode, detail = official_catalog.validate_catalog(cat1)
     assert.is_true(ok, tostring(errCode) .. ": " .. tostring(detail))
     assert.is_string(cat1.version)
-    assert.are.equal(117, #cat1.entries)
+    assert.are.equal(118, #cat1.entries)
 
     local originalKey = cat1.entries[1].key
     cat1.entries[1].key = "mutated_key"
@@ -308,7 +308,7 @@ describe("common.assets.official_catalog", function()
     assert.are.equal("ugc_圆环", bottleRing.officialName)
     assert.are.same({ file = "model.csv", id = "59269", name = "ugc_圆环" }, bottleRing.csvRef)
 
-    assert.are.equal(10, #official_catalog.list_by_category(c.COMBAT_VFX))
+    assert.are.equal(11, #official_catalog.list_by_category(c.COMBAT_VFX))
     for _, key in ipairs({
       "vfx_muzzle_flash",
       "vfx_hit_explosion",
@@ -320,6 +320,7 @@ describe("common.assets.official_catalog", function()
       "vfx_shield_ripple",
       "vfx_rain",
       "vfx_burn_dot",
+      "vfx_chain_slow",
     }) do
       local item = official_catalog.get_entry(key)
       assert.is_not_nil(item, "缺少战斗特效: " .. key)
@@ -401,8 +402,8 @@ describe("common.assets.official_catalog", function()
     local m2Gaps = official_catalog.list_gaps("M2")
     local m3Gaps = official_catalog.list_gaps("M3")
 
-    assert.are.equal(117, summary.total)
-    assert.are.equal(117, summary.selected)
+    assert.are.equal(118, summary.total)
+    assert.are.equal(118, summary.selected)
     assert.are.equal(0, summary.gap)
     assert.are.same({ M1 = 0, M2 = 0, M3 = 0 }, summary.gapsByMilestone)
     assert.are.same({ total = 7, selected = 7, gap = 0 }, summary.byCategory[c.UI_ICON_ACTIVITY])

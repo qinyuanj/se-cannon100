@@ -312,6 +312,16 @@ local ENTRIES = {
     candidates = { "official://effect/2433", "official://effect/2578" },
     notes = "燃烧弹叠层点燃期间挂接于甲板中心，损管清除或到期立即关闭。",
   }),
+  selected_entry({
+    key = "vfx_chain_slow",
+    category = C.COMBAT_VFX,
+    displayName = "链弹减速持续效果",
+    assetType = T.EFFECT,
+    assetUri = "official://effect/2989",
+    officialName = "寒冰环绕",
+    csvRef = { file = "effectunit.csv", id = "2989", name = "寒冰环绕" },
+    notes = "链弹减速期间挂接于船舷高度，按水线跨度缩放并随层数状态显隐。",
+  }),
 
   selected_entry({
     key = "sfx_cannon_fire",
