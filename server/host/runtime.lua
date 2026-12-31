@@ -1158,7 +1158,7 @@ function runtime.start(hooks, bootContextInput)
     if session and not productionAi then beforeRelease, prerequisite = instance:prepare_leave(session) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
-      rankings:leave(accountKey)
+      rankings:leave(accountKey, productionAi)
       if activeHooks.social and not productionAi then activeHooks.social:leave(accountKey) end
       area.leave(field, cleanup.entryId, cleanup.voyageId)
       if instance.effectsByAccount ~= nil then

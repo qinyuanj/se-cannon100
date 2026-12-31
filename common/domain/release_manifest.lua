@@ -123,7 +123,7 @@ end
 -- 三份策划表与编辑器场景/实机回执只能离线读取；生产 Lua 不触碰 io，登记已提交内容的确定性摘要，
 -- 由离线测试重算比对。场景回执仅冻结 visualLayer.reopen 聚合基线（133 预设/17 根/2730 对象），不伪造逐预设明细。
 release_manifest.SOURCE_DOCUMENT_VERSIONS = {
-  ["docs/game-spec.md"] = "a3e14522",
+  ["docs/game-spec.md"] = "134615f6",
   ["docs/monetization.md"] = "7f298ae1",
   ["docs/assets-and-map.md"] = "3c61048a",
   ["docs/m3-scene-receipt.json"] = "ff6d1965",

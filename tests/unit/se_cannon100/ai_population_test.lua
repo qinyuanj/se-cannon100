@@ -1,6 +1,6 @@
 local ai_population = require("server.rules.ai_population")
 
-local PREFIX = ai_population.ACCOUNT_PREFIX
+local PREFIX = "production_ai_"
 
 local function step(population, nowSeconds, context)
   return population:step(nowSeconds, context or {})
@@ -120,6 +120,45 @@ describe("正式服 AI 人口状态机", function()
     assert.are.same({ "retire:" .. PREFIX .. "0001" }, kinds(nextFrame))
     assert.are.equal(0, nextFrame.botCount)
     assert.is_nil(population.deferredClearReason)
+  end)
+
+  it("巡检间隙观测到关停或目标归零立即清场，随后恢复不接回旧 AI", function()
+    local population = ai_population.new({ nextPatrolAt = 0, targetPopulation = 4 })
+    step(population, 0, { realCount = 1, frameId = 0 })
+    assert.are.equal(3, population:snapshot().botCount)
+    local zeroed = step(population, 0.5, {
+      realCount = 1, targetPopulation = 0, frameId = 1,
+    })
+    assert.is_false(zeroed.patrol)
+    assert.are.same({
+      "retire:" .. PREFIX .. "0001",
+      "retire:" .. PREFIX .. "0002",
+      "retire:" .. PREFIX .. "0003",
+    }, kinds(zeroed))
+    assert.are.equal("target_zero", zeroed.actions[1].reason)
+    assert.are.equal(0, zeroed.botCount)
+    assert.is_nil(zeroed.excessBaseline)
+    assert.is_nil(zeroed.excessStallSince)
+
+    local restored = step(population, 1, {
+      realCount = 1, targetPopulation = 4, frameId = 2,
+    })
+    assert.are.equal(0, restored.botCount)
+    assert.are.equal(0, #restored.actions)
+    local refilled = step(population, 2, {
+      realCount = 1, targetPopulation = 4, frameId = 3,
+    })
+    assert.are.equal(PREFIX .. "0004", refilled.actions[1].accountKey)
+    assert.are.equal(3, refilled.botCount)
+
+    local disabled = ai_population.new({ nextPatrolAt = 0, targetPopulation = 4 })
+    step(disabled, 0, { realCount = 1, frameId = 0 })
+    local stopped = step(disabled, 0.5, {
+      realCount = 1, enabled = false, frameId = 1,
+    })
+    assert.are.equal(3, #stopped.actions)
+    assert.are.equal("ai_fill_disabled", stopped.actions[1].reason)
+    assert.are.equal(0, stopped.botCount)
   end)
 
   it("延迟清场在新真人入场或补房重新开启前仍完成，不遗留旧 AI", function()
@@ -347,6 +386,24 @@ describe("正式服 AI 人口状态机", function()
     assert.are.equal(1, #step(population, 16, {
       realCount = 4, frameId = 5, rankedAliveAccountKeys = { PREFIX .. "0002" },
     }).actions)
+  end)
+
+  it("复活边界退场清理已阵亡 AI 使剩余超额下降时重置停滞计时", function()
+    local population = ai_population.new({ nextPatrolAt = 0, targetPopulation = 3 })
+    step(population, 0, { realCount = 1, frameId = 0 })
+    step(population, 2, { realCount = 3, frameId = 1 })
+    assert.are.equal(2, population:snapshot().excessBaseline)
+    assert.are.equal(2, population:snapshot().excessStallSince)
+    population:on_bot_sunk(PREFIX .. "0001", 1, 2)
+
+    assert.is_true(population:on_bot_retired(PREFIX .. "0001", 3, {
+      realCount = 3, targetPopulation = 3,
+    }))
+    assert.are.equal(1, population:snapshot().excessBaseline)
+    assert.are.equal(3, population:snapshot().excessStallSince)
+    assert.is_false(population:on_bot_retired(PREFIX .. "0001", 4, {
+      realCount = 3, targetPopulation = 3,
+    }))
   end)
 
   it("新真人加入与阵亡清理使超额持平时不重置停滞计时", function()

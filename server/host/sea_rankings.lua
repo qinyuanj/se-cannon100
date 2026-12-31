@@ -47,9 +47,9 @@ function rankings:revive(ship, now)
   self.board:confirm_earned_bounty(ship.accountKey, ship.combat.bountyEarned or 0, now)
 end
 
-function rankings:leave(key)
+function rankings:leave(key, purgeDeaths)
   self.subscribers[key] = nil
-  self.board:leave_player(key)
+  self.board:leave_player(key, { purgeDeaths = purgeDeaths == true })
 end
 
 local function changed(before, after)

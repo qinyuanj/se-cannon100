@@ -57,6 +57,13 @@ local function sort_entries_for_board(entries, boardId)
     if firstTime ~= secondTime then
       return firstTime < secondTime
     end
+    if boardId == BOARDS.BOUNTY then
+      local firstSeq = first.achievedSeq[boardId] or 0
+      local secondSeq = second.achievedSeq[boardId] or 0
+      if firstSeq ~= secondSeq then
+        return firstSeq < secondSeq
+      end
+    end
     return first.accountKey < second.accountKey
   end)
   return list
@@ -183,6 +190,7 @@ function live_leaderboard.new()
     _pendingReceipts = {},
     _broadcastQueue = {},
     _broadcastSeq = 0,
+    _achievementSeq = 0,
   }, Leaderboard)
 end
 
@@ -226,9 +234,11 @@ function Leaderboard:enter_player(dto, nowSeconds)
   )
   local xpQuarters = level >= growth.MAX_LEVEL and 0 or math.max(0, math.floor(tonumber(dto.xpQuarters) or 0))
   local achievedAt = {}
+  local achievedSeq = {}
   local initialAchieved = type(dto.achievedAt) == "table" and dto.achievedAt or {}
   for _, boardId in ipairs(BOARD_ORDER) do
     achievedAt[boardId] = tonumber(initialAchieved[boardId]) or now
+    achievedSeq[boardId] = 0
   end
 
   local entry = {
@@ -254,6 +264,7 @@ function Leaderboard:enter_player(dto, nowSeconds)
     volumeFactor = alive and bounty_rules.volume_scale(streak) or 1,
     axisScale = alive and bounty_rules.axis_scale(streak) or 1,
     achievedAt = achievedAt,
+    achievedSeq = achievedSeq,
     enteredAtSeconds = now,
   }
   self._players[dto.accountKey] = entry
@@ -262,11 +273,12 @@ function Leaderboard:enter_player(dto, nowSeconds)
   return { ok = true, accountKey = dto.accountKey, version = self._version }
 end
 
-function Leaderboard:leave_player(accountKey)
+function Leaderboard:leave_player(accountKey, options)
   local entry = self._players[accountKey]
   if not entry then
     return { ok = false, reason = "player_not_found" }
   end
+  local opts = type(options) == "table" and options or {}
   local summary = {
     accountKey = entry.accountKey,
     playerId = entry.playerId,
@@ -279,6 +291,13 @@ function Leaderboard:leave_player(accountKey)
   }
   self._players[accountKey] = nil
   self._onlineCount = self._onlineCount - 1
+  if opts.purgeDeaths then
+    for deathId, record in pairs(self._processedDeaths) do
+      if record.killerAccountKey == accountKey or record.victimAccountKey == accountKey then
+        self._processedDeaths[deathId] = nil
+      end
+    end
+  end
   invalidate(self)
   return { ok = true, accountKey = accountKey, summary = summary, version = self._version }
 end
@@ -287,13 +306,15 @@ local function valid_death_id(deathId)
   return type(deathId) == "string" and deathId ~= ""
 end
 
-local function update_achieved(entry, boardId, oldValue, newValue, nowSeconds)
+local function update_achieved(self, entry, boardId, oldValue, newValue, nowSeconds)
   if oldValue ~= newValue then
+    self._achievementSeq = self._achievementSeq + 1
     entry.achievedAt[boardId] = nowSeconds
+    entry.achievedSeq[boardId] = self._achievementSeq
   end
 end
 
-local function apply_death_state(entry, nowSeconds)
+local function apply_death_state(self, entry, nowSeconds)
   local oldNetKills = entry.netKills
   local oldLiveBounty = entry.liveBountyValue
   entry.alive = false
@@ -305,8 +326,8 @@ local function apply_death_state(entry, nowSeconds)
   entry.volumeFactor = 1
   entry.axisScale = 1
   entry.liveBountyValue = nil
-  update_achieved(entry, BOARDS.NET_KILLS, oldNetKills, entry.netKills, nowSeconds)
-  update_achieved(entry, BOARDS.BOUNTY, oldLiveBounty, nil, nowSeconds)
+  update_achieved(self, entry, BOARDS.NET_KILLS, oldNetKills, entry.netKills, nowSeconds)
+  update_achieved(self, entry, BOARDS.BOUNTY, oldLiveBounty, nil, nowSeconds)
 end
 
 local function apply_xp_quarters(entry, rawXpQuarters)
@@ -379,7 +400,7 @@ function Leaderboard:record_kill(event)
 
   -- 1. 更新阵亡目标状态
   victim.lifetimeMaxBounty = math.max(victim.lifetimeMaxBounty, frozenBounty)
-  apply_death_state(victim, now)
+  apply_death_state(self, victim, now)
 
   -- 2. 更新击沉者状态
   local oldKills = killer.kills
@@ -395,9 +416,9 @@ function Leaderboard:record_kill(event)
     killer.lifetimeEarnedBounty = killer.lifetimeEarnedBounty + frozenBounty
     killer.walletBeri = killer.walletBeri + frozenBounty
   end
-  update_achieved(killer, BOARDS.KILLS, oldKills, killer.kills, now)
-  update_achieved(killer, BOARDS.NET_KILLS, oldNetKills, killer.netKills, now)
-  update_achieved(killer, BOARDS.REWARD, oldEarned, killer.earnedBounty, now)
+  update_achieved(self, killer, BOARDS.KILLS, oldKills, killer.kills, now)
+  update_achieved(self, killer, BOARDS.NET_KILLS, oldNetKills, killer.netKills, now)
+  update_achieved(self, killer, BOARDS.REWARD, oldEarned, killer.earnedBounty, now)
 
   local rawXpQuarters = event.xpQuarters
   if rawXpQuarters == nil then
@@ -421,12 +442,12 @@ function Leaderboard:record_kill(event)
     killer.streak = killer.streak + 1
     if killer.streak > killer.maxStreak then
       killer.maxStreak = killer.streak
-      update_achieved(killer, BOARDS.MAX_STREAK, oldMaxStreak, killer.maxStreak, now)
+      update_achieved(self, killer, BOARDS.MAX_STREAK, oldMaxStreak, killer.maxStreak, now)
     end
     killerNewBounty = bounty_rules.current_bounty(killer.level, killer.streak)
     killer.liveBountyValue = killerNewBounty
     killer.lifetimeMaxBounty = math.max(killer.lifetimeMaxBounty, killerNewBounty)
-    update_achieved(killer, BOARDS.BOUNTY, oldLiveBounty, killerNewBounty, now)
+    update_achieved(self, killer, BOARDS.BOUNTY, oldLiveBounty, killerNewBounty, now)
 
     killer.isRedName = bounty_rules.is_red_name(killer.streak)
     killer.volumeFactor = bounty_rules.volume_scale(killer.streak)
@@ -597,7 +618,7 @@ function Leaderboard:revive_player(event)
   local oldLiveBounty = entry.liveBountyValue
   entry.liveBountyValue = nextBounty
   entry.lifetimeMaxBounty = math.max(entry.lifetimeMaxBounty, nextBounty)
-  update_achieved(entry, BOARDS.BOUNTY, oldLiveBounty, nextBounty, now)
+  update_achieved(self, entry, BOARDS.BOUNTY, oldLiveBounty, nextBounty, now)
   invalidate(self)
   return {
     ok = true,
@@ -643,7 +664,7 @@ function Leaderboard:record_self_death(event)
   local now = tonumber(event.nowSeconds) or 0
   local frozenBounty = bounty_rules.current_bounty(entry.level, entry.streak)
   entry.lifetimeMaxBounty = math.max(entry.lifetimeMaxBounty, frozenBounty)
-  apply_death_state(entry, now)
+  apply_death_state(self, entry, now)
   self._pendingReceipts[event.deathId] = nil
   self._processedDeaths[event.deathId] = {
     kind = "self_death",
@@ -682,7 +703,7 @@ function Leaderboard:set_player_level(accountKey, newLevel, nowSeconds)
     local nextBounty = bounty_rules.current_bounty(entry.level, entry.streak)
     entry.liveBountyValue = nextBounty
     entry.lifetimeMaxBounty = math.max(entry.lifetimeMaxBounty, nextBounty)
-    update_achieved(entry, BOARDS.BOUNTY, oldLiveBounty, nextBounty, now)
+    update_achieved(self, entry, BOARDS.BOUNTY, oldLiveBounty, nextBounty, now)
   end
   invalidate(self)
   return { ok = true, changed = true, version = self._version }
@@ -693,7 +714,7 @@ function Leaderboard:confirm_earned_bounty(accountKey, amount, nowSeconds)
   local player = self._players[accountKey]
   if not player or amount <= player.earnedBounty then return end
   local delta = amount - player.earnedBounty
-  update_achieved(player, BOARDS.REWARD, player.earnedBounty, amount, nowSeconds)
+  update_achieved(self, player, BOARDS.REWARD, player.earnedBounty, amount, nowSeconds)
   player.earnedBounty = amount
   player.lifetimeEarnedBounty = player.lifetimeEarnedBounty + delta
   player.walletBeri = player.walletBeri + delta

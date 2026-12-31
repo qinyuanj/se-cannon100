@@ -191,8 +191,8 @@ describe("正式服补房 AI 宿主装配", function()
       assert.is_nil(oldVoyages[object.voyageId], "残留区域对象 " .. objectId)
     end
     assert.is_nil(runtime.areaState.objects[salvoId])
-    assert.are.equal(0, #runtime.salvoConfigLocks)
-    assert.are.equal(0, #runtime.deathConfigLocks)
+    assert.is_nil(next(runtime.salvoConfigLocks))
+    assert.is_nil(next(runtime.deathConfigLocks))
     assert.are.equal(salvoId, released[#released])
     assert.is_nil(runtime.effectsByAccount[shooter.accountKey])
     assert.is_nil(registry.get_session(runtime.registry, bots[1].accountKey))
@@ -208,8 +208,10 @@ describe("正式服补房 AI 宿主装配", function()
     local bots = ai_sessions(runtime)
     assert.are.equal(3, #bots)
     local botVoyages = {}
+    local botEntries = {}
     for _, item in ipairs(bots) do
       botVoyages[item.session.voyageId] = true
+      botEntries[#botEntries + 1] = item.session.entryId
     end
     assert.are.equal(4, runtime.registry.occupiedCapacity)
 
@@ -224,8 +226,45 @@ describe("正式服补房 AI 宿主装配", function()
     for objectId, object in pairs(runtime.areaState.objects) do
       assert.is_nil(botVoyages[object.voyageId], "残留区域对象 " .. objectId)
     end
-    assert.are.equal(0, #runtime.salvoConfigLocks)
-    assert.are.equal(0, #runtime.deathConfigLocks)
+    for _, entryId in ipairs(botEntries) do
+      assert.is_nil(runtime.registry.closedEntryIds[entryId])
+    end
+    assert.is_nil(next(runtime.salvoConfigLocks))
+    assert.is_nil(next(runtime.deathConfigLocks))
+  end)
+
+  it("两次巡检间观测到目标归零立即清场且恢复配置不接回旧 AI", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 4 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(0.1)
+    local oldBots = ai_sessions(runtime)
+    assert.are.equal(3, #oldBots)
+    local oldKeys, oldEntries = {}, {}
+    for _, item in ipairs(oldBots) do
+      oldKeys[item.accountKey] = true
+      oldEntries[#oldEntries + 1] = item.session.entryId
+    end
+    assert.is_true(runtime.productionAI.population.nextPatrolAt > bus.now)
+
+    config.ai_target_population = 0
+    bus:step(0.01)
+    assert.are.equal(0, #ai_sessions(runtime))
+    assert.are.same({}, runtime.productionAI.records)
+    assert.are.equal(0, runtime.productionAI:snapshot().botCount)
+    for _, entryId in ipairs(oldEntries) do
+      assert.is_nil(runtime.registry.closedEntryIds[entryId])
+    end
+
+    config.ai_target_population = 4
+    bus:step(0.01)
+    assert.are.equal(0, #ai_sessions(runtime))
+    bus:step(2.1)
+    local freshBots = ai_sessions(runtime)
+    assert.are.equal(3, #freshBots)
+    for _, item in ipairs(freshBots) do
+      assert.is_nil(oldKeys[item.accountKey])
+    end
   end)
 
   it("补房关闭不依赖测试门控，重新开启目标后继续补房", function()
@@ -488,6 +527,41 @@ describe("正式服补房 AI 宿主装配", function()
     ))
   end)
 
+  it("AI 在复活边界因超额退场时重置 10 秒停滞计时", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 3 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(2, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local victimKey = bots[2].accountKey
+    local alpha = registry.get_session(runtime.registry, "alpha")
+    local victim = registry.get_session(runtime.registry, victimKey)
+    runtime:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+    runtime:update_ship_pose(victimKey, { x = 0, y = 0.5, z = 25 }, 180)
+    runtime:update_combat_state(alpha, { hp = 500, cooldowns = {} })
+    runtime:update_combat_state(victim, { hp = 40, cooldowns = {} })
+
+    config.ai_target_population = 1
+    bus:step(0)
+    local stalled = runtime.productionAI:snapshot()
+    assert.are.equal(2, stalled.excessBaseline)
+    assert.is_not_nil(stalled.excessStallSince)
+    fire(runtime, alpha, "ai-revive-stall-kill", { x = 0, z = 1 })
+    bus:step(1.25)
+    victim = assert(registry.get_session(runtime.registry, victimKey))
+    local death = assert(victim and victim.combat.death)
+    local record = assert(runtime.productionAI:get_record(victimKey))
+    assert.is_true(runtime.productionAI:_step_dead(record, victim, death.reviveAt))
+    assert.is_nil(registry.get_session(runtime.registry, victimKey))
+    assert.are.equal(1, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(1, runtime.productionAI:snapshot().excessBaseline)
+    assert.are.equal(death.reviveAt, runtime.productionAI:snapshot().excessStallSince)
+  end)
+
   it("补房 AI 阵亡后击沉目标，经验挂起到复活惩罚后入账且赏金保留", function()
     local config = { ai_fill_enabled = true, ai_target_population = 4 }
     local bus = start_production(config)
@@ -679,6 +753,7 @@ describe("正式服补房 AI 宿主装配", function()
     end
     local alpha = bus:session()
     local target = registry.get_session(bus.server.registry, aiKey)
+    local aiEntryId = target.entryId
     bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
     bus.server:update_ship_pose(aiKey, { x = 0, y = 0.5, z = 25 }, 180)
     bus.server:update_combat_state(alpha, { hp = 500, cooldowns = {} })
@@ -706,10 +781,14 @@ describe("正式服补房 AI 宿主装配", function()
     assert.are.equal(260, bus:profile().wallet.beriBalance)
     assert.is_nil(bus.bridge.store:get_active_lease(aiKey))
     config.ai_target_population = 0
-    bus.server.productionAI.population.nextPatrolAt = bus.now + 0.001
     bus:step(0.01)
     bus:drain()
     assert.is_nil(registry.get_session(bus.server.registry, aiKey))
+    assert.is_nil(bus.server.registry.closedEntryIds[aiEntryId])
+    for _, record in pairs(bus.server.rankings.board._processedDeaths) do
+      assert.are_not.equal(aiKey, record.victimAccountKey)
+      assert.are_not.equal(aiKey, record.killerAccountKey)
+    end
     assert.are.equal(1, #cleanups)
     assert.are.equal(aiKey, cleanups[1].accountKey)
     assert.are.equal(AI_KIND, cleanups[1].actorKind)

@@ -413,7 +413,11 @@ function Methods:_step_dead(record, session, now)
     botCount = population.botCount,
   })
   if retire then
-    self.population:remove_bot(session.accountKey)
+    self.population:on_bot_retired(session.accountKey, now, {
+      enabled = config.enabled,
+      targetPopulation = config.targetPopulation,
+      realCount = self:real_count(),
+    })
     self:_retire_record(session.accountKey, "respawn_retire", now)
     self.runtime:refresh_production_ai_rankings()
     return true

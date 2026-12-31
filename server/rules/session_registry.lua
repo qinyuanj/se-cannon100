@@ -662,7 +662,9 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
 
   release_berth(state, session)
   if state.router then harbor_router.release(state.router, accountKey) end
-  state.closedEntryIds[entryId] = true
+  if session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+    state.closedEntryIds[entryId] = true
+  end
   state.sessionsByAccount[accountKey] = nil
   session.state = constants.SESSION_STATE.LEFT
   session.updatedAtSeconds = nowSeconds
