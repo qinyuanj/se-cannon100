@@ -193,8 +193,9 @@ end
 local function valid_history_rows(rows, id, reason)
   if reason ~= nil then return reason == "history_unavailable" and record(rows) and next(rows) == nil end
   return valid_list(rows, function(row, i)
-    return record(row) and matches_fields(row, { rank = true, playerId = true, value = true })
-      and row.rank == i and identifier(row.playerId) and history.validate_board_value(id, row.value)
+    return record(row) and matches_fields(row, { rank = true, rank_key = true, value = true, displayName = true })
+      and row.rank == i and identifier(row.rank_key) and history.validate_board_value(id, row.value)
+      and (row.displayName == nil or identifier(row.displayName))
   end)
 end
 

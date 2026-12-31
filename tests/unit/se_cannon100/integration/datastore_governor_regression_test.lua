@@ -3899,4 +3899,62 @@ describe("DataStore 共享准入回归", function()
     assert.is_true(settled3 and settled3.ok, tostring(settled3 and settled3.reason))
     assert.are.equal(0, #store2:list_unresolved_saves())
   end)
+
+  it("离场 prerequisite 失败时仍执行本账号 beforeRelease 的历史榜等补写", function()
+    local backend = datastore_fixture.new()
+    local clock = { now = 60 }
+    local bridge, _, _, _, drain_until = new_async_bridge(backend, clock, {
+      testScope = "m1_prereq_before_release",
+      writerTag = "prereq-before",
+      throttleWindowSeconds = 60,
+      readQuotaPerWindow = 10,
+      writeQuotaPerWindow = 10,
+      reservedQuotaPerLease = 1,
+      leaseTtlSeconds = 45,
+      leaseRenewIntervalSeconds = 16,
+    })
+    local store = bridge.store
+    local killer = {
+      accountKey = "prereq_before_killer",
+      entryId = "entry:killer",
+      ownerId = "owner-killer",
+      actorKind = constants.ACTOR_KINDS.PLAYER,
+    }
+    local victim = {
+      accountKey = "prereq_before_victim",
+      entryId = "entry:victim",
+      ownerId = "owner-victim",
+      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+    }
+    assert.is_true(store:acquire_entry(killer, clock.now).ok)
+    assert.is_true(store:acquire_entry(victim, clock.now).ok)
+    local finishCalls = 0
+    local settled
+    bridge:schedule_leave_save({
+      accountKey = victim.accountKey,
+      entryId = victim.entryId,
+      actorKind = constants.ACTOR_KINDS.LOCAL_BOT,
+      prerequisite = {
+        accountKey = killer.accountKey,
+        entryId = killer.entryId,
+        write = function()
+          return { reason = "killer_lease_changed" }
+        end,
+      },
+      beforeRelease = function(now)
+        finishCalls = finishCalls + 1
+        local result = store:apply_account_mutation({
+          accountKey = victim.accountKey,
+          entryId = victim.entryId,
+          opId = "victim-finish",
+          opType = "confirm_kill_death",
+          mutator = progress(1),
+        }, now)
+        if not result.ok then return profile_store.failure_receipt("victim-finish", result) end
+      end,
+    }, function(result) settled = result end)
+    drain_until(140)
+    assert.are.equal(1, finishCalls)
+    assert.is_not_nil(settled)
+  end)
 end)

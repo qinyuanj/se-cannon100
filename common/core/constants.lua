@@ -2,7 +2,7 @@
 local ROOM_CAPACITY = 100
 
 local constants = {
-  PROTOCOL_VERSION = 6,
+  PROTOCOL_VERSION = 7,
   BUILD_TAG = "m1-c3-r2",
   REMOTE_EVENT_NAME = "se_cannon100_m0_sync",
 

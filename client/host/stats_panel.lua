@@ -66,7 +66,7 @@ local function prepare_columns(self, model)
     end
     self.mode = model.mode
     self.columns = model.columns or {
-        { key = "rank", label = "排名" }, { key = "playerId", label = "玩家ID" },
+        { key = "rank", label = "排名" }, { key = "displayName", label = "玩家" },
         { key = "value", label = model.effectiveTabLabel },
     }
     self.widths = model.mode == "history" and HISTORY_WIDTHS or REALTIME_WIDTHS
@@ -96,7 +96,11 @@ end
 function Methods:render(model, notice)
     self.model = model
     render_tabs(self, model)
-    self.notice.Text = notice or model.fallbackNotice or ""
+    local text = notice or model.displayNotice or model.fallbackNotice or ""
+    if notice and model.displayNotice and notice ~= model.displayNotice then
+        text = notice .. "；" .. model.displayNotice
+    end
+    self.notice.Text = text
     self.notice.Visible = self.notice.Text ~= ""
     prepare_columns(self, model)
     if model.mode == "history" then self.headings.value.Text = model.effectiveTabLabel end

@@ -1,4 +1,4 @@
--- M3 测试共享辅助模块：确定性全排列生成器与 OrderedDataStore 离线替身。
+-- M3 测试共享辅助模块：确定性全排列生成器与 ArchiveService/RankService 离线替身。
 -- 注意：tests/support/ 下仅使用纯 Lua assert(...)，不依赖 busted 断言扩展。
 local history_schema = require("common.domain.history_rank_schema")
 
@@ -37,138 +37,197 @@ function m3_test_helpers.generate_permutations(items)
   return results
 end
 
-local function clone_flat_metas(metas)
+local function clone_rows(rows)
   local copy = {}
-  for k, v in pairs(metas) do
-    copy[k] = v
+  for index = 1, #(rows or {}) do
+    local row = rows[index]
+    if type(row) == "table" then
+      local item = {}
+      for key, value in pairs(row) do
+        item[key] = value
+      end
+      copy[index] = item
+    end
   end
   return copy
 end
 
----构造离线 OrderedDataStore 替身，支持故障注入、初始预置与非整数写守卫计数。
----@param boardId string
----@param opts? table
----@return table
-function m3_test_helpers.make_ordered_store_stub(boardId, opts)
-  assert(type(boardId) == "string" and #boardId > 0, "boardId required")
-  opts = type(opts) == "table" and opts or {}
-
-  local sharedLog = opts.sharedLog
-  local nowRef = opts.nowRef
-  local records = {}
-  local faults = {}
-  local nonIntegerWrites = 0
-
-  if type(opts.initialEntry) == "table" then
-    local init = opts.initialEntry
-    assert(type(init.accountKey) == "string" and #init.accountKey > 0, "initialEntry.accountKey required")
-    records[init.accountKey] = {
-      value = math.floor(init.value),
-      metas = {
-        revision = tostring(init.revision),
-        boardId = boardId,
-        accountKey = init.accountKey,
-      },
-    }
+local function canonical_ref(ref)
+  if type(ref) == "table" and ref.UserId ~= nil then
+    return "player:" .. tostring(ref.UserId)
   end
-
-  local store = {
-    boardId = boardId,
-    records = records,
-    updateCalls = 0,
-  }
-
-  function store:queue_fault(accountKey, message)
-    assert(type(accountKey) == "string" and #accountKey > 0, "accountKey required")
-    faults[accountKey] = faults[accountKey] or {}
-    local list = faults[accountKey]
-    list[#list + 1] = message or "ordered_datastore_unavailable"
-  end
-
-  function store:peek(accountKey)
-    local entry = records[accountKey]
-    if not entry then
-      return nil, nil
-    end
-    return entry.value, clone_flat_metas(entry.metas)
-  end
-
-  function store:non_integer_write_count()
-    return nonIntegerWrites
-  end
-
-  function store.update(accountKey, transformFn)
-    store.updateCalls = store.updateCalls + 1
-    if sharedLog then
-      sharedLog[#sharedLog + 1] = {
-        boardId = boardId,
-        accountKey = accountKey,
-        atSeconds = nowRef and nowRef.seconds or 0,
-      }
-    end
-    local keyFaults = faults[accountKey]
-    if keyFaults and #keyFaults > 0 then
-      local msg = table.remove(keyFaults, 1)
-      error(msg, 0)
-    end
-
-    local existing = records[accountKey]
-    local currentValue = existing and existing.value or nil
-    local keyInfo = nil
-    if existing then
-      local metasCopy = clone_flat_metas(existing.metas)
-      keyInfo = {
-        Key = accountKey,
-        Metas = metasCopy,
-        GetMetaDatas = function()
-          return clone_flat_metas(metasCopy)
-        end,
-      }
-    end
-
-    local nextValue, setOptions = transformFn(currentValue, keyInfo)
-    if nextValue == nil then
-      return nil, keyInfo
-    end
-    if not history_schema.is_valid_integer(nextValue) then
-      nonIntegerWrites = nonIntegerWrites + 1
-      error("OrderedDataStore 仅接受合法整数写入，实际=" .. tostring(nextValue), 0)
-    end
-
-    local nextMetas = {}
-    if type(setOptions) == "table" and type(setOptions.Metas) == "table" then
-      for k, v in pairs(setOptions.Metas) do
-        nextMetas[k] = tostring(v)
-      end
-    end
-    local intVal = math.floor(nextValue)
-    records[accountKey] = {
-      value = intVal,
-      metas = nextMetas,
-    }
-    return intVal, {
-      Key = accountKey,
-      Metas = clone_flat_metas(nextMetas),
-      GetMetaDatas = function()
-        return clone_flat_metas(nextMetas)
-      end,
-    }
-  end
-
-  return store
+  return tostring(ref)
 end
 
----构造历史三榜全套离线 OrderedDataStore 替身集合。
----@param sharedLog? table
----@param nowRef? table
+---构造与宿主端口同构的 ArchiveService/RankService 替身。
+---@param opts? table
 ---@return table
-function m3_test_helpers.make_three_ordered_stores(sharedLog, nowRef)
-  local opts = { sharedLog = sharedLog, nowRef = nowRef }
-  return {
-    max_bounty = m3_test_helpers.make_ordered_store_stub(history_schema.BOARD_IDS.MAX_BOUNTY, opts),
-    net_kills = m3_test_helpers.make_ordered_store_stub(history_schema.BOARD_IDS.NET_KILLS, opts),
-    total_bounty = m3_test_helpers.make_ordered_store_stub(history_schema.BOARD_IDS.TOTAL_BOUNTY, opts),
+function m3_test_helpers.make_archive_port(opts)
+  opts = type(opts) == "table" and opts or {}
+  local usesTaskQueue = opts.tasks ~= nil
+  local port = {
+    tasks = opts.tasks,
+    taskAvailable = opts.taskAvailable ~= false,
+    unconfigured = opts.unconfigured or {},
+    archiveIds = {},
+    records = {},
+    readFaults = {},
+    writeFaults = {},
+    fetchFaults = {},
+    fetchRows = opts.fetchRows or {},
+    readCalls = {},
+    writeCalls = {},
+    fetchCalls = {},
+    nameCalls = {},
+    nameResults = opts.nameResults or {},
+    nameHandler = opts.nameHandler,
+    fetchHandler = opts.fetchHandler,
   }
+  local nextId = 1000
+  function port:resolve_id(name)
+    if type(name) ~= "string" or name == "" then
+      return nil, "archive_unavailable"
+    end
+    if self.unconfigured[name] or self.unconfigured.all then
+      return nil, "archive_not_configured"
+    end
+    if not self.archiveIds[name] then
+      nextId = nextId + 1
+      self.archiveIds[name] = nextId
+    end
+    return self.archiveIds[name], nil
+  end
+  function port:player_ref(accountKey)
+    if type(opts.playerRefs) == "table" and opts.playerRefs[accountKey] ~= nil then
+      return opts.playerRefs[accountKey]
+    end
+    if type(opts.getPlayer) == "function" then
+      return opts.getPlayer(accountKey)
+    end
+    return "player:" .. tostring(accountKey)
+  end
+  function port:set_raw(playerRef, name, raw)
+    local key = canonical_ref(playerRef)
+    self.records[key] = self.records[key] or {}
+    self.records[key][name] = raw
+  end
+  function port:peek_raw(playerRef, name)
+    local row = self.records[canonical_ref(playerRef)]
+    return row and row[name] or nil
+  end
+  function port:queue_read_fault(playerRef, name, status, reason)
+    local key = canonical_ref(playerRef) .. ":" .. tostring(name)
+    self.readFaults[key] = self.readFaults[key] or {}
+    local list = self.readFaults[key]
+    list[#list + 1] = { status = status or "unavailable", reason = reason or "archive_read_failed" }
+  end
+  function port:queue_write_fault(playerRef, name, status, reason)
+    local key = canonical_ref(playerRef) .. ":" .. tostring(name)
+    self.writeFaults[key] = self.writeFaults[key] or {}
+    local list = self.writeFaults[key]
+    list[#list + 1] = { status = status or "unavailable", reason = reason or "archive_write_failed" }
+  end
+  function port:read_archive(playerRef, name)
+    self.readCalls[#self.readCalls + 1] = { playerRef = playerRef, name = name }
+    local key = canonical_ref(playerRef) .. ":" .. tostring(name)
+    local faults = self.readFaults[key]
+    if faults and #faults > 0 then
+      local fault = table.remove(faults, 1)
+      return fault.status, fault.reason
+    end
+    local id, err = self:resolve_id(name)
+    if not id then
+      return err == "archive_not_configured" and "not_configured" or "unavailable", err
+    end
+    local row = self.records[canonical_ref(playerRef)]
+    return "ok", row and row[name] or nil
+  end
+  function port:write_archive(playerRef, name, raw)
+    self.writeCalls[#self.writeCalls + 1] = {
+      playerRef = playerRef,
+      name = name,
+      value = raw,
+      at = type(self.clock) == "function" and self.clock() or nil,
+    }
+    local key = canonical_ref(playerRef) .. ":" .. tostring(name)
+    local faults = self.writeFaults[key]
+    if faults and #faults > 0 then
+      local fault = table.remove(faults, 1)
+      return fault.status, fault.reason
+    end
+    local id, err = self:resolve_id(name)
+    if not id then
+      return err == "archive_not_configured" and "not_configured" or "unavailable", err
+    end
+    if not history_schema.is_valid_archive_value(raw) then
+      return "unavailable", "invalid_archive_value"
+    end
+    self:set_raw(playerRef, name, raw)
+    return "ok", true
+  end
+  function port:fetch_embed_rank(name, limit)
+    self.fetchCalls[#self.fetchCalls + 1] = { name = name, limit = limit }
+    local faults = self.fetchFaults[name]
+    if faults and #faults > 0 then
+      local fault = table.remove(faults, 1)
+      return fault.status, fault.reason
+    end
+    local id, err = self:resolve_id(name)
+    if not id then
+      return err == "archive_not_configured" and "not_configured" or "unavailable", err
+    end
+    if type(self.fetchHandler) == "function" then
+      return self.fetchHandler(name, limit)
+    end
+    return "ok", clone_rows(self.fetchRows[name] or {})
+  end
+  function port:resolve_display_name(rankKey)
+    self.nameCalls[#self.nameCalls + 1] = rankKey
+    if type(self.nameHandler) == "function" then
+      return self.nameHandler(rankKey)
+    end
+    local result = self.nameResults[rankKey]
+    if type(result) == "string" and result ~= "" and result ~= rankKey then
+      return "ok", result
+    end
+    return "unavailable", "name_not_found"
+  end
+  function port:get_player(accountKey)
+    return self:player_ref(accountKey)
+  end
+  function port:spawn(fn)
+    if not self.taskAvailable then
+      return false
+    end
+    if usesTaskQueue then
+      self.tasks[#self.tasks + 1] = fn
+    else
+      fn()
+    end
+    return true
+  end
+  function port:run_tasks()
+    local guard = 0
+    while self.tasks and #self.tasks > 0 do
+      guard = guard + 1
+      assert(guard <= 1000, "task queue did not drain")
+      local batch = self.tasks
+      self.tasks = {}
+      for _, fn in ipairs(batch) do
+        fn()
+      end
+    end
+  end
+  function port:count_writes(name)
+    local count = 0
+    for _, call in ipairs(self.writeCalls) do
+      if name == nil or call.name == name then
+        count = count + 1
+      end
+    end
+    return count
+  end
+  return port
 end
 
 return m3_test_helpers

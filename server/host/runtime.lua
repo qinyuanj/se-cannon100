@@ -1062,6 +1062,10 @@ function runtime.start(hooks, bootContextInput)
     if result.session and result.action ~= "deduplicated" and result.action ~= "spawn_failed" then
       safe_call(instance.hooks.onPlayerJoined, instance, player, result.session)
       if activeHooks.social then activeHooks.social:enter(instance, player, result.session) end
+      if activeHooks.history and result.session.recoveryStatus == constants.RECOVERY_STATUS.READY
+        and (result.action == "spawned" or result.action == "reconnected" or result.action == "rebound") then
+        activeHooks.history:enter(result.session, instance, player)
+      end
     end
     if player.Character and not relay then
       local rebind = session_registry.handle_character_rebind(registry, accountKey, tostring(player.Character))
@@ -1143,10 +1147,21 @@ function runtime.start(hooks, bootContextInput)
     local finishLoot = loot and loot:prepare_leave(session)
     local finishActivity = activeHooks.social and activeHooks.social:prepare_leave(session)
     local finishHistory = activeHooks.history and activeHooks.history:prepare_leave(session)
-    if not finishDeath and not finishLoot and not finishActivity then return finishHistory, prerequisite end
+    local finishers = {}
+    if finishDeath then finishers[#finishers + 1] = finishDeath end
+    if finishLoot then finishers[#finishers + 1] = finishLoot end
+    if finishActivity then finishers[#finishers + 1] = finishActivity end
+    if finishHistory then finishers[#finishers + 1] = finishHistory end
+    if #finishers == 0 then return nil, prerequisite end
     return function(now)
-      return (finishDeath and finishDeath(now)) or (finishLoot and finishLoot(now))
-        or (finishActivity and finishActivity(now)) or (finishHistory and finishHistory(now))
+      local firstResult = nil
+      for _, finish in ipairs(finishers) do
+        local result = finish(now)
+        if firstResult == nil and result ~= nil then
+          firstResult = result
+        end
+      end
+      return firstResult
     end, prerequisite
   end
 
@@ -1692,8 +1707,12 @@ function runtime.start(hooks, bootContextInput)
     if result.message then
       fire_to_account(accountKey, result.message)
     end
+    if result.action == "spawned" or result.action == "pending_death" or result.action == "updated" then
+      if activeHooks.history then
+        activeHooks.history:enter(result.session, self, self.playersByAccount[accountKey])
+      end
+    end
     if result.action == "spawned" or result.action == "pending_death" then
-      if activeHooks.history then activeHooks.history:enter(result.session) end
       if activeHooks.social then activeHooks.social:enter(self, player, result.session) end
     end
     sweep_config_locks()
@@ -1830,6 +1849,7 @@ function runtime.start(hooks, bootContextInput)
       self.productionAI:retire_all("runtime_stop", server_now())
     end
     if activeHooks.social then activeHooks.social:stop() end
+    if activeHooks.history then activeHooks.history:stop(self) end
     for salvoId in pairs(self.salvoConfigLocks) do
       release_salvo_config(salvoId)
     end

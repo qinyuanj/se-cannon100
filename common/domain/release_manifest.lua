@@ -853,7 +853,31 @@ function release_manifest.collect_design_snapshot(sources)
     steps = rankSteps,
     stats = history_rank_schema.clone_history_stats(rankStats),
     boards = history_rank_schema.extract_board_values(rankStats),
-    metadata = history_rank_schema.build_write_metadata(9, "net_kills", "probe-account"),
+    archiveValues = {
+      [history_rank_schema.BOARD_IDS.MAX_BOUNTY] = history_rank_schema.encode_board_value(
+        history_rank_schema.BOARD_IDS.MAX_BOUNTY,
+        75
+      ),
+      [history_rank_schema.BOARD_IDS.NET_KILLS] = history_rank_schema.encode_board_value(
+        history_rank_schema.BOARD_IDS.NET_KILLS,
+        2
+      ),
+      [history_rank_schema.BOARD_IDS.TOTAL_BOUNTY] = history_rank_schema.encode_board_value(
+        history_rank_schema.BOARD_IDS.TOTAL_BOUNTY,
+        125
+      ),
+    },
+    rankRows = history_rank_schema.normalize_embed_rank_rows(
+      history_rank_schema.BOARD_IDS.NET_KILLS,
+      {
+        {
+          rank_key = "probe-account",
+          ranking = 1,
+          score = history_rank_schema.encode_board_value(history_rank_schema.BOARD_IDS.NET_KILLS, 2),
+        },
+      },
+      100
+    ),
   }
 
   local statuses = {}

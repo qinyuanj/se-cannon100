@@ -77,7 +77,7 @@ composedHooks.combat = {
 }
 local progressionService = progression.new(profileBridge)
 composedHooks.progression = progressionService
-composedHooks.history = history_rank_bridge.new(profileBridge)
+composedHooks.history = history_rank_bridge.new(profileBridge, { game = bootContext.gameObject })
 composedHooks.social = social_bridge.new(profileBridge)
 composedHooks.bootContext = bootContext
 composedHooks.storageScope = storageScope

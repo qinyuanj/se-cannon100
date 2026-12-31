@@ -906,7 +906,8 @@ function BridgeMethods:schedule_leave_save(cleanup, onComplete)
   end
   local function schedule_release(priorFailure)
     self.store:enqueue_account_task(cleanup.accountKey, cleanup.entryId, taskInfo.taskKey, function()
-      local failure = priorFailure or finish(cleanup, beforeRelease)
+      local finishFailure = finish(cleanup, beforeRelease)
+      local failure = finishFailure or priorFailure
       local result = release_with_retry(self, taskInfo, failure)
       if type(result) == "table" then
         if self.store ~= nil and self.store.persistent == true then
