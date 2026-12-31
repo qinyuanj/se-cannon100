@@ -20,7 +20,8 @@ function Confirm-PlaytestWorkspace($Status, [scriptblock]$ReadCli, $Preflight) {
 }
 
 function Confirm-PlaytestExit($Idle, [string]$LogPath) {
-  $trace = (Invoke-CliJson @("log", "trace", "--play-session", $report.play_session, "--log-path", $LogPath)).Data
+  $trace = (Invoke-CliJson @("log", "trace", "--play-session", $report.play_session, "--log-path", $LogPath,
+    "--max-bytes", "16777216")).Data
   $trace | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutDir "closed-trace.json") -Encoding utf8NoBOM
   $report.exitCheck = [ordered]@{
     trace = $trace.freshness.status
