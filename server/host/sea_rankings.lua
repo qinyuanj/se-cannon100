@@ -26,14 +26,20 @@ function rankings:sunk(runtime, event)
   local deathId = victim.combat.death.id
   if not killer or killer.entryId ~= event.attackerEntryId or killer.accountKey == victim.accountKey
     or event.selfInflicted or event.cause == "ram_self" then
-    self.board:record_self_death({ deathId = deathId, accountKey = victim.accountKey, nowSeconds = event.time })
-    return
+    return self.board:record_self_death({
+      deathId = deathId,
+      accountKey = victim.accountKey,
+      nowSeconds = event.time,
+    })
   end
-  self.board:record_kill({
+  local record = {
     deathId = deathId, killerAccountKey = killer.accountKey, victimAccountKey = victim.accountKey,
     sameVoyage = not event.attackerVoyageId or event.attackerVoyageId == killer.voyageId,
-    nowSeconds = event.time, xpQuarters = 0, deferCredit = true,
-  })
+    nowSeconds = event.time,
+    deferCredit = true,
+    xpQuarters = 0,
+  }
+  return self.board:record_kill(record)
 end
 
 function rankings:revive(ship, now)
@@ -41,9 +47,9 @@ function rankings:revive(ship, now)
   self.board:confirm_earned_bounty(ship.accountKey, ship.combat.bountyEarned or 0, now)
 end
 
-function rankings:leave(key)
+function rankings:leave(key, purgeDeaths)
   self.subscribers[key] = nil
-  self.board:leave_player(key)
+  self.board:leave_player(key, { purgeDeaths = purgeDeaths == true })
 end
 
 local function changed(before, after)

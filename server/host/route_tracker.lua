@@ -1,5 +1,6 @@
 -- 服务端绕「海岛2」测试航线薄装配层：衔接 ship_body 步进回调、datastore_bridge 串行记账与交付检查表日志输出。
 local route_config = require("common.domain.route_config")
+local constants = require("common.core.constants")
 local host_utils = require("server.host.host_utils")
 local island_route = require("server.rules.island_route")
 local session_registry = require("server.rules.session_registry")
@@ -39,10 +40,31 @@ function TrackerMethods:handle_session_cleanup(cleanup)
   if type(cleanup) ~= "table" or not cleanup.accountKey then
     return false
   end
+  if cleanup.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI then
+    return false
+  end
   return island_route.clear_account(self.state, cleanup.accountKey)
 end
 
 function TrackerMethods:handle_after_step(stepResult, runtimeInstance)
+  local sessions = runtimeInstance and runtimeInstance.registry
+    and runtimeInstance.registry.sessionsByAccount or nil
+  if sessions and type(stepResult) == "table" and type(stepResult.ships) == "table" then
+    local filtered = {
+      ships = {},
+      pickups = stepResult.pickups,
+      claims = stepResult.claims,
+      sunk = stepResult.sunk,
+    }
+    for index = 1, #stepResult.ships do
+      local ship = stepResult.ships[index]
+      local session = ship and sessions[ship.accountKey]
+      if not session or session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+        filtered.ships[#filtered.ships + 1] = ship
+      end
+    end
+    stepResult = filtered
+  end
   local nowSeconds = read_server_now(self.world)
   local observed = island_route.observe_step_result(self.state, stepResult, nowSeconds)
   if #observed.completions == 0 then

@@ -102,6 +102,12 @@ function fixture.start(serverHooks, clientHooks, dropFirst, runPrefix, playerId)
   for key, value in pairs(serverHooks or {}) do
     effectiveServerHooks[key] = value
   end
+  if effectiveServerHooks.getConfigValue == nil then
+    effectiveServerHooks.getConfigValue = function(key, fallback)
+      if key == "ai_fill_enabled" then return false end
+      return fallback
+    end
+  end
   if effectiveServerHooks.testGates == nil and effectiveServerHooks.storageScope == nil then
     effectiveServerHooks.testGateMode = effectiveServerHooks.testGateMode or "test"
     effectiveServerHooks.storageScope = {

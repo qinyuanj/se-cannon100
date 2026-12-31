@@ -28,6 +28,19 @@ function Methods:reconcile_kills(runtime, session)
   self.kills:reconcile_session(runtime, session)
 end
 
+function Methods:settle_unpersisted_kill(runtime, event)
+  local victim = event.victim
+  local current = victim and runtime.registry
+    and runtime.registry.sessionsByAccount[victim.accountKey] or nil
+  if current and current.voyageId == victim.voyageId and current.combat then
+    victim.combat.streak = current.combat.streak or victim.combat.streak
+    victim.combat.growth = current.combat.growth or victim.combat.growth
+  end
+  local order = event.hitOrder or self:next_hit_order()
+  event.hitOrder = order
+  return self.kills:on_sunk(runtime, event, order)
+end
+
 local function waiting(session)
   return {
     accountKey = session.accountKey, entryId = session.entryId, deathId = session.combat.death.id,

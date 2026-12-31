@@ -13,6 +13,8 @@ local pickup_flow = require("server.host.pickup_flow")
 local schema = require("server.rules.profile_schema")
 local sea = require("common.protocol.sea_protocol")
 local sea_rankings = require("server.host.sea_rankings")
+local ai_population = require("server.rules.ai_population")
+local production_ai_driver = require("server.host.production_ai")
 
 local runtime = {}
 
@@ -201,6 +203,8 @@ function runtime.start(hooks, bootContextInput)
     bootContext = context,
     storageScope = storageScope,
     registry = registry,
+    rankings = rankings,
+    productionAI = nil,
     areaState = field,
     effectsByAccount = fighting and fighting.effects.byAccount,
     pickups = fighting and fighting.pickups,
@@ -220,6 +224,10 @@ function runtime.start(hooks, bootContextInput)
     pendingDeathTasks = {},
     shutdownLedger = nil,
   }
+  instance.productionAI = production_ai_driver.new({
+    runtime = instance,
+    scene = (activeHooks.combat and activeHooks.combat.scene) or registry.scene,
+  })
   local pendingDeathTasks = instance.pendingDeathTasks
 
   local function track_pending_death(accountKey, entryId, voyageId, deathId, now)
@@ -386,8 +394,28 @@ function runtime.start(hooks, bootContextInput)
   function instance:allows_session_actions(accountKey, entryId, now)
     local guard = self.hooks.allowsSessionActions
     local session = registry.sessionsByAccount[accountKey]
+    if session and session.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI then
+      return true
+    end
     return not guard or (session and not session.requiresRecovery)
       or safe_call(guard, accountKey, entryId, now) == true
+  end
+
+  function instance.production_ai_config()
+    local enabled = safe_call(activeHooks.getConfigValue, "ai_fill_enabled", true)
+    if type(enabled) ~= "boolean" then
+      enabled = true
+    end
+    local target = safe_call(
+      activeHooks.getConfigValue,
+      "ai_target_population",
+      ai_population.DEFAULT_TARGET_POPULATION
+    )
+    if type(target) ~= "number" or target ~= target or target == math.huge or target == -math.huge then
+      target = ai_population.DEFAULT_TARGET_POPULATION
+    end
+    target = math.min(ai_population.MAX_POPULATION, math.max(0, math.floor(target)))
+    return { enabled = enabled, targetPopulation = target }
   end
 
   local function admit_request(accountKey, payload)
@@ -431,6 +459,12 @@ function runtime.start(hooks, bootContextInput)
 
   local pendingHits, pendingClaims = {}, {}
   local simulatedThrough
+  local aiFrameSeq = 0
+  local activeAiFrameId = nil
+  local function next_ai_frame_id()
+    aiFrameSeq = aiFrameSeq + 1
+    return aiFrameSeq
+  end
   local function flush_area(now, checkVersions)
     local changed = area.take_changes(field, simulatedThrough)
     if not changed and not checkVersions then return end
@@ -546,6 +580,84 @@ function runtime.start(hooks, bootContextInput)
     self:send_message(accountKey, message)
   end
 
+  function instance:apply_production_ai_profile(accountKey, profile)
+    local session = registry.sessionsByAccount[accountKey]
+    if not session or session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+      return false
+    end
+    if type(profile) ~= "table" or type(profile.growth) ~= "table" then
+      return false
+    end
+    local message, _, newSpeed = session_registry.apply_profile(
+      registry,
+      accountKey,
+      session.entryId,
+      profile
+    )
+    if not message then
+      return false
+    end
+    rankings.board:set_player_level(accountKey, profile.growth.level, server_now())
+    if newSpeed then
+      safe_call(activeHooks.onShipSpeedChanged, self, session, newSpeed)
+    end
+    publish_ship_update(accountKey, message)
+    return true
+  end
+
+  function instance:refresh_production_ai_rankings()
+    rankings:flush(self)
+    rankings:refresh_overheads(self)
+  end
+
+  function instance:submit_production_ai_control(accountKey, fields, now)
+    if self.closing then
+      return false
+    end
+    local session = registry.sessionsByAccount[accountKey]
+    if not session or session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+      return false
+    end
+    local payload = protocol.build_control_input(fields)
+    local valid = protocol.validate_control_input(
+      payload,
+      accountKey,
+      constants.ACTOR_KINDS.PRODUCTION_AI
+    )
+    if not valid then
+      return false
+    end
+    local sender = {
+      accountKey = accountKey,
+      playerId = session.playerId,
+      displayName = session.displayName,
+      actorKind = constants.ACTOR_KINDS.PRODUCTION_AI,
+      connectionId = session.connectionId,
+    }
+    local authorized = session_registry.validate_action_authority(
+      registry,
+      sender,
+      payload.entryId,
+      payload.voyageId,
+      payload.connectionEpoch
+    )
+    if not authorized then
+      return false
+    end
+    local view = session_registry.get_session(registry, accountKey)
+    if not view or combat.is_sunk(view.combat) or combat.needs_first_choice(view.combat) then
+      return false
+    end
+    if not self:allows_session_actions(accountKey, view.entryId, now or server_now()) then
+      return false
+    end
+    local result = safe_call(activeHooks.onControlInput, self, sender, payload, view)
+    if type(result) == "table" and result.accepted == false then
+      return false
+    end
+    return true
+  end
+
   function instance:apply_profile(session, profile)
     local message, diamondsChanged, newSpeed = session_registry.apply_profile(
       self.registry, session.accountKey, session.entryId, profile
@@ -606,10 +718,15 @@ function runtime.start(hooks, bootContextInput)
       id = object.id, item = object.item, batch = object.batch, position = object.position,
       at = event.time, voyageId = session.voyageId,
     }
-    if loot then loot:claim(instance, event) end
+    if session.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI then
+      instance.productionAI:credit_pickup(event)
+    elseif loot then
+      loot:claim(instance, event)
+    end
   end
 
-  local function resolve_battle(now, repairs)
+  local function resolve_battle(now, repairs, frameId)
+    local currentFrameId = frameId or activeAiFrameId or next_ai_frame_id()
     local frame = battle.advance(fighting, session_registry.list_active_sessions(registry), field, now, repairs)
     for _, event in ipairs(frame.impacts) do
       local first = event.victims[1]
@@ -636,11 +753,26 @@ function runtime.start(hooks, bootContextInput)
         claim_pickup(claims[index])
         index = index + 1
       end
-      rankings:sunk(instance, death)
+      local killResult = rankings:sunk(instance, death)
+      local victimSession = death.victim
+      local victimIsAi = victimSession and victimSession.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+      if instance.productionAI ~= nil then
+        instance.productionAI:on_ship_sunk(victimSession, currentFrameId)
+        local attacker = death.attacker and registry.sessionsByAccount[death.attacker] or nil
+        if attacker and attacker.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+          and attacker.entryId == death.attackerEntryId
+          and victimSession and attacker.accountKey ~= victimSession.accountKey
+          and not death.selfInflicted and death.cause ~= "ram_self" then
+          instance.productionAI:credit_kill(attacker.accountKey, killResult, now)
+        end
+      end
       safe_call(activeHooks.onShipSunk, instance, death)
       local victim = death.victim
       local deathId = victim and victim.combat and victim.combat.death and victim.combat.death.id or nil
-      if deathId and victim then
+      if victimIsAi and instance.effectsByAccount ~= nil then
+        instance.effectsByAccount[victim.accountKey] = nil
+      end
+      if deathId and victim and not victimIsAi then
         track_pending_death(victim.accountKey, victim.entryId, victim.voyageId, deathId, now)
         lock_death_config(deathId, {
           accountKey = victim.accountKey,
@@ -648,7 +780,11 @@ function runtime.start(hooks, bootContextInput)
           voyageId = victim.voyageId,
         }, now)
       end
-      if revival then revival:sunk(instance, death) end
+      if victimIsAi then
+        if revival then revival:settle_unpersisted_kill(instance, death) end
+      elseif revival then
+        revival:sunk(instance, death)
+      end
     end
     for i = index, #claims do claim_pickup(claims[i]) end
   end
@@ -756,6 +892,32 @@ function runtime.start(hooks, bootContextInput)
       if known then return known end
       resolve_battle(now, repairs)
       return repairs[1].result
+    end
+    local senderSession = registry.sessionsByAccount[sender.accountKey]
+    if senderSession and senderSession.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+      and type(payload) == "table" and payload.action ~= nil then
+      local known, aiSession = session_registry.begin_intent(registry, sender, payload, now)
+      if known then return known end
+      local decision = { accepted = false, reason = "invalid_action" }
+      local applied = false
+      if payload.action == "choose_skill" and not combat.is_sunk(aiSession.combat) then
+        local chosen = self.productionAI:choose_skill(
+          sender.accountKey,
+          payload.skillId,
+          payload.choiceNumber
+        )
+        if chosen.ok then
+          decision = { accepted = true }
+          applied = true
+        else
+          decision = { accepted = false, reason = chosen.reason or "choice_rejected" }
+        end
+      end
+      local result = session_registry.finish_intent(registry, sender, payload, decision)
+      if applied and result.action == "receipt" then
+        self.productionAI:apply_memory_profile(sender.accountKey)
+      end
+      return result
     end
     if progression and type(payload) == "table" and progression.handles(payload.action) then
       local known, session = session_registry.begin_intent(registry, sender, payload, now)
@@ -874,6 +1036,9 @@ function runtime.start(hooks, bootContextInput)
     instance.playersByAccount[accountKey] = player
     if not same or not instance.playerConnections[accountKey] then
       bind_player_signals(accountKey, player)
+    end
+    if existing == nil and instance.productionAI ~= nil then
+      instance.productionAI:make_room_for_player(server_now(), activeAiFrameId)
     end
 
     local result = session_registry.register_player(registry, {
@@ -1002,18 +1167,26 @@ function runtime.start(hooks, bootContextInput)
 
   local function cleanup_session(accountKey, player)
     local session = session_registry.get_session(registry, accountKey)
+    local productionAi = session and session.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+    local realPlayer = session and session.actorKind == constants.ACTOR_KINDS.PLAYER
     local beforeRelease, prerequisite
-    if session then beforeRelease, prerequisite = instance:prepare_leave(session) end
+    if session and not productionAi then beforeRelease, prerequisite = instance:prepare_leave(session) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
     if cleanup.action == "cleanup_ship" then
-      rankings:leave(accountKey)
-      if activeHooks.social then activeHooks.social:leave(accountKey) end
+      rankings:leave(accountKey, productionAi)
+      if activeHooks.social and not productionAi then activeHooks.social:leave(accountKey) end
       area.leave(field, cleanup.entryId, cleanup.voyageId)
+      if instance.effectsByAccount ~= nil then
+        instance.effectsByAccount[accountKey] = nil
+      end
       cleanup.beforeRelease, cleanup.prerequisite = beforeRelease, prerequisite
       safe_call(instance.hooks.onSessionCleanup, instance, cleanup, player)
       cleanup.beforeRelease, cleanup.prerequisite = nil, nil
     end
     sweep_config_locks()
+    if realPlayer and instance.productionAI ~= nil and not instance.closing then
+      instance.productionAI:on_real_player_left(server_now(), activeAiFrameId)
+    end
     return cleanup
   end
 
@@ -1293,6 +1466,7 @@ function runtime.start(hooks, bootContextInput)
 
   local function process_batch()
     simulatedThrough = server_now()
+    activeAiFrameId = next_ai_frame_id()
     local batch = weaponQueue
     weaponQueue = {}
     safe_call(activeHooks.onPostSimulation, instance, simulatedThrough)
@@ -1302,7 +1476,7 @@ function runtime.start(hooks, bootContextInput)
         if item.payload.action == "repair" then begin_repair(repairs, item.sender, item.payload, simulatedThrough) end
       end
       if loot then loot:retry(instance, simulatedThrough) end
-      resolve_battle(simulatedThrough, repairs)
+      resolve_battle(simulatedThrough, repairs, activeAiFrameId)
     end
     local manualWeapons = {}
     local submit = instance.closing and submit_intent or instance.submit_weapon_intent
@@ -1318,6 +1492,10 @@ function runtime.start(hooks, bootContextInput)
     end
     if not instance.closing then run_auto_aim(simulatedThrough, manualWeapons) end
     if revival then revival:step(instance, simulatedThrough) end
+    if instance.productionAI and not instance.closing then
+      instance.productionAI:step(simulatedThrough, { frameId = activeAiFrameId })
+    end
+    activeAiFrameId = nil
     sweep_config_locks()
     safe_call(activeHooks.onSafePoint, instance, simulatedThrough)
   end
@@ -1605,9 +1783,71 @@ function runtime.start(hooks, bootContextInput)
     return cleanup_session(accountKey, nil)
   end
 
+  function instance:register_production_ai(params)
+    if self.closing then
+      return { action = "rejected", reason = "server_closing" }
+    end
+    if type(params) ~= "table" or type(params.accountKey) ~= "string" then
+      return { action = "rejected", reason = "invalid_payload" }
+    end
+    local accountKey = params.accountKey
+    local result = session_registry.register_player(self.registry, {
+      accountKey = accountKey,
+      playerId = params.playerId or accountKey,
+      displayName = params.displayName or params.playerId or accountKey,
+      actorKind = constants.ACTOR_KINDS.PRODUCTION_AI,
+      connectionId = "production_ai:" .. accountKey,
+      requiresRecovery = false,
+      entitlements = {
+        autoAimOwned = false,
+        autoAimEnabled = false,
+        diamondBalance = 0,
+      },
+    }, server_now())
+    if result.action ~= "spawned" then
+      return result
+    end
+    if type(params.profile) == "table" then
+      local message = session_registry.apply_profile(
+        self.registry,
+        accountKey,
+        result.session.entryId,
+        params.profile
+      )
+      result.session = session_registry.get_session(self.registry, accountKey)
+      result.message = message or result.message
+    end
+    result = spawned(result, nil)
+    if result.action ~= "spawned" then
+      cleanup_session(accountKey, nil)
+    end
+    return result
+  end
+
+  function instance:retire_production_ai(accountKey, reason, _now)
+    local session = session_registry.get_session(self.registry, accountKey)
+    if not session or session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+      return { action = "ignored", accountKey = accountKey, reason = reason }
+    end
+    local previousDeath = session.combat and session.combat.death or nil
+    if previousDeath and previousDeath.id then
+      pendingDeathTasks[previousDeath.id] = nil
+      release_death_config(previousDeath.id)
+    end
+    if self.effectsByAccount ~= nil then
+      self.effectsByAccount[accountKey] = nil
+    end
+    local cleanup = cleanup_session(accountKey, nil)
+    cleanup.reason = reason
+    return cleanup
+  end
+
   function instance:stop()
     if self.stopped then return end
     self.stopped = true
+    if self.productionAI ~= nil then
+      self.productionAI:retire_all("runtime_stop", server_now())
+    end
     if activeHooks.social then activeHooks.social:stop() end
     if activeHooks.history then activeHooks.history:stop(self) end
     for salvoId in pairs(self.salvoConfigLocks) do

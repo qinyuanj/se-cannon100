@@ -443,7 +443,7 @@ function ship_body.create(options)
     end,
     onControlInput = function(_runtimeInstance, sender, payload, session)
       if session and payload.connectionEpoch ~= session.connectionEpoch then return end
-      manager:submit_input(sender, payload)
+      return manager:submit_input(sender, payload)
     end,
     onSimulationStep = function(runtimeInstance, deltaTimeSim)
       manager:step_simulation(deltaTimeSim, runtimeInstance)
