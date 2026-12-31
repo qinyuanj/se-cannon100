@@ -1096,4 +1096,101 @@ describe("tools/e2e/m4_soak600_probe", function()
     assert.are_not.equal(slot.gate.x, boat.routes[1].x)
     assert.are_not.equal(slot.gate.z, boat.routes[1].z)
   end)
+
+  it("定向十杀补充：17 名角色射位站得住、火力链覆盖且不误伤旁观者", function()
+    local planner = loadProbe()
+    local targeted = planner.targeted
+    local scene = seaMap.get_scene()
+    local obstacles = seaObstaclesModule.build(scene)
+    local roles = targeted.roles()
+    assert.are.equal(17, #roles)
+    assert.are.equal(17, targeted.ROBOT_TOTAL)
+    assert.are.equal(1, targeted.AIM_COUNT)
+    local counts = {}
+    for _, item in ipairs(roles) do
+      counts[item.role] = (counts[item.role] or 0) + 1
+      local at = { x = item.station.x, y = 0, z = item.station.z }
+      assert.is_false(geometry.in_harbor(scene, at), "role_in_harbor:" .. item.role)
+      assert.is_false(seaObstaclesModule.in_any_island(obstacles, at, 3.0), "role_in_island:" .. item.role)
+    end
+    assert.are.equal(1, counts.ace)
+    assert.are.equal(1, counts.victim)
+    assert.are.equal(9, counts.prey_ace)
+    assert.are.equal(5, counts.prey_victim)
+    assert.are.equal(1, counts.helper_victim)
+    local covered = {}
+    for index = 3, 17 do
+      local shooter = roles[index]
+      local targetIndex = shooter.shooterTarget
+      assert.is_true(targetIndex >= 2 and targetIndex <= 16, "shooter_target_out_of_range")
+      assert.is_nil(covered[targetIndex], "duplicate_shooter_target:" .. tostring(targetIndex))
+      covered[targetIndex] = true
+      local target = roles[targetIndex]
+      local dx, dz = target.station.x - shooter.station.x, target.station.z - shooter.station.z
+      local distance = math.sqrt(dx * dx + dz * dz)
+      assert.is_true(distance <= 24, "shooter_distance:" .. tostring(distance))
+      assert.is_true(targeted.should_soften_fire(5410))
+      assert.is_false(targeted.should_soften_fire(720))
+    end
+    for targetIndex = 2, 16 do
+      assert.is_true(covered[targetIndex], "uncovered_target:" .. tostring(targetIndex))
+    end
+    local aceStation = roles[1].station
+    assert.is_true(targeted.should_soften_fire(720.5))
+    assert.is_false(targeted.should_soften_fire(720))
+    local final = targeted.VICTIM_FINAL_STATION
+    local finalGap = math.sqrt((final.x - aceStation.x) ^ 2 + (final.z - aceStation.z) ^ 2)
+    assert.is_true(finalGap >= 14 and finalGap <= 24, "victim_final_gap:" .. tostring(finalGap))
+    assert.is_false(seaObstaclesModule.in_any_island(obstacles, final, 3.0))
+    local retreat = targeted.HELPER_RETREAT
+    local retreatGap = math.sqrt((retreat.x - aceStation.x) ^ 2 + (retreat.z - aceStation.z) ^ 2)
+    assert.is_true(retreatGap > 60, "helper_retreat_in_autoaim_range:" .. tostring(retreatGap))
+    assert.is_false(geometry.in_harbor(scene, { x = retreat.x, y = 0, z = retreat.z }))
+    local ship = shipStats.resolve({ growth = fullGrowth() })
+    for index = 3, 17 do
+      local shooter = roles[index]
+      local target = roles[shooter.shooterTarget]
+      local preview = assert(ballistics.project(ship, {
+        position = { x = shooter.station.x, y = 0, z = shooter.station.z }, headingDeg = 0,
+      }, { weapon = "cannon", aimMode = "drag", target = { x = target.station.x, y = 0, z = target.station.z } }, 0))
+      assert.is_true(preview.requestedDistance <= preview.range, "shooter_out_of_range:" .. tostring(index))
+    end
+    local fianlPreview = assert(ballistics.project(ship, {
+      position = { x = aceStation.x, y = 0, z = aceStation.z }, headingDeg = 0,
+    }, { weapon = "cannon", aimMode = "drag", target = { x = final.x, y = 0, z = final.z } }, 0))
+    assert.is_true(fianlPreview.requestedDistance <= fianlPreview.range)
+    assert.are.equal("victim_kills", targeted.next_stage("soften", { allSoftened = true }))
+    assert.are.equal("soften", targeted.next_stage("soften", { allSoftened = false }))
+    assert.are.equal("ace_kills", targeted.next_stage("victim_kills", { victimKills = 5 }))
+    assert.are.equal("victim_kills", targeted.next_stage("victim_kills", { victimKills = 4 }))
+    assert.are.equal("transit", targeted.next_stage("ace_kills", { aceStreak = 10 }))
+    assert.are.equal("ace_kills", targeted.next_stage("ace_kills", { aceStreak = 9 }))
+    assert.are.equal("done", targeted.next_stage("transit", { transitDone = true }))
+  end)
+
+  it("定向十杀补充：东港泊位到各角色射位的直达/南侧绕行不穿港界和岛屿", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local obstacles = seaObstaclesModule.build(scene)
+    local layout = planner.new_layout()
+    local roles = planner.targeted.roles()
+    for index = 1, 17 do
+      local slot = layout.harbor_east.free[index]
+      local target = roles[index].station
+      local routes = planner.duel_route(slot, target)
+      assert.is_true(#routes >= 1)
+      local from = slot.park
+      for _, point in ipairs(routes) do
+        for step = 0, 200 do
+          local ratio = step / 200
+          local sample = { x = from.x + (point.x - from.x) * ratio, z = from.z + (point.z - from.z) * ratio }
+          assert.is_false(geometry.in_harbor(scene, { x = sample.x, y = 0, z = sample.z }),
+            "targeted_route_crosses_harbor:" .. tostring(index) .. "@" .. tostring(ratio))
+          assert.is_false(seaObstaclesModule.in_any_island(obstacles, sample, 3.0),
+            "targeted_route_crosses_island:" .. tostring(index) .. "@" .. tostring(ratio))
+        end
+        from = point
+      end
+    end
+  end)
 end)

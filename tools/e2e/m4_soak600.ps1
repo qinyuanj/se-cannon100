@@ -17,6 +17,7 @@ param(
   [switch]$KeepPlaying,
   [switch]$TestGate,
   [switch]$SelfTest,
+  [switch]$TargetedSupplement,
   [switch]$Apply
 )
 
@@ -197,6 +198,18 @@ function Get-M4ShotPlan {
     [ordered]@{ key = "p3_auto"; at = 335; name = "05-phase3-auto-repair-ignite"; category = "港外自瞄损管点燃"; coords = @(-56, 20, 100, 0, 0, 68) },
     [ordered]@{ key = "p4_revive"; at = 505; name = "06-phase4-staggered-revive"; category = "错开阵亡采购复活"; coords = @(56, 26, 110, 0, 0, 68) },
     [ordered]@{ key = "final_near"; at = 588; name = "07-final-near"; category = "近景复查"; coords = @(10, 12, 92, 0, 0, 66) }
+  )
+}
+
+function Get-M4TargetedShotPlan {
+  return @(
+    [ordered]@{ key = "t_soften_far"; at = 2; name = "T01-soften-far"; category = "定向十杀海域远景"; coords = @(238, 88, 190, 205, 0, 72); stage = "soften"; minElapsed = 1 },
+    [ordered]@{ key = "t_soften_near"; at = 7; name = "T02-soften-near"; category = "定向十杀近景对峙"; coords = @(233, 26, 130, 209, 0, 76); stage = "soften"; minElapsed = 5 },
+    [ordered]@{ key = "t_kills_near"; at = 0; name = "T03-kills-near"; category = "定向连杀近景"; coords = @(226, 25, 27, 225, 0, 71); stage = "kills"; minElapsed = 0 },
+    [ordered]@{ key = "t_gate_in"; at = 0; name = "T04-godlike-gate-in"; category = "十杀船过门入港"; coords = @(153, 18, 43, 175, 0, 12); stage = "gateIn"; minElapsed = 0 },
+    [ordered]@{ key = "t_harbor_center"; at = 0; name = "T05-godlike-harbor-center"; category = "十杀船进入港心"; coords = @(222, 25, 28, 187.5, 0, 0); stage = "center"; minElapsed = 0 },
+    [ordered]@{ key = "t_gate_out"; at = 0; name = "T06-godlike-gate-out"; category = "十杀船过门出港"; coords = @(148, 18, 45, 164, 0, 24); stage = "gateOut"; minElapsed = 0 },
+    [ordered]@{ key = "t_done_far"; at = 0; name = "T07-godlike-done-sea"; category = "十杀完成海域复查"; coords = @(232, 92, 142, 158, 0, 22); stage = "done"; minElapsed = 0 }
   )
 }
 
@@ -606,6 +619,80 @@ function Get-M4RestoreGaps {
   return $gaps
 }
 
+function Get-M4TargetedOutcomeGaps {
+  param($Report)
+  $gaps = @()
+  if ($null -eq $Report) { return @("缺少定向报告") }
+  $result = Get-M4MetricValue $Report "result"
+  if ($null -eq $result) { return @("缺少定向 result 总账") }
+  if ([string](Get-M4MetricValue $result "targeted") -ne "true") { $gaps += "不是定向补充窗口" }
+  if ([string](Get-M4MetricValue $result "targetedStage") -ne "done") {
+    $gaps += "定向对局未完成 stage=$((Get-M4MetricValue $result 'targetedStage')) error=$((Get-M4MetricValue $result 'targetedError'))"
+  }
+  if ([string](Get-M4MetricValue $result "targetedError") -ne "none") {
+    $gaps += "定向对局错误 $((Get-M4MetricValue $result 'targetedError'))"
+  }
+  $minimums = [ordered]@{
+    targetedRoster = 17; godlike = 1; maxStreak = 10; kills = 10
+    godlikeGateIn = 1; godlikeCenter = 1; godlikeGateOut = 1
+    targetedAceAuthorityStreak = 10; targetedAceBoardStreak = 10; targetedAceAuthorityMaxStreak = 10
+    targetedAceBoardKills = 10; targetedBoardAceKills = 10
+    targetedAimEnabled = 1; targetedAimSelections = 1
+    targetedHarborAimBlocks = 1; targetedHarborFiresAccepted = 0
+    targetedVictimStreakAtFive = 5; targetedStreakBroadcastMax = 10
+    targetedBoardGodlikeBroadcasts = 1; targetedGodlikeBroadcasts = 1
+    targetedStreakBroadcasts = 1; targetedKillBroadcasts = 1
+    targetedShutdownBroadcasts = 1; targetedShutdownEndedStreak = 5
+    targetedDualBroadcasts = 1; targetedObserverBroadcasts = 1; targetedObserverDualBroadcasts = 1
+  }
+  foreach ($field in $minimums.Keys) {
+    $value = ConvertTo-M4Number (Get-M4MetricValue $result $field)
+    if ($null -eq $value) { $gaps += "定向 result 缺少字段 $field" }
+    elseif ($value -lt $minimums[$field]) { $gaps += "定向 $field=$value 低于要求 $($minimums[$field])" }
+  }
+  $harborAccepted = ConvertTo-M4Number (Get-M4MetricValue $result "targetedHarborFiresAccepted")
+  if ($null -ne $harborAccepted -and $harborAccepted -ne 0) {
+    $gaps += "十杀船在港内仍被受理开火 accepted=$harborAccepted"
+  }
+  foreach ($field in @("targetedBoardHook", "targetedAimHook", "targetedAceRedName")) {
+    if ([string](Get-M4MetricValue $result $field) -ne "true") { $gaps += "定向 $field 不为 true" }
+  }
+  $boardTitle = [string](Get-M4MetricValue $result "targetedAceBoardTitle")
+  if ($boardTitle -ne "超神") { $gaps += "十杀船未取得连杀榜超神称号 boardTitle=$boardTitle" }
+  $shipTitles = [string](Get-M4MetricValue $result "targetedAceShipTitles")
+  if ($shipTitles -notmatch "超神") { $gaps += "十杀船舰船称号未含超神：$shipTitles" }
+  $shutdownVictim = [string](Get-M4MetricValue $result "targetedShutdownVictim")
+  $victimPlayerId = [string](Get-M4MetricValue $result "targetedVictimPlayerId")
+  if (-not $victimPlayerId -or $victimPlayerId -eq "none" -or $shutdownVictim -cne $victimPlayerId) {
+    $gaps += "双广播终结对象不是五连杀受击船 victim=$shutdownVictim expected=$victimPlayerId"
+  }
+  $gateIn = ConvertTo-M4Number (Get-M4MetricValue $result "godlikeGateIn")
+  $center = ConvertTo-M4Number (Get-M4MetricValue $result "godlikeCenter")
+  $gateOut = ConvertTo-M4Number (Get-M4MetricValue $result "godlikeGateOut")
+  if ($null -ne $gateIn -and $null -ne $center -and $gateIn -lt $center) { $gaps += "十杀过门计数倒挂 gateIn<center" }
+  if ($null -ne $center -and $null -ne $gateOut -and $center -lt $gateOut) { $gaps += "十杀过门计数倒挂 center<gateOut" }
+  foreach ($field in @("stepN", "battleN")) {
+    if (-not (Test-M4MetricNumber $result $field 0 -Positive)) { $gaps += "定向 result 缺性能字段 $field" }
+  }
+  foreach ($field in @("stepP95", "stepMax", "battleP95", "battleMax")) {
+    if (-not (Test-M4MetricNumber $result $field 0)) { $gaps += "定向 result 缺性能字段 $field" }
+  }
+  $client = Get-M4MetricValue $Report "client_perf"
+  if ($null -eq $client) { $gaps += "缺少定向客户端性能 client_perf" }
+  else {
+    $expectedRun = [string](Get-M4MetricValue (Get-M4MetricValue (Get-M4MetricValue $Report "runtime") "client") "run")
+    if (-not $expectedRun -or [string](Get-M4MetricValue $client "run") -cne $expectedRun) {
+      $gaps += "定向客户端性能运行号缺失或不匹配"
+    }
+    foreach ($field in @("duration_s", "sample_count", "avg_fps", "low1_fps", "max_frame_ms", "render_samples", "render_fps_avg", "render_fps_min", "lua_kib", "lua_start_kib")) {
+      if (-not (Test-M4MetricNumber $client $field 0 -Positive)) { $gaps += "定向 client_perf 缺 $field" }
+    }
+    if (-not (Test-M4MetricNumber $client "over_50ms_count" 0)) { $gaps += "定向 client_perf 缺 over_50ms_count" }
+    if (-not (Test-M4EmptyCollection (Get-M4MetricValue $client "missing_fields"))) { $gaps += "定向 client_perf 字段缺失" }
+  }
+  return $gaps
+}
+
 if ($SelfTest) {
   $sample = "local TEST_GATE_MODE = runtime.DEFAULT_TEST_GATE_MODE`n"
   $disabled = Update-M4StageMainText $sample
@@ -957,6 +1044,83 @@ if ($SelfTest) {
     }) "自测空字段 diff" | Out-Null
   } catch { $nullDiffField = $true }
   if (-not $nullDiffField) { throw "SelfTest: code diff 空字段仍放行" }
+  $targetedShotPlan = Get-M4TargetedShotPlan
+  if ($targetedShotPlan.Count -ne 7 -or @($targetedShotPlan | Where-Object { $_.stage -eq "gateIn" }).Count -ne 1) {
+    throw "SelfTest: 定向截图计划不完整"
+  }
+  $targetedValid = [ordered]@{
+    result = [ordered]@{
+      targeted = "true"; targetedStage = "done"; targetedError = "none"; cleaned = "true"
+      targetedRoster = 17; godlike = 1; maxStreak = 10; kills = 15
+      godlikeGateIn = 1; godlikeCenter = 1; godlikeGateOut = 1
+      targetedAceAuthorityStreak = 10; targetedAceBoardStreak = 10; targetedAceAuthorityMaxStreak = 10
+      targetedAceBoardKills = 10; targetedBoardAceKills = 10
+      targetedAimEnabled = 1; targetedAimSelections = 10
+      targetedHarborAimBlocks = 2; targetedHarborFiresAccepted = 0; targetedHarborFireSubmits = 0
+      targetedVictimStreakAtFive = 5; targetedStreakBroadcastMax = 10
+      targetedBoardGodlikeBroadcasts = 1; targetedGodlikeBroadcasts = 1
+      targetedStreakBroadcasts = 1; targetedKillBroadcasts = 1
+      targetedShutdownBroadcasts = 1; targetedShutdownEndedStreak = 5
+      targetedDualBroadcasts = 1; targetedObserverBroadcasts = 1; targetedObserverDualBroadcasts = 1
+      targetedBoardHook = "true"; targetedAimHook = "true"; targetedAceRedName = "true"
+      targetedAceBoardTitle = "超神"; targetedAceShipTitles = "海贼王,超神"
+      targetedShutdownVictim = "victim-1"; targetedVictimPlayerId = "victim-1"
+      stepN = 1; battleN = 1; stepP95 = "1.0"; stepMax = "1.0"; battleP95 = "1.0"; battleMax = "1.0"
+    }
+    runtime = [ordered]@{ client = [ordered]@{ run = "cli-self" } }
+    client_perf = [ordered]@{
+      run = "cli-self"; duration_s = "10.0"; sample_count = 100; avg_fps = "30.0"; low1_fps = "20.0"
+      max_frame_ms = "40.0"; over_50ms_count = 0; render_samples = 10; render_fps_avg = "30.0"
+      render_fps_min = "25.0"; lua_kib = "1000.0"; lua_start_kib = "900.0"; missing_fields = @()
+    }
+  }
+  if ((Get-M4TargetedOutcomeGaps $targetedValid).Count -ne 0) {
+    throw "SelfTest: 完整定向结果被误判失败 $((Get-M4TargetedOutcomeGaps $targetedValid) -join '; ')"
+  }
+  foreach ($badCase in @(
+    @{ field = "godlike"; value = 0 },
+    @{ field = "maxStreak"; value = 9 },
+    @{ field = "godlikeCenter"; value = 0 },
+    @{ field = "targetedDualBroadcasts"; value = 0 },
+    @{ field = "targetedObserverDualBroadcasts"; value = 0 },
+    @{ field = "targetedHarborAimBlocks"; value = 0 },
+    @{ field = "targetedHarborFiresAccepted"; value = 1 },
+    @{ field = "targetedBoardAceKills"; value = 9 },
+    @{ field = "targetedAceBoardStreak"; value = 9 }
+  )) {
+    $badTargeted = $targetedValid | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $badTargeted.result.($badCase.field) = $badCase.value
+    if ((Get-M4TargetedOutcomeGaps $badTargeted).Count -eq 0) {
+      throw "SelfTest: 非法定向结果未被识别 $($badCase.field)=$($badCase.value)"
+    }
+  }
+  $badTargeted = $targetedValid | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+  $badTargeted.result.targetedAceBoardTitle = "海贼王"
+  $badTargeted.result.targetedAceShipTitles = "海贼王"
+  if ((Get-M4TargetedOutcomeGaps $badTargeted).Count -lt 2) { throw "SelfTest: 缺超神称号未被识别" }
+  $badTargeted = $targetedValid | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+  $badTargeted.result.targetedShutdownVictim = "other"
+  if ((Get-M4TargetedOutcomeGaps $badTargeted).Count -eq 0) { throw "SelfTest: 双广播对象不符未被识别" }
+  $badTargeted = $targetedValid | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+  $badTargeted.result.PSObject.Properties.Remove("targetedHarborFiresAccepted")
+  if ((Get-M4TargetedOutcomeGaps $badTargeted).Count -eq 0) { throw "SelfTest: 定向缺字段未被识别" }
+  $badTargeted = $targetedValid | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+  $badTargeted.result.targetedStage = "transit"
+  if ((Get-M4TargetedOutcomeGaps $badTargeted).Count -eq 0) { throw "SelfTest: 未完成定向阶段未被识别" }
+  $targetedShots = @()
+  foreach ($expectedShot in (Get-M4TargetedShotPlan)) {
+    $targetedShots += [ordered]@{
+      key = $expectedShot.key; name = $expectedShot.name; valid = $true; reason_code = "FRAME_VALID"
+      sha256 = ("A" * 64); camera_ok = $true
+      camera = $goodShot.camera; camera_check = $goodShot.camera_check; camera_after = $goodShot.camera_after
+    }
+  }
+  if ((Get-M4ShotGaps $targetedShots (Get-M4TargetedShotPlan)).Count -ne 0) {
+    throw "SelfTest: 定向完整截图证据被误判失败"
+  }
+  if ((Get-M4ShotGaps @($targetedShots[0]) (Get-M4TargetedShotPlan)).Count -lt 6) {
+    throw "SelfTest: 定向缺截图仍放行"
+  }
   Write-Output "M4_SELFTEST_OK"
   return
 }
@@ -966,7 +1130,8 @@ $repo = (Resolve-Path "$PSScriptRoot/../..").ProviderPath
 if ((Get-Location).ProviderPath -ne $repo) { throw "请在仓库根运行" }
 $storage = if ($Persistent) { "DataStore" } else { "Snapshot" }
 $outLabel = if ($OutDir) { $OutDir } else { "tmp/m4-soak600-<yyyyMMdd-HHmmss>" }
-Write-Host "计划 M4-C1 100 名本地机器人 + 10 候补，600 秒（60×10s），满阶独立 $storage 隔离档，编辑器实例 $EditorInstance，输出 $outLabel"
+$modeLabel = if ($TargetedSupplement) { "定向补充 17 名满阶本地机器人，十杀/称号/双广播/过门/港内停攻/无遮挡机位（不是 600 秒全场）" } else { "M4-C1 100 名本地机器人 + 10 候补，600 秒（60×10s）" }
+Write-Host "计划 $modeLabel，独立 $storage 隔离档，编辑器实例 $EditorInstance，输出 $outLabel"
 Write-Host "独立实测副场（同一候选单独开场，不与主场样本拼接，不以首轮分散集结冒充齐射）："
 Write-Host ('  复用 M3 机位采集 32/100 formed/volley/impact/midFight 截图与帧耗：pwsh -NoProfile -Command "& tools/e2e/m2_pressure.ps1 -EditorInstance ' + $EditorInstance + ' -Size 32,100 -OutDir tmp/m3-86-screenshots -Apply"')
 Write-Host ('  同刻齐射/命中/帧耗：pwsh -NoProfile -Command "& tools/e2e/m3_load.ps1 -Size 32,100 -Scenario volley -EditorInstance ' + $EditorInstance + ' -OutDir tmp/m3-86-volley -Apply"')
@@ -1532,6 +1697,28 @@ return string.format("M4_READY count=%d inHarbor=%d outside=%d", count, inHarbor
   throw "PC 观察端未在港内就绪，最后回执 $line"
 }
 
+function Ensure-M4ObserverAlive {
+  $source = @'
+local m = require('client.main')
+local snapshot = m.runtime.syncState.currentSnapshot
+local death = snapshot and snapshot.combat and snapshot.combat.death
+if not death then return 'M4_OBS alive' end
+local panel = m.revivalPanel
+if panel and type(panel.use) == 'function' then panel:use('revive_safe') end
+return 'M4_OBS dead'
+'@
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  do {
+    $line = Invoke-DuelCode client $source
+    if ($line -match '^M4_OBS alive') {
+      Start-Sleep -Milliseconds 600
+      return
+    }
+    Start-Sleep -Milliseconds 400
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "PC 观察端未恢复存活，无法采集无遮挡截图：$line"
+}
+
 function Read-M4Probe([string]$Command = "read()") {
   $line = Invoke-DuelCode server "return require('server.main').m4Soak600Probe.$Command"
   $fields = Read-ProbeFields $line "M4_SOAK"
@@ -1942,8 +2129,15 @@ $script:report = [ordered]@{
   token = $null
   folder = $OutDir
   started_at = [DateTimeOffset]::Now.ToString("o")
-  requested = [ordered]@{ bots = 100; reserves = 10; window_seconds = 600; segments = 60; persistent = [bool]$Persistent }
-  all_passed_scope = "main_soak_only_pending_independent_volley_screenshots"
+  requested = [ordered]@{
+    targeted_supplement = [bool]$TargetedSupplement
+    bots = if ($TargetedSupplement) { 17 } else { 100 }
+    reserves = if ($TargetedSupplement) { 0 } else { 10 }
+    window_seconds = if ($TargetedSupplement) { 180 } else { 600 }
+    segments = if ($TargetedSupplement) { 0 } else { 60 }
+    persistent = [bool]$Persistent
+  }
+  all_passed_scope = if ($TargetedSupplement) { "targeted_godlike_supplement_only_not_600s_main_soak" } else { "main_soak_only_pending_independent_volley_screenshots" }
   supplement = [ordered]@{
     status = "pending_external_real_run"
     candidate_git_head = $script:head
@@ -2142,7 +2336,7 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
   $script:report.anchors_ok = [bool]$script:anchorsOk
   $script:report.phase = "probes"
   Save-Report
-  if (-not $script:anchorsOk) { throw "港门/宝箱机位锚点读取失败，拒绝带无效机位开始 600 秒主场" }
+  if (-not $script:anchorsOk) { throw "港门/宝箱机位锚点读取失败，拒绝带无效机位开始实测" }
 
   Read-DuelProbe server m4_soak600_probe | Out-Null
   $serverProbeLoaded = $true
@@ -2152,9 +2346,10 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
   $clientProbeLoaded = $true
 
   $script:report.phase = "forming"
-  $startFields = Read-M4Probe "start()"
+  $startCommand = if ($TargetedSupplement) { "start_targeted()" } else { "start()" }
+  $startFields = Read-M4Probe $startCommand
   if ($startFields.phase -notin @("forming", "arming", "ready", "soaking")) { throw "探针启动阶段异常 $($startFields.phase)" }
-  $formationDeadline = [DateTime]::UtcNow.AddSeconds(480)
+  $formationDeadline = [DateTime]::UtcNow.AddSeconds($(if ($TargetedSupplement) { 180 } else { 480 }))
   $formation = $null
   $aimArmed = $false
   while ([DateTime]::UtcNow -lt $formationDeadline) {
@@ -2189,7 +2384,7 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
   Save-Report
 
   $beginFields = Read-M4Probe "begin()"
-  if ($beginFields.phase -ne "soaking" -or $beginFields.state -ne "running") { throw "600 秒窗口未启动 $($beginFields.state)" }
+  if ($beginFields.phase -ne "soaking" -or $beginFields.state -ne "running") { throw "实测窗口未启动 $($beginFields.state)" }
   $script:report.begin = [ordered]@{
     attempt = [int]$beginFields.attempt
     window_start = (ConvertTo-M4Number $beginFields.windowStart)
@@ -2203,51 +2398,100 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
   Read-M4View "split()" | Out-Null
 
   $shotsTaken = @{}
-  $shotPlan = Get-M4ShotPlan $script:report.anchors
+  $shotPlan = if ($TargetedSupplement) { Get-M4TargetedShotPlan } else { Get-M4ShotPlan $script:report.anchors }
   $nextSeg = 1
   $loopStart = [DateTime]::UtcNow
-  while ($true) {
-    $read = Read-M4Probe "read()"
-    if ($read.error -ne "none") { throw "探针失败 $($read.error)" }
-    if ($read.phase -eq "soaking") {
-      $segNow = [int]$read.segment
-      while ($nextSeg -lt $segNow -and $nextSeg -le 60) {
-        Save-M4Segment $nextSeg | Out-Null
-        $nextSeg++
-      }
-      $elapsed = ConvertTo-M4Number $read.elapsed
-      foreach ($shot in $shotPlan) {
-        if (-not $shotsTaken.ContainsKey($shot.key) -and $elapsed -ge [double]$shot.at) {
-          $coords = $shot.coords
-          $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
-          $cameraBefore = $null
-          if ($cameraProof.ok) {
-            $cameraBefore = Test-M4CameraState
-            if (-not $cameraBefore.ok) {
-              $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
-              if ($cameraProof.ok) { $cameraBefore = Test-M4CameraState }
-            }
+  if ($TargetedSupplement) {
+    while ($true) {
+      $read = Read-M4Probe "read()"
+      if ($read.error -ne "none") { throw "定向探针失败 $($read.error)" }
+      if ($read.phase -eq "soaking") {
+        $elapsed = ConvertTo-M4Number $read.elapsed
+        $stageNow = [string]$read.targetedStage
+        foreach ($shot in $shotPlan) {
+          if ($shotsTaken.ContainsKey($shot.key)) { continue }
+          $match = $false
+          switch ($shot.stage) {
+            "soften" { $match = ($stageNow -eq "soften" -and $elapsed -ge [double]$shot.minElapsed) }
+            "kills" { $match = ([int]$read.targetedBoardAceKills -ge 1 -and $stageNow -in @("victim_kills", "ace_kills", "transit", "done")) }
+            "gateIn" { $match = ($stageNow -eq "transit" -and [int]$read.godlikeGateIn -ge 1 -and [int]$read.godlikeCenter -eq 0) }
+            "center" { $match = ([int]$read.godlikeCenter -ge 1) }
+            "gateOut" { $match = ([int]$read.godlikeGateOut -ge 1) }
+            "done" { $match = ($stageNow -eq "done") }
           }
-          Capture-M4Shot -Key $shot.key -Name $shot.name -Category $shot.category -Meta @{
-            server_segment = $segNow; elapsed = $elapsed
-          } -CameraProof $cameraProof -CameraBefore $cameraBefore | Out-Null
-          $shotsTaken[$shot.key] = $true
+          if ($match) {
+            Ensure-M4ObserverAlive
+            $coords = $shot.coords
+            $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
+            $cameraBefore = $null
+            if ($cameraProof.ok) {
+              $cameraBefore = Test-M4CameraState
+              if (-not $cameraBefore.ok) {
+                $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
+                if ($cameraProof.ok) { $cameraBefore = Test-M4CameraState }
+              }
+            }
+            Capture-M4Shot -Key $shot.key -Name $shot.name -Category $shot.category -Meta @{
+              server_segment = 0; elapsed = $elapsed
+            } -CameraProof $cameraProof -CameraBefore $cameraBefore | Out-Null
+            $shotsTaken[$shot.key] = $true
+          }
         }
+        if ($elapsed -gt 240) { throw "定向窗口超时 elapsed=$elapsed" }
+      } elseif ($read.phase -eq "completed") {
+        Ensure-M4ObserverAlive
+        $script:report.result = $read
+        break
+      } elseif ($read.phase -eq "failed" -or $read.phase -eq "stopped") {
+        throw "定向探针提前终止 phase=$($read.phase) state=$($read.state)"
       }
-      if ($elapsed -gt 660) { throw "600 秒窗口超时 elapsed=$elapsed" }
-    } elseif ($read.phase -eq "completed") {
-      while ($nextSeg -le 60) {
-        $isLast = ($nextSeg -eq 60)
-        Save-M4Segment $nextSeg -FinalFlush -NoClientSplit:(-not $isLast) | Out-Null
-        $nextSeg++
-      }
-      $script:report.result = $read
-      break
-    } elseif ($read.phase -eq "failed" -or $read.phase -eq "stopped") {
-      throw "探针提前终止 phase=$($read.phase) state=$($read.state)"
+      if ((([DateTime]::UtcNow - $loopStart).TotalSeconds) -gt 300) { throw "定向编排循环超时" }
+      Start-Sleep -Milliseconds 250
     }
-    if ((([DateTime]::UtcNow - $loopStart).TotalSeconds) -gt 720) { throw "600 秒编排循环超时" }
-    Start-Sleep -Milliseconds 1000
+  } else {
+    while ($true) {
+      $read = Read-M4Probe "read()"
+      if ($read.error -ne "none") { throw "探针失败 $($read.error)" }
+      if ($read.phase -eq "soaking") {
+        $segNow = [int]$read.segment
+        while ($nextSeg -lt $segNow -and $nextSeg -le 60) {
+          Save-M4Segment $nextSeg | Out-Null
+          $nextSeg++
+        }
+        $elapsed = ConvertTo-M4Number $read.elapsed
+        foreach ($shot in $shotPlan) {
+          if (-not $shotsTaken.ContainsKey($shot.key) -and $elapsed -ge [double]$shot.at) {
+            $coords = $shot.coords
+            $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
+            $cameraBefore = $null
+            if ($cameraProof.ok) {
+              $cameraBefore = Test-M4CameraState
+              if (-not $cameraBefore.ok) {
+                $cameraProof = Set-M4Camera $coords[0] $coords[1] $coords[2] $coords[3] $coords[4] $coords[5]
+                if ($cameraProof.ok) { $cameraBefore = Test-M4CameraState }
+              }
+            }
+            Capture-M4Shot -Key $shot.key -Name $shot.name -Category $shot.category -Meta @{
+              server_segment = $segNow; elapsed = $elapsed
+            } -CameraProof $cameraProof -CameraBefore $cameraBefore | Out-Null
+            $shotsTaken[$shot.key] = $true
+          }
+        }
+        if ($elapsed -gt 660) { throw "600 秒窗口超时 elapsed=$elapsed" }
+      } elseif ($read.phase -eq "completed") {
+        while ($nextSeg -le 60) {
+          $isLast = ($nextSeg -eq 60)
+          Save-M4Segment $nextSeg -FinalFlush -NoClientSplit:(-not $isLast) | Out-Null
+          $nextSeg++
+        }
+        $script:report.result = $read
+        break
+      } elseif ($read.phase -eq "failed" -or $read.phase -eq "stopped") {
+        throw "探针提前终止 phase=$($read.phase) state=$($read.state)"
+      }
+      if ((([DateTime]::UtcNow - $loopStart).TotalSeconds) -gt 720) { throw "600 秒编排循环超时" }
+      Start-Sleep -Milliseconds 1000
+    }
   }
   Save-Report
 
@@ -2435,6 +2679,53 @@ $rosterSummary = $script:report.roster_summary
 $expectedShots = Get-M4ShotPlan $script:report.anchors
 $shotBad = @($script:report.screenshots | Where-Object { -not $_.evidence_valid })
 $shotGaps = @(Get-M4ShotGaps $script:report.screenshots $expectedShots)
+if ($TargetedSupplement) {
+  $targetedShots = Get-M4TargetedShotPlan
+  $targetedShotGaps = @(Get-M4ShotGaps $script:report.screenshots $targetedShots)
+  $targetedGaps = @(Get-M4TargetedOutcomeGaps $script:report)
+  $targetedCodeGaps = @(Get-M4CodeReviewGaps $script:report.code_review)
+  $targetedRestoreGaps = @(Get-M4RestoreGaps $script:report.restore $script:report.code_review)
+  $targetedExitOk = $script:report.exitCheck -and $script:report.exitCheck.trace -eq "FRESH_COMPLETE" -and
+    $script:report.exitCheck.errors -eq 0 -and $script:report.exitCheck.warnings -eq 0 -and
+    $script:report.exitCheck.dirty -eq $false
+  $targetedCodeDiffOk = $script:report.exitCheck -and $script:report.exitCheck.codeDiff -and
+    [int]$script:report.exitCheck.codeDiff.differs -eq 0 -and [int]$script:report.exitCheck.codeDiff.'only-on-map' -eq 0 -and
+    [int]$script:report.exitCheck.codeDiff.'only-local' -eq 0
+  $targetedLogOk = $script:report.logs -and $script:report.logs.complete -eq $true -and
+    $script:report.logs.client_error_count -eq 0 -and $script:report.logs.server_error_count -eq 0 -and
+    $script:report.logs.client_warning_count -eq 0 -and $script:report.logs.server_warning_count -eq 0
+  $targetedRosterOk = $rosterSummary -and $rosterSummary.total -eq 17 -and
+    $rosterSummary.fired_once -eq 17 -and $rosterSummary.operated_and_fired_once -eq 17
+  $targetedCleanOk = $result -and $result.cleaned -eq "true" -and $result.targeted -eq "true"
+  $targetedFormationOk = $script:report.formation -and $script:report.formation.spawned -eq 17 -and
+    $script:report.formation.departed -eq 17
+  $targetedCameraOk = $script:report.camera_restore -and $script:report.camera_restore.ok -eq $true
+  $targetedGaps += @($targetedShotGaps)
+  $targetedGaps += @($targetedCodeGaps)
+  $targetedGaps += @($targetedRestoreGaps)
+  if (-not $targetedRosterOk) { $targetedGaps += "定向 17 名机器人未全部操船并受理开火：$($rosterSummary.operated_and_fired_once)/$($rosterSummary.total) fires=$($rosterSummary.fired_once)" }
+  if (-not $targetedCleanOk) { $targetedGaps += "定向探针清场不完整 cleaned=$($result.cleaned)" }
+  if (-not $targetedFormationOk) { $targetedGaps += "定向集结 17 人未全部出港" }
+  if (-not $targetedExitOk) { $targetedGaps += "定向退场日志或地图保存异常" }
+  if (-not $targetedCodeDiffOk) { $targetedGaps += "退出后宿主代码差异不为 0/0/0" }
+  if (-not $targetedLogOk) { $targetedGaps += "定向双端日志错误/警告非 0 或不完整" }
+  if ($script:report.screenshots.Count -ne $targetedShots.Count) {
+    $targetedGaps += "定向截图数量 $($script:report.screenshots.Count)/$($targetedShots.Count)"
+  }
+  if (-not $targetedCameraOk) { $targetedGaps += "定向相机未恢复" }
+  $script:report.gaps = $targetedGaps
+  $script:report.all_passed = $passed -and -not $script:report.error -and -not $script:report.cleanup_error -and
+    -not $script:report.restore_error -and -not $script:report.log_error -and $targetedGaps.Count -eq 0
+  if ($script:report.all_passed) { $script:report.phase = "complete" }
+  Save-Report
+  Write-Host "[M4-TARGETED] all_passed=$($script:report.all_passed) stage=$($result.targetedStage) godlike=$($result.godlike) maxStreak=$($result.maxStreak) gate=$($result.godlikeGateIn)/$($result.godlikeCenter)/$($result.godlikeGateOut) screenshots=$($script:report.screenshots.Count - @($script:report.screenshots | Where-Object { -not $_.evidence_valid }).Count)/$($targetedShots.Count) 目录 $OutDir"
+  if ($targetedGaps.Count -gt 0) {
+    Write-Host "[M4-TARGETED] 缺口 $($targetedGaps.Count) 条："
+    foreach ($gap in $targetedGaps) { Write-Host "  - $gap" }
+  }
+  if (-not $script:report.all_passed) { exit 1 }
+  exit 0
+}
 $perfGaps = @(Get-M4PerformanceGaps $script:report)
 $segmentGaps = @(Get-M4SegmentGaps $segments)
 $formationGaps = @(Get-M4FormationGaps $script:report)

@@ -2021,6 +2021,7 @@ local function start_godlike_transit(boat, session, at)
   boat.gateWaiting = false
   boat.refresh = at
   batch.godlikeActiveBoat = boat
+  boat.hunterMode, boat.hunterActive = nil, nil
   return true
 end
 
@@ -2244,7 +2245,8 @@ end
 local function flush_pending_aim()
   local pending = 0
   for _ in pairs(aimPending) do pending = pending + 1 end
-  if pending == 0 or stats.enabled + pending < ROBOT_COUNT then return end
+  local expected = plan.targetedHost and plan.targetedHost.expected_aim_count() or ROBOT_COUNT
+  if pending == 0 or stats.enabled + pending < expected then return end
   for _, item in pairs(aimPending) do
     registry.update_progress_and_entitlements(reg, item.session.accountKey, item.data.confirmedProgress, item.data.entitlements)
     runtime:send_snapshot(item.session.accountKey)
@@ -2252,6 +2254,583 @@ local function flush_pending_aim()
   end
   aimPending = {}
 end
+
+plan.targetedHost = (function()
+  local SOFT_HP = 720
+  local AIM_COUNT = 1
+  local ROBOT_TOTAL = 17
+  local WINDOW_SECONDS_TARGETED = 180
+  local function station(x, z) return { x = x, z = z } end
+  local roleSpecs = {
+    { role = "ace", station = station(225, 60) },
+    { role = "victim", station = station(187.5, 95) },
+    { role = "prey_ace", station = station(245, 60), shooterTarget = 4 },
+    { role = "prey_ace", station = station(240.3208889, 72.8556032), shooterTarget = 5 },
+    { role = "prey_ace", station = station(228.4729636, 79.6961552), shooterTarget = 6 },
+    { role = "prey_ace", station = station(215, 77.3205081), shooterTarget = 7 },
+    { role = "prey_ace", station = station(206.2062294, 66.8404040), shooterTarget = 8 },
+    { role = "prey_ace", station = station(206.2062294, 53.1595960), shooterTarget = 9 },
+    { role = "prey_ace", station = station(215, 42.6794919), shooterTarget = 10 },
+    { role = "prey_ace", station = station(228.4729636, 40.3038448), shooterTarget = 11 },
+    { role = "prey_ace", station = station(240.3208889, 47.1443968), shooterTarget = 3 },
+    { role = "prey_victim", station = station(202.5, 95), shooterTarget = 13 },
+    { role = "prey_victim", station = station(192.1352549, 109.2655522), shooterTarget = 14 },
+    { role = "prey_victim", station = station(175.3647451, 103.8171791), shooterTarget = 15 },
+    { role = "prey_victim", station = station(175.3647451, 86.1828209), shooterTarget = 16 },
+    { role = "prey_victim", station = station(192.1352549, 80.7344478), shooterTarget = 12 },
+    { role = "helper_victim", station = station(170, 95), shooterTarget = 2 },
+  }
+  local targetedPlan = {
+    SOFT_HP = SOFT_HP,
+    AIM_COUNT = AIM_COUNT,
+    ROBOT_TOTAL = ROBOT_TOTAL,
+    VICTIM_GOAL = 5,
+    GODLIKE_GOAL = 10,
+    VICTIM_FINAL_STATION = station(225, 75),
+    HELPER_RETREAT = station(110, 95),
+  }
+  function targetedPlan.roles()
+    local out = {}
+    for index, spec in ipairs(roleSpecs) do
+      out[index] = {
+        index = index, role = spec.role, station = station(spec.station.x, spec.station.z),
+        shooterTarget = spec.shooterTarget,
+      }
+    end
+    return out
+  end
+  function targetedPlan.should_soften_fire(targetHp)
+    return type(targetHp) == "number" and targetHp > SOFT_HP
+  end
+  function targetedPlan.next_stage(current, input)
+    input = type(input) == "table" and input or {}
+    if current == "soften" and input.allSoftened == true then return "victim_kills" end
+    if current == "victim_kills" and (tonumber(input.victimKills) or 0) >= 5 then return "ace_kills" end
+    if current == "ace_kills" and (tonumber(input.aceStreak) or 0) >= 10 then return "transit" end
+    if current == "transit" and input.transitDone == true then return "done" end
+    return current
+  end
+
+  local td = nil
+  local hooks = nil
+
+  local function install_hooks()
+    assert(hooks == nil, "targeted_hooks_already_installed")
+    local saved = { sendMessage = runtime.send_message }
+    runtime.send_message = function(self, accountKey, message, ...)
+      local result = saved.sendMessage(self, accountKey, message, ...)
+      if type(message) == "table" and message.type == constants.MESSAGE_TYPES.KILL_BROADCAST
+        and type(message.events) == "table" and td.acePlayerId then
+        local hasShutdown, hasStreak = false, false
+        for _, event in ipairs(message.events) do
+          if event.killerPlayerId == td.acePlayerId then
+            if event.type == bounty.BROADCAST_TYPES.SHUTDOWN then
+              hasShutdown = true
+              td.shutdownBroadcasts = (td.shutdownBroadcasts or 0) + 1
+              td.shutdownEndedStreak = math.max(td.shutdownEndedStreak or 0, tonumber(event.endedStreak) or 0)
+              td.shutdownVictimId = event.victimPlayerId or td.shutdownVictimId
+            elseif event.type == bounty.BROADCAST_TYPES.STREAK then
+              hasStreak = true
+              td.streakBroadcasts = (td.streakBroadcasts or 0) + 1
+              td.streakBroadcastMax = math.max(td.streakBroadcastMax or 0, tonumber(event.streak) or 0)
+              if (tonumber(event.streak) or 0) >= bounty.GODLIKE_STREAK then
+                td.godlikeBroadcasts = (td.godlikeBroadcasts or 0) + 1
+              end
+            end
+          end
+        end
+        if hasShutdown or hasStreak then
+          td.killBroadcasts = (td.killBroadcasts or 0) + 1
+          if accountKey == observerAccount then
+            td.observerBroadcasts = (td.observerBroadcasts or 0) + 1
+            if hasShutdown and hasStreak then td.observerDualBroadcasts = (td.observerDualBroadcasts or 0) + 1 end
+          end
+          if hasShutdown and hasStreak then td.dualBroadcasts = (td.dualBroadcasts or 0) + 1 end
+        end
+      end
+      return result
+    end
+    local okBoard, liveLeaderboard = pcall(require, "server.rules.live_leaderboard")
+    if okBoard and type(liveLeaderboard) == "table" and type(liveLeaderboard.new) == "function" then
+      local boardMeta = getmetatable(liveLeaderboard.new())
+      if type(boardMeta) == "table" and type(boardMeta.record_kill) == "function" then
+        saved.boardMeta, saved.recordKill = boardMeta, boardMeta.record_kill
+        boardMeta.record_kill = function(self, event)
+          td.board = self
+          local result = saved.recordKill(self, event)
+          if type(result) == "table" and result.ok and not result.duplicate
+            and event.killerAccountKey == td.aceKey then
+            td.boardAceKills = (td.boardAceKills or 0) + 1
+            if result.terminatorAwarded then
+              td.terminatorAwards = (td.terminatorAwards or 0) + 1
+              local frozen = result.frozenVictim
+              td.terminatorVictimTitles = table.concat(frozen and frozen.leaderTitles or {}, ",")
+            end
+            for _, item in ipairs(result.broadcasts or {}) do
+              if item.type == bounty.BROADCAST_TYPES.STREAK
+                and (tonumber(item.streak) or 0) >= bounty.GODLIKE_STREAK then
+                td.boardGodlikeBroadcasts = (td.boardGodlikeBroadcasts or 0) + 1
+              end
+            end
+          end
+          return result
+        end
+      end
+    end
+    local okAim, autoAimRule = pcall(require, "server.rules.auto_aim")
+    if okAim and type(autoAimRule) == "table" and type(autoAimRule.select_target) == "function" then
+      saved.autoAimRule, saved.selectTarget = autoAimRule, autoAimRule.select_target
+      autoAimRule.select_target = function(state, session, weapon, at, candidates, damageable)
+        local target, reason = saved.selectTarget(state, session, weapon, at, candidates, damageable)
+        if td.aceKey and session and session.accountKey == td.aceKey then
+          if reason == "in_harbor" then
+            td.harborAimBlocks = (td.harborAimBlocks or 0) + 1
+          elseif target ~= nil then
+            td.aimSelections = (td.aimSelections or 0) + 1
+          end
+        end
+        return target, reason
+      end
+    end
+    hooks = saved
+    td.hookBoard = saved.recordKill ~= nil
+    td.hookAim = saved.selectTarget ~= nil
+  end
+
+  local function release_hooks()
+    if not hooks then return end
+    runtime.send_message = hooks.sendMessage
+    if hooks.boardMeta and hooks.recordKill then hooks.boardMeta.record_kill = hooks.recordKill end
+    if hooks.autoAimRule and hooks.selectTarget then hooks.autoAimRule.select_target = hooks.selectTarget end
+    hooks = nil
+  end
+
+  local function role_count_hp(index)
+    local boat = td and td.byIndex and td.byIndex[index]
+    local session = boat and reg.sessionsByAccount[boat.key]
+    local state = session and session.combat
+    if not state or state.death or combat.is_sunk(state) or combat.needs_first_choice(state) then return nil, session, boat end
+    return tonumber(state.hp), session, boat
+  end
+
+  local function all_softened()
+    for index = 2, 16 do
+      local hp, _, boat = role_count_hp(index)
+      if not hp or not boat.targetedArrived or targetedPlan.should_soften_fire(hp) then return false end
+    end
+    return true
+  end
+
+  local function update_death(boat, session, at)
+    local state = session and session.combat
+    local death = state and state.death
+    if death then
+      if boat.deathId ~= death.id then
+        boat.deathId, boat.dead = death.id, true
+        boat.targetedArrived, boat.targetedRoute = false, false
+        reset_route(boat)
+        queue_revive(boat, session, death, at)
+      end
+      return true
+    end
+    if boat.deathId then
+      local cleared = boat.deathId
+      boat.deathId, boat.dead = nil, false
+      stats.respawns = stats.respawns + 1
+      bot_stat(boat.key).respawns = bot_stat(boat.key).respawns + 1
+      bump("respawns", 1, at)
+      if boat.reviveAcceptedDeathId == cleared then boat.reviveRespawnPendingDeath = cleared end
+      reset_route(boat)
+      boat.targetedArrived, boat.targetedRoute = false, false
+    end
+    return false
+  end
+
+  local function stage_boat(boat, session, at)
+    local state = session.combat
+    local position = session.shipPosition
+    if not position or not state then return false end
+    if combat.needs_first_choice(state) then
+      poll_first_choice(boat, session, at)
+      return false
+    end
+    if boat.targetedArrived then return true end
+    if not boat.targetedRoute then
+      local inHarbor = fleetGeometry.in_harbor(scene, position)
+      local info = inHarbor and harbor_of(position) or nil
+      if inHarbor and not info then return false end
+      if inHarbor and not boat.slot then
+        if not reberth_near_harbor(boat, position) then return false end
+      end
+      release_gate_lock(boat)
+      if inHarbor then
+        local harborId = info.harbor.id
+        boat.routes = plan.duel_depart_route(boat.slot, harborId, boat.targetedStation)
+      else
+        boat.routes = plan.duel_route(boat.slot, boat.targetedStation)
+      end
+      assert(#boat.routes > 0, "targeted_route_missing:" .. tostring(boat.botId))
+      boat.wp = 1
+      boat.arrived = false
+      boat.meleeMoving = true
+      boat.targetKey = "targeted:" .. tostring(boat.targetedRole) .. ":" .. tostring(boat.index)
+      boat.arriveTolerance = FINAL_TOLERANCE
+      boat.waypointTolerance = WAYPOINT_TOLERANCE
+      boat.refresh = at
+      boat.targetedRoute = true
+    end
+    plan.step_boat(boat, position, at, batch.runner, boatByAccount)
+    if boat.arrived then
+      boat.targetedArrived = true
+      print(string.format("M4_SOAK TARGETED STATION run=%s bot=%s role=%s x=%.1f z=%.1f elapsed=%.3f",
+        runtime.banner.runId, tostring(boat.botId), tostring(boat.targetedRole),
+        position.x, position.z, at - (td.windowStart or at)))
+      return true
+    end
+    return false
+  end
+
+  local function submit_targeted_shot(boat, session, targetSession, at)
+    local state, targetState = session.combat, targetSession and targetSession.combat
+    if not state or not targetState or state.death or targetState.death
+      or combat.is_sunk(state) or combat.is_sunk(targetState) then return false end
+    if at < (boat.targetedNextShotAt or 0) then return false end
+    local cooldown = state.cooldowns and state.cooldowns.cannon
+    if cooldown and at < cooldown then return false end
+    local pos = targetSession.shipPosition
+    if not pos then return false end
+    local intent = { weapon = "cannon", aimMode = "drag", target = { x = pos.x, y = sea.y, z = pos.z } }
+    local ship = shipStats.resolve(state)
+    local preview = ballistics.project(ship, {
+      position = session.shipPosition, headingDeg = session.shipHeadingDeg or 0,
+    }, intent, at)
+    if not preview or preview.requestedDistance > preview.range then
+      boat.targetedNextShotAt = at + 0.25
+      boat.targetedLastReason = "out_of_range"
+      return false
+    end
+    boat.targetedShotSeq = (boat.targetedShotSeq or 0) + 1
+    local opId = string.format("%s:m4target:%s:%d", tostring(session.voyageId or "voy"),
+      tostring(boat.targetedRole or "x"), boat.targetedShotSeq)
+    local payload = combat.build_weapon_intent(session.entryId, session.voyageId, opId, intent, session.connectionEpoch)
+    if not payload then return false end
+    local result = runtime.submit_weapon_intent(runtime, session, payload, at)
+    local receipt = result and result.action == "receipt" and result.message or nil
+    if receipt and receipt.accepted == true then
+      boat.targetedAccepted = (boat.targetedAccepted or 0) + 1
+      boat.targetedNextShotAt = at + 0.1
+      return true
+    end
+    boat.targetedNextShotAt = at + 0.25
+    boat.targetedLastReason = token(receipt and receipt.reason
+      or (type(result) == "table" and result.reason) or "rejected")
+    return false
+  end
+
+  local function request_ace_aim(at)
+    if td.aceAimRequested then return end
+    local session = reg.sessionsByAccount[td.aceKey]
+    assert(session, "targeted_ace_session_missing")
+    td.aceAimRequested, td.aceAimRequestedAt = true, at
+    aimRetries, aimPending = {}, {}
+    aimQueue = { session }
+    stats.requested = 0
+    aimStartedAt, aimDeadline, rampStart = at, at + 30, at
+    advance_aim(at)
+    print(string.format("M4_SOAK TARGETED AIM_REQUEST run=%s ace=%s elapsed=%.3f", runtime.banner.runId,
+      tostring(td.ace.botId), at - (td.windowStart or at)))
+  end
+
+  local api = {}
+  function api.robot_count() return ROBOT_TOTAL end
+  function api.window_seconds() return WINDOW_SECONDS_TARGETED end
+  function api.expected_aim_count() return AIM_COUNT end
+  function api.is_active() return td ~= nil end
+  api.plan = targetedPlan
+
+  function api.activate()
+    assert(td == nil, "targeted_already_active")
+    td = {
+      stage = "loaded", killBroadcasts = 0, shutdownBroadcasts = 0, streakBroadcasts = 0,
+      godlikeBroadcasts = 0, dualBroadcasts = 0, boardAceKills = 0, terminatorAwards = 0,
+      aimSelections = 0, harborAimBlocks = 0, harborFireSubmits = 0,
+    }
+    install_hooks()
+    print(string.format("M4_SOAK TARGETED_HOOKS run=%s boardHook=%s aimHook=%s",
+      runtime.banner.runId, tostring(td.hookBoard), tostring(td.hookAim)))
+  end
+
+  function api.arm()
+    assert(td and batch and batch.phase == "formed", "targeted_arm_requires_formed")
+    local byIndex = {}
+    for _, boat in ipairs(batch.mainBoats) do byIndex[boat.index] = boat end
+    local roles = targetedPlan.roles()
+    assert(#roles == ROBOT_COUNT and #batch.mainBoats == ROBOT_COUNT, "targeted_roster_mismatch")
+    for index, spec in ipairs(roles) do
+      local boat = assert(byIndex[index], "targeted_boat_missing:" .. tostring(index))
+      local session = assert(reg.sessionsByAccount[boat.key], "targeted_session_missing:" .. tostring(boat.key))
+      local growth = session.combat and session.combat.growth
+      assert(growth and growth.level == 32 and #(growth.skills or {}) == 32,
+        "targeted_requires_full_tier_seed:" .. tostring(boat.botId))
+      boat.targetedRole = spec.role
+      boat.targetedStation = spec.station
+      boat.targetedShooterTarget = spec.shooterTarget
+      boat.routes, boat.targetKey, boat.arrived = nil, nil, false
+      boat.targetedRoute, boat.targetedArrived, boat.revivedIdle = false, false, false
+      boat.idleStopped = false
+    end
+    td.byIndex = byIndex
+    td.ace, td.victim, td.helper = byIndex[1], byIndex[2], byIndex[17]
+    td.aceKey, td.victimKey = td.ace.key, td.victim.key
+    td.acePlayerId = (reg.sessionsByAccount[td.aceKey] or {}).playerId
+    batch.phase, td.stage = "staging", "staging"
+    print(string.format("M4_SOAK TARGETED ARM run=%s roster=%d ace=%s victim=%s softHp=%d",
+      runtime.banner.runId, #batch.mainBoats, tostring(td.ace.botId), tostring(td.victim.botId), SOFT_HP))
+  end
+
+  function api.begin()
+    assert(td and batch and batch.phase == "ready", "targeted_begin_requires_ready")
+    local at = now()
+    local startedOk, reason = plan.start_window(at)
+    assert(startedOk, "targeted_window_start_failed:" .. tostring(reason))
+    td.windowStart = windowStart or at
+    td.fightStart, td.softenStartedAt = td.windowStart, at
+    td.stage, td.state = "soften", "running"
+    print(string.format("M4_SOAK TARGETED_BEGIN run=%s windowStart=%.3f roster=%d ace=%s victim=%s softHp=%d",
+      runtime.banner.runId, td.windowStart, #batch.mainBoats, tostring(td.ace.botId),
+      tostring(td.victim.botId), SOFT_HP))
+  end
+
+  function api.on_fire(sender, result)
+    if not td or not td.aceKey or not sender or sender.accountKey ~= td.aceKey then return end
+    if sender.shipPosition and fleetGeometry.in_harbor(scene, sender.shipPosition) then
+      td.harborFireSubmits = (td.harborFireSubmits or 0) + 1
+      local receipt = type(result) == "table" and result.action == "receipt" and result.message or nil
+      if receipt and receipt.accepted == true then
+        td.harborFiresAccepted = (td.harborFiresAccepted or 0) + 1
+      end
+    end
+  end
+
+  function api.stop(_at)
+    release_hooks()
+    if td then td.state = "stopped" end
+  end
+
+  local function progress_soften(at)
+    if at < (td.nextProgressAt or 0) then return end
+    td.nextProgressAt = at + 10
+    local low, firing, totalHp = 0, 0, 0
+    for index = 2, 16 do
+      local hp, _, boat = role_count_hp(index)
+      if hp then
+        totalHp = totalHp + hp
+        if not targetedPlan.should_soften_fire(hp) then low = low + 1 end
+        if not boat.targetedArrived then firing = firing + 1 end
+      end
+    end
+    print(string.format("M4_SOAK TARGETED SOFTEN run=%s elapsed=%.3f low=%d/15 lowHpOrMoving=%d totalHp=%d stage=%s",
+      runtime.banner.runId, at - td.windowStart, low, firing, totalHp, td.stage))
+  end
+
+  local function fight_tick(at)
+    local roles = roleSpecs
+    for _, boat in ipairs(batch.mainBoats) do
+      local session = reg.sessionsByAccount[boat.key]
+      if session then
+        if boat == td.ace and td.stage == "transit" then
+          drive_boat(boat, session, at, 1)
+          if boat.godlikeTransitDone and not td.doneAt then
+            td.doneAt, td.stage, td.state = at, "done", "done"
+            batch.phase = "completed"
+            print(string.format("M4_SOAK TARGETED_DONE run=%s elapsed=%.3f transit=%.3f godlike=%d gateIn=%d center=%d gateOut=%d",
+              runtime.banner.runId, at - td.windowStart, at - (td.tenthAt or at), stats.godlikeEvents,
+              stats.godlikeGateIn, stats.godlikeCenter, stats.godlikeGateOut))
+          end
+        elseif not update_death(boat, session, at) then
+          local role = boat.targetedRole
+          local heldInHarbor = (role == "prey_victim" and td.stage ~= "soften")
+            or (role == "prey_ace" and (td.stage == "ace_kills" or td.stage == "transit" or td.stage == "done"))
+            or (boat == td.victim and (td.stage == "transit" or td.stage == "done"))
+          if boat == td.ace then
+            if not boat.targetedArrived then stage_boat(boat, session, at) end
+          elseif boat == td.victim and td.victimMoving then
+            if not boat.arrived then plan.step_boat(boat, session.shipPosition, at, batch.runner, boatByAccount) end
+          elseif boat == td.helper and td.helperMoving then
+            if not boat.arrived then plan.step_boat(boat, session.shipPosition, at, batch.runner, boatByAccount) end
+          elseif not heldInHarbor and not boat.targetedArrived then
+            stage_boat(boat, session, at)
+          end
+        end
+      end
+    end
+    process_revive_queue(at)
+    advance_aim(at)
+    flush_pending_aim()
+    if td.stage == "soften" then
+      for index = 3, 17 do
+        local targetIndex = roles[index].shooterTarget
+        local attackerHp, session, boat = role_count_hp(index)
+        local targetHp, targetSession, targetBoat = role_count_hp(targetIndex)
+        if not targetHp then error("targeted_soften_target_lost:" .. tostring(targetIndex)) end
+        if attackerHp and boat.targetedArrived and targetBoat.targetedArrived
+          and targetedPlan.should_soften_fire(targetHp) then
+          submit_targeted_shot(boat, session, targetSession, at)
+        end
+      end
+      if all_softened() then
+        td.softenDoneAt, td.stage = at, "victim_kills"
+        td.helperMoving = true
+        release_gate_lock(td.helper)
+        local retreat = targetedPlan.HELPER_RETREAT
+        td.helper.routes = { { x = retreat.x, z = retreat.z } }
+        td.helper.wp, td.helper.arrived = 1, false
+        td.helper.targetedArrived, td.helper.targetedRoute = false, false
+        td.helper.meleeMoving = true
+        td.helper.arriveTolerance, td.helper.waypointTolerance = FINAL_TOLERANCE, WAYPOINT_TOLERANCE
+        td.helper.refresh = at
+        print(string.format("M4_SOAK TARGETED SOFTENED run=%s elapsed=%.3f", runtime.banner.runId, at - td.windowStart))
+      else
+        progress_soften(at)
+      end
+    elseif td.stage == "victim_kills" then
+      local victimHp, victimSession, victimBoat = role_count_hp(2)
+      assert(victimHp and victimSession, "targeted_victim_lost")
+      local victimKills = (perBot[td.victimKey].kills or 0) - (td.victimStartKills or 0)
+      local nextStage = targetedPlan.next_stage(td.stage, { victimKills = victimKills })
+      if nextStage ~= td.stage then
+        td.victimFiveAt = at
+        td.victimStreakAtFive = math.max(streaks[td.victimKey] or 0, victimSession.combat.streak or 0)
+        td.stage = nextStage
+        request_ace_aim(at)
+        print(string.format("M4_SOAK TARGETED VICTIM_FIVE run=%s victim=%s streak=%d elapsed=%.3f",
+          runtime.banner.runId, tostring(victimBoat.botId), td.victimStreakAtFive, at - td.windowStart))
+      else
+        local targetIndex = 12 + victimKills
+        local targetHp2, targetSession = role_count_hp(targetIndex)
+        if targetHp2 and targetSession and victimBoat.targetedArrived then
+          submit_targeted_shot(victimBoat, victimSession, targetSession, at)
+        end
+      end
+    elseif td.stage == "ace_kills" or td.stage == "transit" then
+      local aceSession = reg.sessionsByAccount[td.aceKey]
+      local aceStreak = math.max(streaks[td.aceKey] or 0, aceSession and aceSession.combat.streak or 0)
+      if td.stage == "ace_kills" and aceStreak >= 9 and not td.victimMoving then
+        local victimBoat = td.victim
+        local target = targetedPlan.VICTIM_FINAL_STATION
+        td.victimMoving, td.victimMoveAt = true, at
+        release_gate_lock(victimBoat)
+        victimBoat.routes = { { x = target.x, z = target.z } }
+        victimBoat.wp, victimBoat.arrived, victimBoat.targetedArrived = 1, false, false
+        victimBoat.meleeMoving, victimBoat.arriveTolerance = true, FINAL_TOLERANCE
+        victimBoat.waypointTolerance, victimBoat.refresh = WAYPOINT_TOLERANCE, at
+        print(string.format("M4_SOAK TARGETED VICTIM_MOVE run=%s aceStreak=%d elapsed=%.3f",
+          runtime.banner.runId, aceStreak, at - td.windowStart))
+      end
+      if td.stage == "ace_kills" and aceStreak >= 10 then
+        if start_godlike_transit(td.ace, aceSession, at) then
+          td.tenthAt, td.stage = at, "transit"
+          print(string.format("M4_SOAK TARGETED TEN run=%s ace=%s streak=%d elapsed=%.3f aimEnabled=%d",
+            runtime.banner.runId, tostring(td.ace.botId), aceStreak, at - td.windowStart, stats.enabled))
+        else
+          td.lastError = "transit_start_pending"
+        end
+      end
+    end
+  end
+
+  function api.tick(at)
+    if not td or not batch then return end
+    if batch.phase == "staging" then
+      local all = true
+      for _, boat in ipairs(batch.mainBoats) do
+        local session = reg.sessionsByAccount[boat.key]
+        if not session then error("targeted_session_lost:" .. tostring(boat.key)) end
+        if update_death(boat, session, at) then
+          all = false
+        elseif not stage_boat(boat, session, at) then
+          all = false
+        end
+      end
+      process_revive_queue(at)
+      if all then
+        batch.phase, td.stage = "ready", "ready"
+        print(string.format("M4_SOAK TARGETED READY run=%s setup=%.3f roster=%d",
+          runtime.banner.runId, at - started, #batch.mainBoats))
+      end
+    elseif batch.phase == "soaking" then
+      fight_tick(at)
+    elseif batch.phase == "completed" then
+      process_revive_queue(at)
+    end
+  end
+
+  function api.report(fields, at)
+    local nowAt = at or now()
+    local aceSession = td.aceKey and reg.sessionsByAccount[td.aceKey] or nil
+    local victimSession = td.victimKey and reg.sessionsByAccount[td.victimKey] or nil
+    local snapshot = td.board and td.board:get_player_snapshot(td.aceKey) or nil
+    local maxRows = td.board and td.board:get_board("max_streak") or nil
+    local top = type(maxRows) == "table" and maxRows[1] or nil
+    local titles = snapshot and snapshot.shipTitles or {}
+    local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
+    add("targeted", "true")
+    add("targetedStage", td.stage)
+    add("targetedError", token(td.lastError or "none"))
+    add("targetedRoster", ROBOT_TOTAL)
+    add("targetedAceBot", token(td.ace and td.ace.botId or "none"))
+    add("targetedAcePlayerId", token(td.acePlayerId or "none"))
+    add("targetedVictimBot", token(td.victim and td.victim.botId or "none"))
+    add("targetedVictimPlayerId", token((victimSession and victimSession.playerId) or "none"))
+    add("targetedElapsed", string.format("%.3f", td.windowStart and (nowAt - td.windowStart) or 0))
+    add("targetedSoftenedElapsed", string.format("%.3f",
+      td.softenDoneAt and td.softenDoneAt - td.windowStart or 0))
+    add("targetedVictimFiveElapsed", string.format("%.3f",
+      td.victimFiveAt and td.victimFiveAt - td.windowStart or 0))
+    add("targetedTenthElapsed", string.format("%.3f", td.tenthAt and td.tenthAt - td.windowStart or 0))
+    add("targetedTransitElapsed", string.format("%.3f",
+      td.doneAt and td.tenthAt and td.doneAt - td.tenthAt or 0))
+    add("targetedDoneElapsed", string.format("%.3f", td.doneAt and td.doneAt - td.windowStart or 0))
+    add("targetedAimEnabled", stats.enabled)
+    add("targetedAimSelections", td.aimSelections or 0)
+    add("targetedHarborAimBlocks", td.harborAimBlocks or 0)
+    add("targetedHarborFireSubmits", td.harborFireSubmits or 0)
+    add("targetedHarborFiresAccepted", td.harborFiresAccepted or 0)
+    add("targetedVictimStreakAtFive", td.victimStreakAtFive or 0)
+    add("targetedAceAuthorityStreak", aceSession and aceSession.combat and aceSession.combat.streak or 0)
+    add("targetedAceBoardStreak", snapshot and snapshot.streak or 0)
+    add("targetedAceAuthorityMaxStreak", snapshot and snapshot.maxStreak or 0)
+    add("targetedAceBoardKills", snapshot and snapshot.kills or 0)
+    add("targetedAceHasTerminator", snapshot and snapshot.hasTerminator == true)
+    add("targetedAceRedName", snapshot and snapshot.isRedName == true)
+    add("targetedAceBoardTitle", token(top and top.boardTitle or "none"))
+    add("targetedAceShipTitles", token(table.concat(titles, ",")))
+    add("targetedAceEarnedBounty", snapshot and snapshot.earnedBounty or 0)
+    add("targetedAceCurrentBounty", snapshot and snapshot.currentBounty or 0)
+    add("targetedBoardAceKills", td.boardAceKills or 0)
+    add("targetedTerminatorAwards", td.terminatorAwards or 0)
+    add("targetedTerminatorVictimTitles", token(td.terminatorVictimTitles ~= "" and td.terminatorVictimTitles or "none"))
+    add("targetedBoardGodlikeBroadcasts", td.boardGodlikeBroadcasts or 0)
+    add("targetedKillBroadcasts", td.killBroadcasts or 0)
+    add("targetedObserverBroadcasts", td.observerBroadcasts or 0)
+    add("targetedObserverDualBroadcasts", td.observerDualBroadcasts or 0)
+    add("targetedDualBroadcasts", td.dualBroadcasts or 0)
+    add("targetedShutdownBroadcasts", td.shutdownBroadcasts or 0)
+    add("targetedShutdownEndedStreak", td.shutdownEndedStreak or 0)
+    add("targetedShutdownVictim", token(td.shutdownVictimId or "none"))
+    add("targetedStreakBroadcasts", td.streakBroadcasts or 0)
+    add("targetedStreakBroadcastMax", td.streakBroadcastMax or 0)
+    add("targetedGodlikeBroadcasts", td.godlikeBroadcasts or 0)
+    add("targetedBoardHook", td.hookBoard == true)
+    add("targetedAimHook", td.hookAim == true)
+    add("targetedSoftHp", SOFT_HP)
+    if victimSession and victimSession.combat then
+      add("targetedVictimAlive", not combat.is_sunk(victimSession.combat))
+    end
+  end
+
+  return api
+end)()
 
 local function start_window(at)
   local outsideCount = 0
@@ -2282,9 +2861,14 @@ local function start_window(at)
     runtime.banner.runId, eval.attemptCount, windowStart, #rosterIds, registry.get_total_capacity(reg)))
   return true, eval
 end
+plan.start_window = start_window
 
 local function tick(at)
   if not batch or stopped or failure then return end
+  if plan.targetedHost and plan.targetedHost.is_active() and batch.phase ~= "forming" then
+    plan.targetedHost.tick(at)
+    return
+  end
   refresh_voyage_owners()
   local currentPhase = phaseIndex or 1
   if batch.phase == "forming" then
@@ -2583,6 +3167,7 @@ end
 
 local function observe_fire(instance, sender, intent, at, options)
   local result = submitIntent(instance, sender, intent, at, options)
+  if plan.targetedHost then plan.targetedHost.on_fire(sender, result) end
   if not batch or stopped or failure then return result end
   local accountKey = sender and sender.accountKey
   if not accountKey then return result end
@@ -2824,6 +3409,7 @@ local function read_sample()
     "chestState=" .. token(chestRole and (chestRole.done and "done" or (chestRole.started and "started" or "pending")) or "none"),
     "chestAttempts=" .. tostring(chestRole and chestRole.attempts or 0),
   }
+  if plan.targetedHost and plan.targetedHost.is_active() then plan.targetedHost.report(fields, at) end
   local line = table.concat(fields, " ")
   if cleaned then
     finalSample = line
@@ -2833,23 +3419,32 @@ local function read_sample()
   return line
 end
 
-function probe.start(targetBots, targetWindowSeconds)
+function probe.start(targetBots, targetWindowSeconds, options)
   assert(not batch and not stopped, "M4 soak 已启动")
+  local targetedRequested = type(options) == "table" and options.targeted == true
   local wantBots = math.floor(tonumber(targetBots) or DEFAULT_ROBOT_COUNT)
-  assert(wantBots >= 8 and wantBots <= 100, "invalid_target_bots")
-  ROBOT_COUNT = wantBots
-  RESERVE_COUNT = wantBots >= 100 and DEFAULT_RESERVE_COUNT or 0
+  if targetedRequested then
+    wantBots = plan.targetedHost.robot_count()
+    ROBOT_COUNT = wantBots
+    RESERVE_COUNT = 0
+    WINDOW_SECONDS = plan.targetedHost.window_seconds()
+    WAVE_TARGETS = { ROBOT_COUNT }
+  else
+    assert(wantBots >= 8 and wantBots <= 100, "invalid_target_bots")
+    ROBOT_COUNT = wantBots
+    RESERVE_COUNT = wantBots >= 100 and DEFAULT_RESERVE_COUNT or 0
+    if targetWindowSeconds and tonumber(targetWindowSeconds) then
+      WINDOW_SECONDS = math.max(10, math.floor(tonumber(targetWindowSeconds)))
+    else
+      WINDOW_SECONDS = soakLib.WINDOW_DURATION_SECONDS
+    end
+    if ROBOT_COUNT < 100 then
+      WAVE_TARGETS = { math.min(8, ROBOT_COUNT), ROBOT_COUNT }
+    else
+      WAVE_TARGETS = { 8, 32, 64, 100 }
+    end
+  end
   TOTAL_SLOTS = 1 + ROBOT_COUNT + RESERVE_COUNT
-  if targetWindowSeconds and tonumber(targetWindowSeconds) then
-    WINDOW_SECONDS = math.max(10, math.floor(tonumber(targetWindowSeconds)))
-  else
-    WINDOW_SECONDS = soakLib.WINDOW_DURATION_SECONDS
-  end
-  if ROBOT_COUNT < 100 then
-    WAVE_TARGETS = { math.min(8, ROBOT_COUNT), ROBOT_COUNT }
-  else
-    WAVE_TARGETS = { 8, 32, 64, 100 }
-  end
   -- 关测模式下主入口 botRunner 默认 autoAutonomous=true，会自行拉起 bot_auto_1 并攻击名册机器人。
   -- 先停用并销毁它，保证 100+10 名册机器人是场上唯一的本地机器人来源。
   if main.botRunner and type(main.botRunner.stop) == "function" then
@@ -2884,6 +3479,7 @@ function probe.start(targetBots, targetWindowSeconds)
     layout = plan.new_layout(),
     phase = "forming", baselineOccupied = baselineOccupied,
   }
+  if targetedRequested then plan.targetedHost.activate() end
   for _, session in ipairs(registry.list_active_sessions(reg)) do
     if session.actorKind == constants.ACTOR_KINDS.PLAYER then
       observerAccount = session.accountKey
@@ -2904,6 +3500,10 @@ end
 
 function probe.arm()
   assert(batch and not stopped and not failure, "探针未启动或已停止")
+  if plan.targetedHost and plan.targetedHost.is_active() then
+    plan.targetedHost.arm()
+    return probe.read()
+  end
   if batch.phase == "soaking" or batch.phase == "completed" then return probe.read() end
   assert(batch.phase == "formed" or batch.phase == "arming" or batch.phase == "ready", "尚未完成集结")
   if batch.phase == "formed" then
@@ -2915,6 +3515,10 @@ end
 
 function probe.begin()
   assert(batch and not stopped and not failure, "探针未启动或已停止")
+  if plan.targetedHost and plan.targetedHost.is_active() then
+    plan.targetedHost.begin()
+    return probe.read()
+  end
   if batch.phase == "soaking" or batch.phase == "completed" then return probe.read() end
   assert(batch.phase == "ready", "未完成集结或自瞄未开启")
   local startedOk, reason = start_window(now())
@@ -2925,6 +3529,7 @@ end
 function probe.stop()
   if batch and not stopped then
     stopped = now()
+    if plan.targetedHost then plan.targetedHost.stop(stopped) end
     pcall(restore_duel_aim, batch.duel, stopped, "on")
     if not finalEval and soak then
       local eval = soak:evaluate(stopped)
@@ -2946,6 +3551,10 @@ end
 
 function probe.read()
   return finalSample or read_sample()
+end
+
+function probe.start_targeted()
+  return probe.start(nil, nil, { targeted = true })
 end
 
 function probe.segment(index)
@@ -3015,5 +3624,6 @@ function probe.detail(page)
 end
 
 probe._plan = plan
+plan.targeted = plan.targetedHost.plan
 main.m4Soak600Probe = probe
 return probe.read()
