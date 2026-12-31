@@ -24,6 +24,11 @@ $script:M4ViewRequiredFields = @(
   "duration_s", "sample_count", "avg_fps", "low1_fps", "max_frame_ms", "over_50ms_count",
   "render_samples", "render_fps_avg", "render_fps_min", "lua_kib", "lua_start_kib"
 )
+$script:M4SegmentRequiredFields = @(
+  "chestContest", "treeBlocks", "gateBlocks",
+  "reviveAccepted", "reviveRespawned", "reviveRedeparted",
+  "godlikeGateIn", "godlikeGateOut", "godlikeCenter"
+)
 
 function ConvertTo-M4Number {
   param($Value)
@@ -277,14 +282,26 @@ function Get-M4OutcomeGaps {
   $gaps = @()
   if ($null -eq $Result) { return @("缺少整窗 result 总账") }
   $minimums = [ordered]@{
-    chests = 1; godlike = 1; repairs = 1; igniteHits = 1; ammoSelected = 1; reserves = 10
+    chests = 1; chestContest = 1; treeBlocks = 1; gateBlocks = 1
+    godlike = 1; godlikeGateIn = 1; godlikeCenter = 1; godlikeGateOut = 1
+    reviveAccepted = 1; reviveRespawned = 1; reviveRedeparted = 1
+    repairs = 1; igniteHits = 1; ammoSelected = 1; reserves = 10
   }
   foreach ($field in $minimums.Keys) {
     $value = ConvertTo-M4Number (Get-M4MetricValue $Result $field)
     if ($null -eq $value) { $gaps += "result 缺少字段 $field" }
     elseif ($value -lt $minimums[$field]) {
       if ($field -eq "chests") { $gaps += "未实测宝箱争抢（chests=$value）" }
+      elseif ($field -eq "chestContest") { $gaps += "未实测同批宝箱争抢（chestContest=$value）" }
+      elseif ($field -eq "treeBlocks") { $gaps += "未实测树干遮挡（treeBlocks=$value）" }
+      elseif ($field -eq "gateBlocks") { $gaps += "未实测港门力场拦截（gateBlocks=$value）" }
       elseif ($field -eq "godlike") { $gaps += "未实测触发十杀（godlike=$value），maxStreak=$((Get-M4MetricValue $Result 'maxStreak'))" }
+      elseif ($field -eq "godlikeGateIn") { $gaps += "十杀船未实测过门入港（godlikeGateIn=$value）" }
+      elseif ($field -eq "godlikeCenter") { $gaps += "十杀船未实测进入港心（godlikeCenter=$value）" }
+      elseif ($field -eq "godlikeGateOut") { $gaps += "十杀船未实测过门出港（godlikeGateOut=$value）" }
+      elseif ($field -eq "reviveAccepted") { $gaps += "未实测已受理复活（reviveAccepted=$value）" }
+      elseif ($field -eq "reviveRespawned") { $gaps += "未实测已受理复活后的复生（reviveRespawned=$value）" }
+      elseif ($field -eq "reviveRedeparted") { $gaps += "未实测复活后再次出港（reviveRedeparted=$value）" }
       elseif ($field -eq "repairs") { $gaps += "未收到受理的损管 repair（repairs=$value）" }
       elseif ($field -eq "igniteHits") { $gaps += "未实测点燃命中（igniteHits=$value，igniteTicks=$((Get-M4MetricValue $Result 'igniteTicks'))）" }
       elseif ($field -eq "ammoSelected") { $gaps += "未实测切到点燃弹药 5（ammoSelected=$value，ammoOwned=$((Get-M4MetricValue $Result 'ammoOwned'))）" }
@@ -295,6 +312,62 @@ function Get-M4OutcomeGaps {
   $maxStreak = ConvertTo-M4Number (Get-M4MetricValue $Result "maxStreak")
   if ($null -ne $godlike -and $godlike -ge 1 -and ($null -eq $maxStreak -or $maxStreak -lt 10)) {
     $gaps += "godlike=$godlike 与 maxStreak=$((Get-M4MetricValue $Result 'maxStreak')) 不一致"
+  }
+  $godlikeGateIn = ConvertTo-M4Number (Get-M4MetricValue $Result "godlikeGateIn")
+  $godlikeCenter = ConvertTo-M4Number (Get-M4MetricValue $Result "godlikeCenter")
+  $godlikeGateOut = ConvertTo-M4Number (Get-M4MetricValue $Result "godlikeGateOut")
+  if ($null -ne $godlikeGateIn -and $null -ne $godlikeCenter -and $godlikeGateIn -lt $godlikeCenter) {
+    $gaps += "十杀过门计数倒挂：gateIn=$godlikeGateIn < center=$godlikeCenter"
+  }
+  if ($null -ne $godlikeCenter -and $null -ne $godlikeGateOut -and $godlikeCenter -lt $godlikeGateOut) {
+    $gaps += "十杀过门计数倒挂：center=$godlikeCenter < gateOut=$godlikeGateOut"
+  }
+  $chests = ConvertTo-M4Number (Get-M4MetricValue $Result "chests")
+  $chestContest = ConvertTo-M4Number (Get-M4MetricValue $Result "chestContest")
+  if ($null -ne $chests -and $null -ne $chestContest -and $chestContest -gt $chests) {
+    $gaps += "同批争抢数超过宝箱领取数：chestContest=$chestContest > chests=$chests"
+  }
+  $reviveReq = ConvertTo-M4Number (Get-M4MetricValue $Result "reviveReq")
+  $reviveRejected = ConvertTo-M4Number (Get-M4MetricValue $Result "reviveRejected")
+  $reviveAccepted = ConvertTo-M4Number (Get-M4MetricValue $Result "reviveAccepted")
+  $reviveRespawned = ConvertTo-M4Number (Get-M4MetricValue $Result "reviveRespawned")
+  $reviveRedeparted = ConvertTo-M4Number (Get-M4MetricValue $Result "reviveRedeparted")
+  $respawns = ConvertTo-M4Number (Get-M4MetricValue $Result "respawns")
+  if ($null -ne $reviveReq -and $null -ne $reviveAccepted -and $null -ne $reviveRejected -and
+      ($reviveAccepted + $reviveRejected) -gt $reviveReq) {
+    $gaps += "复活回执超过请求：accepted=$reviveAccepted + rejected=$reviveRejected > req=$reviveReq"
+  }
+  if ($null -ne $reviveAccepted -and $null -ne $reviveRespawned -and $reviveRespawned -gt $reviveAccepted) {
+    $gaps += "复生数超过已受理复活：respawned=$reviveRespawned > accepted=$reviveAccepted"
+  }
+  if ($null -ne $reviveRespawned -and $null -ne $reviveRedeparted -and $reviveRedeparted -gt $reviveRespawned) {
+    $gaps += "复活后再出港数超过复生数：redeparted=$reviveRedeparted > respawned=$reviveRespawned"
+  }
+  if ($null -ne $respawns -and $null -ne $reviveRespawned -and $reviveRespawned -gt $respawns) {
+    $gaps += "已受理复活复生数超过整窗复生：respawned=$reviveRespawned > respawns=$respawns"
+  }
+  return $gaps
+}
+
+function Get-M4SegmentGaps {
+  param($Segments)
+  $gaps = @()
+  $list = @($Segments)
+  if ($list.Count -ne 60) { $gaps += "分段指标仅 $($list.Count)/60 段"; return $gaps }
+  for ($index = 0; $index -lt $list.Count; $index++) {
+    $segment = $list[$index]
+    $label = "第 $($index + 1) 段"
+    $missing = Get-M4MetricValue $segment "missing_fields"
+    if ($null -ne $missing -and @($missing).Count -gt 0) {
+      $gaps += "$label 缺业务字段 $(@($missing) -join ',')"
+    }
+    foreach ($field in $script:M4SegmentRequiredFields) {
+      $value = Get-M4MetricValue $segment $field
+      if ($null -eq $value -or "$value" -eq "") { $gaps += "$label 缺业务字段 $field" }
+      elseif (-not (Test-M4MetricNumber $segment $field 0)) { $gaps += "$label 业务字段非法 $field=$value" }
+    }
+    if (-not (Test-M4MetricNumber $segment "acceptedFires" 0 -Positive)) { $gaps += "$label 缺服务端受理开火" }
+    if (-not (Test-M4MetricNumber $segment "shipToShipHits" 0 -Positive)) { $gaps += "$label 缺舰对舰命中" }
   }
   return $gaps
 }
@@ -613,7 +686,13 @@ if ($SelfTest) {
   if ((Get-M4FormationGaps ([ordered]@{ formation = $validFormation })).Count -ne 0) {
     throw "SelfTest: 完整集结指标被误判缺失"
   }
-  $validResult = [ordered]@{ chests = "1"; godlike = "1"; repairs = "1"; igniteHits = "1"; ammoSelected = "1"; reserves = "10"; maxStreak = "12"; igniteTicks = "3"; ammoOwned = "5"; reserveBlocked = "none" }
+  $validResult = [ordered]@{
+    chests = "1"; chestContest = "1"; treeBlocks = "1"; gateBlocks = "1"
+    godlike = "1"; maxStreak = "12"; godlikeGateIn = "1"; godlikeCenter = "1"; godlikeGateOut = "1"
+    reviveReq = "5"; reviveRejected = "0"; reviveAccepted = "4"; reviveRespawned = "4"; reviveRedeparted = "2"
+    respawns = "4"; repairs = "1"; igniteHits = "1"; igniteTicks = "3"; ammoSelected = "1"; ammoOwned = "5"
+    reserves = "10"; reserveBlocked = "none"
+  }
   if ((Get-M4OutcomeGaps $validResult).Count -ne 0) { throw "SelfTest: 完整业务字段被误判缺失" }
   $badStreak = [ordered]@{}
   foreach ($entry in $validResult.GetEnumerator()) { $badStreak[$entry.Key] = $entry.Value }
@@ -621,11 +700,55 @@ if ($SelfTest) {
   if ((Get-M4OutcomeGaps $badStreak).Count -eq 0) { throw "SelfTest: godlike 与 maxStreak 不一致仍放行" }
   $missingResult = [ordered]@{ godlike = "0"; chests = "0"; repairs = "0"; igniteHits = "0"; ammoSelected = "0"; reserves = "0"; maxStreak = "0"; igniteTicks = "0"; ammoOwned = "0"; reserveBlocked = "none" }
   if ((Get-M4OutcomeGaps $missingResult).Count -lt 6) { throw "SelfTest: 缺少业务字段仍放行" }
+  foreach ($newField in $script:M4SegmentRequiredFields) {
+    $missingFieldResult = [ordered]@{}
+    foreach ($entry in $validResult.GetEnumerator()) {
+      if ($entry.Key -ne $newField) { $missingFieldResult[$entry.Key] = $entry.Value }
+    }
+    if ((Get-M4OutcomeGaps $missingFieldResult | Where-Object { $_ -match "缺少字段 $newField" }).Count -eq 0) {
+      throw "SelfTest: 整窗缺字段 $newField 仍放行"
+    }
+  }
+  foreach ($badCase in @(
+    @{ field = "godlikeGateIn"; value = "0" },
+    @{ field = "godlikeCenter"; value = "0" },
+    @{ field = "godlikeGateOut"; value = "0" },
+    @{ field = "reviveAccepted"; value = "0" },
+    @{ field = "reviveRespawned"; value = "0" },
+    @{ field = "reviveRedeparted"; value = "0" },
+    @{ field = "chestContest"; value = "0" },
+    @{ field = "treeBlocks"; value = "0" },
+    @{ field = "gateBlocks"; value = "0" },
+    @{ field = "reviveRespawned"; value = "5" },
+    @{ field = "reviveRedeparted"; value = "5" },
+    @{ field = "reviveAccepted"; value = "6" },
+    @{ field = "chestContest"; value = "2" },
+    @{ field = "godlikeGateIn"; value = "0"; expectOrder = $true }
+  )) {
+    $badResult = [ordered]@{}
+    foreach ($entry in $validResult.GetEnumerator()) { $badResult[$entry.Key] = $entry.Value }
+    $badResult[$badCase.field] = $badCase.value
+    if ((Get-M4OutcomeGaps $badResult).Count -eq 0) {
+      throw "SelfTest: 非法业务对账未被识别 $($badCase.field)=$($badCase.value)"
+    }
+  }
+  $orderBad = [ordered]@{}
+  foreach ($entry in $validResult.GetEnumerator()) { $orderBad[$entry.Key] = $entry.Value }
+  $orderBad.godlikeGateIn = "1"; $orderBad.godlikeCenter = "1"; $orderBad.godlikeGateOut = "1"
+  $orderBad.godlikeGateOut = "2"
+  if ((Get-M4OutcomeGaps $orderBad | Where-Object { $_ -match "十杀过门计数倒挂" }).Count -eq 0) {
+    throw "SelfTest: 十杀过门计数倒挂未被识别"
+  }
   $partialView = ConvertTo-M4ViewMetrics "M4_VIEW run=cli-test label=total clock=Heartbeat duration_s=1.000000"
   if ($null -eq $partialView -or @($partialView.missing_fields).Count -lt 10) {
     throw "SelfTest: 客户端指标缺字段未被识别"
   }
   $validSegment = [ordered]@{
+    acceptedFires = 1; shipToShipHits = 1
+    chestContest = 0; treeBlocks = 0; gateBlocks = 0
+    reviveAccepted = 0; reviveRespawned = 0; reviveRedeparted = 0
+    godlikeGateIn = 0; godlikeGateOut = 0; godlikeCenter = 0
+    missing_fields = @()
     server = [ordered]@{ step_samples = 10; step_p95_ms = 1; step_max_ms = 2; battle_samples = 10; battle_p95_ms = 1; battle_max_ms = 2 }
     editor = [ordered]@{ private_memory_bytes = 1024 }
     client = [ordered]@{
@@ -656,6 +779,27 @@ if ($SelfTest) {
   $validPerfGaps = @(Get-M4PerformanceGaps $validPerfReport)
   if ($validPerfGaps.Count -ne 0) {
     throw "SelfTest: 完整性能指标被误判缺失 $($validPerfGaps -join '; ')"
+  }
+  if ((Get-M4SegmentGaps $validSegments).Count -ne 0) {
+    throw "SelfTest: 完整 60 段业务字段被误判缺失"
+  }
+  $missingSegmentFields = [ordered]@{}
+  foreach ($entry in $validSegment.GetEnumerator()) {
+    if ($entry.Key -ne "chestContest") { $missingSegmentFields[$entry.Key] = $entry.Value }
+  }
+  $missingSegmentFields.missing_fields = @("chestContest")
+  $badSegments = @($missingSegmentFields) + @($validSegments[1..59])
+  if ((Get-M4SegmentGaps $badSegments | Where-Object { $_ -match "缺业务字段" }).Count -eq 0) {
+    throw "SelfTest: 分段缺业务字段仍放行"
+  }
+  if ((Get-M4SegmentGaps @($validSegments[0..58])).Count -eq 0) {
+    throw "SelfTest: 59/60 段仍放行"
+  }
+  $zeroFireSegment = [ordered]@{}
+  foreach ($entry in $validSegment.GetEnumerator()) { $zeroFireSegment[$entry.Key] = $entry.Value }
+  $zeroFireSegment.acceptedFires = 0
+  if ((Get-M4SegmentGaps (@($zeroFireSegment) + @($validSegments[1..59]))).Count -eq 0) {
+    throw "SelfTest: 分段无受理开火仍放行"
   }
   $validSegment.client.missing_fields = @("avg_fps")
   $missingPerfGaps = @(Get-M4PerformanceGaps $validPerfReport)
@@ -1656,6 +1800,16 @@ function Save-M4Segment {
     bottles = [int]$seg.bottles
     kills = [int]$seg.kills
     godlike = [int]$seg.godlike
+    chestContest = [int]$seg.chestContest
+    treeBlocks = [int]$seg.treeBlocks
+    gateBlocks = [int]$seg.gateBlocks
+    reviveAccepted = [int]$seg.reviveAccepted
+    reviveRespawned = [int]$seg.reviveRespawned
+    reviveRedeparted = [int]$seg.reviveRedeparted
+    godlikeGateIn = [int]$seg.godlikeGateIn
+    godlikeGateOut = [int]$seg.godlikeGateOut
+    godlikeCenter = [int]$seg.godlikeCenter
+    missing_fields = @($script:M4SegmentRequiredFields | Where-Object { -not $seg.ContainsKey($_) })
     gateEntries = [int]$seg.gateIn
     gateExits = [int]$seg.gateOut
     purchaseRequests = [int]$seg.purchaseReq
@@ -1695,6 +1849,28 @@ function Save-M4Segment {
   $script:report.segments += $obj
   Save-Report
   return $obj
+}
+
+function Resolve-M4SessionLog([string]$LogPath, [string]$Session) {
+  if (-not (Test-Path -LiteralPath "$LogPath.old")) { return $LogPath }
+  $stamp = '(?m)^\[\d\d:\d\d:\d\d\.\d{3}\] '
+  $id = [regex]::Escape($Session) + '\r?$'
+  $start = $stamp + '\[info/editor\] playtest start, id=' + $id
+  $current = Get-Content -LiteralPath $LogPath -Raw -Encoding utf8
+  if ($current -cmatch $start) { return $LogPath }
+  $previous = Get-Content -LiteralPath "$LogPath.old" -Raw -Encoding utf8
+  $match = [regex]::Match($previous, $start)
+  if (-not $match.Success) { return $LogPath }
+  $text = $previous.Substring($match.Index) + $current
+  $stop = [regex]::Match($text, $stamp + '\[info/client\] playtest stop, id=' + $id)
+  if ($stop.Success) { $text = $text.Substring(0, $stop.Index + $stop.Length) }
+  if (-not $text.EndsWith("`n")) { $text = $text.TrimEnd() + "`r`n" }
+  if ([regex]::Matches($text, $stamp + '\[info/editor\] playtest start, id=').Count -ne 1) {
+    return $LogPath
+  }
+  $combined = Join-Path $OutDir "play-session-rotated.log"
+  [IO.File]::WriteAllText($combined, $text, [Text.UTF8Encoding]::new($false))
+  return $combined
 }
 
 function Save-M4PlayLog([string]$LogPath) {
@@ -2124,13 +2300,17 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
       Invoke-CliJson -CliArgs @("play", "stop", "--wait-idle") | Out-Null
       $idle = Wait-EditorState -Target "idle" -TimeoutSec 90
       $playStopped = $true
-      $logPath = [string]$stNow.log_file
-      Confirm-PlaytestExit $idle $logPath
+      $logPath = Resolve-M4SessionLog ([string]$stNow.log_file) ([string]$script:report.play_session)
+      $script:report.resolved_log_file = $logPath
       try {
-        Save-M4PlayLog $logPath
-      } catch {
-        $script:report.log_error = [string]$_
-        Write-Warning "[M4] 日志归档失败 $_"
+        Confirm-PlaytestExit $idle $logPath
+      } finally {
+        try {
+          Save-M4PlayLog $logPath
+        } catch {
+          $script:report.log_error = [string]$_
+          Write-Warning "[M4] 日志归档失败 $_"
+        }
       }
     }
   }
@@ -2164,10 +2344,14 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
         Invoke-CliJson -CliArgs @("play", "stop", "--wait-idle") | Out-Null
         $idle = Wait-EditorState -Target "idle" -TimeoutSec 90
         $playStopped = $true
-        $logPath = [string]$stNow.log_file
-        Confirm-PlaytestExit $idle $logPath
-        if ($serverProbeLoaded) {
-          try { Save-M4PlayLog $logPath } catch { $script:report.log_error = [string]$_ }
+        $logPath = Resolve-M4SessionLog ([string]$stNow.log_file) ([string]$script:report.play_session)
+        $script:report.resolved_log_file = $logPath
+        try {
+          Confirm-PlaytestExit $idle $logPath
+        } finally {
+          if ($serverProbeLoaded) {
+            try { Save-M4PlayLog $logPath } catch { $script:report.log_error = [string]$_ }
+          }
         }
       }
     } catch {
@@ -2252,6 +2436,7 @@ $expectedShots = Get-M4ShotPlan $script:report.anchors
 $shotBad = @($script:report.screenshots | Where-Object { -not $_.evidence_valid })
 $shotGaps = @(Get-M4ShotGaps $script:report.screenshots $expectedShots)
 $perfGaps = @(Get-M4PerformanceGaps $script:report)
+$segmentGaps = @(Get-M4SegmentGaps $segments)
 $formationGaps = @(Get-M4FormationGaps $script:report)
 $outcomeGaps = @(Get-M4OutcomeGaps $result)
 $codeReviewGaps = @(Get-M4CodeReviewGaps $script:report.code_review)
@@ -2268,7 +2453,7 @@ $logOk = $script:report.logs -and $script:report.logs.complete -eq $true -and
 $resultOk = $result -and $result.cleaned -eq "true" -and $result.state -eq "completed_pass" -and
   $result.allSegmentsFireHit -eq "true"
 $rosterOk = $rosterSummary -and $rosterSummary.total -eq 100 -and $rosterSummary.operated_and_fired_once -eq 100
-$segmentsOk = ($segOk -eq 60 -and $segments.Count -eq 60)
+$segmentsOk = ($segOk -eq 60 -and $segments.Count -eq 60 -and $segmentGaps.Count -eq 0)
 $reviewOk = ($codeReviewGaps.Count -eq 0)
 $restoreOk = ($restoreGaps.Count -eq 0)
 $cameraRestoreOk = $script:report.camera_restore -and $script:report.camera_restore.ok -eq $true
@@ -2281,6 +2466,7 @@ if (-not $rosterOk) { $gaps += "100 名机器人并非每人均有 oper+accepted
 $gaps += @($formationGaps)
 $gaps += @($outcomeGaps)
 $gaps += @($perfGaps)
+$gaps += @($segmentGaps)
 $gaps += @($shotGaps)
 $gaps += @($codeReviewGaps)
 $gaps += @($restoreGaps)

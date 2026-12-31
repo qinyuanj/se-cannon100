@@ -884,4 +884,144 @@ describe("tools/e2e/m4_soak600_probe", function()
     local park = boat.park
     assert.is_true(math.sqrt((current.x - park.x) ^ 2 + (current.z - park.z) ^ 2) <= 1.5 + 1e-6)
   end)
+
+  it("港门试射按真实射位距离选船：南港近门泊位优先于西港远端", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local southHarbor
+    for _, harbor in ipairs(scene.harbors) do
+      if harbor.id == "harbor_south" then southHarbor = harbor end
+    end
+    assert.is_not_nil(southHarbor)
+    local gate
+    for _, item in ipairs(southHarbor.gates) do
+      if item.name == "harbor_south_gate_1" then gate = item end
+    end
+    assert.is_not_nil(gate)
+    local gx, gz = (gate.a.x + gate.b.x) / 2, (gate.a.z + gate.b.z) / 2
+    local ox, oz = gx - southHarbor.center.x, gz - southHarbor.center.z
+    local length = math.sqrt(ox * ox + oz * oz)
+    ox, oz = ox / length, oz / length
+    local descriptor = { name = gate.name, x = gx, z = gz, ox = ox, oz = oz }
+    local nearScore = planner.gate_scenario_score({ x = -54, z = -132 }, descriptor)
+    local farScore = planner.gate_scenario_score({ x = -132, z = 6 }, descriptor)
+    assert.is_true(nearScore < 40, "near_gate_score=" .. tostring(nearScore))
+    assert.is_true(farScore > nearScore + 100, "far_gate_score=" .. tostring(farScore))
+    assert.are.equal(1000, planner.gate_scenario_score({ x = 0, z = 0 }, nil))
+  end)
+
+  it("十杀对局射位在安静海域且炮击可达，受击船在港内经闸门驶出、外海直达对局点", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local ace, victim = planner.GODLIKE_DUEL_ACE, planner.GODLIKE_DUEL_VICTIM
+    assert.is_not_nil(ace)
+    assert.is_not_nil(victim)
+    assert.is_false(geometry.in_harbor(scene, { x = ace.x, y = 0, z = ace.z }))
+    assert.is_false(geometry.in_harbor(scene, { x = victim.x, y = 0, z = victim.z }))
+    local dx, dz = ace.x - victim.x, ace.z - victim.z
+    local gap = math.sqrt(dx * dx + dz * dz)
+    assert.is_true(gap >= 8 and gap <= 20, "duel_gap=" .. tostring(gap))
+    local layout = planner.new_layout()
+    local nearest = math.huge
+    for _, harborId in ipairs(HARBOR_IDS) do
+      for _, slot in ipairs(layout[harborId].free) do
+        local ddx, ddz = slot.park.x - victim.x, slot.park.z - victim.z
+        nearest = math.min(nearest, math.sqrt(ddx * ddx + ddz * ddz))
+      end
+    end
+    assert.is_true(nearest > 60, "duel_park_distance=" .. tostring(nearest))
+    local ship = shipStats.resolve({ growth = fullGrowth() })
+    local preview = assert(ballistics.project(ship, {
+      position = { x = ace.x, y = 0, z = ace.z }, headingDeg = 0,
+    }, { weapon = "cannon", aimMode = "drag", target = { x = victim.x, y = 0, z = victim.z } }, 0))
+    assert.is_true(preview.requestedDistance <= preview.range, "duel_preview_range")
+
+    local fleet = makeFleet(planner)
+    local boat = fleet:spawn(1, "harbor_east", 0)
+    boat.duelRole = "victim"
+    local current = fleet.controller.shipsByAccount[boat.key].position
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    planner.ensure_route(boat, current, fleet.now, 1)
+    assert.are.equal(3, #boat.routes)
+    assert.are.equal(victim.x, boat.routes[3].x)
+    assert.are.equal(victim.z, boat.routes[3].z)
+    local deadline = fleet.now + 120
+    while geometry.in_harbor(scene, fleet.controller.shipsByAccount[boat.key].position)
+      and fleet.now < deadline do
+      fleet:step(DT)
+    end
+    assert.is_false(geometry.in_harbor(scene, fleet.controller.shipsByAccount[boat.key].position))
+    local outside = fleet.controller.shipsByAccount[boat.key].position
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    planner.ensure_route(boat, outside, fleet.now, 1)
+    assert.are.equal(1, #boat.routes)
+    assert.are.equal(victim.x, boat.routes[1].x)
+    assert.are.equal(victim.z, boat.routes[1].z)
+    boat.godlikeTransit = "in"
+    boat.targetKey, boat.routes, boat.arrived = nil, nil, false
+    planner.ensure_route(boat, outside, fleet.now, 1)
+    assert.are.equal(6, #boat.routes)
+    assert.are.equal(boat.slot.park.x, boat.routes[1].x)
+    assert.are.equal(boat.slot.park.z, boat.routes[1].z)
+  end)
+
+  it("十杀对局取东港北侧同门泊位，去程与复活出港航线均不穿越港界", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local harbor
+    for _, item in ipairs(scene.harbors) do
+      if item.id == "harbor_east" then harbor = item end
+    end
+    assert.is_not_nil(harbor)
+    local slots = {}
+    local layout = planner.new_layout()
+    for _, slot in ipairs(layout.harbor_east.free) do
+      if slot.gateIndex == 1 and slot.park.z > 0 then slots[#slots + 1] = slot end
+    end
+    table.sort(slots, function(first, second)
+      local firstZ, secondZ = math.abs(first.park.z), math.abs(second.park.z)
+      if firstZ ~= secondZ then return firstZ < secondZ end
+      return tostring(first.key) < tostring(second.key)
+    end)
+    assert.is_true(#slots >= 2)
+    local aceSlot, victimSlot = slots[1], slots[2]
+    assert.are.equal(6, aceSlot.park.z)
+    assert.are.equal(18, victimSlot.park.z)
+    local function boundaryGap(x, z)
+      local best = math.huge
+      for index = 1, #harbor.boundary do
+        local a = harbor.boundary[index]
+        local b = harbor.boundary[index % #harbor.boundary + 1]
+        local gap = math.sqrt(seaMap.point_segment_distance_squared(x, z, a.x, a.z, b.x, b.z))
+        if gap < best then best = gap end
+      end
+      return best
+    end
+    local function assertClear(name, from, to)
+      for step = 0, 200 do
+        local ratio = step / 200
+        local x = from.x + (to.x - from.x) * ratio
+        local z = from.z + (to.z - from.z) * ratio
+        assert.is_false(geometry.in_harbor(scene, { x = x, y = 0, z = z }),
+          name .. "_inside@" .. tostring(ratio))
+        assert.is_true(boundaryGap(x, z) >= 4,
+          name .. "_clearance@" .. tostring(boundaryGap(x, z)))
+      end
+    end
+    local aceTarget, victimTarget = planner.GODLIKE_DUEL_ACE, planner.GODLIKE_DUEL_VICTIM
+    assert.are.equal(1, #planner.duel_route(aceSlot, aceTarget))
+    assert.are.equal(1, #planner.duel_route(victimSlot, victimTarget))
+    assertClear("ace_park", aceSlot.park, aceTarget)
+    assertClear("victim_park", victimSlot.park, victimTarget)
+    assertClear("ace_exit", aceSlot.gateExit, aceTarget)
+    assertClear("victim_exit", victimSlot.gateExit, victimTarget)
+    local southSlot = { gateIndex = 2, gateExit = { x = 161.0147, z = -26.4853 } }
+    local southRoutes = planner.duel_route(southSlot, victimTarget)
+    assert.are.equal(3, #southRoutes)
+    local from = southSlot.gateExit
+    for _, point in ipairs(southRoutes) do
+      assertClear("south_detour", from, point)
+      from = point
+    end
+  end)
 end)

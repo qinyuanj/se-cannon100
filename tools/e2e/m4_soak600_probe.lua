@@ -87,8 +87,17 @@ local GATE_PROBE_STAND_METERS = 12
 local HUNTER_CIRCLE_CENTER = { x = 0, z = 118 }
 local HUNTER_CIRCLE_RADIUS = 8
 local HUNTER_KEEPALIVE = 0.1
-local SCENARIO_STAGE_TIMEOUT = 60
+local SCENARIO_STAGE_TIMEOUT = 90
 local TREE_OCCLUSION_ANCHOR = { x = -10, z = -20 }
+-- 十杀对局放在东港外东北侧的安静海域：距最近泊位 69m 以上（超出 60m 鱼雷自瞄范围），
+-- 距东港闸门约 73m；甲为进攻船（保持自瞄+副炮补射），乙为受击船（通过正式权益账本关自瞄）。
+-- 两船均取东港 1 号门北侧泊位，去程与复活出港航线都留在八角港界外侧，不擦固定岩岸。
+local GODLIKE_DUEL = {
+  ACE = { x = 225, z = 74 },
+  VICTIM = { x = 225, z = 60 },
+  START_DELAY = 2,
+  MIN_ELAPSED = 3,
+}
 
 local scene = seaMap.get_scene()
 local sea = scene.sea
@@ -143,6 +152,8 @@ local plan = {
   MELEE_ROW_Z = MELEE_ROW_Z,
   MELEE_ROW_COUNT = MELEE_ROW_COUNT,
   CHEST_CONTEST_SLOTS = CHEST_CONTEST_SLOTS,
+  GODLIKE_DUEL_ACE = GODLIKE_DUEL.ACE,
+  GODLIKE_DUEL_VICTIM = GODLIKE_DUEL.VICTIM,
 }
 
 local function insert_sorted_free(freeList, slot)
@@ -321,6 +332,30 @@ function plan.gate_probe_pose(ship, harbor, descriptor, at)
   pose.harborId = harbor and harbor.id
   pose.gateName = descriptor.name
   return pose
+end
+
+function plan.gate_scenario_score(park, descriptor)
+  if type(park) ~= "table" or type(descriptor) ~= "table" then return 1000 end
+  local gx = tonumber(descriptor.x) or 0
+  local gz = tonumber(descriptor.z) or 0
+  local ox = tonumber(descriptor.ox) or 0
+  local oz = tonumber(descriptor.oz) or 0
+  local standX = gx + ox * GATE_PROBE_STAND_METERS
+  local standZ = gz + oz * GATE_PROBE_STAND_METERS
+  local dx, dz = park.x - standX, park.z - standZ
+  return math.sqrt(dx * dx + dz * dz)
+end
+
+function plan.duel_route(slot, target)
+  if type(target) ~= "table" then return {} end
+  if type(slot) == "table" and slot.gateIndex == 2 then
+    return {
+      { x = 185, z = -48 },
+      { x = 240, z = -24 },
+      { x = target.x, z = target.z },
+    }
+  end
+  return { { x = target.x, z = target.z } }
 end
 
 function plan.hunt_target(sceneArg, ship, pose, candidates, selfKey, at)
@@ -504,6 +539,37 @@ function plan.ensure_route(boat, position, at, phaseIdx)
     boat.arrived = false
     boat.meleeMoving = false
     boat.arriveTolerance = nil
+    boat.waypointTolerance = nil
+    boat.refresh = at
+    return
+  end
+  if boat.duelRole then
+    local target = boat.duelRole == "ace" and GODLIKE_DUEL.ACE or GODLIKE_DUEL.VICTIM
+    local inHarbor = fleetGeometry.in_harbor(scene, position)
+    if inHarbor then
+      local desiredKey = "duel_out:" .. tostring(slot.key)
+      if boat.targetKey == desiredKey and boat.routes then return end
+      boat.targetKey = desiredKey
+      local afterExit = plan.duel_route(slot, target)
+      boat.routes = { slot.gate, slot.gateExit }
+      for _, point in ipairs(afterExit) do boat.routes[#boat.routes + 1] = point end
+      boat.wp = 1
+      boat.arrived = false
+      boat.meleeMoving = false
+      boat.arriveTolerance = FINAL_TOLERANCE
+      boat.waypointTolerance = WAYPOINT_TOLERANCE
+      boat.refresh = at
+      return
+    end
+    release_gate_lock(boat)
+    local desiredKey = "duel:" .. tostring(boat.duelRole)
+    if boat.targetKey == desiredKey and boat.routes then return end
+    boat.targetKey = desiredKey
+    boat.routes = plan.duel_route(slot, target)
+    boat.wp = 1
+    boat.arrived = false
+    boat.meleeMoving = true
+    boat.arriveTolerance = FINAL_TOLERANCE
     boat.waypointTolerance = nil
     boat.refresh = at
     return
@@ -709,7 +775,7 @@ local function ensure_seg(index)
       igniteHits = 0, igniteTicks = 0, chests = 0, bottles = 0, kills = 0, godlike = 0,
       chestContest = 0, treeBlocks = 0, gateBlocks = 0,
       reviveAccepted = 0, reviveRespawned = 0, reviveRedeparted = 0,
-      godlikeGateIn = 0, godlikeGateOut = 0,
+      godlikeGateIn = 0, godlikeGateOut = 0, godlikeCenter = 0,
       gateEntries = 0, gateExits = 0, purchaseRequests = 0, selectRequests = 0,
     }
     segExtra[index] = seg
@@ -1181,11 +1247,26 @@ local function validate_role(role, at)
   end
 end
 
+local function gate_probe_descriptor()
+  local info = harborInfo.harbor_south
+  if not info then return nil, nil end
+  local descriptor
+  for _, gate in ipairs(info.inner or {}) do
+    if gate.name == "harbor_south_gate_1" then
+      descriptor = gate
+      break
+    end
+  end
+  if not descriptor then descriptor = (info.inner and info.inner[1]) or (info.outer and info.outer[1]) end
+  if not descriptor then return nil, nil end
+  return info, descriptor
+end
+
 local function select_scenario_boat(roleName)
   local best, bestScore
   for _, boat in ipairs(batch.mainBoats) do
     if not boat.hunterMode and not boat.scenarioRole and not boat.firingPose
-      and not boat.godlikeTransit and boat.slot then
+      and not boat.godlikeTransit and not boat.duelRole and not boat.reserve and boat.slot then
       local session = session_for_boat(boat)
       if session and not fleetGeometry.in_harbor(scene, session.shipPosition) then
         local harborId = boat.harborId
@@ -1196,10 +1277,8 @@ local function select_scenario_boat(roleName)
           elseif harborId == "harbor_west" or harborId == "harbor_east" then score = 30 + math.abs(park.x) * 0.02
           else score = 80 + math.abs(park.x) * 0.02 end
         elseif roleName == "gate" then
-          if harborId == "harbor_west" then score = math.abs(park.z) * 0.02
-          elseif harborId == "harbor_south" and park.x < -30 then score = 15 + math.abs(park.x + 54) * 0.02
-          elseif harborId == "harbor_south" then score = 95 + math.abs(park.x) * 0.02
-          else score = 70 + math.abs(park.x) * 0.02 end
+          local _, descriptor = gate_probe_descriptor()
+          score = plan.gate_scenario_score(park, descriptor)
         else
           local wantX = roleName == "chest1" and CHEST_CONTEST_SLOTS[1].x or CHEST_CONTEST_SLOTS[2].x
           if harborId == "harbor_south" then score = math.abs(park.x - wantX) * 0.05
@@ -1218,21 +1297,6 @@ local function select_scenario_boat(roleName)
   end
   if not best then return nil end
   return best, reg.sessionsByAccount[best.key]
-end
-
-local function gate_probe_descriptor()
-  local info = harborInfo.harbor_south
-  if not info then return nil, nil end
-  local descriptor
-  for _, gate in ipairs(info.inner or {}) do
-    if gate.name == "harbor_south_gate_1" then
-      descriptor = gate
-      break
-    end
-  end
-  if not descriptor then descriptor = (info.inner and info.inner[1]) or (info.outer and info.outer[1]) end
-  if not descriptor then return nil, nil end
-  return info, descriptor
 end
 
 local function assign_scenario_role(roleName, role, at, poseBuilder)
@@ -1288,7 +1352,7 @@ local function select_hunter(at)
   local best, bestScore
   for _, boat in ipairs(batch.mainBoats) do
     if not boat.hunterMode and not boat.scenarioRole and not boat.firingPose
-      and not boat.godlikeTransit and boat.slot then
+      and not boat.godlikeTransit and not boat.duelRole and not boat.reserve and boat.slot then
       local session = session_for_boat(boat)
       if session and not fleetGeometry.in_harbor(scene, session.shipPosition) then
         local park = boat.park or session.shipPosition
@@ -1313,7 +1377,109 @@ local function select_hunter(at)
   return best
 end
 
+local function ensure_duel()
+  if batch.duel then return batch.duel end
+  batch.duel = {
+    state = "selecting", ace = nil, victim = nil, aimDisabled = false, reason = "none",
+  }
+  return batch.duel
+end
+
+local function set_duel_auto_aim(session, enabled, at, tag)
+  local ledger = main.entitlementLedger
+  if not ledger or type(ledger.set_auto_aim_enabled) ~= "function" then return false, "no_ledger" end
+  local opId = string.format("%s:m4duel:%s:%s", tostring(session.voyageId or "voy"), tag, enabled and "on" or "off")
+  local res = ledger:set_auto_aim_enabled({
+    accountKey = session.accountKey, entryId = session.entryId,
+    enabled = enabled == true, opId = opId, nowSeconds = at,
+  })
+  if not res or not res.ok then return false, tostring(res and res.reason or "toggle_failed") end
+  local data = res.sessionProfileData or (res.profile and schema.to_session_profile_data(res.profile))
+  if type(data) ~= "table" or type(data.entitlements) ~= "table" then return false, "missing_profile" end
+  registry.update_progress_and_entitlements(reg, session.accountKey, data.confirmedProgress, data.entitlements)
+  return true, "ok"
+end
+
+local function pick_duel_pair()
+  local candidates = {}
+  for _, boat in ipairs(batch.mainBoats) do
+    if not boat.reserve and not boat.hunterMode and not boat.scenarioRole and not boat.firingPose
+      and not boat.godlikeTransit and not boat.duelRole and boat.harborId == "harbor_east"
+      and boat.park and boat.slot and boat.slot.gateIndex == 1 and boat.park.z > 0 then
+      local session = session_for_boat(boat)
+      if session then candidates[#candidates + 1] = boat end
+    end
+  end
+  table.sort(candidates, function(first, second)
+    local firstZ, secondZ = math.abs(first.park.z), math.abs(second.park.z)
+    if firstZ ~= secondZ then return firstZ < secondZ end
+    return tostring(first.key) < tostring(second.key)
+  end)
+  if #candidates < 2 then return nil, nil end
+  return candidates[1], candidates[2]
+end
+
+local function update_godlike_duel(at)
+  local duel = ensure_duel()
+  if duel.state == "done" then return end
+  local duelElapsed = windowStart and math.max(0, at - windowStart) or (at - started)
+  if duel.state == "selecting" then
+    if at - started < GODLIKE_DUEL.START_DELAY then return end
+    local ace, victim = pick_duel_pair()
+    if not ace or not victim then return end
+    ace.duelRole = "ace"
+    victim.duelRole = "victim"
+    duel.ace, duel.victim = ace, victim
+    duel.state = "arming"
+    duel.reason = "arming"
+    print(string.format("M4_SOAK DUEL select run=%s ace=%s victim=%s elapsed=%.3f",
+      runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), duelElapsed))
+    return
+  end
+  local ace, victim = duel.ace, duel.victim
+  if not ace or not victim then return end
+  if duel.state == "arming" then
+    local aceEntry, victimEntry = perBot[ace.key], perBot[victim.key]
+    if at - started >= GODLIKE_DUEL.MIN_ELAPSED
+      and (aceEntry and (aceEntry.fires or 0) >= 1)
+      and (victimEntry and (victimEntry.fires or 0) >= 1) then
+      local victimSession = reg.sessionsByAccount[victim.key]
+      if not victimSession then return end
+      local ok, reason = set_duel_auto_aim(victimSession, false, at, "off")
+      if ok then
+        duel.aimDisabled = true
+        duel.state = "running"
+        duel.reason = "running"
+        print(string.format("M4_SOAK DUEL start run=%s ace=%s victim=%s elapsed=%.3f",
+          runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), duelElapsed))
+      else
+        duel.reason = "aim_off_" .. tostring(reason)
+      end
+    end
+    return
+  end
+  if duel.state == "running" and ace.godlikeTransitDone then
+    local victimSession = reg.sessionsByAccount[victim.key]
+    if victimSession and duel.aimDisabled then
+      local ok, reason = set_duel_auto_aim(victimSession, true, at, "on")
+      if ok then duel.aimDisabled = false
+      else duel.reason = "aim_on_" .. tostring(reason) end
+    end
+    ace.duelRole = nil
+    victim.duelRole = nil
+    if ace.routes then ace.targetKey, ace.routes, ace.arrived = nil, nil, false end
+    if victim.routes then victim.targetKey, victim.routes, victim.arrived = nil, nil, false end
+    duel.aceKills = streaks[ace.key] or 0
+    duel.state = "done"
+    if duel.reason == "running" then duel.reason = "done" end
+    print(string.format("M4_SOAK DUEL done run=%s ace=%s victim=%s godlike=%d gateIn=%d center=%d gateOut=%d elapsed=%.3f",
+      runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), stats.godlikeEvents,
+      stats.godlikeGateIn, stats.godlikeCenter, stats.godlikeGateOut, duelElapsed))
+  end
+end
+
 local function prepare_scenarios(at)
+  update_godlike_duel(at)
   local sc = ensure_scenario(at)
   if not batch.hunter then select_hunter(at) end
   validate_role(sc.tree, at)
@@ -1342,15 +1508,24 @@ local function prepare_scenarios(at)
       if not sc.tree.done and not sc.tree.abandoned then
         sc.tree.abandoned = true
         sc.tree.state = "abandoned"
+        print(string.format("M4_SOAK SCENARIO run=%s role=tree state=abandoned elapsed=%.3f",
+          runtime.banner.runId, elapsed))
         if sc.tree.boat then detach_role_boat(sc.tree, at) end
       end
       if not sc.gate.done and not sc.gate.abandoned then
         sc.gate.abandoned = true
         sc.gate.state = "abandoned"
+        print(string.format("M4_SOAK SCENARIO run=%s role=gate state=abandoned elapsed=%.3f attempts=%d reason=%s",
+          runtime.banner.runId, elapsed, sc.gate.attempts or 0,
+          token(sc.gate.lastReason or sc.gate.lastResult or "none")))
         if sc.gate.boat then detach_role_boat(sc.gate, at) end
       end
       sc.chest.started = true
       sc.chest.startedAt = at
+      if not (sc.tree.done and sc.gate.done) then
+        print(string.format("M4_SOAK SCENARIO run=%s role=chest state=started elapsed=%.3f tree=%s gate=%s",
+          runtime.banner.runId, elapsed, token(sc.tree.state), token(sc.gate.state)))
+      end
     end
   end
   if sc.chest.started and not sc.chest.done then
@@ -1501,7 +1676,7 @@ local function hunt_candidates(selfKey)
   local list = {}
   for _, boat in ipairs(batch.mainBoats) do
     if boat.key ~= selfKey and not boat.scenarioRole and not boat.godlikeTransit
-      and not boat.dead and not boat.deathId then
+      and not boat.duelRole and not boat.dead and not boat.deathId then
       local session = reg.sessionsByAccount[boat.key]
       if session and session.shipPosition and session.combat then
         list[#list + 1] = {
@@ -1520,7 +1695,7 @@ local function chase_goal_for(selfKey, position, at)
   local best, bestScore
   for _, boat in ipairs(batch.mainBoats) do
     if boat.key ~= selfKey and not boat.scenarioRole and not boat.godlikeTransit
-      and not boat.dead and not boat.deathId then
+      and not boat.duelRole and not boat.dead and not boat.deathId then
       local session = reg.sessionsByAccount[boat.key]
       local state = session and session.combat
       if session and session.shipPosition and state and not state.death and not combat.is_sunk(state)
@@ -1858,7 +2033,7 @@ local function drive_boat(boat, session, at, phaseIdx)
     mark_revive_respawn(boat, deathId, at)
   end
   if not combat.needs_first_choice(state) then
-    if phaseIdx >= 3 or (boat.hunterMode and not boat.godlikeTransit) then
+    if boat.duelRole ~= "victim" and (phaseIdx >= 3 or (boat.hunterMode and not boat.godlikeTransit)) then
       try_repair(boat, session, at)
     end
     if phaseIdx >= 3 then
@@ -2023,7 +2198,7 @@ local function tick(at)
         runtime.banner.runId, nextPhase, PHASE_NAMES[nextPhase], elapsed))
       if nextPhase == 2 then
         local marked = plan.mark_melee_row(batch.mainBoats, function(b)
-          if b.hunterMode or b.scenarioRole or b.firingPose or b.godlikeTransit then return false end
+          if b.hunterMode or b.scenarioRole or b.firingPose or b.godlikeTransit or b.duelRole then return false end
           local s = reg.sessionsByAccount[b.key]
           return not b.dead and s and s.combat and not combat.is_sunk(s.combat)
         end)
@@ -2081,6 +2256,7 @@ local function handle_sunk(record, at)
     if attackerBoat and batch and not attackerBoat.reserve
       and not attackerBoat.scenarioRole and not attackerBoat.firingPose
       and not attackerBoat.godlikeTransit and not attackerBoat.godlikeTransitDone
+      and not attackerBoat.duelRole
       and streak >= 6 and attackerBoat ~= batch.hunter then
       local current = batch.hunter
       if not current or not current.hunterMode or (streaks[current.key] or 0) < streak then
@@ -2132,6 +2308,8 @@ local function handle_scenario_impact(impact, at)
       role.progress = progress
       stats.treeBlocks = stats.treeBlocks + 1
       bump("treeBlocks", 1, at)
+      print(string.format("M4_SOAK SCENARIO run=%s role=tree state=done obstacle=%s progress=%.3f",
+        runtime.banner.runId, tostring(role.obstacle), progress))
       detach_role_boat(role, at)
       return
     end
@@ -2144,6 +2322,8 @@ local function handle_scenario_impact(impact, at)
       role.progress = progress
       stats.gateBlocks = stats.gateBlocks + 1
       bump("gateBlocks", 1, at)
+      print(string.format("M4_SOAK SCENARIO run=%s role=gate state=done obstacle=%s progress=%.3f",
+        runtime.banner.runId, tostring(role.obstacle), progress))
       detach_role_boat(role, at)
       return
     end
@@ -2401,6 +2581,8 @@ local function read_sample()
   local scenario = batch and batch.scenario
   local treeRole = scenario and scenario.tree
   local gateRole = scenario and scenario.gate
+  local chestRole = scenario and scenario.chest
+  local duel = batch and batch.duel
   local fields = {
     "M4_SOAK", "run=" .. runtime.banner.runId,
     "phase=" .. tostring(batch and batch.phase or "idle"),
@@ -2471,6 +2653,20 @@ local function read_sample()
     "godlikeCenter=" .. tostring(stats.godlikeCenter),
     "hunterShots=" .. tostring(stats.hunterShots),
     "hunterKills=" .. tostring(stats.hunterKills),
+    "duelState=" .. token(duel and duel.state or "none"),
+    "duelReason=" .. token(duel and duel.reason or "none"),
+    "duelAce=" .. token(duel and duel.ace and duel.ace.botId or "none"),
+    "duelVictim=" .. token(duel and duel.victim and duel.victim.botId or "none"),
+    "duelAceStreak=" .. tostring(duel and duel.ace and (streaks[duel.ace.key] or 0) or 0),
+    "duelAceKills=" .. tostring(duel and duel.aceKills or 0),
+    "treeState=" .. token(treeRole and treeRole.state or "none"),
+    "treeAttempts=" .. tostring(treeRole and treeRole.attempts or 0),
+    "treeResult=" .. token(treeRole and (treeRole.lastReason or treeRole.lastResult) or "none"),
+    "gateState=" .. token(gateRole and gateRole.state or "none"),
+    "gateAttempts=" .. tostring(gateRole and gateRole.attempts or 0),
+    "gateResult=" .. token(gateRole and (gateRole.lastReason or gateRole.lastResult) or "none"),
+    "chestState=" .. token(chestRole and (chestRole.done and "done" or (chestRole.started and "started" or "pending")) or "none"),
+    "chestAttempts=" .. tostring(chestRole and chestRole.attempts or 0),
   }
   local line = table.concat(fields, " ")
   if cleaned then
@@ -2633,6 +2829,7 @@ function probe.segment(index)
     "reviveRedeparted=" .. tostring(extra.reviveRedeparted or 0),
     "godlikeGateIn=" .. tostring(extra.godlikeGateIn or 0),
     "godlikeGateOut=" .. tostring(extra.godlikeGateOut or 0),
+    "godlikeCenter=" .. tostring(extra.godlikeCenter or 0),
   }
   return table.concat(fields, " ")
 end
