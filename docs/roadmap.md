@@ -33,7 +33,9 @@
 
 ## M0 首次联调
 
-2026 年 12 月 25 日开工基线显示目标图有 2 个 `SpawnLocationUnit` 且各 `Capacity=1`，本地 `campspawn.max_player_count=2`、`desc.min_play_num_new=1`，单实例玩家上限待在「规则设置」现场核实。目标图导出表尚缺两件样品 `auto_aim`（20 金豆永久自瞄）与 `diamond_100`（100 乐园币得 100 钻石，永久限购 5 次）的绑定。平台规则参考[玩法规则](https://ugc.163.com/manual/se/rules/rules.html#基础规则)、[匹配大厅说明](https://ugc.163.com/manual/se/sefaq/match_hall.html#调试和确认效果)、[出生点容量](../EggyAPI.lua#L8720)与[试玩判断](../EggyAPI.lua#L5355)。
+2026 年 12 月 25 日开工基线显示目标图有 2 个 `SpawnLocationUnit` 且各 `Capacity=1`，本地 `campspawn.max_player_count=2`、`desc.min_play_num_new=1`。目标图导出表尚缺两件样品 `auto_aim`（20 金豆永久自瞄）与 `diamond_100`（100 乐园币得 100 钻石，永久限购 5 次）的绑定。平台规则参考[玩法规则](https://ugc.163.com/manual/se/rules/rules.html#基础规则)、[匹配大厅说明](https://ugc.163.com/manual/se/sefaq/match_hall.html#调试和确认效果)、[出生点容量](../EggyAPI.lua#L8720)与[试玩判断](../EggyAPI.lua#L5355)。
+
+**[#134](https://github.com/qinyuanj/se-cannon100/issues/134) 配置核验进展（2026-12-31）。** 已将目标图两处出生点 `Capacity` 由 `1/1` 调整为 `50/50` 并保存重开。重开后落盘回读 `campspawn.max_player_count=100`、两处 `capacity=50/50`、`desc.min_play_num_new=1`；重开后正常入口启动日志为 `spawn_points=2 total_capacity=100`。现场只修改出生点容量，保存后 `max_player_count` 由 `2` 更新为 `100`，与两处容量合计一致；实际采用出生点容量字段而非规则面板字段，也没有拍到可视的属性数值截图。**双真人验收未完成**：约 5 分钟定向联机剧本中的同房互见、互击沉后五榜与广播一致、迟入或断线重连、离房席位与主档租约释放仍待 2 名真实客户端补验，单人启动与本地机器人不计作通过；原始回执与结论见[试玩记录](playtest.md#地图百人规则配置修正与重开回读134)。
 
 按以下三步完成首次联调与部署检查。
 
