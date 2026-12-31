@@ -899,16 +899,34 @@ end
 
 local function reset_route(boat)
   plan.release(boat)
+  boat.overflowExit = nil
 end
 
 local function ensure_route(boat, session, at, phaseIdx)
   local position = session.shipPosition
   if not position then return end
+  if boat.overflowExit then return end
   if not boat.slot and not boat.firingPose then
     local origin = harbor_of(position)
     if not origin then return end
     local slot = plan.acquire(batch.layout, boat, origin.harbor.id)
-    assert(slot, "berth_pool_exhausted:" .. tostring(origin.harbor.id) .. ":" .. tostring(boat.key))
+    if not slot then
+      local gate = origin.inner and origin.inner[1]
+      if not gate then return end
+      boat.overflowExit = true
+      boat.targetKey = "overflow_exit:" .. tostring(origin.harbor.id)
+      boat.routes = {
+        { x = gate.x, z = gate.z },
+        { x = gate.x + gate.ox * EXIT_METERS, z = gate.z + gate.oz * EXIT_METERS },
+      }
+      boat.wp = 1
+      boat.arrived = false
+      boat.meleeMoving = true
+      boat.arriveTolerance = FINAL_TOLERANCE
+      boat.waypointTolerance = WAYPOINT_TOLERANCE
+      boat.refresh = at
+      return
+    end
   end
   plan.ensure_route(boat, position, at, phaseIdx)
 end
