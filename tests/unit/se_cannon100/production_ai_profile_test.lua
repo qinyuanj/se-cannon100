@@ -61,10 +61,33 @@ describe("正式服 AI 内存档案", function()
     assert.is_true(production_ai_profile.commit_posthumous(memory).xpQuarters == 400)
     assert.are.equal(2, memory.profile.growth.level)
     assert.are.equal(0, memory.profile.growth.xpQuarters)
-    assert.are.same({ xpQuarters = 0, beri = 0 }, memory.pendingPosthumous)
-    assert.are.same({ xpQuarters = 0, beri = 0 }, production_ai_profile.commit_posthumous(memory))
+    assert.are.same({ xpQuarters = 0 }, memory.pendingPosthumous)
+    assert.are.same({ xpQuarters = 0 }, production_ai_profile.commit_posthumous(memory))
     assert.are.equal(130, memory.profile.wallet.beriBalance)
     assert.are.equal(130, memory.profile.statistics.entry.bountyEarned)
     valid(memory)
+  end)
+
+  it("相同种子重放相同技能选择、击杀与复活随机轨迹", function()
+    local function replay()
+      local memory = production_ai_profile.new("production_ai_0003", 5, 20261231)
+      assert.is_true(production_ai_profile.choose_pending(memory).ok)
+      assert.is_true(production_ai_profile.grant_xp(memory, 400).levelsGained == 1)
+      assert.is_true(production_ai_profile.choose_pending(memory).ok)
+      production_ai_profile.credit_kill(memory, { beri = 60, xpQuarters = 200 }, false)
+      production_ai_profile.credit_pickup(memory, { beri = 50, xpQuarters = 75 })
+      local penalty = assert(production_ai_profile.prepare_death_penalty(memory))
+      assert.is_true(production_ai_profile.commit_respawn(memory, penalty))
+      assert.are.equal(200, production_ai_profile.commit_posthumous(memory).xpQuarters)
+      valid(memory)
+      return {
+        growth = memory.profile.growth,
+        wallet = memory.profile.wallet,
+        statistics = memory.profile.statistics.entry,
+        rngState = memory.rngState,
+        pending = memory.pendingPosthumous,
+      }
+    end
+    assert.are.same(replay(), replay())
   end)
 end)

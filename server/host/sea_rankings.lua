@@ -32,16 +32,13 @@ function rankings:sunk(runtime, event)
       nowSeconds = event.time,
     })
   end
-  local productionAi = killer.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
   local record = {
     deathId = deathId, killerAccountKey = killer.accountKey, victimAccountKey = victim.accountKey,
     sameVoyage = not event.attackerVoyageId or event.attackerVoyageId == killer.voyageId,
     nowSeconds = event.time,
-    deferCredit = not productionAi,
+    deferCredit = true,
+    xpQuarters = 0,
   }
-  if not productionAi then
-    record.xpQuarters = 0
-  end
   return self.board:record_kill(record)
 end
 

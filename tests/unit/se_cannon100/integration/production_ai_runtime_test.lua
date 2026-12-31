@@ -200,6 +200,34 @@ describe("正式服补房 AI 宿主装配", function()
     assert.is_not_nil(alpha)
   end)
 
+  it("最后一名真人离场立即清空补房 AI、泊位、实体与榜单残留", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 4 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(3, #bots)
+    local botVoyages = {}
+    for _, item in ipairs(bots) do
+      botVoyages[item.session.voyageId] = true
+    end
+    assert.are.equal(4, runtime.registry.occupiedCapacity)
+
+    bus.players.PlayerRemoving:emit(bus.player)
+    assert.are.equal(0, #ai_sessions(runtime))
+    assert.are.equal(0, runtime.registry.occupiedCapacity)
+    assert.are.same({}, runtime.productionAI.records)
+    assert.are.equal(0, runtime.productionAI:snapshot().botCount)
+    for _, boardId in ipairs({ "bounty", "reward", "kills", "net_kills", "max_streak" }) do
+      assert.are.same({}, runtime.rankings.board:get_board(boardId))
+    end
+    for objectId, object in pairs(runtime.areaState.objects) do
+      assert.is_nil(botVoyages[object.voyageId], "残留区域对象 " .. objectId)
+    end
+    assert.are.equal(0, #runtime.salvoConfigLocks)
+    assert.are.equal(0, #runtime.deathConfigLocks)
+  end)
+
   it("补房关闭不依赖测试门控，重新开启目标后继续补房", function()
     local config = { ai_fill_enabled = false, ai_target_population = 3 }
     local bus = start_production(config)
@@ -293,7 +321,7 @@ describe("正式服补房 AI 宿主装配", function()
     assert.are.equal(100, runtime.registry.occupiedCapacity)
   end)
 
-  it("满员时同帧新阵亡 AI 不被入场让位当帧销毁，改由主榜存活 AI 让位", function()
+  it("满员时同帧新阵亡 AI 不被入场让位当帧销毁，下一安全帧先清阵亡再入场", function()
     local config = { ai_fill_enabled = true, ai_target_population = 100 }
     local bus = start_production(config)
     local runtime = bus.server
@@ -308,13 +336,61 @@ describe("正式服补房 AI 宿主装配", function()
     runtime.productionAI:on_ship_sunk(bots[1].session, runtime.productionAI.frameSeq)
     runtime.rankings.board:set_player_level(bots[2].accountKey, 2, bus.now)
 
-    assert.are.equal("spawned", runtime:relay_client(transport.player("bravo")).action)
+    local bravoPlayer = transport.player("bravo")
+    assert.are.equal("capacity_full", runtime:relay_client(bravoPlayer).action)
+    assert.is_nil(registry.get_session(runtime.registry, "bravo"))
     assert.is_not_nil(registry.get_session(runtime.registry, deadKey))
     assert.is_not_nil(runtime.productionAI:get_record(deadKey))
     assert.is_false(runtime.productionAI.population.bots[deadKey].alive)
-    assert.is_nil(registry.get_session(runtime.registry, bots[2].accountKey))
+    assert.is_not_nil(registry.get_session(runtime.registry, bots[2].accountKey))
+    assert.are.equal(99, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(100, runtime.registry.occupiedCapacity)
+
+    bus:step(0.01)
+    assert.are.equal("spawned", runtime:relay_client(bravoPlayer).action)
+    assert.is_not_nil(registry.get_session(runtime.registry, "bravo"))
+    assert.is_nil(registry.get_session(runtime.registry, deadKey))
+    assert.is_not_nil(registry.get_session(runtime.registry, bots[2].accountKey))
     assert.are.equal(98, runtime.productionAI:snapshot().botCount)
     assert.are.equal(100, runtime.registry.occupiedCapacity)
+  end)
+
+  it("超额满 10 秒按本局赏格榜强删榜首 AI，并立即转移榜首与头顶标记", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 3 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(0.1)
+    local alpha = registry.get_session(runtime.registry, "alpha")
+    local bots = ai_sessions(runtime)
+    assert.are.equal(2, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local topKey = bots[2].accountKey
+    runtime.rankings.board:set_player_level(topKey, 32, bus.now)
+    runtime.rankings.board:set_player_level(alpha.accountKey, 2, bus.now)
+    runtime:refresh_production_ai_rankings()
+    assert.are.equal(topKey, runtime.rankings.board:get_top_bounty()[1].accountKey)
+    local topSession = registry.get_session(runtime.registry, topKey)
+    local topOverhead = runtime.areaState.objects[topSession.voyageId].overhead
+    assert.are.same({ "bounty" }, topOverhead.leaderBoards)
+
+    config.ai_target_population = 1
+    bus:step(2)
+    local stalled = runtime.productionAI:snapshot()
+    assert.are.equal(2, stalled.excessBaseline)
+    assert.is_not_nil(stalled.excessStallSince)
+    local stalledSince = stalled.excessStallSince
+    bus:step(10)
+    assert.is_nil(registry.get_session(runtime.registry, topKey))
+    assert.is_nil(runtime.productionAI:get_record(topKey))
+    assert.are.equal(1, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(1, runtime.productionAI:snapshot().excessBaseline)
+    assert.are.equal(stalledSince, runtime.productionAI:snapshot().excessStallSince)
+    assert.are.equal(alpha.accountKey, runtime.rankings.board:get_leaders().bounty.accountKey)
+    local alphaAfter = registry.get_session(runtime.registry, "alpha")
+    local alphaOverhead = runtime.areaState.objects[alphaAfter.voyageId].overhead
+    assert.are.same({ "bounty" }, alphaOverhead.leaderBoards)
   end)
 
   it("补房 AI 不触发历史榜、活动埋点或主档写入，埋点计入独立跳过计数", function()
@@ -478,6 +554,97 @@ describe("正式服补房 AI 宿主装配", function()
     assert.are.equal(60, revived.combat.bountyEarned)
   end)
 
+  it("同帧内先增连杀再阵亡的 AI 按最新赏格冻结，真人只入账一次", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 4 }
+    local bus = kill_runtime(nil, nil, nil, {
+      scene = seaMap.get_scene(),
+      configureHooks = function(_, hooks)
+        hooks.getConfigValue = function(key, fallback)
+          if config[key] ~= nil then
+            return config[key]
+          end
+          return fallback
+        end
+      end,
+    })
+    bus:drain()
+    local runtime = bus.server
+    local bots = ai_sessions(runtime)
+    assert.are.equal(3, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local attackerKey = bots[1].accountKey
+    local firstVictimKey = bots[2].accountKey
+    local secondVictimKey = bots[3].accountKey
+    runtime:update_ship_pose("bravo", { x = -100, y = 0.5, z = -100 }, 0)
+    runtime:update_ship_pose("alpha", { x = 0, y = 0.5, z = 75 }, 180)
+    runtime:update_ship_pose(attackerKey, { x = 0, y = 0.5, z = 50 }, 180)
+    runtime:update_ship_pose(firstVictimKey, { x = 0, y = 0.5, z = 25 }, 0)
+    runtime:update_ship_pose(secondVictimKey, { x = 30, y = 0.5, z = 100 }, 0)
+    for _, key in ipairs({ "alpha", attackerKey, firstVictimKey, secondVictimKey }) do
+      runtime:update_combat_state(registry.get_session(runtime.registry, key), {
+        hp = key == firstVictimKey and 40 or 500,
+        cooldowns = {},
+      })
+    end
+    bus:step(0)
+    fire(runtime, registry.get_session(runtime.registry, attackerKey), "freeze-a-kills-b", {
+      x = 0,
+      z = -1,
+    })
+    bus:step(1.25)
+    assert.are.equal(1, runtime.rankings.board:get_player_snapshot(attackerKey).kills)
+    assert.are.equal(1, runtime.rankings.board:get_player_snapshot(attackerKey).streak)
+
+    runtime:update_ship_pose(attackerKey, { x = 0, y = 0.5, z = 50 }, 180)
+    runtime:update_ship_pose(secondVictimKey, { x = 0, y = 0.5, z = 25 }, 0)
+    runtime:update_ship_pose("alpha", { x = 0, y = 0.5, z = 75 }, 180)
+    runtime:update_combat_state(registry.get_session(runtime.registry, attackerKey), {
+      hp = 40,
+      cooldowns = {},
+    })
+    runtime:update_combat_state(registry.get_session(runtime.registry, secondVictimKey), {
+      hp = 40,
+      cooldowns = {},
+    })
+    runtime:update_combat_state(registry.get_session(runtime.registry, "alpha"), {
+      hp = 500,
+      cooldowns = {},
+    })
+    bus:step(0)
+    fire(runtime, registry.get_session(runtime.registry, attackerKey), "freeze-a-kills-d", {
+      x = 0,
+      z = -1,
+    })
+    fire(runtime, registry.get_session(runtime.registry, "alpha"), "freeze-alpha-kills-a", {
+      x = 0,
+      z = -1,
+    })
+    bus:step(1.25)
+    bus:drain()
+    local attackerAfter = assert(registry.get_session(runtime.registry, attackerKey))
+    local death = assert(attackerAfter.combat and attackerAfter.combat.death)
+    assert.is_not_nil(assert(registry.get_session(runtime.registry, secondVictimKey)).combat.death)
+    local attackerRow = runtime.rankings.board:get_player_snapshot(attackerKey)
+    assert.are.equal(2, attackerRow.kills)
+    assert.are.equal(2, attackerRow.maxStreak)
+    local credited
+    for _, item in ipairs(bus:profile("alpha").reconciliation.incomingKills) do
+      if item.deathId == death.id then
+        credited = item
+        break
+      end
+    end
+    credited = assert(credited)
+    assert.are.equal("credited", credited.status)
+    assert.are.equal(105, credited.frozenBounty)
+    assert.are.equal(105, credited.beri)
+    assert.are.equal(305, bus:profile("alpha").wallet.beriBalance)
+    assert.are.equal(105, bus:profile("alpha").statistics.entry.bountyEarned)
+    assert.are.equal(105, runtime.rankings.board:get_player_snapshot("alpha").earnedBounty)
+  end)
+
   it("玩家击沉补房 AI 走主档结算，不产生 AI 存档任务", function()
     local config = { ai_fill_enabled = true, ai_target_population = 2 }
     local bus = kill_runtime(nil, nil, nil, {
@@ -496,10 +663,19 @@ describe("正式服补房 AI 宿主装配", function()
     local aiKey = bots[1].accountKey
     disable_ai_strategy(bus.server, aiKey)
     local cleanups = {}
+    local scheduledLeaves = {}
+    local saveOnCleanup = bus.saveOnCleanup
     local originalSchedule = bus.bridge.schedule_leave_save
     bus.bridge.schedule_leave_save = function(self, cleanup, ...)
-      cleanups[#cleanups + 1] = cleanup.actorKind
+      scheduledLeaves[#scheduledLeaves + 1] = cleanup
       return originalSchedule(self, cleanup, ...)
+    end
+    bus.server.hooks.onSessionCleanup = function(runtimeInstance, cleanup, player)
+      cleanups[#cleanups + 1] = {
+        accountKey = cleanup and cleanup.accountKey,
+        actorKind = cleanup and cleanup.actorKind,
+      }
+      return saveOnCleanup(runtimeInstance, cleanup, player)
     end
     local alpha = bus:session()
     local target = registry.get_session(bus.server.registry, aiKey)
@@ -534,9 +710,10 @@ describe("正式服补房 AI 宿主装配", function()
     bus:step(0.01)
     bus:drain()
     assert.is_nil(registry.get_session(bus.server.registry, aiKey))
-    for index = 1, #cleanups do
-      assert.is_true(AI_KIND ~= cleanups[index])
-    end
+    assert.are.equal(1, #cleanups)
+    assert.are.equal(aiKey, cleanups[1].accountKey)
+    assert.are.equal(AI_KIND, cleanups[1].actorKind)
+    assert.are.equal(0, #scheduledLeaves)
   end)
 
   it("补房 AI 击沉真人时真人的阵亡仍持久化，AI 只记内存收益且可复活真人", function()

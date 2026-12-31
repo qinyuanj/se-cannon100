@@ -10,7 +10,6 @@ local ai_population = {
   FILL_BATCH_LIMIT = 4,
   DEAD_CLEANUP_BATCH_LIMIT = 4,
   EXCESS_GRACE_SECONDS = 10.0,
-  FORCE_RETIRE_LIMIT = 1,
   ACCOUNT_PREFIX = "production_ai_",
   DISPLAY_NAME = "补给AI",
 }
@@ -54,7 +53,6 @@ function ai_population.new(config)
     fillBatchLimit = ai_population.FILL_BATCH_LIMIT,
     deadCleanupBatchLimit = ai_population.DEAD_CLEANUP_BATCH_LIMIT,
     excessGraceSeconds = ai_population.EXCESS_GRACE_SECONDS,
-    forceRetireLimit = ai_population.FORCE_RETIRE_LIMIT,
     nextPatrolAt = finite(cfg.nextPatrolAt) and cfg.nextPatrolAt or 0,
     nextBotSeq = 0,
     deathOrder = 0,
@@ -62,35 +60,94 @@ function ai_population.new(config)
     excessBaseline = nil,
     excessStallSince = nil,
     hardCapDeferred = false,
+    deferredDeadCleanup = false,
+    deferredClearReason = nil,
+    lastRealCount = nil,
+    lastExcess = nil,
   }, Methods)
+end
+
+function Methods:_count_bots()
+  local botCount = 0
+  for _ in pairs(self.bots) do
+    botCount = botCount + 1
+  end
+  return botCount
 end
 
 function Methods:_reset_excess()
   self.excessBaseline = nil
   self.excessStallSince = nil
+  self.lastExcess = nil
 end
 
-function Methods:_retire_all(bots, reason, actions)
+function Methods:_track_excess(nowSeconds, remaining, naturalDecline, replaceBaseline)
+  if remaining <= 0 then
+    self:_reset_excess()
+    return
+  end
+  if self.excessBaseline == nil or self.excessStallSince == nil then
+    self.excessBaseline = remaining
+    self.excessStallSince = nowSeconds
+  elseif naturalDecline then
+    self.excessBaseline = remaining
+    self.excessStallSince = nowSeconds
+  elseif replaceBaseline then
+    self.excessBaseline = remaining
+  elseif remaining < self.excessBaseline then
+    self.excessBaseline = remaining
+  end
+  self.lastExcess = remaining
+end
+
+function Methods:_natural_decline(naturalCause, remaining)
+  return naturalCause
+    and self.lastExcess ~= nil
+    and remaining < self.lastExcess
+end
+
+function Methods:_has_same_frame_dead(frameId)
+  if frameId == nil then
+    return false
+  end
+  for _, bot in pairs(self.bots) do
+    if not bot.alive and bot.deadFrameId == frameId then
+      return true
+    end
+  end
+  return false
+end
+
+local function retire_all(self, bots, reason, actions, frameId, deferSameFrame)
+  local deferred = false
   local keys = sorted_bot_keys(self.bots)
   for index = 1, #keys do
     local accountKey = keys[index]
-    self.bots[accountKey] = nil
-    actions[#actions + 1] = {
-      kind = "retire",
-      accountKey = accountKey,
-      reason = reason,
-    }
+    local bot = self.bots[accountKey]
+    if deferSameFrame and frameId ~= nil and not bot.alive and bot.deadFrameId == frameId then
+      deferred = true
+    else
+      self.bots[accountKey] = nil
+      actions[#actions + 1] = {
+        kind = "retire",
+        accountKey = accountKey,
+        reason = reason,
+      }
+    end
   end
-  self:_reset_excess()
-  self.hardCapDeferred = false
+  self.deferredDeadCleanup = false
+  if deferred then
+    self.deferredClearReason = reason
+  else
+    self.deferredClearReason = nil
+    self:_reset_excess()
+    self.hardCapDeferred = false
+  end
   return bots
 end
 
 function Methods:_fill(realCount, effectiveTarget, actions)
-  local botCount = 0
-  for _ in pairs(self.bots) do
-    botCount = botCount + 1
-  end
+  local botCount = self:_count_bots()
   local deficit = effectiveTarget - realCount - botCount
   local botRoom = self.maxBots - botCount
   local capacityRoom = self.maxPopulation - realCount - botCount
@@ -106,7 +163,6 @@ function Methods:_fill(realCount, effectiveTarget, actions)
       alive = true,
       deathOrder = nil,
       deadFrameId = nil,
-      spawnSeq = self.nextBotSeq,
     }
     actions[#actions + 1] = {
       kind = "spawn",
@@ -140,17 +196,6 @@ function Methods:on_bot_respawned(accountKey)
   return true
 end
 
-function Methods:ranked_alive_account_keys()
-  local keys = {}
-  local all = sorted_bot_keys(self.bots)
-  for index = 1, #all do
-    if self.bots[all[index]].alive then
-      keys[#keys + 1] = all[index]
-    end
-  end
-  return keys
-end
-
 function Methods:remove_bot(accountKey)
   if self.bots[accountKey] == nil then
     return false
@@ -177,34 +222,6 @@ function Methods:_collect_eligible_dead(frameId)
   return dead
 end
 
-function Methods:oldest_dead_account_key(frameId)
-  local dead = self:_collect_eligible_dead(frameId)
-  return dead[1] and dead[1].accountKey or nil
-end
-
-function Methods:_retire_dead_over_excess(realCount, effectiveTarget, frameId, actions)
-  local botCount = 0
-  for _ in pairs(self.bots) do
-    botCount = botCount + 1
-  end
-  local excess = realCount + botCount - effectiveTarget
-  if excess <= 0 then
-    return 0
-  end
-  local dead = self:_collect_eligible_dead(frameId)
-  local count = math.min(excess, self.deadCleanupBatchLimit, #dead)
-  for index = 1, count do
-    local bot = dead[index]
-    self.bots[bot.accountKey] = nil
-    actions[#actions + 1] = {
-      kind = "retire",
-      accountKey = bot.accountKey,
-      reason = "dead_fifo",
-    }
-  end
-  return count
-end
-
 function Methods:_select_top_alive(rankedAliveAccountKeys)
   if type(rankedAliveAccountKeys) == "table" then
     for index = 1, #rankedAliveAccountKeys do
@@ -224,15 +241,41 @@ function Methods:_select_top_alive(rankedAliveAccountKeys)
   return nil
 end
 
-function Methods:_count_bots()
-  local botCount = 0
-  for _ in pairs(self.bots) do
-    botCount = botCount + 1
+function Methods:select_admission_retire(rankedAliveAccountKeys, frameId)
+  local dead = self:_collect_eligible_dead(frameId)
+  if dead[1] then
+    return { accountKey = dead[1].accountKey, reason = "hard_cap_dead" }
   end
-  return botCount
+  if self:_has_same_frame_dead(frameId) then
+    return nil
+  end
+  local top = self:_select_top_alive(rankedAliveAccountKeys)
+  if top ~= nil then
+    return { accountKey = top, reason = "hard_cap_bounty_board" }
+  end
+  return nil
 end
 
-function Methods:_apply_hard_cap(_now, realCount, effectiveTarget, frameId, context, actions)
+function Methods:_retire_dead_over_excess(realCount, effectiveTarget, frameId, actions)
+  local excess = realCount + self:_count_bots() - effectiveTarget
+  if excess <= 0 then
+    return 0
+  end
+  local dead = self:_collect_eligible_dead(frameId)
+  local count = math.min(excess, self.deadCleanupBatchLimit, #dead)
+  for index = 1, count do
+    local bot = dead[index]
+    self.bots[bot.accountKey] = nil
+    actions[#actions + 1] = {
+      kind = "retire",
+      accountKey = bot.accountKey,
+      reason = "dead_fifo",
+    }
+  end
+  return count
+end
+
+function Methods:_apply_hard_cap(nowSeconds, realCount, effectiveTarget, frameId, context, actions)
   local botCount = self:_count_bots()
   local total = realCount + botCount
   if total <= self.maxPopulation then
@@ -240,6 +283,9 @@ function Methods:_apply_hard_cap(_now, realCount, effectiveTarget, frameId, cont
     return total
   end
 
+  local priorExcess = self.lastExcess
+  local naturalCause = self.lastRealCount ~= nil and realCount < self.lastRealCount
+  local cleanedDead = 0
   local dead = self:_collect_eligible_dead(frameId)
   local deadIndex = 1
   while total > self.maxPopulation and deadIndex <= #dead do
@@ -252,46 +298,51 @@ function Methods:_apply_hard_cap(_now, realCount, effectiveTarget, frameId, cont
       reason = "hard_cap_dead",
     }
     total = total - 1
+    cleanedDead = cleanedDead + 1
   end
 
   if total > self.maxPopulation then
-    local sameFrameDead = false
-    for _, bot in pairs(self.bots) do
-      if not bot.alive and bot.deadFrameId == frameId then
-        sameFrameDead = true
-        break
-      end
-    end
-    if sameFrameDead then
+    if self:_has_same_frame_dead(frameId) then
       self.hardCapDeferred = true
-      return total
-    end
-
-    local ranked = type(context.rankedAliveAccountKeys) == "table"
-      and context.rankedAliveAccountKeys or nil
-    while total > self.maxPopulation do
-      local accountKey = self:_select_top_alive(ranked)
-      if accountKey == nil then
-        break
+    else
+      local ranked = type(context.rankedAliveAccountKeys) == "table"
+        and context.rankedAliveAccountKeys or nil
+      while total > self.maxPopulation do
+        local accountKey = self:_select_top_alive(ranked)
+        if accountKey == nil then
+          break
+        end
+        self.bots[accountKey] = nil
+        actions[#actions + 1] = {
+          kind = "retire",
+          accountKey = accountKey,
+          reason = "hard_cap_bounty_board",
+        }
+        total = total - 1
       end
-      self.bots[accountKey] = nil
-      actions[#actions + 1] = {
-        kind = "retire",
-        accountKey = accountKey,
-        reason = "hard_cap_kill_board",
-      }
-      total = total - 1
+      self.hardCapDeferred = false
     end
+  else
+    self.hardCapDeferred = false
   end
 
-  self.hardCapDeferred = false
   if total <= effectiveTarget then
     self:_reset_excess()
+    self.deferredDeadCleanup = false
+  else
+    local remaining = total - effectiveTarget
+    local naturalDecline = (cleanedDead > 0 or naturalCause)
+      and priorExcess ~= nil
+      and remaining < priorExcess
+    self:_track_excess(nowSeconds, remaining, naturalDecline, false)
+    if self:_has_same_frame_dead(frameId) then
+      self.deferredDeadCleanup = true
+    end
   end
   return total
 end
 
-function Methods:step(nowSeconds, context)
+function Methods:on_real_left(nowSeconds, context)
   local now = finite(nowSeconds) and nowSeconds or 0
   local ctx = type(context) == "table" and context or {}
   if ctx.enabled ~= nil then
@@ -301,89 +352,52 @@ function Methods:step(nowSeconds, context)
     self.targetPopulation = math.floor(math.max(0, ctx.targetPopulation))
   end
   local realCount = math.max(0, math.floor(non_negative(ctx.realCount, 0)))
-  local frameId = ctx.frameId
   local effectiveTarget = math.min(self.maxPopulation, math.max(0, self.targetPopulation))
+  local frameId = ctx.frameId
   local actions = {}
-  local patrol = now + EPSILON >= self.nextPatrolAt
-  local total = realCount + self:_count_bots()
-  if total > self.maxPopulation then
-    total = self:_apply_hard_cap(now, realCount, effectiveTarget, frameId, ctx, actions)
-    return {
-      patrol = patrol,
-      actions = actions,
-      realCount = realCount,
-      botCount = total - realCount,
-      total = total,
-      targetPopulation = effectiveTarget,
-      excessBaseline = self.excessBaseline,
-      excessStallSince = self.excessStallSince,
-      hardCapDeferred = self.hardCapDeferred,
-    }
-  end
-  self.hardCapDeferred = false
-  if not patrol then
-    if total <= effectiveTarget or not self.enabled or effectiveTarget == 0 then
-      self:_reset_excess()
+  if self.deferredClearReason ~= nil then
+    retire_all(self, self.bots, self.deferredClearReason, actions, frameId, true)
+    if self.deferredClearReason ~= nil then
+      self.lastRealCount = realCount
+      local botCount = self:_count_bots()
+      return {
+        patrol = false,
+        actions = actions,
+        realCount = realCount,
+        botCount = botCount,
+        total = realCount + botCount,
+        targetPopulation = effectiveTarget,
+        excessBaseline = self.excessBaseline,
+        excessStallSince = self.excessStallSince,
+        hardCapDeferred = self.hardCapDeferred,
+      }
     end
   end
-  if patrol then
-    self.nextPatrolAt = now + self.patrolIntervalSeconds
-    if not self.enabled then
-      self:_retire_all(self.bots, "ai_fill_disabled", actions)
-    elseif effectiveTarget == 0 then
-      self:_retire_all(self.bots, "target_zero", actions)
+  if realCount <= 0 then
+    if self:_count_bots() > 0 then
+      retire_all(self, self.bots, "no_players", actions, frameId, true)
     else
-      local patrolBotCount = 0
-      for _ in pairs(self.bots) do
-        patrolBotCount = patrolBotCount + 1
-      end
-      local patrolTotal = realCount + patrolBotCount
-      if patrolTotal < effectiveTarget then
-        self:_reset_excess()
-        self:_fill(realCount, effectiveTarget, actions)
-      elseif patrolTotal == effectiveTarget then
-        self:_reset_excess()
-      else
-        self:_retire_dead_over_excess(realCount, effectiveTarget, frameId, actions)
-        local remainingBotCount = self:_count_bots()
-        local excess = realCount + remainingBotCount - effectiveTarget
-        if excess <= 0 then
-          self:_reset_excess()
-        else
-          if self.excessBaseline == nil or self.excessStallSince == nil
-            or excess < self.excessBaseline then
-            self.excessBaseline = excess
-            self.excessStallSince = now
-          end
-          local graceElapsed = self.excessStallSince ~= nil
-            and (now - self.excessStallSince) + EPSILON >= self.excessGraceSeconds
-          if self.excessBaseline ~= nil and excess >= self.excessBaseline and graceElapsed then
-            local top = self:_select_top_alive(ctx.rankedAliveAccountKeys)
-            if top ~= nil then
-              self.bots[top] = nil
-              actions[#actions + 1] = {
-                kind = "retire",
-                accountKey = top,
-                reason = "excess_kill_board",
-              }
-            end
-            excess = realCount + self:_count_bots() - effectiveTarget
-            if excess <= 0 then
-              self:_reset_excess()
-            else
-              self.excessBaseline = excess
-            end
-          end
-        end
-      end
+      self:_reset_excess()
+      self.hardCapDeferred = false
+      self.deferredDeadCleanup = false
+      self.deferredClearReason = nil
+    end
+  else
+    local total = realCount + self:_count_bots()
+    if total <= effectiveTarget then
+      self:_reset_excess()
+      self.deferredDeadCleanup = false
+    else
+      local remaining = total - effectiveTarget
+      local naturalCause = self.lastRealCount ~= nil and realCount < self.lastRealCount
+      local naturalDecline = self:_natural_decline(naturalCause, remaining)
+      self:_track_excess(now, remaining, naturalDecline, false)
     end
   end
-  local botCount = 0
-  for _ in pairs(self.bots) do
-    botCount = botCount + 1
-  end
+  self.lastRealCount = realCount
+  local botCount = self:_count_bots()
   return {
-    patrol = patrol,
+    patrol = false,
     actions = actions,
     realCount = realCount,
     botCount = botCount,
@@ -410,14 +424,173 @@ function Methods:should_retire_on_respawn(accountKey, context)
   local realCount = math.max(0, math.floor(non_negative(ctx.realCount, 0)))
   local botCount = finite(ctx.botCount) and math.max(0, math.floor(ctx.botCount)) or self:_count_bots()
   local total = realCount + botCount
-  return not enabled or target == 0 or total > target or total > self.maxPopulation
+  return not enabled or realCount <= 0 or target == 0 or total > target or total > self.maxPopulation
+end
+
+function Methods:step(nowSeconds, context)
+  local now = finite(nowSeconds) and nowSeconds or 0
+  local ctx = type(context) == "table" and context or {}
+  if ctx.enabled ~= nil then
+    self.enabled = ctx.enabled == true
+  end
+  if finite(ctx.targetPopulation) then
+    self.targetPopulation = math.floor(math.max(0, ctx.targetPopulation))
+  end
+  local realCount = math.max(0, math.floor(non_negative(ctx.realCount, 0)))
+  local frameId = ctx.frameId
+  local effectiveTarget = math.min(self.maxPopulation, math.max(0, self.targetPopulation))
+  local actions = {}
+  local patrol = now + EPSILON >= self.nextPatrolAt
+
+  if self.deferredClearReason ~= nil then
+    retire_all(self, self.bots, self.deferredClearReason, actions, frameId, true)
+    if self.deferredClearReason ~= nil then
+      self.lastRealCount = realCount
+      local botCount = self:_count_bots()
+      return {
+        patrol = false,
+        actions = actions,
+        realCount = realCount,
+        botCount = botCount,
+        total = realCount + botCount,
+        targetPopulation = effectiveTarget,
+        excessBaseline = self.excessBaseline,
+        excessStallSince = self.excessStallSince,
+        hardCapDeferred = self.hardCapDeferred,
+      }
+    end
+  end
+  if realCount <= 0 then
+    if self:_count_bots() > 0 then
+      retire_all(self, self.bots, "no_players", actions, frameId, true)
+    else
+      self:_reset_excess()
+      self.hardCapDeferred = false
+      self.deferredDeadCleanup = false
+      self.deferredClearReason = nil
+    end
+    self.lastRealCount = 0
+    local botCount = self:_count_bots()
+    return {
+      patrol = false,
+      actions = actions,
+      realCount = 0,
+      botCount = botCount,
+      total = botCount,
+      targetPopulation = effectiveTarget,
+      excessBaseline = self.excessBaseline,
+      excessStallSince = self.excessStallSince,
+      hardCapDeferred = self.hardCapDeferred,
+    }
+  end
+
+  local total = realCount + self:_count_bots()
+  if total > self.maxPopulation then
+    total = self:_apply_hard_cap(now, realCount, effectiveTarget, frameId, ctx, actions)
+    self.lastRealCount = realCount
+    return {
+      patrol = patrol,
+      actions = actions,
+      realCount = realCount,
+      botCount = total - realCount,
+      total = total,
+      targetPopulation = effectiveTarget,
+      excessBaseline = self.excessBaseline,
+      excessStallSince = self.excessStallSince,
+      hardCapDeferred = self.hardCapDeferred,
+    }
+  end
+
+  self.hardCapDeferred = false
+  if not patrol then
+    if total <= effectiveTarget or not self.enabled or effectiveTarget == 0 then
+      self:_reset_excess()
+      self.deferredDeadCleanup = false
+    else
+      local priorExcess = self.lastExcess
+      local naturalCause = self.lastRealCount ~= nil and realCount < self.lastRealCount
+      local cleaned = 0
+      if self.deferredDeadCleanup then
+        cleaned = self:_retire_dead_over_excess(realCount, effectiveTarget, frameId, actions)
+        self.deferredDeadCleanup = false
+      end
+      local remaining = realCount + self:_count_bots() - effectiveTarget
+      local naturalDecline = (naturalCause or cleaned > 0)
+        and priorExcess ~= nil
+        and remaining < priorExcess
+      self:_track_excess(now, remaining, naturalDecline, false)
+    end
+  end
+
+  if patrol then
+    self.nextPatrolAt = now + self.patrolIntervalSeconds
+    if not self.enabled then
+      retire_all(self, self.bots, "ai_fill_disabled", actions, frameId, true)
+    elseif effectiveTarget == 0 then
+      retire_all(self, self.bots, "target_zero", actions, frameId, true)
+    else
+      local patrolTotal = realCount + self:_count_bots()
+      if patrolTotal < effectiveTarget then
+        self:_reset_excess()
+        self.deferredDeadCleanup = false
+        self:_fill(realCount, effectiveTarget, actions)
+      elseif patrolTotal == effectiveTarget then
+        self:_reset_excess()
+        self.deferredDeadCleanup = false
+      else
+        local priorExcess = self.lastExcess
+        local naturalCause = self.lastRealCount ~= nil and realCount < self.lastRealCount
+        local cleaned = self:_retire_dead_over_excess(realCount, effectiveTarget, frameId, actions)
+        local remaining = realCount + self:_count_bots() - effectiveTarget
+        if remaining <= 0 then
+          self:_reset_excess()
+          self.deferredDeadCleanup = false
+        else
+          local naturalDecline = (naturalCause or cleaned > 0)
+            and priorExcess ~= nil
+            and remaining < priorExcess
+          self:_track_excess(now, remaining, naturalDecline, false)
+          self.deferredDeadCleanup = self:_has_same_frame_dead(frameId)
+          local graceElapsed = self.excessStallSince ~= nil
+            and (now - self.excessStallSince) + EPSILON >= self.excessGraceSeconds
+          if self.excessStallSince ~= nil and not naturalDecline and graceElapsed then
+            local top = self:_select_top_alive(ctx.rankedAliveAccountKeys)
+            if top ~= nil then
+              self.bots[top] = nil
+              actions[#actions + 1] = {
+                kind = "retire",
+                accountKey = top,
+                reason = "excess_bounty_board",
+              }
+              remaining = realCount + self:_count_bots() - effectiveTarget
+              self:_track_excess(now, remaining, false, true)
+              if remaining <= 0 then
+                self.deferredDeadCleanup = false
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  self.lastRealCount = realCount
+  local botCount = self:_count_bots()
+  return {
+    patrol = patrol,
+    actions = actions,
+    realCount = realCount,
+    botCount = botCount,
+    total = realCount + botCount,
+    targetPopulation = effectiveTarget,
+    excessBaseline = self.excessBaseline,
+    excessStallSince = self.excessStallSince,
+    hardCapDeferred = self.hardCapDeferred,
+  }
 end
 
 function Methods:snapshot()
-  local botCount = 0
-  for _ in pairs(self.bots) do
-    botCount = botCount + 1
-  end
+  local botCount = self:_count_bots()
   return {
     enabled = self.enabled,
     targetPopulation = self.targetPopulation,

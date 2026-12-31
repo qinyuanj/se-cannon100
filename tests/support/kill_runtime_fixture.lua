@@ -1,7 +1,7 @@
 local constants = require("common.core.constants")
 local registry = require("server.rules.session_registry")
 local progression = require("server.host.progression")
-local scene = require("common.domain.scene_config").get_scene()
+local default_scene = require("common.domain.scene_config").get_scene()
 local fixture = require("tests.support.combat_runtime_fixture")
 local backend = require("tests.support.datastore_fixture")
 
@@ -9,6 +9,7 @@ local scopeSeq = 0
 
 local function start_two(seedProfile, previous, now, options)
   local opts = options or {}
+  local scene = opts.scene or default_scene
   scopeSeq = scopeSeq + 1
   local dataStoreName = "se_cannon100_m1_kill_it"
   local testScope = previous and previous.bridge.isolation.testScope or "m1_kill_it_scope_" .. scopeSeq

@@ -49,6 +49,9 @@ local function sort_entries_for_board(entries, boardId)
     if firstScore ~= nil and firstScore ~= secondScore then
       return firstScore > secondScore
     end
+    if boardId == BOARDS.BOUNTY and first.kills ~= second.kills then
+      return first.kills > second.kills
+    end
     local firstTime = first.achievedAt[boardId]
     local secondTime = second.achievedAt[boardId]
     if firstTime ~= secondTime then

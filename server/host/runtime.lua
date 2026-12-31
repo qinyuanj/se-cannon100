@@ -1153,6 +1153,7 @@ function runtime.start(hooks, bootContextInput)
   local function cleanup_session(accountKey, player)
     local session = session_registry.get_session(registry, accountKey)
     local productionAi = session and session.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+    local realPlayer = session and session.actorKind == constants.ACTOR_KINDS.PLAYER
     local beforeRelease, prerequisite
     if session and not productionAi then beforeRelease, prerequisite = instance:prepare_leave(session) end
     local cleanup = session_registry.leave_session(registry, accountKey, server_now())
@@ -1168,6 +1169,9 @@ function runtime.start(hooks, bootContextInput)
       cleanup.beforeRelease, cleanup.prerequisite = nil, nil
     end
     sweep_config_locks()
+    if realPlayer and instance.productionAI ~= nil and not instance.closing then
+      instance.productionAI:on_real_player_left(server_now(), activeAiFrameId)
+    end
     return cleanup
   end
 

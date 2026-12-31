@@ -54,7 +54,7 @@ function production_ai_profile.new(accountKey, nowSeconds, seed)
     accountKey = accountKey,
     profile = profile,
     rngState = initialSeed % RNG_MODULUS + 1,
-    pendingPosthumous = { xpQuarters = 0, beri = 0 },
+    pendingPosthumous = { xpQuarters = 0 },
   }
 end
 
@@ -72,22 +72,11 @@ function production_ai_profile.choose_skill(memory, skillId, choiceNumber)
 end
 
 function production_ai_profile.choose_pending(memory)
-  local value = memory.profile.growth
-  if growth.pending_count(value) <= 0 then
+  local pending = production_ai_profile.next_pending_choice(memory)
+  if pending == nil then
     return nil
   end
-  local offered = value.choices or {}
-  local skillId = offered[1]
-  for index = 1, #offered do
-    if offered[index] == PREFERRED_FIRST_SKILL then
-      skillId = PREFERRED_FIRST_SKILL
-      break
-    end
-  end
-  if skillId == nil then
-    return nil
-  end
-  return production_ai_profile.choose_skill(memory, skillId, #value.skills + 1)
+  return production_ai_profile.choose_skill(memory, pending.skillId, pending.choiceNumber)
 end
 
 function production_ai_profile.next_pending_choice(memory)
@@ -166,11 +155,11 @@ end
 
 function production_ai_profile.commit_posthumous(memory)
   local pending = memory.pendingPosthumous
-  if pending == nil or (pending.beri <= 0 and pending.xpQuarters <= 0) then
-    return { xpQuarters = 0, beri = 0 }
+  if pending == nil or pending.xpQuarters <= 0 then
+    return { xpQuarters = 0 }
   end
-  local applied = { xpQuarters = pending.xpQuarters, beri = pending.beri }
-  memory.pendingPosthumous = { xpQuarters = 0, beri = 0 }
+  local applied = { xpQuarters = pending.xpQuarters }
+  memory.pendingPosthumous = { xpQuarters = 0 }
   production_ai_profile.grant_xp(memory, applied.xpQuarters)
   return applied
 end

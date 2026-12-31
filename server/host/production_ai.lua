@@ -1,7 +1,6 @@
 -- 正式服补房 AI 驱动：复用权威会话、船控、战斗与自主策略，只维护运行期内存状态。
 local constants = require("common.core.constants")
 local combat = require("common.protocol.combat_protocol")
-local growth = require("common.domain.growth")
 local ship_stats = require("common.domain.ship_stats")
 local bounty_rules = require("common.domain.bounty_rules")
 local registry = require("server.rules.session_registry")
@@ -10,6 +9,7 @@ local production_ai_profile = require("server.rules.production_ai_profile")
 local profile_schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
 local autonomous_bot = require("server.rules.autonomous_bot")
+local kill_settlement = require("server.rules.kill_settlement")
 
 local production_ai = {}
 local Methods = {}
@@ -18,6 +18,7 @@ Methods.__index = Methods
 local CONTROL_REFRESH_SECONDS = constants.CONTROL_INPUT_KEEPALIVE_SECONDS
 local FIRE_RETRY_SECONDS = 0.25
 local EPSILON = 1e-9
+local MOVING_SPEED_THRESHOLD_MPS = 0.05
 
 function production_ai.new(params)
   local cfg = type(params) == "table" and params or {}
@@ -28,7 +29,6 @@ function production_ai.new(params)
     records = {},
     deathOrder = 0,
     frameSeq = 0,
-    lastResult = nil,
   }, Methods)
 end
 
@@ -177,21 +177,23 @@ function Methods:credit_pickup(event)
   end
   local reward = event.reward or {}
   production_ai_profile.credit_pickup(record.memory, reward)
-  local session = self.runtime.registry.sessionsByAccount[owner.accountKey]
-  if session and session.entryId == owner.entryId and session.voyageId == owner.voyageId then
-    local receipt = {
-      id = event.object.id,
-      row = reward.row,
-      at = event.time,
-      xpQuarters = reward.xpQuarters,
-      status = "confirmed",
-    }
-    if reward.effect == "drift" then
-      receipt.moved = event.destination ~= nil
-    end
-    session.combat.pickup = receipt
-    session.snapshotVersion = session.snapshotVersion + 1
+  local receipt = {
+    id = event.object.id,
+    row = reward.row,
+    at = event.time,
+    xpQuarters = reward.xpQuarters,
+    status = "confirmed",
+  }
+  if reward.effect == "drift" then
+    receipt.moved = event.destination ~= nil
   end
+  registry.set_pickup_receipt(
+    self.runtime.registry,
+    owner.accountKey,
+    owner.entryId,
+    owner.voyageId,
+    receipt
+  )
   self:apply_memory_profile(owner.accountKey)
   return true
 end
@@ -207,9 +209,10 @@ function Methods:credit_kill(accountKey, killResult, now)
   local row = self.runtime.rankings.board:get_player_snapshot(accountKey)
   local alive = row ~= nil and row.alive == true
   local frozenLevel = killResult.frozenVictim.level
+  local frozenStreak = killResult.frozenVictim.streak or 0
   local reward = {
     beri = killResult.reward and killResult.reward.beri or 0,
-    xpQuarters = growth.level_info(frozenLevel).killXp * 4,
+    xpQuarters = kill_settlement.reward_for_victim(frozenLevel, frozenStreak).xpQuarters,
   }
   production_ai_profile.credit_kill(record.memory, reward, alive)
   self:apply_memory_profile(accountKey)
@@ -222,7 +225,7 @@ function Methods:credit_kill(accountKey, killResult, now)
         deathId = killResult.deathId,
         status = "confirmed",
         beri = reward.beri,
-        xpQuarters = alive and (killResult.reward and killResult.reward.xpQuarters or 0) or 0,
+        xpQuarters = alive and reward.xpQuarters or 0,
       },
     }, now)
   end
@@ -261,7 +264,7 @@ function Methods:_enemies(record, accountKey, now)
         if distance > EPSILON then
           local speed = distance / dt
           enemy.moveDirX, enemy.moveDirZ = dx / distance, dz / distance
-          enemy.isMoving = speed > 0.05
+          enemy.isMoving = speed > MOVING_SPEED_THRESHOLD_MPS
           enemy.baseSpeed = ship_stats.resolve(other.combat).speed
           enemy.throttle = math.min(1, speed / math.max(1, enemy.baseSpeed))
         end
@@ -533,7 +536,18 @@ function Methods:step(now, options)
   result.botCount = botCount
   result.total = result.realCount + botCount
   self:_step_records(now)
-  self.lastResult = result
+  return result
+end
+
+function Methods:on_real_player_left(now, frameId)
+  local config = self:_config()
+  local result = self.population:on_real_left(now, {
+    enabled = config.enabled,
+    targetPopulation = config.targetPopulation,
+    realCount = self:real_count(),
+    frameId = frameId or self.frameSeq,
+  })
+  self:_handle_actions(result.actions, now)
   return result
 end
 
@@ -558,32 +572,17 @@ function Methods:make_room_for_player(now, frameId)
   if total < ai_population.MAX_POPULATION then
     return false
   end
-  local deadKey = self.population:oldest_dead_account_key(frameId or self.frameSeq)
-  if deadKey ~= nil then
-    self.population:remove_bot(deadKey)
-    self:_retire_record(deadKey, "hard_cap_dead", now)
-    self.runtime:refresh_production_ai_rankings()
-    return true
+  local selection = self.population:select_admission_retire(
+    self:_ranked_alive_account_keys(),
+    frameId or self.frameSeq
+  )
+  if selection == nil then
+    return false
   end
-  local ranked = self:_ranked_alive_account_keys()
-  for index = 1, #ranked do
-    local accountKey = ranked[index]
-    local bot = self.population.bots[accountKey]
-    if bot and bot.alive then
-      self.population:remove_bot(accountKey)
-      self:_retire_record(accountKey, "hard_cap_kill_board", now)
-      self.runtime:refresh_production_ai_rankings()
-      return true
-    end
-  end
-  local alive = self.population:ranked_alive_account_keys()
-  if alive[1] then
-    self.population:remove_bot(alive[1])
-    self:_retire_record(alive[1], "hard_cap_kill_board", now)
-    self.runtime:refresh_production_ai_rankings()
-    return true
-  end
-  return false
+  self.population:remove_bot(selection.accountKey)
+  self:_retire_record(selection.accountKey, selection.reason, now)
+  self.runtime:refresh_production_ai_rankings()
+  return true
 end
 
 return production_ai

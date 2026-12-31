@@ -211,6 +211,38 @@ describe("M3 五榜九列排序、同分决胜、阵亡待复活与自损致死"
     assert.is_nil(killsBoard[1].boardTitle)
   end)
 
+  it("赏格同分先按击杀数降序、再按达成时刻与账号键升序", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "acc_a", level = 32 }, 10).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_b", level = 32 }, 20).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_c", level = 32 }, 15).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_z", level = 32 }, 25).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_y", level = 32 }, 25).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_v", level = 1 }, 21).ok)
+    assert.is_true(lb:record_kill({
+      deathId = "bounty_tie_kills",
+      killerAccountKey = "acc_b",
+      victimAccountKey = "acc_v",
+      nowSeconds = 30,
+    }).ok)
+
+    local row = lb:get_player_snapshot("acc_b")
+    assert.are.equal(1100, row.currentBounty)
+    assert.are.equal(1, row.kills)
+    local board = lb:get_board(bounty_rules.BOARDS.BOUNTY)
+    assert.are.same({
+      "acc_b", "acc_a", "acc_c", "acc_y", "acc_z", "acc_v",
+    }, {
+      board[1].accountKey,
+      board[2].accountKey,
+      board[3].accountKey,
+      board[4].accountKey,
+      board[5].accountKey,
+      board[6].accountKey,
+    })
+    assert.are.equal("acc_b", lb:get_leaders().bounty.accountKey)
+  end)
+
   it("自损致死计死亡且净击杀减 1，阵亡保留行显待复活并暂退出赏格榜首，全员阵亡无海贼王", function()
     local lb = live_leaderboard.new()
     assert.is_true(lb:enter_player({ accountKey = "acc_z", playerId = "Z", level = 1 }, 10).ok)
