@@ -2,6 +2,9 @@
 -- 纯 Lua 零引擎依赖，双端均可 require。
 
 local MAX_SAFE_INTEGER = 9007199254740991
+local MAX_ARCHIVE_VALUE = 2147483647
+local NET_KILLS_OFFSET = 1073741824
+local RANK_KEY_MAX_BYTES = 128
 
 ---@enum HistoryBoardId
 local BOARD_IDS = {
@@ -42,16 +45,10 @@ local CONTRIBUTION_STATUS = {
 -- 对应 EggyAPI RankService:GetEmbedRankListAsync 文档列出的平台内嵌榜最大延迟（约 10 分钟）。
 local EMBED_RANK_MAX_DELAY_SECONDS = 600
 
-local META_KEYS = {
-  REVISION = "revision",
-  BOARD_ID = "boardId",
-  ACCOUNT_KEY = "accountKey",
-}
-
 ---@class HistoryBoardSpec
 ---@field id string
 ---@field displayName string
----@field storeName string
+---@field archiveName string
 ---@field updateMode string
 ---@field allowNegative boolean
 ---@field grantsRealtimeTitle boolean
@@ -61,7 +58,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.MAX_BOUNTY] = {
     id = BOARD_IDS.MAX_BOUNTY,
     displayName = "历史最大赏格",
-    storeName = "se_cannon100_m3_hist_max_bounty",
+    archiveName = "se_cannon100_hist_max_bounty",
     updateMode = UPDATE_MODE.HIGH_WATERMARK,
     allowNegative = false,
     grantsRealtimeTitle = false,
@@ -69,7 +66,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.NET_KILLS] = {
     id = BOARD_IDS.NET_KILLS,
     displayName = "累计净击杀",
-    storeName = "se_cannon100_m3_hist_net_kills",
+    archiveName = "se_cannon100_hist_net_kills",
     updateMode = UPDATE_MODE.LATEST_BY_REVISION,
     allowNegative = true,
     grantsRealtimeTitle = false,
@@ -77,7 +74,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.TOTAL_BOUNTY] = {
     id = BOARD_IDS.TOTAL_BOUNTY,
     displayName = "累计赏金",
-    storeName = "se_cannon100_m3_hist_total_bounty",
+    archiveName = "se_cannon100_hist_total_bounty",
     updateMode = UPDATE_MODE.HIGH_WATERMARK,
     allowNegative = false,
     grantsRealtimeTitle = false,
@@ -97,6 +94,10 @@ local BOARD_SPECS = {
 
 local history_rank_schema = {
   MAX_SAFE_INTEGER = MAX_SAFE_INTEGER,
+  MAX_ARCHIVE_VALUE = MAX_ARCHIVE_VALUE,
+  NET_KILLS_OFFSET = NET_KILLS_OFFSET,
+  RANK_KEY_MAX_BYTES = RANK_KEY_MAX_BYTES,
+  EMBED_RANK_LIMIT = 100,
   BOARD_IDS = BOARD_IDS,
   BOARD_ORDER = BOARD_ORDER,
   UPDATE_MODE = UPDATE_MODE,
@@ -106,7 +107,6 @@ local history_rank_schema = {
   CONTRIBUTION_BOARD_ID = CONTRIBUTION_BOARD_ID,
   CONTRIBUTION_STATUS = CONTRIBUTION_STATUS,
   EMBED_RANK_MAX_DELAY_SECONDS = EMBED_RANK_MAX_DELAY_SECONDS,
-  META_KEYS = META_KEYS,
 
   BATCH_INTERVAL_SECONDS = 60,
   TARGET_WRITES_PER_MINUTE = 300,
@@ -140,11 +140,19 @@ function history_rank_schema.get_board_spec(boardId)
   return {
     id = spec.id,
     displayName = spec.displayName,
-    storeName = spec.storeName,
+    archiveName = spec.archiveName,
     updateMode = spec.updateMode,
     allowNegative = spec.allowNegative,
     grantsRealtimeTitle = spec.grantsRealtimeTitle,
   }
+end
+
+---@param value any
+---@return boolean
+function history_rank_schema.is_valid_archive_value(value)
+  return history_rank_schema.is_valid_integer(value)
+    and value >= 0
+    and value <= MAX_ARCHIVE_VALUE
 end
 
 ---@param boardId any
@@ -158,10 +166,123 @@ function history_rank_schema.validate_board_value(boardId, value)
   if not history_rank_schema.is_valid_integer(value) then
     return false, "non_integer_value"
   end
-  if not spec.allowNegative and value < 0 then
+  if spec.id == BOARD_IDS.NET_KILLS then
+    if value < -NET_KILLS_OFFSET or value > NET_KILLS_OFFSET - 1 then
+      return false, "out_of_range"
+    end
+    return true, nil
+  end
+  if value < 0 then
     return false, "negative_not_allowed"
   end
+  if value > MAX_ARCHIVE_VALUE then
+    return false, "out_of_range"
+  end
   return true, nil
+end
+
+---@param boardId string
+---@param value any
+---@return integer?
+function history_rank_schema.encode_board_value(boardId, value)
+  local valid = history_rank_schema.validate_board_value(boardId, value)
+  if not valid then
+    return nil
+  end
+  local integerValue = math.floor(value)
+  if boardId == BOARD_IDS.NET_KILLS then
+    return integerValue + NET_KILLS_OFFSET
+  end
+  return integerValue
+end
+
+---@param boardId string
+---@param storedValue any
+---@return integer?
+function history_rank_schema.decode_board_value(boardId, storedValue)
+  if not history_rank_schema.is_valid_board_id(boardId)
+    or not history_rank_schema.is_valid_archive_value(storedValue) then
+    return nil
+  end
+  local decoded = math.floor(storedValue)
+  if boardId == BOARD_IDS.NET_KILLS then
+    decoded = decoded - NET_KILLS_OFFSET
+  end
+  local valid = history_rank_schema.validate_board_value(boardId, decoded)
+  return valid and decoded or nil
+end
+history_rank_schema.encode_archive_value = history_rank_schema.encode_board_value
+history_rank_schema.decode_archive_value = history_rank_schema.decode_board_value
+
+local function valid_rank_key(value)
+  return type(value) == "string"
+    and #value > 0
+    and #value <= RANK_KEY_MAX_BYTES
+    and not value:find("[%z\1-\31\127]")
+end
+
+function history_rank_schema.is_valid_rank_key(value)
+  return valid_rank_key(value)
+end
+
+---@param value any
+---@return boolean
+function history_rank_schema.is_valid_display_name(value)
+  return valid_rank_key(value)
+end
+
+local function valid_rank_sequence(rows)
+  local size = 0
+  for index in pairs(rows) do
+    if type(index) ~= "number" or index < 1 or index > #rows or index ~= math.floor(index) then
+      return false
+    end
+    size = size + 1
+  end
+  return size == #rows
+end
+
+---将 RankService 内嵌榜行归一化为内部行（桥接层下发前转 rank_key）；任何非法结构整体拒绝，避免脏榜覆盖展示。
+---@param boardId string
+---@param rows any
+---@param limit? integer
+---@return table[]?, string?
+function history_rank_schema.normalize_embed_rank_rows(boardId, rows, limit)
+  if not history_rank_schema.is_valid_board_id(boardId) then
+    return nil, "unknown_board"
+  end
+  if type(rows) ~= "table" then
+    return nil, "invalid_rank_rows"
+  end
+  if not valid_rank_sequence(rows) then
+    return nil, "invalid_rank_rows"
+  end
+  local maxRows = type(limit) == "number" and limit >= 0 and math.floor(limit)
+    or history_rank_schema.EMBED_RANK_LIMIT
+  local normalized = {}
+  for index = 1, #rows do
+    if index > maxRows then
+      break
+    end
+    local row = rows[index]
+    if type(row) ~= "table"
+      or not valid_rank_key(row.rank_key)
+      or not history_rank_schema.is_valid_integer(row.ranking)
+      or row.ranking ~= index
+      or not history_rank_schema.is_valid_integer(row.score) then
+      return nil, "invalid_rank_row"
+    end
+    local decoded = history_rank_schema.decode_board_value(boardId, row.score)
+    if decoded == nil then
+      return nil, "invalid_rank_score"
+    end
+    normalized[index] = {
+      rank = index,
+      rankKey = row.rank_key,
+      value = decoded,
+    }
+  end
+  return normalized, nil
 end
 
 ---@param initial? table
@@ -348,63 +469,6 @@ function history_rank_schema.extract_board_values(stats)
     [BOARD_IDS.NET_KILLS] = netKills,
     [BOARD_IDS.TOTAL_BOUNTY] = math.floor(tonumber(stats.totalBounty) or 0),
   }
-end
-
----@param revision integer
----@param boardId string
----@param accountKey? string
----@return table<string, string>
-function history_rank_schema.build_write_metadata(revision, boardId, accountKey)
-  assert(
-    history_rank_schema.is_valid_integer(revision) and revision >= 1,
-    "revision must be a positive integer"
-  )
-  assert(history_rank_schema.is_valid_board_id(boardId), "unknown boardId")
-  local metas = {
-    [META_KEYS.REVISION] = tostring(math.floor(revision)),
-    [META_KEYS.BOARD_ID] = boardId,
-  }
-  if type(accountKey) == "string" and #accountKey > 0 then
-    metas[META_KEYS.ACCOUNT_KEY] = accountKey
-  end
-  return metas
-end
-
----@param keyInfoOrMetas any
----@return integer?
-function history_rank_schema.parse_meta_revision(keyInfoOrMetas)
-  if type(keyInfoOrMetas) ~= "table" then
-    return nil
-  end
-  local metas = nil
-  if type(keyInfoOrMetas.GetMetaDatas) == "function" then
-    local ok, resolved = pcall(keyInfoOrMetas.GetMetaDatas, keyInfoOrMetas)
-    if ok and type(resolved) == "table" then
-      metas = resolved
-    end
-  elseif type(keyInfoOrMetas.Metas) == "table" then
-    metas = keyInfoOrMetas.Metas
-  else
-    metas = keyInfoOrMetas
-  end
-  if type(metas) ~= "table" then
-    return nil
-  end
-  local raw = metas[META_KEYS.REVISION]
-  if type(raw) == "string" then
-    if not raw:match("^%d+$") then
-      return nil
-    end
-    local parsed = tonumber(raw)
-    if history_rank_schema.is_valid_integer(parsed) and parsed >= 0 then
-      return math.floor(parsed)
-    end
-    return nil
-  end
-  if history_rank_schema.is_valid_integer(raw) and raw >= 0 then
-    return math.floor(raw)
-  end
-  return nil
 end
 
 local function clone_entries(entries)

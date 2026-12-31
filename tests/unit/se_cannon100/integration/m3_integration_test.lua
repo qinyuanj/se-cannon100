@@ -677,50 +677,58 @@ end)
 
 local history = require("common.domain.history_rank_schema")
 
-local function ordered_engine()
-  local stores = require("tests.support.m3_test_helpers").make_three_ordered_stores()
-  local service = {}
-  function service:GetOrderedDataStore(name, scope)
-    assert.is_truthy(scope:match("^m1_kill_it_scope_"))
-    for id, store in pairs(stores) do
-      if name == history.BOARD_SPECS[id].storeName then
-        return {
-          UpdateAsync = function(_, key, transform)
-            assert(#key <= 50 and key:match("^[%w_]+$"), "无效有序库键")
-            return store.update(key, transform)
-          end,
-          GetSortedAsync = function(_, ascending, pageSize)
-            assert.is_false(ascending)
-            assert.is_true(pageSize > 0)
-            if store.unavailable then error("读榜错误") end
-            local rows = {}
-            for key, record in pairs(store.records) do
-              rows[#rows + 1] = { Key = key, Value = record.value }
-            end
-            table.sort(rows, function(a, b) return a.Value > b.Value end)
-            return { GetCurrentPage = function() return rows end }
-          end,
-        }
+local function archive_engine()
+  local port = require("tests.support.m3_test_helpers").make_archive_port()
+  local function board_by_archive(name)
+    for id, spec in pairs(history.BOARD_SPECS) do
+      if spec.archiveName == name then
+        return id
       end
     end
-    error("未知榜")
+    return nil
   end
-  local env = setmetatable({
-    game = { GetService = function(_, name)
-      assert.are.equal("DataStoreService", name)
-      return service
-    end },
-    DataStoreSetOptions = { New = function()
-      return { SetMetaDatas = function(self, values) self.Metas = values end }
-    end },
-  }, { __index = _G })
-  local bridge = assert(loadfile("server/host/history_rank_bridge.lua", "t", env))()
-  return stores, function(profiles, hooks) hooks.history = bridge.new(profiles) end
+  port.fetchHandler = function(name, limit)
+    local boardId = board_by_archive(name)
+    local rows = {}
+    for ref, values in pairs(port.records) do
+      local raw = values[name]
+      if raw ~= nil and boardId ~= nil then
+        local decoded = history.decode_board_value(boardId, raw)
+        if decoded ~= nil then
+          rows[#rows + 1] = {
+            rank_key = ref:match("^player:(.+)$") or ref,
+            raw = raw,
+            value = decoded,
+          }
+        end
+      end
+    end
+    table.sort(rows, function(a, b)
+      if a.value ~= b.value then
+        return a.value > b.value
+      end
+      return a.rank_key < b.rank_key
+    end)
+    local result = {}
+    for index = 1, math.min(#rows, limit or 100) do
+      result[index] = {
+        rank_key = rows[index].rank_key,
+        score = rows[index].raw,
+        ranking = index,
+      }
+    end
+    return "ok", result
+  end
+  local bridge = require("server.host.history_rank_bridge")
+  return port, function(profiles, hooks)
+    hooks.history = bridge.new(profiles, { port = port })
+  end
 end
 
 it("M3 含特殊字符的玩家击沉后重进，三张历史榜均能认出本人", function()
   local id = "a+b/c"
-  local _, configure = ordered_engine()
+  local port, configure = archive_engine()
+  assert.is_table(port)
   local opts = { configureHooks = configure, playerId = id }
   local bus = start_two(nil, nil, nil, opts)
   sink(bus, id, "bravo")
@@ -740,30 +748,40 @@ it("M3 含特殊字符的玩家击沉后重进，三张历史榜均能认出本�
   end
 end)
 
-it("M3 只向有序库投递玩家已落盘的变化项，同键合并且远端高修订拒绝净击杀旧写", function()
-  local stores, configure = ordered_engine()
-  stores.net_kills.update("alpha", function() return -7, { Metas = { revision = "1000" } } end)
+it("M3 只向自定义存档投递玩家已落盘的变化项，同键合并且已有更高赏格不降写", function()
+  local port, configure = archive_engine()
+  local ref = port:player_ref("alpha")
+  port:set_raw(ref, "se_cannon100_hist_max_bounty", 1000)
+  port:set_raw(
+    ref,
+    "se_cannon100_hist_net_kills",
+    history.encode_board_value(history.BOARD_IDS.NET_KILLS, 5)
+  )
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
   sink(bus, "alpha", "bravo")
-  assert.is_nil(stores.total_bounty:peek("alpha"))
+  assert.is_nil(port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
   bus:drain()
   bus:step(61)
   bus:drain()
-  local value, meta = stores.total_bounty:peek("alpha")
-  assert.are.equal(60, value)
-  assert.are.equal("total_bounty", meta.boardId)
-  assert.are.equal(tostring(bus:profile().historyRank.boardRevisions.total_bounty), meta.revision)
-  assert.are.equal(-7, stores.net_kills:peek("alpha"))
-  assert.is_nil(stores.net_kills:peek("bravo"))
+  assert.are.equal(60, port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
+  assert.are.equal(1000, port:peek_raw(ref, "se_cannon100_hist_max_bounty"))
+  assert.are.equal(
+    history.encode_board_value(history.BOARD_IDS.NET_KILLS, 1),
+    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+  )
+  assert.is_nil(port:peek_raw("bravo", "se_cannon100_hist_total_bounty"))
+  assert.are.equal(0, port:count_writes("se_cannon100_hist_max_bounty"))
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
   assert.are.same({}, bus:profile().historyRank.dirtyBoards)
   bus:step(61)
   bus:drain()
-  assert.are.equal(1, stores.total_bounty.updateCalls)
-  assert.are.equal(2, stores.net_kills.updateCalls)
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
 end)
 
 it("M3 历史面板经正式消息查询，贡献榜回落最大赏格，读失败与空榜有别", function()
-  local stores, configure = ordered_engine()
+  local port, configure = archive_engine()
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
   local snapshot = bus.client.syncState.currentSnapshot
   local function query(tab)
@@ -777,64 +795,79 @@ it("M3 历史面板经正式消息查询，贡献榜回落最大赏格，读失�
   end
   local result = query("contribution")
   assert.is_false(result.contributionVerified)
-  assert.are.same({ max_bounty = { { rank = 1, playerId = "alpha", value = 60 } } }, result.entriesByBoard)
+  assert.are.same({ max_bounty = { { rank = 1, rank_key = "alpha", value = 60 } } }, result.entriesByBoard)
   local empty = query("total_bounty")
   assert.are.same({ total_bounty = {} }, empty.entriesByBoard)
   assert.is_nil(empty.reason)
-  stores.net_kills.unavailable = true
+  port.fetchFaults["se_cannon100_hist_net_kills"] = {
+    { status = "unavailable", reason = "rank_unavailable" },
+  }
+  bus:step(61)
+  bus:drain()
   assert.are.equal("history_unavailable", query("net_kills").reason)
 end)
 
 it("M3 退局取最后落盘战绩，失败留脏，重新入场后补齐且已同步的榜不重复写", function()
-  local stores, configure = ordered_engine()
+  local port, configure = archive_engine()
+  local ref = port:player_ref("alpha")
   local opts = { configureHooks = configure }
   local bus = start_two(nil, nil, nil, opts)
   sink(bus, "alpha", "bravo")
   bus:drain()
-  stores.total_bounty:queue_fault("alpha")
+  port:queue_write_fault(ref, "se_cannon100_hist_total_bounty", "unavailable", "leave_timeout")
   bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
   bus.players.PlayerRemoving:emit(bus.player)
   bus:drain()
-  assert.are.equal(1, stores.net_kills:peek("alpha"))
-  assert.are.equal(1, stores.total_bounty.updateCalls)
-  assert.is_nil(stores.total_bounty:peek("alpha"))
+  assert.are.equal(
+    history.encode_board_value(history.BOARD_IDS.NET_KILLS, 1),
+    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+  )
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
+  assert.is_nil(port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
   local nextBus = start_two(nil, bus, bus.now + 1, opts)
   nextBus:drain()
-  assert.are.equal(60, stores.total_bounty:peek("alpha"))
-  assert.are.equal(2, stores.total_bounty.updateCalls)
-  assert.are.equal(1, stores.net_kills.updateCalls)
-  assert.are.equal(1, stores.max_bounty.updateCalls)
+  assert.are.equal(60, port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
+  assert.are.equal(2, port:count_writes("se_cannon100_hist_total_bounty"))
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_max_bounty"))
   assert.are.same({}, nextBus:profile().historyRank.dirtyBoards)
 end)
 
 it("M3 查询发出后换连接或退局，迟到的历史页不得发往下一代", function()
-  local _, configure = ordered_engine()
+  local _, configure = archive_engine()
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
-  local function request(id)
-    local snapshot = bus.client.syncState.currentSnapshot
-    bus.client:send_message(sea.build_stats_request(snapshot, id, "history", "net_kills"))
-  end
-  request("old")
+  local oldSnapshot = bus.client.syncState.currentSnapshot
+  local staleRequest = sea.build_stats_request(oldSnapshot, "old", "history", "net_kills")
   bus.server:relay_client(bus.player)
   bus:drain()
+  bus.remote.OnServerEvent:emit(bus.player, staleRequest)
+  bus:drain()
   assert.is_nil(last_message(bus, "stats_sync", "history"))
-  request("current")
+  local currentSnapshot = bus.client.syncState.currentSnapshot
+  bus.client:send_message(sea.build_stats_request(currentSnapshot, "current", "history", "net_kills"))
   bus:drain()
   local current = assert(last_message(bus, "stats_sync", "history"))
   assert.are.equal("current", current.requestId)
-  request("gone")
   bus.players.PlayerRemoving:emit(bus.player)
+  bus:drain()
+  bus.remote.OnServerEvent:emit(
+    bus.player,
+    sea.build_stats_request(currentSnapshot, "gone", "history", "net_kills")
+  )
   bus:drain()
   assert.are.equal(current, last_message(bus, "stats_sync", "history"))
 end)
 
-it("M3 有序库回执排队时主档新增击沉，只清旧修订并在下个窗口同步新值", function()
-  local stores, configure = ordered_engine()
+it("M3 存档回执排队时主档新增击沉，只清旧修订并在下个窗口同步新值", function()
+  local port, configure = archive_engine()
+  local ref = port:player_ref("alpha")
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
   sink(bus, "alpha", "bravo")
   bus:drain()
   bus:step(61)
-  assert.is_true(bus:drain_until(function() return stores.total_bounty:peek("alpha") == 60 end))
+  assert.is_true(bus:drain_until(function()
+    return port:peek_raw(ref, "se_cannon100_hist_total_bounty") == 60
+  end))
   local before = bus:profile().historyRank.boardRevisions.net_kills
   local result = bus.bridge.store:apply_account_mutation({
     accountKey = "alpha", entryId = bus:session().entryId,
@@ -850,8 +883,11 @@ it("M3 有序库回执排队时主档新增击沉，只清旧修订并在下个�
   assert.are.same({ net_kills = true }, rank.dirtyBoards)
   bus:step(61)
   bus:drain()
-  assert.are.equal(2, stores.net_kills:peek("alpha"))
-  assert.are.equal(1, stores.total_bounty.updateCalls)
+  assert.are.equal(
+    history.encode_board_value(history.BOARD_IDS.NET_KILLS, 2),
+    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+  )
+  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
   assert.are.same({}, bus:profile().historyRank.dirtyBoards)
 end)
 
