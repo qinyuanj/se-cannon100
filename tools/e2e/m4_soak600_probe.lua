@@ -800,7 +800,8 @@ end
 
 local batch, soak, started, readyAt, windowStart, stopped, failure, finalSample
 local phaseIndex, finalEval
-local aimQueue, aimRetries, aimPending, aimStartedAt, aimDeadline, rampStart
+local aimQueue, aimRetries, aimPending = nil, {}, {}
+local aimStartedAt, aimDeadline, rampStart
 local reviveQueue, nextReviveAt, nextRepairAt, nextAmmoAt
 local stepMs, battleMs = {}, {}
 local segExtra, segStepMs, segBattleMs = {}, {}, {}
@@ -2289,6 +2290,68 @@ plan.targetedHost = (function()
     VICTIM_FINAL_STATION = station(225, 75),
     HELPER_RETREAT = station(110, 95),
   }
+  -- 集结后 17 船分散停在四港外侧的临海泊位排，先垂直驶离泊位排，再沿各港
+  -- 安全航道转场。先内圈（含中心 ace）后外圈错峰放行：内圈从半径 30m 的
+  -- 径向通道入位，外圈先到半径 75m 的预进近点再径向入位；外圈 12 号位改从
+  -- 东北侧进近，避开 13 号位，避免射线穿港或穿过已泊邻船。
+  local TARGET_CENTER = station(225, 60)
+  local TARGET_STAGING_HEADWAY = 5.0
+  local TARGET_LAUNCH_ORDER = { 1, 3, 4, 5, 6, 7, 9, 10, 11, 8, 12, 2, 16, 15, 13, 17, 14 }
+  local TARGET_LAUNCH_SLOT = {}
+  for launchIndex, boatIndex in ipairs(TARGET_LAUNCH_ORDER) do
+    TARGET_LAUNCH_SLOT[boatIndex] = launchIndex
+  end
+  targetedPlan.TARGET_CENTER = TARGET_CENTER
+  targetedPlan.TARGET_STAGING_HEADWAY = TARGET_STAGING_HEADWAY
+  function targetedPlan.launch_order()
+    local out = {}
+    for index, boatIndex in ipairs(TARGET_LAUNCH_ORDER) do out[index] = boatIndex end
+    return out
+  end
+  function targetedPlan.launch_delay(index)
+    return ((TARGET_LAUNCH_SLOT[index] or 1) - 1) * TARGET_STAGING_HEADWAY
+  end
+  function targetedPlan.staging_routes(harborId, position, target, index)
+    if type(position) ~= "table" or type(target) ~= "table" then return {} end
+    local dx, dz = target.x - TARGET_CENTER.x, target.z - TARGET_CENTER.z
+    local radius = math.sqrt(dx * dx + dz * dz)
+    local outer = radius > 25
+    local routes
+    if harborId == "harbor_south" then
+      if outer then
+        routes = {
+          { x = position.x, z = -116 }, { x = 260, z = -116 },
+          { x = 285, z = -40 }, { x = 285, z = 120 },
+        }
+      else
+        routes = { { x = position.x, z = -116 }, { x = 235, z = -116 }, { x = 235, z = 50 } }
+      end
+    elseif harborId == "harbor_north" then
+      routes = { { x = position.x, z = 116 } }
+    elseif harborId == "harbor_east" then
+      routes = { { x = 116, z = position.z }, { x = 116, z = 45 } }
+    else
+      routes = { { x = -116, z = position.z }, { x = -116, z = 60 } }
+    end
+    if radius < 1 then
+      routes[#routes + 1] = { x = TARGET_CENTER.x, z = TARGET_CENTER.z }
+      return routes
+    end
+    if outer then
+      local angle = (index == 12) and 100 or math.deg(math.atan(dz, dx))
+      local ux, uz = math.cos(math.rad(angle)), math.sin(math.rad(angle))
+      local approachRadius = radius + 6
+      routes[#routes + 1] = { x = TARGET_CENTER.x + ux * 75, z = TARGET_CENTER.z + uz * 75 }
+      routes[#routes + 1] = {
+        x = TARGET_CENTER.x + ux * approachRadius,
+        z = TARGET_CENTER.z + uz * approachRadius,
+      }
+    else
+      routes[#routes + 1] = { x = TARGET_CENTER.x + dx / radius * 30, z = TARGET_CENTER.z + dz / radius * 30 }
+    end
+    routes[#routes + 1] = { x = target.x, z = target.z }
+    return routes
+  end
   function targetedPlan.roles()
     local out = {}
     for index, spec in ipairs(roleSpecs) do
@@ -2446,7 +2509,42 @@ plan.targetedHost = (function()
     return false
   end
 
+  local function stage_staged_boat(boat, session, at)
+    local state = session.combat
+    local position = session.shipPosition
+    if not position or not state then return false end
+    if combat.needs_first_choice(state) then
+      poll_first_choice(boat, session, at)
+      return false
+    end
+    if boat.targetedArrived then return true end
+    if not boat.targetedStagingRoute then
+      local delay = targetedPlan.launch_delay(boat.index)
+      if at - (td.stagingStartedAt or at) + 1e-6 < delay then return false end
+      boat.routes = targetedPlan.staging_routes(boat.harborId, position, boat.targetedStation, boat.index)
+      assert(#boat.routes > 0, "targeted_staging_route_missing:" .. tostring(boat.botId))
+      boat.wp = 1
+      boat.arrived = false
+      boat.meleeMoving = true
+      boat.targetKey = "targeted:staging:" .. tostring(boat.index)
+      boat.arriveTolerance = FINAL_TOLERANCE
+      boat.waypointTolerance = WAYPOINT_TOLERANCE
+      boat.refresh = at
+      boat.targetedStagingRoute = true
+    end
+    plan.step_boat(boat, position, at, batch.runner, boatByAccount)
+    if boat.arrived then
+      boat.targetedArrived = true
+      boat.targetedRoute = true
+      print(string.format("M4_SOAK TARGETED STATION run=%s bot=%s role=%s x=%.1f z=%.1f elapsed=%.3f",
+        runtime.banner.runId, tostring(boat.botId), tostring(boat.targetedRole),
+        position.x, position.z, at - (td.windowStart or at)))
+    end
+    return boat.targetedArrived == true
+  end
+
   local function stage_boat(boat, session, at)
+    if batch.phase == "staging" and td.stagingStartedAt then return stage_staged_boat(boat, session, at) end
     local state = session.combat
     local position = session.shipPosition
     if not position or not state then return false end
@@ -2577,13 +2675,20 @@ plan.targetedHost = (function()
       boat.targetedShooterTarget = spec.shooterTarget
       boat.routes, boat.targetKey, boat.arrived = nil, nil, false
       boat.targetedRoute, boat.targetedArrived, boat.revivedIdle = false, false, false
+      boat.targetedStagingRoute = false
       boat.idleStopped = false
+      print(string.format("M4_SOAK TARGETED START run=%s bot=%s role=%s harbor=%s x=%.1f z=%.1f",
+        runtime.banner.runId, tostring(boat.botId), tostring(spec.role), tostring(boat.harborId or "none"),
+        tonumber(session.shipPosition and session.shipPosition.x) or 0,
+        tonumber(session.shipPosition and session.shipPosition.z) or 0))
     end
     td.byIndex = byIndex
     td.ace, td.victim, td.helper = byIndex[1], byIndex[2], byIndex[17]
     td.aceKey, td.victimKey = td.ace.key, td.victim.key
     td.acePlayerId = (reg.sessionsByAccount[td.aceKey] or {}).playerId
+    td.victimPlayerId = (reg.sessionsByAccount[td.victimKey] or {}).playerId
     batch.phase, td.stage = "staging", "staging"
+    td.stagingStartedAt = nil
     print(string.format("M4_SOAK TARGETED ARM run=%s roster=%d ace=%s victim=%s softHp=%d",
       runtime.banner.runId, #batch.mainBoats, tostring(td.ace.botId), tostring(td.victim.botId), SOFT_HP))
   end
@@ -2633,6 +2738,23 @@ plan.targetedHost = (function()
       runtime.banner.runId, at - td.windowStart, low, firing, totalHp, td.stage))
   end
 
+  local function capture_final_stats()
+    if td.finalAceSnapshot then return end
+    local aceSession = reg.sessionsByAccount[td.aceKey]
+    if td.board then
+      local snapshot = td.board:get_player_snapshot(td.aceKey)
+      if snapshot then
+        td.finalAceSnapshot = snapshot
+        td.finalAceTitles = snapshot.shipTitles or {}
+      end
+      local maxRows = td.board:get_board("max_streak")
+      if type(maxRows) == "table" then td.finalAceBoardTop = maxRows[1] end
+    end
+    if aceSession and aceSession.combat and aceSession.combat.streak ~= nil then
+      td.finalAceAuthorityStreak = aceSession.combat.streak
+    end
+  end
+
   local function fight_tick(at)
     local roles = roleSpecs
     for _, boat in ipairs(batch.mainBoats) do
@@ -2641,6 +2763,7 @@ plan.targetedHost = (function()
         if boat == td.ace and td.stage == "transit" then
           drive_boat(boat, session, at, 1)
           if boat.godlikeTransitDone and not td.doneAt then
+            capture_final_stats()
             td.doneAt, td.stage, td.state = at, "done", "done"
             batch.phase = "completed"
             print(string.format("M4_SOAK TARGETED_DONE run=%s elapsed=%.3f transit=%.3f godlike=%d gateIn=%d center=%d gateOut=%d",
@@ -2742,15 +2865,15 @@ plan.targetedHost = (function()
   function api.tick(at)
     if not td or not batch then return end
     if batch.phase == "staging" then
+      td.stagingStartedAt = td.stagingStartedAt or at
       local all = true
       for _, boat in ipairs(batch.mainBoats) do
         local session = reg.sessionsByAccount[boat.key]
         if not session then error("targeted_session_lost:" .. tostring(boat.key)) end
         if update_death(boat, session, at) then
-          all = false
-        elseif not stage_boat(boat, session, at) then
-          all = false
+          error("targeted_staging_death:" .. tostring(boat.botId))
         end
+        if not stage_boat(boat, session, at) then all = false end
       end
       process_revive_queue(at)
       if all then
@@ -2769,10 +2892,17 @@ plan.targetedHost = (function()
     local nowAt = at or now()
     local aceSession = td.aceKey and reg.sessionsByAccount[td.aceKey] or nil
     local victimSession = td.victimKey and reg.sessionsByAccount[td.victimKey] or nil
-    local snapshot = td.board and td.board:get_player_snapshot(td.aceKey) or nil
-    local maxRows = td.board and td.board:get_board("max_streak") or nil
-    local top = type(maxRows) == "table" and maxRows[1] or nil
-    local titles = snapshot and snapshot.shipTitles or {}
+    local snapshot = td.finalAceSnapshot or (td.board and td.board:get_player_snapshot(td.aceKey) or nil)
+    local top = td.finalAceBoardTop
+    if not top then
+      local maxRows = td.board and td.board:get_board("max_streak") or nil
+      top = type(maxRows) == "table" and maxRows[1] or nil
+    end
+    local titles = td.finalAceTitles or (snapshot and snapshot.shipTitles) or {}
+    local authorityStreak = td.finalAceAuthorityStreak
+    if authorityStreak == nil then
+      authorityStreak = aceSession and aceSession.combat and aceSession.combat.streak or 0
+    end
     local function add(key, value) fields[#fields + 1] = key .. "=" .. tostring(value) end
     add("targeted", "true")
     add("targetedStage", td.stage)
@@ -2781,7 +2911,7 @@ plan.targetedHost = (function()
     add("targetedAceBot", token(td.ace and td.ace.botId or "none"))
     add("targetedAcePlayerId", token(td.acePlayerId or "none"))
     add("targetedVictimBot", token(td.victim and td.victim.botId or "none"))
-    add("targetedVictimPlayerId", token((victimSession and victimSession.playerId) or "none"))
+    add("targetedVictimPlayerId", token(td.victimPlayerId or (victimSession and victimSession.playerId) or "none"))
     add("targetedElapsed", string.format("%.3f", td.windowStart and (nowAt - td.windowStart) or 0))
     add("targetedSoftenedElapsed", string.format("%.3f",
       td.softenDoneAt and td.softenDoneAt - td.windowStart or 0))
@@ -2797,7 +2927,7 @@ plan.targetedHost = (function()
     add("targetedHarborFireSubmits", td.harborFireSubmits or 0)
     add("targetedHarborFiresAccepted", td.harborFiresAccepted or 0)
     add("targetedVictimStreakAtFive", td.victimStreakAtFive or 0)
-    add("targetedAceAuthorityStreak", aceSession and aceSession.combat and aceSession.combat.streak or 0)
+    add("targetedAceAuthorityStreak", authorityStreak)
     add("targetedAceBoardStreak", snapshot and snapshot.streak or 0)
     add("targetedAceAuthorityMaxStreak", snapshot and snapshot.maxStreak or 0)
     add("targetedAceBoardKills", snapshot and snapshot.kills or 0)
@@ -2979,6 +3109,13 @@ local function handle_sunk(record, at)
   local victim = record.victim
   local victimKey = victim and victim.accountKey
   local attackerKey = record.attacker
+  if batch and plan.targetedHost and plan.targetedHost.is_active() and batch.phase ~= "soaking" and victimKey then
+    local position = victim.shipPosition
+    print(string.format("M4_SOAK TARGETED SINK run=%s phase=%s victim=%s attacker=%s cause=%s self=%s x=%.1f z=%.1f elapsed=%.3f",
+      tostring(runtime.banner.runId), tostring(batch.phase), tostring(victimKey), tostring(attackerKey or "none"),
+      tostring(record.cause or "none"), tostring(record.selfInflicted == true),
+      tonumber(position and position.x) or 0, tonumber(position and position.z) or 0, at - (started or at)))
+  end
   if victimKey and rosterSet[victimKey] then
     streaks[victimKey] = 0
     bot_stat(victimKey).deaths = bot_stat(victimKey).deaths + 1

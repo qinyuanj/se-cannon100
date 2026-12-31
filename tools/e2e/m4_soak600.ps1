@@ -1778,7 +1778,7 @@ function Get-M4EditorProcess {
   if ($candidates.Count -gt 1) {
     $candidates = @($candidates | Where-Object { $EditorInstance -in [string]$_.pid, [string]$_.http_port })
   }
-  if ($candidates.Count -ne 1) { throw "无法唯一定位本图编辑器进程" }
+  if ($candidates.Count -ne 1) { throw ("无法唯一定位本图编辑器进程 count=" + $candidates.Count + " instances=" + ($list.instances | ConvertTo-Json -Depth 4 -Compress)) }
   $proc = Get-Process -Id $candidates[0].pid -ErrorAction Stop
   return $proc
 }
@@ -2405,7 +2405,8 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
     while ($true) {
       $read = Read-M4Probe "read()"
       if ($read.error -ne "none") { throw "定向探针失败 $($read.error)" }
-      if ($read.phase -eq "soaking") {
+      if ($read.phase -eq "soaking" -or $read.phase -eq "completed") {
+        $isCompleted = $read.phase -eq "completed"
         $elapsed = ConvertTo-M4Number $read.elapsed
         $stageNow = [string]$read.targetedStage
         foreach ($shot in $shotPlan) {
@@ -2437,11 +2438,12 @@ return string.format('M4_DIAG spawnPoints=%d desc=%d nowSpawns=%d ctxWorld=%s is
             $shotsTaken[$shot.key] = $true
           }
         }
+        if ($isCompleted) {
+          Ensure-M4ObserverAlive
+          $script:report.result = $read
+          break
+        }
         if ($elapsed -gt 240) { throw "定向窗口超时 elapsed=$elapsed" }
-      } elseif ($read.phase -eq "completed") {
-        Ensure-M4ObserverAlive
-        $script:report.result = $read
-        break
       } elseif ($read.phase -eq "failed" -or $read.phase -eq "stopped") {
         throw "定向探针提前终止 phase=$($read.phase) state=$($read.state)"
       }

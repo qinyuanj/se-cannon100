@@ -1193,4 +1193,148 @@ describe("tools/e2e/m4_soak600_probe", function()
       end
     end
   end)
+
+  it("定向十杀补充：四港混合泊位错峰进近零接触并按时到达射位", function()
+    local planner = loadProbe()
+    local targeted = planner.targeted
+    local scene = seaMap.get_scene()
+    local stats = shipStats.resolve({ growth = fullGrowth() })
+    local radius = constants.SHIP_COLLISION_RADIUS * (stats.scale or 1)
+    local roles = targeted.roles()
+    local layout = planner.new_layout()
+    local boats, byKey = {}, {}
+    local order = targeted.launch_order()
+    local launched = {}
+    assert.are.equal(17, #order)
+    assert.are.equal(225, targeted.TARGET_CENTER.x)
+    assert.are.equal(60, targeted.TARGET_CENTER.z)
+    assert.is_true(targeted.TARGET_STAGING_HEADWAY > 0)
+    for launchIndex, boatIndex in ipairs(order) do
+      assert.is_nil(launched[boatIndex])
+      launched[boatIndex] = true
+      local delay = targeted.launch_delay(boatIndex)
+      assert.is_near((launchIndex - 1) * targeted.TARGET_STAGING_HEADWAY, delay, 1e-9)
+      if launchIndex > 1 then
+        assert.is_true(delay > targeted.launch_delay(order[launchIndex - 1]))
+      end
+    end
+    -- 实机 START 日志中的四港混合泊位分布与停车偏差。
+    local observed = {
+      { 1, "harbor_west", "harbor_west:1:01", -133.3, 6.4 },
+      { 2, "harbor_east", "harbor_east:1:01", 133.3, 6.4 },
+      { 3, "harbor_north", "harbor_north:1:01", -6.4, 133.3 },
+      { 4, "harbor_south", "harbor_south:1:01", -6.4, -133.4 },
+      { 5, "harbor_west", "harbor_west:2:01", -133.4, -6.4 },
+      { 6, "harbor_east", "harbor_east:2:01", 133.4, -6.4 },
+      { 7, "harbor_north", "harbor_north:2:01", 6.4, 133.4 },
+      { 8, "harbor_south", "harbor_south:2:01", 6.4, -133.4 },
+      { 9, "harbor_west", "harbor_west:1:02", -133.3, 18.3 },
+      { 10, "harbor_east", "harbor_east:1:02", 133.4, 18.3 },
+      { 11, "harbor_north", "harbor_north:1:02", -18.3, 133.3 },
+      { 12, "harbor_south", "harbor_south:1:02", -18.3, -133.3 },
+      { 13, "harbor_east", "harbor_east:2:02", 133.3, -18.3 },
+      { 14, "harbor_north", "harbor_north:2:02", 18.3, 133.3 },
+      { 15, "harbor_west", "harbor_west:2:02", -133.3, -18.3 },
+      { 16, "harbor_east", "harbor_east:1:03", 133.4, 29.7 },
+      { 17, "harbor_west", "harbor_west:1:03", -133.4, 29.8 },
+    }
+    local shore = {}
+    for _, island in ipairs(scene.islands or {}) do
+      shore[#shore + 1] = {
+        kind = "circle", id = island.id, x = island.center.x, z = island.center.z,
+        radius = island.radius or seaObstaclesModule.DEFAULT_ISLAND_RADIUS,
+      }
+    end
+    for _, item in ipairs(scene.harbors or {}) do
+      local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+      for _, point in ipairs(item.boundary) do
+        minX, maxX = math.min(minX, point.x), math.max(maxX, point.x)
+        minZ, maxZ = math.min(minZ, point.z), math.max(maxZ, point.z)
+      end
+      shore[#shore + 1] = { kind = "aabb", id = item.id, minX = minX, maxX = maxX, minZ = minZ, maxZ = maxZ }
+    end
+    local controller = shipControl.new({ seaBounds = scene.sea, shoreObstacles = shore })
+    for _, item in ipairs(observed) do
+      local index, harborId, slotKey, x, z = item[1], item[2], item[3], item[4], item[5]
+      local boat = { key = "staging_" .. index, index = index, arrived = false, wp = 1, refresh = 0 }
+      local slot = assert(planner.acquire(layout, boat, harborId))
+      assert.are.equal(slotKey, slot.key)
+      assert.are.equal(harborId, boat.harborId)
+      boat.targetedStation = roles[index].station
+      boats[index], byKey[boat.key] = boat, boat
+      shipControl.register_ship(controller, {
+        accountKey = boat.key, entryId = "entry:" .. index, voyageId = "voyage:" .. index,
+        position = { x = x, y = 0, z = z }, radius = radius, baseSpeed = stats.speed,
+      }, 0)
+      boat.inputSeq = 0
+    end
+    local simNow, dt, readyAt = 0, 0.05, nil
+    local function submit(boat, args)
+      boat.inputSeq = boat.inputSeq + 1
+      local ship = controller.shipsByAccount[boat.key]
+      local payload = protocol.build_control_input({
+        entryId = ship.entryId, voyageId = ship.voyageId, inputSeq = boat.inputSeq,
+        dirX = args.dirX or 0, dirZ = args.dirZ or 0, throttle = args.throttle or 0,
+        isStop = args.isStop == true,
+      })
+      local result = shipControl.submit_input(controller,
+        { accountKey = boat.key, actorKind = constants.ACTOR_KINDS.LOCAL_BOT }, payload, simNow)
+      return { accepted = result.accepted == true, reason = result.reason }
+    end
+    local runner = {
+      submit_turn = function(_, key, dx, dz, throttle)
+        return submit(byKey[key], { dirX = dx, dirZ = dz, throttle = throttle })
+      end,
+      submit_stop = function(_, key) return submit(byKey[key], { isStop = true }) end,
+    }
+    local function step_boat(boat, at)
+      if boat.stationArrived then return true end
+      local position = controller.shipsByAccount[boat.key].position
+      if not boat.launched then
+        if at + 1e-6 < targeted.launch_delay(boat.index) then return false end
+        boat.routes = targeted.staging_routes(boat.harborId, position, boat.targetedStation, boat.index)
+        assert.is_true(#boat.routes >= 2, "targeted_staging_routes_missing:" .. tostring(boat.index))
+        boat.wp, boat.arrived, boat.meleeMoving = 1, false, true
+        boat.targetKey = "staging:" .. tostring(boat.index)
+        boat.arriveTolerance, boat.waypointTolerance = 1.5, 4.0
+        boat.refresh = at
+        boat.launched, boat.launchedAt = true, at
+      end
+      planner.step_boat(boat, position, at, runner, byKey)
+      if boat.arrived then boat.stationArrived = true end
+      return boat.stationArrived == true
+    end
+    while simNow < 150 and not readyAt do
+      local done = true
+      for _, boat in ipairs(boats) do
+        if not step_boat(boat, simNow) then done = false end
+      end
+      if done then readyAt = simNow end
+      local result = shipControl.step(controller, dt, simNow)
+      for _, snapshot in ipairs(result.ships) do
+        assert.is_false(snapshot.collidedShip, string.format("targeted_staging_ship_contact@%.2f %s %.1f,%.1f",
+          simNow, tostring(snapshot.accountKey), snapshot.position.x, snapshot.position.z))
+        assert.is_false(snapshot.collidedShore,
+          "targeted_staging_shore_contact@" .. tostring(snapshot.accountKey) .. "@" .. tostring(simNow))
+      end
+      for first = 1, 16 do
+        local a = controller.shipsByAccount[boats[first].key].position
+        for second = first + 1, 17 do
+          local b = controller.shipsByAccount[boats[second].key].position
+          local gap = math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+          assert.is_true(gap >= radius * 2 + 0.25,
+            string.format("targeted_staging_clearance:%d-%.1f,%.1f %d-%.1f,%.1f@%.2f=%.3f",
+              first, a.x, a.z, second, b.x, b.z, simNow, gap))
+        end
+      end
+      simNow = simNow + dt
+    end
+    assert.is_not_nil(readyAt, "targeted_staging_timeout")
+    assert.is_true(readyAt <= 120, "targeted_staging_slow:" .. tostring(readyAt))
+    for index = 1, 17 do
+      assert.is_true(boats[index].launchedAt + 1e-6 >= targeted.launch_delay(index),
+        "targeted_staging_early:" .. tostring(index))
+      assert.is_true(boats[index].stationArrived == true, "targeted_staging_pending:" .. tostring(index))
+    end
+  end)
 end)
