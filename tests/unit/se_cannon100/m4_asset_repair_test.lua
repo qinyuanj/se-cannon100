@@ -2007,6 +2007,25 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     local failRankValid, failRankErr = profile_schema.validate_profile(failRankRes.profile)
     assert.is_true(failRankValid, tostring(failRankErr))
 
+    -- 4c. 三榜在宿主后台全部未配置时同样不得宣告重建完成或解除冻结。
+    local unconfiguredRankSync = {
+      on_player_reenter = function()
+        return { attempted = 0, succeeded = 0, skipped = 3, unconfigured = 3, failed = 0, hasPendingDirty = false }
+      end,
+    }
+    local unconfiguredRes = repair:recover_corrupted_profile_and_rebuild_ranks({
+      repairId = "rep-rc-unconfigured",
+      accountKey = "acct_real_corrupt",
+      entryId = "entry-rc-2",
+      backupProfile = highRevBackup,
+      historyRankSync = unconfiguredRankSync,
+      nowSeconds = 206,
+    })
+    assert.is_false(unconfiguredRes.ok)
+    assert.is_false(unconfiguredRes.rankRebuildCompleted)
+    assert.are.equal(repair_ledger.STATUS.PENDING_VERIFICATION, unconfiguredRes.record.status)
+    assert.is_true(repair:is_account_frozen("acct_real_corrupt"))
+
     -- 5. [M-2] 离线登记 manual_ruling 与 profile_recovery 待办并在上线后串行回放完成
     local acqOff2 = store:acquire_entry({
       accountKey = "acct_off_ruling_rec",

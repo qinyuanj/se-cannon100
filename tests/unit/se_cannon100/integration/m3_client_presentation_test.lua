@@ -446,6 +446,17 @@ describe("M3 客户端表现", function()
     assert.are.equal("榜单数据同步约有 10 分钟延迟", node(s, "label_statsFallbackNotice").Text)
     assert.is_false(node(s, "panel_statsPinnedSelf").Visible)
     assert.are.equal("-3", node(s, "label_statsRow_1_value").Text)
+    node(s, "btn_statsTab_2").OnClicked:Fire()
+    local retryNet = last_request(s, "history")
+    deliver(s, {
+      type = "stats_sync", mode = "history", requestId = retryNet.requestId, requestedTabId = retryNet.tabId,
+      selfPlayerId = "p2", contributionVerified = false,
+      entriesByBoard = { net_kills = {} }, reason = "history_unavailable",
+    })
+    local notice = node(s, "label_statsFallbackNotice")
+    assert.is_true(notice.Visible)
+    assert.is_truthy(notice.Text:find("历史榜暂不可用", 1, true))
+    assert.is_truthy(notice.Text:find("10 分钟", 1, true))
     node(s, "btn_statsClose").OnClicked:Fire()
     assert.are.equal("close", last_request(s, "close").mode)
     assert.is_false(node(s, "mask_modalBackdrop").Visible)

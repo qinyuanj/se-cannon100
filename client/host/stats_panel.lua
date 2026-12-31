@@ -96,7 +96,11 @@ end
 function Methods:render(model, notice)
     self.model = model
     render_tabs(self, model)
-    self.notice.Text = notice or model.displayNotice or model.fallbackNotice or ""
+    local text = notice or model.displayNotice or model.fallbackNotice or ""
+    if notice and model.displayNotice and notice ~= model.displayNotice then
+        text = notice .. "；" .. model.displayNotice
+    end
+    self.notice.Text = text
     self.notice.Visible = self.notice.Text ~= ""
     prepare_columns(self, model)
     if model.mode == "history" then self.headings.value.Text = model.effectiveTabLabel end

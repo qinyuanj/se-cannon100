@@ -26,7 +26,7 @@ end
 function history_rank_port.new(config)
   local cfg = type(config) == "table" and config or {}
   local gameObject = cfg.game
-  if gameObject == nil and type(game) == "table" then
+  if gameObject == nil and game ~= nil then
     gameObject = game
   end
   return setmetatable({
@@ -140,7 +140,18 @@ function PortMethods:fetch_embed_rank(archiveName, limit)
   if type(rows) ~= "table" then
     return "unavailable", "invalid_rank_rows"
   end
-  local maxRows = history.is_valid_integer(limit) and limit > 0 and math.floor(limit) or 100
+  local size = 0
+  for index in pairs(rows) do
+    if type(index) ~= "number" or index < 1 or index > #rows or index ~= math.floor(index) then
+      return "unavailable", "invalid_rank_rows"
+    end
+    size = size + 1
+  end
+  if size ~= #rows then
+    return "unavailable", "invalid_rank_rows"
+  end
+  local maxRows = history.is_valid_integer(limit) and limit > 0 and math.floor(limit)
+    or history.EMBED_RANK_LIMIT
   local bounded = {}
   for index = 1, math.min(#rows, maxRows) do
     bounded[index] = rows[index]
@@ -164,7 +175,7 @@ function PortMethods:resolve_display_name(rankKey)
   if not ok then
     return "unavailable", tostring(name)
   end
-  if type(name) ~= "string" or name == "" or name == rankKey then
+  if not history.is_valid_display_name(name) or name == rankKey then
     return "unavailable", "name_not_found"
   end
   return "ok", name
@@ -202,6 +213,9 @@ function PortMethods:spawn(fn)
   end
   local ok, result = pcall(function()
     return taskService:Spawn(function()
+      if type(taskService.Wait) == "function" then
+        pcall(taskService.Wait, taskService, 0)
+      end
       local ran, err = pcall(fn)
       if not ran then
         print("[se-cannon100] history async task failed: " .. tostring(err))

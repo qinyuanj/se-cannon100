@@ -308,7 +308,7 @@ describe("C2 服务器会话与连接边界", function()
     assert.are.equal(1, bus.player.LoseClient.listener_count())
   end)
 
-  it("协议 6 无代次字段的历史操控、开窗和偏好仅在首次连接生效", function()
+  it("当前协议无代次字段的历史操控、开窗和偏好仅在首次连接生效", function()
     local bus = start_shop_bus()
     local session = bus:session()
     session.combat.growth.skills = { 10 }

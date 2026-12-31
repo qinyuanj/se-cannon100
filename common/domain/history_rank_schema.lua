@@ -97,6 +97,7 @@ local history_rank_schema = {
   MAX_ARCHIVE_VALUE = MAX_ARCHIVE_VALUE,
   NET_KILLS_OFFSET = NET_KILLS_OFFSET,
   RANK_KEY_MAX_BYTES = RANK_KEY_MAX_BYTES,
+  EMBED_RANK_LIMIT = 100,
   BOARD_IDS = BOARD_IDS,
   BOARD_ORDER = BOARD_ORDER,
   UPDATE_MODE = UPDATE_MODE,
@@ -220,7 +221,28 @@ local function valid_rank_key(value)
     and not value:find("[%z\1-\31\127]")
 end
 
----将 RankService 内嵌榜行归一化为可下发协议行；任何非法结构整体拒绝，避免脏榜覆盖展示。
+function history_rank_schema.is_valid_rank_key(value)
+  return valid_rank_key(value)
+end
+
+---@param value any
+---@return boolean
+function history_rank_schema.is_valid_display_name(value)
+  return valid_rank_key(value)
+end
+
+local function valid_rank_sequence(rows)
+  local size = 0
+  for index in pairs(rows) do
+    if type(index) ~= "number" or index < 1 or index > #rows or index ~= math.floor(index) then
+      return false
+    end
+    size = size + 1
+  end
+  return size == #rows
+end
+
+---将 RankService 内嵌榜行归一化为内部行（桥接层下发前转 rank_key）；任何非法结构整体拒绝，避免脏榜覆盖展示。
 ---@param boardId string
 ---@param rows any
 ---@param limit? integer
@@ -232,7 +254,11 @@ function history_rank_schema.normalize_embed_rank_rows(boardId, rows, limit)
   if type(rows) ~= "table" then
     return nil, "invalid_rank_rows"
   end
-  local maxRows = type(limit) == "number" and limit >= 0 and math.floor(limit) or 100
+  if not valid_rank_sequence(rows) then
+    return nil, "invalid_rank_rows"
+  end
+  local maxRows = type(limit) == "number" and limit >= 0 and math.floor(limit)
+    or history_rank_schema.EMBED_RANK_LIMIT
   local normalized = {}
   for index = 1, #rows do
     if index > maxRows then

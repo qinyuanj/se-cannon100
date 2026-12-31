@@ -9,7 +9,7 @@ local bridge = {}
 bridge.__index = bridge
 
 local EMBED_REFRESH_SECONDS = 60
-local EMBED_RANK_LIMIT = 100
+local EMBED_RANK_LIMIT = history.EMBED_RANK_LIMIT
 
 local function copy_rows(rows)
   local out = {}
@@ -26,7 +26,17 @@ local function copy_rows(rows)
 end
 
 local function valid_name(name, rankKey)
-  return type(name) == "string" and name ~= "" and name ~= rankKey
+  return history.is_valid_display_name(name) and name ~= rankKey
+end
+
+local function build_confirmed_clear(stats, confirmed)
+  local clear = {}
+  for id, revision in pairs(confirmed or {}) do
+    if stats.dirtyBoards[id] == true and (stats.boardRevisions[id] or 0) <= revision then
+      clear[id] = revision
+    end
+  end
+  return clear
 end
 
 function bridge.new(profiles, opts)
@@ -35,7 +45,7 @@ function bridge.new(profiles, opts)
   local port = cfg.port
   if port == nil then
     local gameObject = cfg.game
-    if gameObject == nil and type(game) == "table" then
+    if gameObject == nil and game ~= nil then
       gameObject = game
     end
     port = history_port.new({ game = gameObject })
@@ -146,6 +156,11 @@ function bridge:enter(session, runtime, playerRef)
     connectionEpoch = session.connectionEpoch,
     playerRef = playerRef,
   }
+  local forceReload = existing ~= nil and (
+    existing.entryId ~= session.entryId
+    or existing.playerRef ~= playerRef
+    or (existing.token and existing.token.connectionEpoch) ~= session.connectionEpoch
+  )
   self.players[key] = {
     key = key,
     playerId = session.playerId,
@@ -159,6 +174,7 @@ function bridge:enter(session, runtime, playerRef)
     entryId = session.entryId,
     token = token,
     playerRef = playerRef,
+    force_reload = forceReload,
   })
 end
 
@@ -186,12 +202,7 @@ function bridge:_on_confirmed(accountKey, entryId, confirmed, token)
   if stats == nil then
     return
   end
-  local clear = {}
-  for id, revision in pairs(confirmed or {}) do
-    if stats.dirtyBoards[id] == true and (stats.boardRevisions[id] or 0) <= revision then
-      clear[id] = revision
-    end
-  end
+  local clear = build_confirmed_clear(stats, confirmed)
   if next(clear) == nil then
     return
   end
@@ -204,19 +215,48 @@ function bridge:_on_confirmed(accountKey, entryId, confirmed, token)
   if runtime ~= nil and type(self.profiles.enqueue_write) == "function" then
     self.profiles:enqueue_write(runtime, params, function(store, fields, nowSeconds)
       return store:apply_account_mutation(fields, nowSeconds)
-    end, function(result, valid)
-      if valid and result and result.ok and self:_is_current(accountKey, token) then
-        local state = self.players[accountKey]
-        local updated = self.profiles.store:get_committed_history(accountKey, entryId)
-        if state ~= nil and state.entryId == entryId and updated ~= nil then
-          state.stats = updated
-          self.sync:record_committed_profile(accountKey, updated, self:_now(runtime))
+    end, function(result, _valid)
+      if result and result.ok then
+        if self:_is_current(accountKey, token) then
+          local state = self.players[accountKey]
+          local updated = self.profiles.store:get_committed_history(accountKey, entryId)
+          if state ~= nil and state.entryId == entryId and updated ~= nil then
+            state.stats = updated
+            self.sync:record_committed_profile(accountKey, updated, self:_now(runtime))
+          end
+        end
+      elseif self:_is_current(accountKey, token) then
+        if type(self.sync.mark_confirmation_pending) == "function" then
+          self.sync:mark_confirmation_pending(accountKey, entryId, confirmed)
         end
       end
     end)
   elseif type(self.profiles.store.apply_account_mutation) == "function" then
     pcall(self.profiles.store.apply_account_mutation, self.profiles.store, params, self:_now(runtime))
   end
+end
+
+function bridge:_apply_confirmed_direct(accountKey, entryId, confirmed, now)
+  local stats = self.profiles.store:get_committed_history(accountKey, entryId)
+  if stats == nil then
+    return false
+  end
+  local clear = build_confirmed_clear(stats, confirmed)
+  if next(clear) == nil then
+    return true
+  end
+  local params = {
+    accountKey = accountKey,
+    entryId = entryId,
+    mutator = clear_confirmed_mutator(clear),
+  }
+  local ok, result = pcall(
+    self.profiles.store.apply_account_mutation,
+    self.profiles.store,
+    params,
+    now
+  )
+  return ok and type(result) == "table" and result.ok == true
 end
 
 function bridge:step(runtime, now)
@@ -264,7 +304,6 @@ function bridge:_resolve_display_name(rankKey)
   end
   local online = self.onlineNames[rankKey]
   if valid_name(online, rankKey) then
-    self.nameCache[rankKey] = online
     return online
   end
   local callOk, status, name = pcall(self.port.resolve_display_name, self.port, rankKey)
@@ -290,12 +329,6 @@ function bridge:_fetch_rank_boards()
     if callOk and status == "ok" then
       local normalized = history.normalize_embed_rank_rows(id, rowsOrReason, EMBED_RANK_LIMIT)
       if normalized ~= nil then
-        for _, row in ipairs(normalized) do
-          local displayName = self:_resolve_display_name(row.rankKey)
-          if displayName ~= nil then
-            row.displayName = displayName
-          end
-        end
         boards[id] = normalized
       else
         errors[id] = "invalid_rank_rows"
@@ -307,6 +340,21 @@ function bridge:_fetch_rank_boards()
     end
   end
   return boards, errors
+end
+
+function bridge:_resolve_board_names(boards)
+  local resolved = {}
+  for _, id in ipairs(history.BOARD_ORDER) do
+    for _, row in ipairs(boards[id] or {}) do
+      local rankKey = row.rankKey
+      if resolved[rankKey] == nil then
+        resolved[rankKey] = self:_resolve_display_name(rankKey) or false
+      end
+      if resolved[rankKey] ~= false then
+        row.displayName = resolved[rankKey]
+      end
+    end
+  end
 end
 
 function bridge:_maybe_refresh_rank(_runtime, now)
@@ -329,6 +377,12 @@ function bridge:_maybe_refresh_rank(_runtime, now)
         self.rank.errors = ok and errors or {}
         self.rank.ready = true
         self.rank.inFlight = false
+        if ok and type(self.port.spawn) == "function" then
+          local namedBoards = self.rank.boards
+          self.port:spawn(function()
+            pcall(self._resolve_board_names, self, namedBoards)
+          end)
+        end
       end
     end)
   end
@@ -390,12 +444,7 @@ function bridge:prepare_leave(session)
       playerRef = playerRef,
       allow_leave = true,
     })
-    local clear = {}
-    for id, revision in pairs(summary.confirmed or {}) do
-      if stats.dirtyBoards[id] == true and (stats.boardRevisions[id] or 0) <= revision then
-        clear[id] = revision
-      end
-    end
+    local clear = build_confirmed_clear(stats, summary.confirmed)
     if next(clear) ~= nil and type(self.profiles.store.apply_account_mutation) == "function" then
       pcall(self.profiles.store.apply_account_mutation, self.profiles.store, {
         accountKey = key,
@@ -419,7 +468,14 @@ function bridge:stop(runtime)
     end
     state.active = false
   end
-  self.sync:on_shutdown(now)
+  local shutdown = self.sync:on_shutdown(now)
+  for accountKey, summary in pairs(shutdown.summaries or {}) do
+    local accountState = self.sync:get_account_state(accountKey)
+    local entryId = accountState and accountState.entryId or (self.players[accountKey] and self.players[accountKey].entryId)
+    if entryId ~= nil and next(summary.confirmed or {}) ~= nil then
+      self:_apply_confirmed_direct(accountKey, entryId, summary.confirmed, now)
+    end
+  end
 end
 
 return bridge

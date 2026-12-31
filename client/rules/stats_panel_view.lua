@@ -235,14 +235,14 @@ function stats_panel_view.build_history(opts)
 
   local function resolve_display_name(raw, rankKey)
     local resolvedName = raw.displayName
-    if type(resolvedName) ~= "string" or resolvedName == "" or resolvedName == rankKey then
+    if not history_rank_schema.is_valid_display_name(resolvedName) or resolvedName == rankKey then
       resolvedName = nil
     end
     if resolvedName ~= nil then
       return resolvedName
     end
     local onlineName = onlineNames[rankKey]
-    if type(onlineName) == "string" and onlineName ~= "" and onlineName ~= rankKey then
+    if history_rank_schema.is_valid_display_name(onlineName) and onlineName ~= rankKey then
       return onlineName
     end
     return rankKey

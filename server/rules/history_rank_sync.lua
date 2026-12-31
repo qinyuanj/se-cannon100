@@ -51,10 +51,13 @@ local function align_next_slot(nowSeconds, offsetSeconds, intervalSeconds)
   return base
 end
 
-local function deterministic_offset(accountKey)
+local function deterministic_offset(accountKey, intervalSeconds)
   local hash = 0
+  local span = is_finite_number(intervalSeconds) and intervalSeconds >= 1
+    and math.floor(intervalSeconds)
+    or history_schema.BATCH_INTERVAL_SECONDS
   for index = 1, #accountKey do
-    hash = (hash * 31 + string.byte(accountKey, index)) % 60
+    hash = (hash * 31 + string.byte(accountKey, index)) % span
   end
   return hash
 end
@@ -71,6 +74,7 @@ local function new_board_state()
     nextWriteAt = 0,
     retryExhausted = false,
     inFlight = false,
+    needsInitialLoad = true,
     lastError = nil,
   }
 end
@@ -87,6 +91,7 @@ local function empty_summary()
     attempted = 0,
     succeeded = 0,
     skipped = 0,
+    unconfigured = 0,
     failed = 0,
     deferredByBudget = 0,
     hasPendingDirty = false,
@@ -101,10 +106,10 @@ local function empty_summary()
   }
 end
 
-local function new_account(accountKey, _nowSeconds, opts)
+local function new_account(accountKey, _nowSeconds, opts, intervalSeconds)
   local stagger = opts.staggerOffsetSeconds
   if not is_finite_number(stagger) then
-    stagger = deterministic_offset(accountKey)
+    stagger = deterministic_offset(accountKey, intervalSeconds)
   end
   local account = {
     accountKey = accountKey,
@@ -148,7 +153,7 @@ local function ensure_account(self, accountKey, nowSeconds, opts)
     account = nil
   end
   if account == nil then
-    account = new_account(accountKey, nowSeconds, opts)
+    account = new_account(accountKey, nowSeconds, opts, self.batchIntervalSeconds)
     self.accounts[accountKey] = account
   else
     if opts.entryId ~= nil then
@@ -207,7 +212,8 @@ local function merge_stats(account, historyStats)
     end
     account.latestValues[id] = values[id]
     local boardRev = normalized.boardRevisions[id]
-    local effectiveRev = (boardRev and boardRev > 0) and boardRev or normalized.revision
+    local effectiveRev = (boardRev and boardRev > 0) and boardRev
+      or (normalized.dirtyBoards[id] == true and normalized.revision or 0)
     local previousBoardRev = account.boardRevisions[id] or 0
     if effectiveRev > account.boardRevisions[id] then
       account.boardRevisions[id] = effectiveRev
@@ -253,7 +259,7 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
     local board = account.boards[id]
     local should_read = board.status == "unloaded"
       or (board.status == "unavailable" and (opts.force == true or opts.only_unavailable == true))
-    if should_read and (opts.sync == true or nowSeconds >= (board.nextLoadAt or 0) or opts.force == true) then
+    if should_read and (opts.force == true or nowSeconds >= (board.nextLoadAt or 0)) then
       if not still_valid() then
         return false
       end
@@ -270,6 +276,7 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
       if status == "not_configured" then
         board.status = "skipped"
         board.configured = false
+        board.needsInitialLoad = false
         board.lastError = value
         account.lastErrorByBoard[id] = nil
       elseif status ~= "ok" then
@@ -279,6 +286,7 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
         board.nextLoadAt = nowSeconds + backoff_delay(board.loadFailures)
         if board.loadFailures > MAX_LOAD_RETRIES then
           board.status = "blocked"
+          board.needsInitialLoad = false
         else
           board.status = "unavailable"
         end
@@ -287,12 +295,24 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
         board.archiveValue = 0
         board.loadedRaw = nil
         board.loadFailures = 0
+        board.needsInitialLoad = false
         board.lastError = nil
         account.lastErrorByBoard[id] = nil
+        local latest = account.latestValues[id]
+        if latest ~= nil and latest ~= 0 then
+          account.boardRevisions[id] = math.max(
+            account.boardRevisions[id] or 0,
+            account.latestRevision or 0,
+            (account.syncedRevisions[id] or 0) + 1,
+            1
+          )
+          account.dirtyBoards[id] = true
+        end
       else
         local decoded = history_schema.decode_board_value(id, value)
         if decoded == nil then
           board.status = "blocked"
+          board.needsInitialLoad = false
           board.lastError = "invalid_archive_value"
           account.lastErrorByBoard[id] = "invalid_archive_value"
         else
@@ -300,6 +320,7 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
           board.archiveValue = decoded
           board.loadedRaw = value
           board.loadFailures = 0
+          board.needsInitialLoad = false
           board.lastError = nil
           account.lastErrorByBoard[id] = nil
         end
@@ -314,7 +335,14 @@ function SyncMethods._needs_work(account, nowSeconds)
     local board = account.boards[id]
     local rev = account.boardRevisions[id] or 0
     local dirty = account.dirtyBoards[id] == true and rev > (account.syncedRevisions[id] or 0)
+    if board.needsInitialLoad == true and board.status ~= "skipped" and board.status ~= "blocked"
+      and nowSeconds >= (board.nextLoadAt or 0) then
+      return true
+    end
     if dirty then
+      if board.status == "unloaded" and nowSeconds >= (board.nextLoadAt or 0) then
+        return true
+      end
       if board.status == "unavailable" and board.loadFailures <= MAX_LOAD_RETRIES
         and nowSeconds >= (board.nextLoadAt or 0) then
         return true
@@ -330,11 +358,30 @@ end
 
 local function has_pending_dirty(account)
   for _, id in ipairs(BOARD_ORDER) do
-    if account.dirtyBoards[id] == true then
+    local board = account.boards[id]
+    if account.dirtyBoards[id] == true and board ~= nil and board.status ~= "skipped" then
       return true
     end
   end
   return false
+end
+
+function SyncMethods:mark_confirmation_pending(accountKey, entryId, confirmed)
+  local account = self.accounts[accountKey]
+  if account == nil or account.entryId ~= entryId or type(confirmed) ~= "table" then
+    return false
+  end
+  for id, revision in pairs(confirmed) do
+    if history_schema.is_valid_board_id(id) and is_finite_number(revision) and revision >= 1 then
+      local synced = account.syncedRevisions[id] or 0
+      if synced <= revision then
+        account.syncedRevisions[id] = math.max(0, math.floor(revision) - 1)
+        account.boardRevisions[id] = math.max(account.boardRevisions[id] or 0, math.floor(revision))
+        account.dirtyBoards[id] = true
+      end
+    end
+  end
+  return true
 end
 
 function SyncMethods:_record_write_timestamp(nowSeconds)
@@ -367,6 +414,7 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
     if board.status == "skipped" then
       if dirty then
         summary.skipped = summary.skipped + 1
+        summary.unconfigured = summary.unconfigured + 1
       end
     elseif dirty then
       if (board.status == "unloaded" or board.status == "unavailable")
@@ -377,7 +425,7 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
           sync = opts.sync == true,
           allow_leave = opts.allow_leave == true,
           only_unavailable = true,
-          force = true,
+          force = opts.allow_leave == true,
         })
         if not token_valid() then
           summary.dirtyBoards = copy_map(account.dirtyBoards)
@@ -387,9 +435,13 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
         end
       end
       if board.status ~= "ready" then
-        summary.failed = summary.failed + 1
-        account.failedAttempts = account.failedAttempts + 1
-        self.metrics.totalFailed = self.metrics.totalFailed + 1
+        local retryAllowed = opts.allow_leave == true
+          or (board.status ~= "blocked" and nowSeconds >= (board.nextLoadAt or 0))
+        if retryAllowed then
+          summary.failed = summary.failed + 1
+          account.failedAttempts = account.failedAttempts + 1
+          self.metrics.totalFailed = self.metrics.totalFailed + 1
+        end
         summary.hasPendingDirty = true
       elseif spec.updateMode == history_schema.UPDATE_MODE.HIGH_WATERMARK
         and account.latestValues[id] <= (board.archiveValue or 0) then
@@ -399,6 +451,9 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
         board.lastError = nil
         account.lastErrorByBoard[id] = nil
         summary.confirmed[id] = rev
+      elseif opts.allow_leave ~= true
+        and (board.retryExhausted == true or nowSeconds < (board.nextWriteAt or 0)) then
+        summary.hasPendingDirty = true
       elseif opts.ignore_budget ~= true
         and self:_prune_write_window(nowSeconds) >= self.maxWritesPerMinute then
         summary.deferredByBudget = summary.deferredByBudget + 1
@@ -459,6 +514,7 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
             board.configured = false
             board.lastError = err
             summary.skipped = summary.skipped + 1
+            summary.unconfigured = summary.unconfigured + 1
           else
             board.writeFailures = board.writeFailures + 1
             board.nextWriteAt = nowSeconds + backoff_delay(board.writeFailures)
@@ -585,6 +641,7 @@ function SyncMethods:enter(accountKey, historyStats, nowSeconds, opts)
   local sameEntry = existing ~= nil
     and existing.online == true
     and (opts.entryId == nil or existing.entryId == opts.entryId)
+    and opts.force_reload ~= true
   local account
   if sameEntry then
     account = existing

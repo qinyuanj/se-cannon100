@@ -62,6 +62,7 @@ describe("全服历史榜 Archive 口径与端口同构", function()
       { rank_key = "p1", score = -1, ranking = 1 },
     }, 100))
     assert.is_nil(history_schema.normalize_embed_rank_rows("max_bounty", "bad", 100))
+    assert.is_nil(history_schema.normalize_embed_rank_rows("max_bounty", { extra = true }, 100))
     assert.are.same({}, history_schema.normalize_embed_rank_rows("max_bounty", {}, 100))
   end)
 
@@ -140,6 +141,39 @@ describe("全服历史榜 Archive 口径与端口同构", function()
     end)
     assert.is_false(scheduled)
     assert.is_false(executed)
+  end)
+
+  it("宿主端口拒绝非数组榜结构并在 Task:Spawn 内先让出一帧再执行异步工作", function()
+    local waited, executed = false, false
+    local archive = {
+      GetCustomArchiveIdByName = function() return 501 end,
+    }
+    local rank = {
+      GetEmbedRankListAsync = function()
+        return { extra = true }
+      end,
+    }
+    local task = {
+      Spawn = function(_, fn) fn() end,
+      Wait = function() waited = true end,
+    }
+    local gameObject = {
+      GetService = function(_, name)
+        if name == "ArchiveService" then return archive end
+        if name == "RankService" then return rank end
+        if name == "Task" then return task end
+        return nil
+      end,
+    }
+    local port = history_port.new({ game = gameObject })
+    assert.is_true(port:spawn(function()
+      executed = waited == true
+    end))
+    assert.is_true(waited)
+    assert.is_true(executed)
+    local status, reason = port:fetch_embed_rank("se_cannon100_hist_max_bounty", 100)
+    assert.are.equal("unavailable", status)
+    assert.are.equal("invalid_rank_rows", reason)
   end)
 end)
 
@@ -314,6 +348,103 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     assert.are.equal(1, summary.accounts)
     assert.is_true(summary.succeeded >= 1)
     assert.are.equal(80, port:peek_raw("p2", "se_cannon100_hist_max_bounty"))
+  end)
+
+  it("旧主档已同步修订进房时仍按现有统计补齐空的新自定义存档", function()
+    local tasks = {}
+    local port = helpers.make_archive_port({ tasks = tasks })
+    local sync = history_sync.new({ port = port })
+    local oldStats = history_schema.new_history_stats({
+      revision = 7,
+      totalKills = 9,
+      totalDeaths = 4,
+      maxBounty = 120,
+      totalBounty = 340,
+      dirtyBoards = {},
+      boardRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
+      syncedRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
+    })
+    sync:enter("legacy", oldStats, 100, {
+      entryId = "legacy-entry", token = { entryId = "legacy-entry" }, playerRef = "p-legacy", staggerOffsetSeconds = 0,
+    })
+    port:run_tasks()
+    assert.are.equal(3, #port.readCalls)
+    assert.are.equal(3, #port.writeCalls)
+    assert.are.equal(120, port:peek_raw("p-legacy", "se_cannon100_hist_max_bounty"))
+    assert.are.equal(340, port:peek_raw("p-legacy", "se_cannon100_hist_total_bounty"))
+    assert.are.equal(1073741829, port:peek_raw("p-legacy", "se_cannon100_hist_net_kills"))
+  end)
+
+  it("单榜写失败后的退避不被同账号其他榜就绪绕过", function()
+    local tasks = {}
+    local port = helpers.make_archive_port({ tasks = tasks })
+    local sync = history_sync.new({ port = port })
+    sync:enter("p_backoff", history_schema.new_history_stats(), 0, {
+      entryId = "e1", token = { entryId = "e1" }, playerRef = "p_backoff", staggerOffsetSeconds = 5,
+    })
+    port:run_tasks()
+    local stats = history_schema.new_history_stats({
+      revision = 1, maxBounty = 55, totalBounty = 60, totalKills = 1,
+      dirtyBoards = { max_bounty = true, net_kills = true, total_bounty = true },
+    })
+    sync:record_committed_profile("p_backoff", stats, 0)
+    port:queue_write_fault("p_backoff", "se_cannon100_hist_net_kills", "unavailable", "transient")
+    sync:tick(5)
+    port:run_tasks()
+    assert.is_true(sync:get_account_state("p_backoff").dirtyBoards.net_kills == true)
+
+    local nextStats = history_schema.new_history_stats({
+      revision = 2, maxBounty = 99, totalBounty = 60, totalKills = 1,
+      dirtyBoards = { max_bounty = true },
+    })
+    sync:record_committed_profile("p_backoff", nextStats, 6)
+    local early = sync:tick(6)
+    port:run_tasks()
+    assert.are.equal(1, early.attempted)
+    assert.are.equal(1, early.succeeded)
+    assert.is_true(sync:get_account_state("p_backoff").dirtyBoards.net_kills == true)
+
+    local retried = sync:tick(10)
+    port:run_tasks()
+    assert.are.equal(1, retried.attempted)
+    assert.are.equal(1, retried.succeeded)
+  end)
+
+  it("同 entryId 顶号后强制重读新玩家旧档，非法值仍禁止覆盖", function()
+    local tasks = {}
+    local port = helpers.make_archive_port({ tasks = tasks })
+    local current = {}
+    local sync = history_sync.new({
+      port = port,
+      is_current = function(_, token) return current.acc == token end,
+    })
+    local firstToken = { entryId = "e1", epoch = 1 }
+    current.acc = firstToken
+    sync:enter("acc", history_schema.new_history_stats(), 100, {
+      entryId = "e1", token = firstToken, playerRef = "p1", staggerOffsetSeconds = 0,
+    })
+    port:run_tasks()
+    assert.are.equal(3, #port.readCalls)
+
+    port:set_raw("p2", "se_cannon100_hist_net_kills", -1)
+    local secondToken = { entryId = "e1", epoch = 2 }
+    current.acc = secondToken
+    sync:enter("acc", history_schema.new_history_stats(), 100, {
+      entryId = "e1", token = secondToken, playerRef = "p2", staggerOffsetSeconds = 0, force_reload = true,
+    })
+    port:run_tasks()
+    assert.are.equal(6, #port.readCalls)
+    local dirty = history_schema.new_history_stats({
+      revision = 1, maxBounty = 66, totalBounty = 88, totalKills = 2,
+      dirtyBoards = { max_bounty = true, net_kills = true, total_bounty = true },
+    })
+    sync:record_committed_profile("acc", dirty, 101)
+    sync:tick(120)
+    port:run_tasks()
+    for _, call in ipairs(port.writeCalls) do
+      assert.are_not.equal("se_cannon100_hist_net_kills", call.name, "顶号后新玩家非法旧档不得覆盖")
+    end
+    assert.are.equal(-1, port:peek_raw("p2", "se_cannon100_hist_net_kills"))
   end)
 end)
 
@@ -511,6 +642,32 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     assert.is_truthy((model.displayNotice or ""):find("10 分钟", 1, true))
   end)
 
+  it("超长解析昵称按失败缓存并在下发前回退 rank_key，不拖垮整条榜单消息", function()
+    local fixture = make_bridge_fixture({
+      fetchRows = {
+        se_cannon100_hist_max_bounty = {
+          { rank_key = "offline-long", score = 100, ranking = 1 },
+        },
+      },
+      nameResults = { ["offline-long"] = string.rep("长", 60) },
+    })
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    fixture:set_now(100)
+    fixture.bridge:step(fixture.runtime, 100)
+    fixture:run_tasks()
+    local calls = #fixture.port.nameCalls
+    local request = sea_protocol.build_stats_request(session, "r-long", "history", "max_bounty")
+    fixture.bridge:request(fixture.runtime, session, request)
+    local msg = fixture.runtime.sent[#fixture.runtime.sent].message
+    assert.is_true(sea_protocol.valid_message(msg, session))
+    assert.is_nil(msg.entriesByBoard.max_bounty[1].displayName)
+    fixture.set_now(160)
+    fixture.bridge:step(fixture.runtime, 160)
+    fixture:run_tasks()
+    assert.are.equal(calls, #fixture.port.nameCalls)
+  end)
+
   it("本地机器人与补房 AI 严格排除在历史榜读写之外", function()
     local fixture = make_bridge_fixture({
       fetchRows = { se_cannon100_hist_max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } } },
@@ -526,5 +683,81 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     fixture.bridge:request(fixture.runtime, botSession, request)
     assert.are.equal(0, #fixture.runtime.sent)
     assert.is_nil(fixture.bridge:prepare_leave(botSession))
+
+    local _, aiSession = fixture:add_player("ai-1", "entry-ai", "补给AI", "ai")
+    fixture:run_tasks()
+    assert.are.equal(0, #fixture.port.readCalls)
+    assert.are.equal(0, #fixture.port.writeCalls)
+    assert.is_nil(fixture.bridge:prepare_leave(aiSession))
+  end)
+
+  it("同 entryId 新 Player 入场会重读其旧档并隔离旧会话写入", function()
+    local fixture = make_bridge_fixture({
+      fetchRows = {
+        se_cannon100_hist_max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } },
+      },
+    })
+    fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    local calls = #fixture.port.readCalls
+    local session = fixture.runtime.registry.sessionsByAccount.alpha
+    session.connectionEpoch = 2
+    local replacement = { UserId = "alpha", GetName = function() return "Alpha2" end }
+    fixture.runtime.playersByAccount.alpha = replacement
+    fixture.bridge:enter(session, fixture.runtime, replacement)
+    fixture:run_tasks()
+    assert.are.equal(calls + 3, #fixture.port.readCalls)
+  end)
+
+  it("主档确认失败后保留脏状态并在后续刷新窗口重试结清", function()
+    local fixture = make_bridge_fixture({})
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 1, maxBounty = 55, dirtyBoards = { max_bounty = true }, boardRevisions = { max_bounty = 1 },
+    }))
+    local original = fixture.profiles.enqueue_write
+    local attempts = 0
+    fixture.profiles.enqueue_write = function(self, runtime, params, writeFn, onComplete)
+      attempts = attempts + 1
+      if attempts == 1 then
+        onComplete({ ok = false, reason = "write_failed" }, true)
+        return { ok = false, reason = "write_failed" }
+      end
+      return original(self, runtime, params, writeFn, onComplete)
+    end
+    fixture.set_now(200)
+    fixture.bridge:step(fixture.runtime, 200)
+    fixture:run_tasks()
+    assert.are.equal(1, attempts)
+    assert.is_true(fixture.bridge.sync:get_account_state("alpha").dirtyBoards.max_bounty == true)
+    fixture.set_now(260)
+    fixture.bridge:step(fixture.runtime, 260)
+    fixture:run_tasks()
+    assert.are.equal(2, attempts)
+    assert.is_nil(fixture.bridge.sync:get_account_state("alpha").dirtyBoards.max_bounty)
+    assert.is_nil(fixture.store:get_committed_history("alpha", session.entryId).dirtyBoards.max_bounty)
+  end)
+
+  it("关服排空直接结清主档确认，且排空后到达的离场最新战绩仍补写", function()
+    local fixture = make_bridge_fixture({})
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 1, maxBounty = 77, dirtyBoards = { max_bounty = true }, boardRevisions = { max_bounty = 1 },
+    }))
+    fixture.bridge.sync:record_committed_profile("alpha", fixture.store:get_committed_history("alpha", session.entryId), 200)
+    fixture.bridge:stop(fixture.runtime)
+    assert.are.equal(77, fixture.port:peek_raw("player:alpha", "se_cannon100_hist_max_bounty"))
+    assert.is_nil(fixture.store:get_committed_history("alpha", session.entryId).dirtyBoards.max_bounty)
+
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 2, maxBounty = 88, dirtyBoards = { max_bounty = true },
+      boardRevisions = { max_bounty = 2 }, syncedRevisions = { max_bounty = 1 },
+    }))
+    local finish = fixture.bridge:prepare_leave(session)
+    assert.is_function(finish)
+    finish(300)
+    assert.are.equal(88, fixture.port:peek_raw("player:alpha", "se_cannon100_hist_max_bounty"))
   end)
 end)

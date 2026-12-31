@@ -2631,6 +2631,7 @@ function RepairMethods:recover_corrupted_profile_and_rebuild_ranks(params)
     rankSummary = rankSync:on_player_reenter(params.accountKey, rebuiltStats, nowSeconds)
     if type(rankSummary) == "table"
       and (rankSummary.failed or 0) == 0
+      and (rankSummary.unconfigured or 0) == 0
       and rankSummary.hasPendingDirty ~= true then
       rankRebuildCompleted = true
       rankFailReason = nil

@@ -373,7 +373,8 @@ function Methods:remember_names(rows)
         local playerId = row.playerId
         local displayName = row.displayName
         if type(playerId) == "string" and playerId ~= ""
-            and type(displayName) == "string" and displayName ~= "" and displayName ~= playerId then
+            and type(displayName) == "string" and #displayName > 0 and #displayName <= 128
+            and displayName ~= playerId then
             self.onlineNames[playerId] = displayName
         end
     end
@@ -382,6 +383,7 @@ end
 function Methods:reset_scope(snapshot)
     self.entryId, self.epoch = snapshot.entryId, snapshot.connectionEpoch
     self.requests = {}
+    self.onlineNames = {}
     self.banner:reset()
     self.claiming, self.activityId, self.activityModel, self.activityVersion = false, nil, nil, nil
     self.activity:render()
