@@ -232,6 +232,47 @@ function Invoke-SelfTest {
   $badSummary = [pscustomobject]@{ all_passed = $false; offline = $false; drills = @() }
   Add-SelfCheck "rejects_unverified_summary" (-not (Test-SummaryVerified $badSummary)) "failed summary is not renderable"
   Add-SelfCheck "dry_run_contract" ($true -and -not $Apply -and -not $WriteChecklist -and $Drill -eq "all") "plan zero writes"
+  $cleanPush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $true; deletions_skipped = @(); deletions_protected = @() } }
+  }
+  $skippedDeletePush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $true; deletions_skipped = @("server/old.lua"); deletions_protected = @() } }
+  }
+  $protectedDeletePush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $true; deletions_skipped = @(); deletions_protected = @("server/_trigger/a.lua") } }
+  }
+  $notDryPush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $false; deletions_skipped = @(); deletions_protected = @() } }
+  }
+  $cleanApplyPush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $false; deletions_skipped = @(); deletions_protected = @() } }
+  }
+  $missingGuardPush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = [pscustomobject]@{ dry_run = $true } }
+  }
+  $noPayloadPush = [pscustomobject]@{
+    ExitCode = 0
+    Data = [pscustomobject]@{ ok = $true; data = $null }
+  }
+  $failedPush = [pscustomobject]@{
+    ExitCode = 1
+    Data = [pscustomobject]@{ ok = $false; data = [pscustomobject]@{ dry_run = $true; deletions_skipped = @(); deletions_protected = @() } }
+  }
+  Add-SelfCheck "push_receipt_accepts_clean_dry_run" (Test-CodePushReceipt $cleanPush -DryRun) "dry_run=true and no deletion leftovers"
+  Add-SelfCheck "push_receipt_accepts_clean_apply" (Test-CodePushReceipt $cleanApplyPush) "dry_run=false and no deletion leftovers"
+  Add-SelfCheck "push_receipt_rejects_skipped_deletes" (-not (Test-CodePushReceipt $skippedDeletePush -DryRun)) "deletions_skipped must be empty"
+  Add-SelfCheck "push_receipt_rejects_protected_deletes" (-not (Test-CodePushReceipt $protectedDeletePush -DryRun)) "deletions_protected must be empty"
+  Add-SelfCheck "push_receipt_requires_dry_run_flag" (-not (Test-CodePushReceipt $notDryPush -DryRun)) "dry-run evidence must be a dry run"
+  Add-SelfCheck "push_receipt_rejects_dry_run_for_apply" (-not (Test-CodePushReceipt $cleanPush)) "apply evidence must not be a dry run"
+  Add-SelfCheck "push_receipt_rejects_missing_guard_fields" (-not (Test-CodePushReceipt $missingGuardPush -DryRun)) "deletion guard fields must be present"
+  Add-SelfCheck "push_receipt_rejects_missing_payload" (-not (Test-CodePushReceipt $noPayloadPush -DryRun)) "data payload must be present"
+  Add-SelfCheck "push_receipt_rejects_failed_exit" (-not (Test-CodePushReceipt $failedPush)) "non-zero exit or ok=false rejected"
   $failed = @($checks | Where-Object { -not $_.ok })
   return [ordered]@{
     issue = 87; phase = "selftest"; all_passed = ($failed.Count -eq 0); writes = 0
@@ -296,6 +337,50 @@ function Get-ChangelistCounts($DiffEnvelope) {
 
 function Test-ZeroDiff($Counts) {
   return ($Counts.differs -eq 0 -and $Counts.'only-on-map' -eq 0 -and $Counts.'only-local' -eq 0)
+}
+
+function Test-EmptyReceiptValue($Value) {
+  if ($null -eq $Value) { return $true }
+  if ($Value -is [string]) { return $Value.Length -eq 0 }
+  if ($Value -is [System.Collections.IDictionary]) { return $Value.Count -eq 0 }
+  if ($Value -is [System.Collections.IEnumerable]) { return @($Value).Count -eq 0 }
+  if ($Value -is [System.Management.Automation.PSCustomObject]) {
+    return @($Value.PSObject.Properties).Count -eq 0
+  }
+  return $false
+}
+
+function Test-CodePushReceipt {
+  param($Response, [switch]$DryRun)
+  if (-not $Response -or $Response.ExitCode -ne 0) { return $false }
+  $envelope = $Response.Data
+  if (-not $envelope -or $envelope.ok -ne $true -or -not $envelope.data) { return $false }
+  $payload = $envelope.data
+  if ($DryRun -and $payload.dry_run -ne $true) { return $false }
+  if (-not $DryRun -and $payload.dry_run -ne $false) { return $false }
+  $isDictionary = $payload -is [System.Collections.IDictionary]
+  $propertyNames = if ($isDictionary) { @($payload.Keys) } else { @($payload.PSObject.Properties.Name) }
+  foreach ($key in @("deletions_skipped", "deletions_protected")) {
+    if ($propertyNames -notcontains $key) { return $false }
+    $value = if ($isDictionary) { $payload[$key] } else { $payload.$key }
+    if (-not (Test-EmptyReceiptValue $value)) { return $false }
+  }
+  return $true
+}
+
+function Enter-HostEditorLock {
+  $mutex = [System.Threading.Mutex]::new($false, "Local\SeCannon100.HostEditor")
+  $acquired = $false
+  try {
+    $acquired = $mutex.WaitOne(0)
+  } catch [System.Threading.AbandonedMutexException] {
+    $acquired = $true
+  }
+  if (-not $acquired) {
+    $mutex.Dispose()
+    throw "HOST_EDITOR_LOCK 被其他任务占用，拒绝并发操作绑定宿主编辑器"
+  }
+  return $mutex
 }
 
 function Get-CodeDiff([string]$SourceDir, [string]$Workspace) {
@@ -374,6 +459,8 @@ function Invoke-Apply {
   $restoreError = $null
   $cleanupError = $null
   $deployOk = $false
+  $restoreNeeded = $false
+  $editorLock = $null
   $summary = [ordered]@{
     issue = 87; phase = "starting"; mode = "live"; offline = $false; all_passed = $false
     complete_suite = $false; drill = $Drill; selected_drills = @($selectedDrills)
@@ -387,6 +474,7 @@ function Invoke-Apply {
     log_trace = $null; code_diff_after = $null; restore = $null; error = $null
   }
   try {
+    $editorLock = Enter-HostEditorLock
     Write-Host "[M4-87] 隔离域 $scope 定向：$($selectedDrills -join ',')"
     $workspace = Get-WorkspacePath
     $env:EGGY_WORKSPACE = $workspace
@@ -417,17 +505,21 @@ function Invoke-Apply {
 
     $stageDiff = Get-CodeDiff $stage $workspace
     Save-JsonFile (Join-Path $outAbs "code-diff-stage.json") $stageDiff.Data
-    $dry = Invoke-CliRaw -CliArgs @("code", "push", "--dry-run", "--show-diff", "--workspace", $workspace) -WorkingDirectory $stage
-    $pushDry = [ordered]@{ exit = $dry.ExitCode; reviewed = $true; evidence = "push-dry-run.txt" }
+    $dry = Invoke-CliJson -CliArgs @("code", "push", "--dry-run", "--show-diff", "--workspace", $workspace) -AllowFail -WorkingDirectory $stage
+    $dryOk = Test-CodePushReceipt $dry -DryRun
+    $pushDry = [ordered]@{ exit = $dry.ExitCode; reviewed = $dryOk; evidence = "push-dry-run.txt" }
     [IO.File]::WriteAllText((Join-Path $outAbs "push-dry-run.txt"), $dry.Raw, [Text.UTF8Encoding]::new($false))
     if (-not [string]::IsNullOrWhiteSpace($dry.Raw)) { Write-Host $dry.Raw }
     $summary.deploy.push_dry_run = $pushDry
+    if (-not $dryOk) { throw "code push --dry-run 审阅未通过（退出码或删除守卫异常）" }
 
-    $push = Invoke-CliJson -CliArgs @("code", "push", "--workspace", $workspace) -WorkingDirectory $stage
+    $restoreNeeded = $true
+    $push = Invoke-CliJson -CliArgs @("code", "push", "--workspace", $workspace) -AllowFail -WorkingDirectory $stage
     [IO.File]::WriteAllText((Join-Path $outAbs "push.json"), $push.Raw, [Text.UTF8Encoding]::new($false))
-    $pushResult = [ordered]@{ exit = $push.ExitCode; ok = ($push.ExitCode -eq 0); evidence = "push.json" }
+    $pushOk = Test-CodePushReceipt $push
+    $pushResult = [ordered]@{ exit = $push.ExitCode; ok = $pushOk; evidence = "push.json" }
     $summary.deploy.push = $pushResult
-    if ($push.ExitCode -ne 0) { throw "code push 失败 $($push.Raw)" }
+    if (-not $pushOk) { throw "code push 失败或存在未处理删除项 $($push.Raw)" }
     $postDiff = Get-CodeDiff $stage $workspace
     Save-JsonFile (Join-Path $outAbs "code-diff-stage.json") $postDiff.Data
     $postPushDiff = [ordered]@{ differs = $postDiff.Counts.differs; "only-on-map" = $postDiff.Counts.'only-on-map'; "only-local" = $postDiff.Counts.'only-local'; unchanged = $postDiff.Counts.unchanged }
@@ -507,17 +599,21 @@ return "M4_FAULT_AUDIT_RESULT " .. probe.encode_json(report)
         Write-Warning "[M4-87] 退出或日志核对失败 $cleanupError"
       }
     }
-    if ($deployOk) {
+    if ($restoreNeeded) {
       try {
-        $restore = Invoke-CliJson -CliArgs @("code", "push", "--workspace", $workspace)
+        $restore = Invoke-CliJson -CliArgs @("code", "push", "--workspace", $workspace) -AllowFail
         Save-JsonFile (Join-Path $outAbs "restore-push.json") $restore.Raw
+        $restorePushOk = Test-CodePushReceipt $restore
         $final = Get-CodeDiff $repo $workspace
         Save-JsonFile (Join-Path $outAbs "code-diff-after.json") $final.Data
         $finalDiff = [ordered]@{ differs = $final.Counts.differs; "only-on-map" = $final.Counts.'only-on-map'; "only-local" = $final.Counts.'only-local'; unchanged = $final.Counts.unchanged }
         $summary.code_diff_after = $finalDiff
-        $restoreResult = [ordered]@{ exit = $restore.ExitCode; diff_zero = (Test-ZeroDiff $final.Counts); counts = $finalDiff }
+        $restoreResult = [ordered]@{ exit = $restore.ExitCode; ok = $restorePushOk; diff_zero = (Test-ZeroDiff $final.Counts); counts = $finalDiff }
         $summary.restore = $restoreResult
-        if (-not (Test-ZeroDiff $final.Counts)) { $restoreError = "恢复宿主代码后 code diff 非 0/0/0: $($finalDiff | ConvertTo-Json -Compress)" }
+        $restoreFailures = [Collections.Generic.List[string]]::new()
+        if (-not $restorePushOk) { $restoreFailures.Add("恢复宿主代码的 code push 回执未通过删除守卫或执行失败（exit=$($restore.ExitCode)）") }
+        if (-not (Test-ZeroDiff $final.Counts)) { $restoreFailures.Add("恢复宿主代码后 code diff 非 0/0/0: $($finalDiff | ConvertTo-Json -Compress)") }
+        if ($restoreFailures.Count -gt 0) { $restoreError = $restoreFailures -join "；" }
       } catch {
         $restoreError = [string]$_
         Write-Warning "[M4-87] 恢复宿主代码失败 $restoreError"
@@ -531,6 +627,9 @@ return "M4_FAULT_AUDIT_RESULT " .. probe.encode_json(report)
         Remove-Item -LiteralPath $resolved -Recurse -Force
       }
     } catch { }
+    if ($editorLock) {
+      try { $editorLock.ReleaseMutex() } catch { Write-Warning "[M4-87] 释放 HOST_EDITOR_LOCK 失败 $_" } finally { $editorLock.Dispose() }
+    }
   }
 
   $drillResults = @($summary.drills)
