@@ -5,6 +5,7 @@ local ship_stats = require("common.domain.ship_stats")
 local bounty_rules = require("common.domain.bounty_rules")
 local registry = require("server.rules.session_registry")
 local ai_population = require("server.rules.ai_population")
+local ai_names = require("server.rules.ai_names")
 local production_ai_profile = require("server.rules.production_ai_profile")
 local profile_schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
@@ -88,8 +89,7 @@ function Methods:_retire_record(accountKey, reason, now)
   return self.runtime:retire_production_ai(accountKey, reason, now)
 end
 
-function Methods:_spawn_record(action, now)
-  local accountKey = action.accountKey
+function Methods:_spawn_record(accountKey, displayName, now)
   local memory = production_ai_profile.new(accountKey, now)
   local record = {
     accountKey = accountKey,
@@ -105,7 +105,7 @@ function Methods:_spawn_record(action, now)
   local result = self.runtime:register_production_ai({
     accountKey = accountKey,
     playerId = accountKey,
-    displayName = action.displayName,
+    displayName = displayName,
     profile = memory.profile,
     now = now,
   })
@@ -119,10 +119,13 @@ end
 
 function Methods:_handle_actions(actions, now)
   local retired = false
+  local availableNames
   for index = 1, #actions do
     local action = actions[index]
     if action.kind == "spawn" then
-      local record = self:_spawn_record(action, now)
+      availableNames = availableNames or ai_names.available(self.runtime.registry.sessionsByAccount)
+      local displayName = table.remove(availableNames, math.random(1, #availableNames))
+      local record = self:_spawn_record(action.accountKey, displayName, now)
       if record == nil then
         for nextIndex = index + 1, #actions do
           local later = actions[nextIndex]

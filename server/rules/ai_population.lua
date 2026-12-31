@@ -10,8 +10,7 @@ local ai_population = {
   FILL_BATCH_LIMIT = 4,
   DEAD_CLEANUP_BATCH_LIMIT = 4,
   EXCESS_GRACE_SECONDS = 10.0,
-  ACCOUNT_PREFIX = "production_ai_",
-  DISPLAY_NAME = "补给AI",
+  ACCOUNT_PREFIX = constants.AI_POPULATION.ACCOUNT_PREFIX,
 }
 
 local EPSILON = 1e-9
@@ -204,7 +203,6 @@ function Methods:_fill(realCount, effectiveTarget, actions)
     actions[#actions + 1] = {
       kind = "spawn",
       accountKey = accountKey,
-      displayName = ai_population.DISPLAY_NAME .. tostring(self.nextBotSeq),
     }
   end
 end
