@@ -1,4 +1,5 @@
 local registry = require("server.rules.session_registry")
+local constants = require("common.core.constants")
 local schema = require("server.rules.profile_schema")
 local revival = require("server.rules.revival")
 local settlement = require("server.rules.kill_settlement")
@@ -187,6 +188,9 @@ local function pay(self, runtime, flow)
 end
 
 local function confirm(self, runtime, flow)
+  if flow.aiVictim then
+    return pay(self, runtime, flow)
+  end
   local function handle(result)
     if settlement.verify_victim_confirmation(result.record, flow) then
       return pay(self, runtime, flow)
@@ -225,6 +229,10 @@ function Methods:advance(runtime, flow)
     if clue.status == settlement.INCOMING.CANCELLED then return cancel(self, runtime, flow) end
     if clue.status == settlement.INCOMING.CREDITED then
       credited(runtime, flow, killer)
+      if flow.aiVictim then
+        self.flows[flow.deathId] = nil
+        return
+      end
       return finish_receipt(self, runtime, flow)
     end
     flow.registered = true
@@ -246,20 +254,23 @@ function Methods:on_sunk(runtime, event, hitOrder)
   if not attacker or not attacker.combat or not attacker.combat.growth
     or attacker.entryId ~= event.attackerEntryId then return end
   local killerLease = self.bridge.store:get_active_lease(attacker.accountKey)
-  local victimLease = self.bridge.store:get_active_lease(victim.accountKey)
+  local victimIsAi = victim.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+  local victimLease = not victimIsAi and self.bridge.store:get_active_lease(victim.accountKey) or nil
   if not killerLease or killerLease.entryId ~= attacker.entryId
-    or not victimLease or victimLease.entryId ~= victim.entryId then return end
+    or (not victimIsAi and (not victimLease or victimLease.entryId ~= victim.entryId)) then return end
   local death = victim.combat.death
   if self.flows[death.id] then return self.flows[death.id] end
 
   local flow = settlement.reward_for_victim(victim.combat.growth.level, victim.combat.streak or 0)
+  flow.aiVictim = victimIsAi
   flow.deathId, flow.hitOrder, flow.reviveAtSeconds = death.id, hitOrder, death.reviveAt
   flow.killerAccountKey, flow.killerEntryId = attacker.accountKey, attacker.entryId
   flow.killerVoyageId = event.attackerVoyageId or attacker.voyageId
   flow.killerEpoch, flow.killerActorKind = killerLease.epoch, attacker.actorKind
   flow.victimAccountKey, flow.victimEntryId = victim.accountKey, victim.entryId
   flow.victimVoyageId = victim.voyageId
-  flow.victimEpoch, flow.victimActorKind = victimLease.epoch, victim.actorKind
+  flow.victimEpoch = victimIsAi and (victim.connectionEpoch or 1) or victimLease.epoch
+  flow.victimActorKind = victim.actorKind
   self.flows[death.id] = flow
   local fields = { killReward = receipt(flow, "pending") }
   if attacker.voyageId == flow.killerVoyageId then fields.streak = (attacker.combat.streak or 0) + 1 end
@@ -278,6 +289,7 @@ function Methods:reconcile_session(runtime, session)
     if not flow then
       flow = settlement.incident(record)
       flow.receiptOnly = receiptOnly
+      flow.aiVictim = record.victimActorKind == constants.ACTOR_KINDS.PRODUCTION_AI
       self.flows[record.deathId] = flow
     end
     if not receiptOnly then flow.registered, flow.receiptOnly = true, false end

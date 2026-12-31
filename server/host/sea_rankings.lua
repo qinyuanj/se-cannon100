@@ -26,14 +26,23 @@ function rankings:sunk(runtime, event)
   local deathId = victim.combat.death.id
   if not killer or killer.entryId ~= event.attackerEntryId or killer.accountKey == victim.accountKey
     or event.selfInflicted or event.cause == "ram_self" then
-    self.board:record_self_death({ deathId = deathId, accountKey = victim.accountKey, nowSeconds = event.time })
-    return
+    return self.board:record_self_death({
+      deathId = deathId,
+      accountKey = victim.accountKey,
+      nowSeconds = event.time,
+    })
   end
-  self.board:record_kill({
+  local productionAi = killer.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+  local record = {
     deathId = deathId, killerAccountKey = killer.accountKey, victimAccountKey = victim.accountKey,
     sameVoyage = not event.attackerVoyageId or event.attackerVoyageId == killer.voyageId,
-    nowSeconds = event.time, xpQuarters = 0, deferCredit = true,
-  })
+    nowSeconds = event.time,
+    deferCredit = not productionAi,
+  }
+  if not productionAi then
+    record.xpQuarters = 0
+  end
+  return self.board:record_kill(record)
 end
 
 function rankings:revive(ship, now)

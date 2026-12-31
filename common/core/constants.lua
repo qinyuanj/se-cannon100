@@ -9,6 +9,11 @@ local constants = {
   AREA_VIEW_DISTANCE = 100,
   CONTROL_INPUT_TIMEOUT_SECONDS = 0.5,
   CONTROL_INPUT_KEEPALIVE_SECONDS = 0.15,
+  AI_POPULATION = {
+    DEFAULT_TARGET = 32,
+    MAX = 100,
+    MAX_BOTS = 99,
+  },
 
   SHIP_BASE_SPEED = 10,
   SHIP_COLLISION_RADIUS = 2.5,
@@ -29,6 +34,7 @@ local constants = {
   ACTOR_KINDS = {
     PLAYER = "player",
     LOCAL_BOT = "local_bot",
+    PRODUCTION_AI = "production_ai",
   },
 
   MESSAGE_TYPES = {

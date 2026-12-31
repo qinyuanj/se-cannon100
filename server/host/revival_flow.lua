@@ -28,6 +28,12 @@ function Methods:reconcile_kills(runtime, session)
   self.kills:reconcile_session(runtime, session)
 end
 
+function Methods:settle_unpersisted_kill(runtime, event)
+  local order = event.hitOrder or self:next_hit_order()
+  event.hitOrder = order
+  return self.kills:on_sunk(runtime, event, order)
+end
+
 local function waiting(session)
   return {
     accountKey = session.accountKey, entryId = session.entryId, deathId = session.combat.death.id,

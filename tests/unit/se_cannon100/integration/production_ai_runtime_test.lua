@@ -1,0 +1,589 @@
+local constants = require("common.core.constants")
+local combat = require("common.protocol.combat_protocol")
+local seaMap = require("common.domain.sea_map")
+local pickups = require("server.rules.pickups")
+local registry = require("server.rules.session_registry")
+local profile_schema = require("server.rules.profile_schema")
+local telemetry_bridge = require("server.host.telemetry_bridge")
+local transport = require("tests.support.combat_runtime_fixture")
+local kill_runtime = require("tests.support.kill_runtime_fixture")
+
+local AI_KIND = constants.ACTOR_KINDS.PRODUCTION_AI
+
+local function start_production(config, guard, extraHooks)
+  local hooks = {
+    combat = {
+      scene = seaMap.get_scene(),
+      sweep = function() end,
+      pickups = { idPrefix = "ai-runtime" },
+    },
+    getConfigValue = function(key, fallback)
+      if config[key] ~= nil then
+        return config[key]
+      end
+      return fallback
+    end,
+    testGateMode = "production",
+    storageScope = {
+      production = true,
+      environment = "production",
+      testScope = "production",
+    },
+    configGuard = guard,
+  }
+  for key, value in pairs(extraHooks or {}) do
+    hooks[key] = value
+  end
+  return transport.start(hooks)
+end
+
+local function ai_sessions(runtime)
+  local result = {}
+  for accountKey, session in pairs(runtime.registry.sessionsByAccount) do
+    if session.actorKind == AI_KIND then
+      result[#result + 1] = { accountKey = accountKey, session = session }
+    end
+  end
+  table.sort(result, function(first, second)
+    return first.accountKey < second.accountKey
+  end)
+  return result
+end
+
+local function disable_ai_strategy(runtime, accountKey)
+  local record = runtime.productionAI:get_record(accountKey)
+  assert.is_not_nil(record)
+  record.controller.options.engageRadius = 0
+  record.controller.options.disengageRadius = 0
+  record.controller.options.fireRange = 0
+end
+
+local function fire(runtime, session, operationId, direction)
+  local sender = {
+    accountKey = session.accountKey,
+    playerId = session.playerId,
+    displayName = session.displayName,
+    actorKind = session.actorKind,
+    connectionId = session.connectionId,
+  }
+  local payload = assert(combat.build_weapon_intent(
+    session.entryId,
+    session.voyageId,
+    operationId,
+    {
+      weapon = "cannon",
+      aimMode = "tap",
+      direction = direction,
+      rangeFraction = 1,
+    },
+    session.connectionEpoch
+  ))
+  local result = runtime:submit_weapon_intent(sender, payload)
+  assert.is_true(result.message.accepted, tostring(result.message.reason))
+  return result
+end
+
+describe("正式服补房 AI 宿主装配", function()
+  it("关测正式服默认目标为 32，每 2 秒至多补 4 艘且首轮选好首选技能", function()
+    local bus = start_production({})
+    local runtime = bus.server
+    local config = runtime.production_ai_config()
+    assert.is_true(config.enabled)
+    assert.are.equal(32, config.targetPopulation)
+    assert.are.equal(32, runtime.productionAI:snapshot().targetPopulation)
+
+    bus:step(0.1)
+    assert.are.equal(4, #ai_sessions(runtime))
+    assert.are.equal(5, runtime.registry.occupiedCapacity)
+    assert.are.equal(4, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(5, #runtime.rankings.board:get_board("bounty"))
+
+    bus:step(1.8)
+    assert.are.equal(4, #ai_sessions(runtime))
+    assert.are.equal(4, runtime.productionAI:snapshot().botCount)
+
+    bus:step(0.2)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(8, #bots)
+    assert.are.equal(9, runtime.registry.occupiedCapacity)
+    assert.are.equal(8, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(9, #runtime.rankings.board:get_board("bounty"))
+    for _, item in ipairs(bots) do
+      assert.are.same({ 10 }, item.session.combat.growth.skills)
+    end
+  end)
+
+  it("关测模式下按配置补房、首选技能，关停时清空泊位实体弹体与榜单", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 5 }
+    local locked, released = {}, {}
+    local guard = {
+      lock_salvo = function(_, salvoId)
+        locked[#locked + 1] = salvoId
+        return { ok = true }
+      end,
+      release_salvo = function(_, salvoId)
+        released[#released + 1] = salvoId
+        return { ok = true }
+      end,
+      lock_death = function()
+        return { ok = true }
+      end,
+      release_death = function()
+        return { ok = true }
+      end,
+    }
+    local bus = start_production(config, guard)
+    local runtime = bus.server
+    assert.are.equal("production", runtime.testGates.mode)
+    assert.is_true(runtime.testGates.productionScope)
+    assert.is_false(runtime.testGates.localBotEnabled)
+    assert.is_false(runtime.testGates.testEntriesEnabled)
+
+    bus:step(1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(4, #bots)
+    assert.are.equal(5, runtime.registry.occupiedCapacity)
+    for _, item in ipairs(bots) do
+      assert.are.same({ 10 }, item.session.combat.growth.skills)
+      assert.is_true(profile_schema.validate_profile(
+        runtime.productionAI:get_record(item.accountKey).memory.profile
+      ))
+    end
+    bus:step(1)
+    assert.are.equal(4, #ai_sessions(runtime))
+
+    config.ai_target_population = 9
+    bus:step(1)
+    bots = ai_sessions(runtime)
+    assert.are.equal(8, #bots)
+    assert.are.equal(9, runtime.registry.occupiedCapacity)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local alpha = registry.get_session(runtime.registry, "alpha")
+    local shooter = bots[1].session
+    runtime:update_ship_pose("alpha", { x = 0, y = 0.5, z = 25 }, 180)
+    runtime:update_ship_pose(shooter.accountKey, { x = 0, y = 0.5, z = 50 }, 180)
+    runtime:update_combat_state(shooter, { hp = 500, cooldowns = {} })
+    bus:step(0)
+    local shot = fire(runtime, registry.get_session(runtime.registry, shooter.accountKey), "clear-salvo",
+      { x = 0, z = -1 })
+    local salvoId = shot.message.salvo.id
+    assert.are.equal(salvoId, locked[#locked])
+    assert.is_not_nil(runtime.areaState.objects[salvoId])
+    runtime.effectsByAccount[shooter.accountKey] = { stunnedUntil = 99 }
+    local oldVoyages = {}
+    local firstOldVoyage = shooter.voyageId
+    for _, item in ipairs(bots) do
+      oldVoyages[item.session.voyageId] = true
+    end
+
+    config.ai_target_population = 0
+    runtime.productionAI.population.nextPatrolAt = bus.now + 0.001
+    bus:step(0.01)
+    assert.are.equal(0, #ai_sessions(runtime))
+    assert.are.equal(1, runtime.registry.occupiedCapacity)
+    assert.are.equal(1, #runtime.rankings.board:get_board("bounty"))
+    assert.are.equal(1, #runtime.rankings.board:get_board("kills"))
+    assert.are.same({}, runtime.productionAI.records)
+    assert.are.equal(0, runtime.productionAI:snapshot().botCount)
+    for objectId, object in pairs(runtime.areaState.objects) do
+      assert.is_nil(oldVoyages[object.voyageId], "残留区域对象 " .. objectId)
+    end
+    assert.is_nil(runtime.areaState.objects[salvoId])
+    assert.are.equal(0, #runtime.salvoConfigLocks)
+    assert.are.equal(0, #runtime.deathConfigLocks)
+    assert.are.equal(salvoId, released[#released])
+    assert.is_nil(runtime.effectsByAccount[shooter.accountKey])
+    assert.is_nil(registry.get_session(runtime.registry, bots[1].accountKey))
+    assert.are_not.equal(firstOldVoyage, registry.get_session(runtime.registry, "alpha").voyageId)
+    assert.is_not_nil(alpha)
+  end)
+
+  it("补房关闭不依赖测试门控，重新开启目标后继续补房", function()
+    local config = { ai_fill_enabled = false, ai_target_population = 3 }
+    local bus = start_production(config)
+    bus:step(1)
+    assert.are.equal(0, #ai_sessions(bus.server))
+    config.ai_fill_enabled = true
+    bus:step(2)
+    assert.are.equal(2, #ai_sessions(bus.server))
+    assert.are.equal(3, bus.server.registry.occupiedCapacity)
+  end)
+
+  it("补房 AI 经权威控制提交操船请求，并沿开放拾取路径入账内存奖励", function()
+    local controls = {}
+    local config = { ai_fill_enabled = true, ai_target_population = 2 }
+    local bus = start_production(config, nil, {
+      onControlInput = function(_, sender, payload)
+        controls[#controls + 1] = {
+          accountKey = sender.accountKey,
+          actorKind = sender.actorKind,
+          entryId = payload.entryId,
+          voyageId = payload.voyageId,
+          connectionEpoch = payload.connectionEpoch,
+          dirX = payload.dirX,
+          dirZ = payload.dirZ,
+          throttle = payload.throttle,
+          isStop = payload.isStop,
+        }
+        return { accepted = true }
+      end,
+    })
+    local runtime = bus.server
+    bus:step(0.1)
+    local bot = ai_sessions(runtime)[1]
+    assert.is_not_nil(bot)
+    bus:step(0.1)
+    local record = runtime.productionAI:get_record(bot.accountKey)
+    assert.is_not_nil(record.lastControl)
+    assert.is_true(#controls >= 1)
+    assert.are.equal(bot.accountKey, controls[1].accountKey)
+    assert.are.equal(AI_KIND, controls[1].actorKind)
+    assert.are.equal(bot.session.entryId, controls[1].entryId)
+    assert.are.equal(bot.session.voyageId, controls[1].voyageId)
+    assert.are.equal(bot.session.connectionEpoch, controls[1].connectionEpoch)
+
+    pickups.set_roll(runtime.pickups, "bottle", 1)
+    local bottle = assert(pickups.spawn_bottle(runtime.pickups, bus.now).object)
+    assert.is_true(runtime:publish_area_object(bottle))
+    runtime:update_ship_pose(bot.accountKey, bottle.position, 0)
+    bus:step(0.1)
+    local current = registry.get_session(runtime.registry, bot.accountKey)
+    assert.are.equal("confirmed", current.combat.pickup.status)
+    assert.are.equal(bottle.id, current.combat.pickup.id)
+    assert.are.equal(50, record.memory.profile.wallet.beriBalance)
+    assert.is_nil(runtime.pickups.bottles[bottle.id])
+    assert.is_nil(runtime.areaState.objects[bottle.id])
+  end)
+
+  it("满员时新真人入场先顶掉已阵亡 AI，再无阵亡时按本局赏格榜让位", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 100 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    runtime.productionAI.population.fillBatchLimit = 99
+    bus:step(0.1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(99, #bots)
+    assert.are.equal(100, runtime.registry.occupiedCapacity)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local deadKey = bots[1].accountKey
+    runtime.productionAI.population:on_bot_sunk(deadKey, 1, 900)
+
+    local bravo = assert(runtime:relay_client(transport.player("bravo")).action == "spawned")
+    assert.is_true(bravo)
+    assert.is_not_nil(registry.get_session(runtime.registry, "bravo"))
+    assert.is_nil(registry.get_session(runtime.registry, deadKey))
+    assert.is_nil(runtime.productionAI:get_record(deadKey))
+    assert.are.equal(98, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(100, runtime.registry.occupiedCapacity)
+
+    runtime.rankings.board:set_player_level(bots[2].accountKey, 2, bus.now)
+    local topBounty = assert(runtime.rankings.board:get_top_bounty()[1])
+    assert.are.equal(bots[2].accountKey, topBounty.accountKey)
+    local charlie = assert(runtime:relay_client(transport.player("charlie")).action == "spawned")
+    assert.is_true(charlie)
+    assert.is_not_nil(registry.get_session(runtime.registry, "charlie"))
+    assert.is_nil(registry.get_session(runtime.registry, bots[2].accountKey))
+    assert.is_nil(runtime.productionAI:get_record(bots[2].accountKey))
+    assert.is_nil(runtime.rankings.board:get_player_snapshot(bots[2].accountKey))
+    assert.are.equal(97, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(100, runtime.registry.occupiedCapacity)
+  end)
+
+  it("满员时同帧新阵亡 AI 不被入场让位当帧销毁，改由主榜存活 AI 让位", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 100 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    runtime.productionAI.population.fillBatchLimit = 99
+    bus:step(0.1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(99, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local deadKey = bots[1].accountKey
+    runtime.productionAI:on_ship_sunk(bots[1].session, runtime.productionAI.frameSeq)
+    runtime.rankings.board:set_player_level(bots[2].accountKey, 2, bus.now)
+
+    assert.are.equal("spawned", runtime:relay_client(transport.player("bravo")).action)
+    assert.is_not_nil(registry.get_session(runtime.registry, deadKey))
+    assert.is_not_nil(runtime.productionAI:get_record(deadKey))
+    assert.is_false(runtime.productionAI.population.bots[deadKey].alive)
+    assert.is_nil(registry.get_session(runtime.registry, bots[2].accountKey))
+    assert.are.equal(98, runtime.productionAI:snapshot().botCount)
+    assert.are.equal(100, runtime.registry.occupiedCapacity)
+  end)
+
+  it("补房 AI 不触发历史榜、活动埋点或主档写入，埋点计入独立跳过计数", function()
+    local config = { ai_fill_enabled = false, ai_target_population = 2 }
+    local telemetry = telemetry_bridge.new({})
+    local historyKeys, socialKeys = {}, {}
+    local bus = start_production(config, nil, {})
+    bus.server.hooks.history = {
+      enter = function(_, session)
+        if session then historyKeys[#historyKeys + 1] = session.accountKey end
+      end,
+      prepare_leave = function() end,
+      step = function() end,
+      request = function() end,
+    }
+    bus.server.hooks.social = {
+      enter = function(_, _, session)
+        if session then socialKeys[#socialKeys + 1] = session.accountKey end
+      end,
+      leave = function(_, accountKey) socialKeys[#socialKeys + 1] = accountKey end,
+      prepare_leave = function() end,
+      step = function() end,
+      stop = function() end,
+    }
+    telemetry_bridge.install_runtime_hooks(telemetry, bus.server.hooks)
+    local before = telemetry:get_queue_stats()
+    assert.are.equal(0, #ai_sessions(bus.server))
+    config.ai_fill_enabled = true
+    bus.server.productionAI.population.nextPatrolAt = bus.now + 0.001
+    bus:step(0.01)
+    local bots = ai_sessions(bus.server)
+    assert.is_true(#bots >= 1)
+    local after = telemetry:get_queue_stats()
+    assert.are.equal(before.queuedPlayerEvents, after.queuedPlayerEvents)
+    assert.is_true(after.skippedProductionAi > before.skippedProductionAi)
+    config.ai_target_population = 0
+    bus.server.productionAI.population.nextPatrolAt = bus.now + 0.001
+    bus:step(0.01)
+    assert.are.equal(0, #ai_sessions(bus.server))
+    for _, key in ipairs(historyKeys) do
+      assert.is_nil(key:find("production_ai_", 1, true))
+    end
+    for _, key in ipairs(socialKeys) do
+      assert.is_nil(tostring(key):find("production_ai_", 1, true))
+    end
+    telemetry:dispose()
+  end)
+
+  it("AI 击杀入账本局经验赏金与连杀，并能在阵亡后按复活流程返回", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 3 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(2, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local attackerKey, victimKey = bots[1].accountKey, bots[2].accountKey
+    runtime:update_ship_pose(attackerKey, { x = 0, y = 0.5, z = 50 }, 180)
+    runtime:update_ship_pose(victimKey, { x = 0, y = 0.5, z = 25 }, 0)
+    for _, key in ipairs({ attackerKey, victimKey }) do
+      runtime:update_combat_state(registry.get_session(runtime.registry, key), {
+        hp = 40,
+        cooldowns = {},
+      })
+    end
+    bus:step(0)
+    fire(runtime, registry.get_session(runtime.registry, attackerKey), "ai-kill", { x = 0, z = -1 })
+    local oldVoyage = registry.get_session(runtime.registry, victimKey).voyageId
+    bus:step(1.25)
+    local victim = registry.get_session(runtime.registry, victimKey)
+    local death = assert(victim and victim.combat.death)
+    assert.are.equal(1, runtime.rankings.board:get_player_snapshot(attackerKey).kills)
+    assert.are.equal(1, runtime.rankings.board:get_player_snapshot(attackerKey).streak)
+    assert.are.equal(60, runtime.rankings.board:get_player_snapshot(attackerKey).earnedBounty)
+    local record = runtime.productionAI:get_record(attackerKey)
+    assert.are.equal(60, record.memory.profile.wallet.beriBalance)
+    assert.are.equal(60, record.memory.profile.statistics.entry.bountyEarned)
+    assert.are.equal(200, record.memory.profile.growth.xpQuarters)
+    local attackerSession = registry.get_session(runtime.registry, attackerKey)
+    assert.are.equal(1, attackerSession.combat.streak)
+    assert.are.equal(60, attackerSession.combat.bountyEarned)
+    assert.are.equal("confirmed", attackerSession.combat.killReward.status)
+
+    bus:step(death.reviveAt - bus.now + 0.01)
+    local revived = registry.get_session(runtime.registry, victimKey)
+    assert.is_nil(revived.combat.death)
+    assert.are_not.equal(oldVoyage, revived.voyageId)
+    assert.are.same({ 10 }, revived.combat.growth.skills)
+    assert.is_true(revived.combat.shieldUntil > bus.now)
+    assert.is_true(runtime.rankings.board:get_player_snapshot(victimKey).alive)
+    assert.is_true(profile_schema.validate_profile(
+      runtime.productionAI:get_record(victimKey).memory.profile
+    ))
+  end)
+
+  it("补房 AI 阵亡后击沉目标，经验挂起到复活惩罚后入账且赏金保留", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 4 }
+    local bus = start_production(config)
+    local runtime = bus.server
+    bus:step(0.1)
+    local bots = ai_sessions(runtime)
+    assert.are.equal(3, #bots)
+    for _, item in ipairs(bots) do
+      disable_ai_strategy(runtime, item.accountKey)
+    end
+    local deadShooterKey = bots[1].accountKey
+    local victimKey = bots[2].accountKey
+    local executorKey = bots[3].accountKey
+    runtime:update_ship_pose(executorKey, { x = 0, y = 0.5, z = 75 }, 180)
+    runtime:update_ship_pose(deadShooterKey, { x = 0, y = 0.5, z = 50 }, 180)
+    runtime:update_ship_pose(victimKey, { x = 0, y = 0.5, z = 25 }, 0)
+    runtime:update_combat_state(registry.get_session(runtime.registry, deadShooterKey), {
+      hp = 40,
+      cooldowns = {},
+    })
+    runtime:update_combat_state(registry.get_session(runtime.registry, victimKey), {
+      hp = 40,
+      cooldowns = {},
+    })
+    runtime:update_combat_state(registry.get_session(runtime.registry, executorKey), {
+      hp = 500,
+      cooldowns = {},
+    })
+    bus:step(0)
+    fire(runtime, registry.get_session(runtime.registry, executorKey), "posthumous-c-to-a", {
+      x = 0,
+      z = -1,
+    })
+    bus:step(0.1)
+    fire(runtime, registry.get_session(runtime.registry, deadShooterKey), "posthumous-a-to-b", {
+      x = 0,
+      z = -1,
+    })
+    bus:step(1.16)
+    local killerSession = assert(registry.get_session(runtime.registry, deadShooterKey))
+    local death = assert(killerSession.combat and killerSession.combat.death)
+    assert.is_nil(registry.get_session(runtime.registry, victimKey).combat.death)
+    bus:step(0.1)
+
+    local killerRecord = runtime.productionAI:get_record(deadShooterKey)
+    assert.is_true(runtime.rankings.board:get_player_snapshot(deadShooterKey).alive == false)
+    assert.are.equal(1, runtime.rankings.board:get_player_snapshot(deadShooterKey).kills)
+    assert.are.equal(60, killerRecord.memory.profile.wallet.beriBalance)
+    assert.are.equal(0, killerRecord.memory.profile.growth.xpQuarters)
+    assert.are.equal(200, killerRecord.memory.pendingPosthumous.xpQuarters)
+    local killerAfterShot = assert(registry.get_session(runtime.registry, deadShooterKey))
+    assert.are.equal(0, killerAfterShot.combat.killReward.xpQuarters)
+    assert.are.equal("confirmed", killerAfterShot.combat.killReward.status)
+    assert.is_not_nil(assert(registry.get_session(runtime.registry, victimKey)).combat.death)
+
+    bus:step(death.reviveAt - bus.now + 0.01)
+    local revived = assert(registry.get_session(runtime.registry, deadShooterKey))
+    assert.is_nil(revived.combat.death)
+    assert.are.equal(1, revived.combat.growth.level)
+    assert.are.equal(50, revived.combat.growth.experience)
+    assert.are.equal(0, killerRecord.memory.pendingPosthumous.xpQuarters)
+    assert.are.equal(60, killerRecord.memory.profile.wallet.beriBalance)
+    assert.are.equal(60, killerRecord.memory.profile.statistics.entry.bountyEarned)
+    assert.are.equal(60, revived.combat.bountyEarned)
+  end)
+
+  it("玩家击沉补房 AI 走主档结算，不产生 AI 存档任务", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 2 }
+    local bus = kill_runtime(nil, nil, nil, {
+      configureHooks = function(_, hooks)
+        hooks.getConfigValue = function(key, fallback)
+          if config[key] ~= nil then
+            return config[key]
+          end
+          return fallback
+        end
+      end,
+    })
+    bus:drain()
+    local bots = ai_sessions(bus.server)
+    assert.are.equal(1, #bots)
+    local aiKey = bots[1].accountKey
+    disable_ai_strategy(bus.server, aiKey)
+    local cleanups = {}
+    local originalSchedule = bus.bridge.schedule_leave_save
+    bus.bridge.schedule_leave_save = function(self, cleanup, ...)
+      cleanups[#cleanups + 1] = cleanup.actorKind
+      return originalSchedule(self, cleanup, ...)
+    end
+    local alpha = bus:session()
+    local target = registry.get_session(bus.server.registry, aiKey)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 0 }, 0)
+    bus.server:update_ship_pose(aiKey, { x = 0, y = 0.5, z = 25 }, 180)
+    bus.server:update_combat_state(alpha, { hp = 500, cooldowns = {} })
+    bus.server:update_combat_state(target, { hp = 40, cooldowns = {} })
+    bus:step(0)
+    local sender = {
+      accountKey = alpha.accountKey,
+      playerId = alpha.playerId,
+      displayName = alpha.displayName,
+      actorKind = alpha.actorKind,
+      connectionId = alpha.connectionId,
+    }
+    local msg = assert(combat.build_weapon_intent(alpha.entryId, alpha.voyageId, "alpha-kill-ai", {
+      weapon = "cannon",
+      aimMode = "tap",
+      direction = { x = 0, z = 1 },
+      rangeFraction = 1,
+    }, alpha.connectionEpoch))
+    assert.is_true(bus.server:submit_weapon_intent(sender, msg).message.accepted)
+    bus:step(1.25)
+    bus:drain()
+    assert.is_not_nil(registry.get_session(bus.server.registry, aiKey).combat.death)
+    local incoming = bus:profile().reconciliation.incomingKills
+    assert.are.equal("credited", incoming[#incoming].status)
+    assert.are.equal(260, bus:profile().wallet.beriBalance)
+    assert.is_nil(bus.bridge.store:get_active_lease(aiKey))
+    config.ai_target_population = 0
+    bus.server.productionAI.population.nextPatrolAt = bus.now + 0.001
+    bus:step(0.01)
+    bus:drain()
+    assert.is_nil(registry.get_session(bus.server.registry, aiKey))
+    for index = 1, #cleanups do
+      assert.is_true(AI_KIND ~= cleanups[index])
+    end
+  end)
+
+  it("补房 AI 击沉真人时真人的阵亡仍持久化，AI 只记内存收益且可复活真人", function()
+    local config = { ai_fill_enabled = true, ai_target_population = 2 }
+    local bus = kill_runtime(nil, nil, nil, {
+      configureHooks = function(_, hooks)
+        hooks.getConfigValue = function(key, fallback)
+          if config[key] ~= nil then
+            return config[key]
+          end
+          return fallback
+        end
+      end,
+    })
+    bus:drain()
+    local bot = ai_sessions(bus.server)[1]
+    assert.is_not_nil(bot)
+    disable_ai_strategy(bus.server, bot.accountKey)
+    local alpha = bus:session("alpha")
+    local aiSession = registry.get_session(bus.server.registry, bot.accountKey)
+    bus.server:update_ship_pose("alpha", { x = 0, y = 0.5, z = 25 }, 0)
+    bus.server:update_ship_pose(bot.accountKey, { x = 0, y = 0.5, z = 50 }, 180)
+    bus.server:update_combat_state(alpha, { hp = 40, cooldowns = {} })
+    bus.server:update_combat_state(aiSession, { hp = 500, cooldowns = {} })
+    bus:step(0)
+    local oldVoyage = alpha.voyageId
+    fire(bus.server, registry.get_session(bus.server.registry, bot.accountKey), "ai-kill-alpha", {
+      x = 0,
+      z = -1,
+    })
+    bus:step(1.25)
+    bus:drain()
+    local death = assert(bus:session("alpha").combat.death)
+    assert.is_not_nil(bus:profile("alpha").pendingDeath)
+    assert.are.equal(death.id, bus:profile("alpha").pendingDeath.deathId)
+    local record = bus.server.productionAI:get_record(bot.accountKey)
+    assert.are.equal(60, record.memory.profile.wallet.beriBalance)
+    assert.are.equal(200, record.memory.profile.growth.xpQuarters)
+    assert.are.equal(0, #bus:profile("alpha").reconciliation.incomingKills)
+    assert.is_nil(bus.bridge.store:get_active_lease(bot.accountKey))
+
+    bus:step(death.reviveAt - bus.now + 0.01)
+    bus:drain()
+    bus:drain()
+    local revived = assert(bus:session("alpha"))
+    assert.is_nil(revived.combat.death)
+    assert.are_not.equal(oldVoyage, revived.voyageId)
+    assert.is_nil(bus:profile("alpha").pendingDeath)
+  end)
+end)

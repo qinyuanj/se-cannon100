@@ -178,6 +178,10 @@ local function start_bus(options)
     end,
   }
   local composed = modules.datastore_bridge.create_runtime_hooks(profileBridge, baseHooks)
+  composed.getConfigValue = opts.getConfigValue or function(key, fallback)
+    if key == "ai_fill_enabled" then return false end
+    return fallback
+  end
   local isStudio = opts.studio ~= false
   composed.testGateMode = "test"
   composed.storageScope = {

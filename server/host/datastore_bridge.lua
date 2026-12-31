@@ -1299,7 +1299,9 @@ function datastore_bridge.create_runtime_hooks(bridge, extraHooks)
   end
 
   composed.onSessionCleanup = function(runtimeInstance, cleanup, player)
-    bridge:schedule_leave_save(cleanup)
+    if not cleanup or cleanup.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+      bridge:schedule_leave_save(cleanup)
+    end
     safe_call(extra.onSessionCleanup, runtimeInstance, cleanup, player)
   end
 

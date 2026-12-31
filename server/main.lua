@@ -23,6 +23,18 @@ local CONFIG_SCHEMA = {
     max = 60,
     default = constants.SYNC_RETRY_INTERVAL_SECONDS,
   },
+  ai_fill_enabled = {
+    type = "boolean",
+    required = false,
+    default = true,
+  },
+  ai_target_population = {
+    type = "integer",
+    required = false,
+    min = 0,
+    max = constants.AI_POPULATION.MAX,
+    default = constants.AI_POPULATION.DEFAULT_TARGET,
+  },
 }
 
 -- 单一关测开关：默认与正式发布为 production，Studio 显式切到 test 且在隔离作用域才开放测试入口。
