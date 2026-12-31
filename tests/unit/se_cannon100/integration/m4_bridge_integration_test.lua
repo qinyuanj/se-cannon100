@@ -1303,6 +1303,10 @@ local function make_m4_host_game(options)
     dataStoreGetOptions = {},
     dataStoreSetOptions = {},
     dataStoreUpdates = {},
+    archiveRecords = {},
+    archiveCalls = {},
+    archiveNameCalls = {},
+    rankFetchCalls = {},
     players = {},
     playersById = {},
   }
@@ -1341,6 +1345,13 @@ local function make_m4_host_game(options)
   function playersService:GetPlayers() return state.players end
   function playersService:GetPlayerByUserId(userId)
     return state.playersById[tostring(userId)]
+  end
+  function playersService:GetNameFromUserIdAsync(userId)
+    local found = state.playersById[tostring(userId)]
+    if found == nil or type(found.GetName) ~= "function" then
+      error("player_name_unavailable")
+    end
+    return found:GetName()
   end
   local runService = {
     Heartbeat = ordered_signal(),
@@ -1413,37 +1424,71 @@ local function make_m4_host_game(options)
       end,
     }
   end
-  function dataStoreService:GetOrderedDataStore(name, scope)
-    local key = tostring(name) .. ":" .. tostring(scope)
-    dataStoreOpened[key] = (dataStoreOpened[key] or 0) + 1
-    local bucket = dataStoreBuckets[key] or {}
-    dataStoreBuckets[key] = bucket
-    return {
-      UpdateAsync = function(_, storageKey, transform)
-        local nextValue = transform(deep_copy(bucket[storageKey]), nil)
-        if nextValue ~= nil then
-          bucket[storageKey] = deep_copy(nextValue)
-        end
-        return deep_copy(nextValue)
-      end,
-      GetSortedAsync = function(_, ascending, pageSize)
-        local rows = {}
-        for storageKey, value in pairs(bucket) do
-          rows[#rows + 1] = { Key = storageKey, Value = value }
-        end
-        table.sort(rows, function(a, b)
-          if ascending then return a.Value < b.Value end
-          return a.Value > b.Value
-        end)
-        local page = {}
-        for index = 1, math.min(#rows, pageSize or #rows) do
-          page[index] = rows[index]
-        end
-        return {
-          GetCurrentPage = function() return page end,
-        }
-      end,
+  local archiveIdByName = {}
+  local nextArchiveId = 7000
+  local function archivePlayerKey(playerRef)
+    if type(playerRef) == "table" and playerRef.UserId ~= nil then
+      return "player:" .. tostring(playerRef.UserId)
+    end
+    return tostring(playerRef)
+  end
+  local archiveService = {}
+  function archiveService:GetCustomArchiveIdByName(name)
+    state.archiveNameCalls[#state.archiveNameCalls + 1] = name
+    if archiveIdByName[name] == nil then
+      nextArchiveId = nextArchiveId + 1
+      archiveIdByName[name] = nextArchiveId
+    end
+    return archiveIdByName[name]
+  end
+  function archiveService:GetCustomArchive(playerRef, archiveId)
+    state.archiveCalls[#state.archiveCalls + 1] = {
+      action = "get",
+      playerRef = archivePlayerKey(playerRef),
+      archiveId = archiveId,
     }
+    local record = state.archiveRecords[archivePlayerKey(playerRef)]
+    return record and record[archiveId] or nil
+  end
+  function archiveService:SetCustomArchive(playerRef, archiveId, value)
+    state.archiveCalls[#state.archiveCalls + 1] = {
+      action = "set",
+      playerRef = archivePlayerKey(playerRef),
+      archiveId = archiveId,
+      value = value,
+    }
+    local key = archivePlayerKey(playerRef)
+    state.archiveRecords[key] = state.archiveRecords[key] or {}
+    state.archiveRecords[key][archiveId] = value
+  end
+  local rankService = {}
+  function rankService:GetEmbedRankListAsync(kind, key, reverse)
+    state.rankFetchCalls[#state.rankFetchCalls + 1] = {
+      kind = kind,
+      key = key,
+      reverse = reverse,
+    }
+    local archiveId = tonumber(key)
+    local rows = {}
+    for playerRef, values in pairs(state.archiveRecords) do
+      local score = archiveId ~= nil and values[archiveId] or nil
+      if type(score) == "number" then
+        rows[#rows + 1] = {
+          rank_key = playerRef:match("^player:(.+)$") or playerRef,
+          score = score,
+        }
+      end
+    end
+    table.sort(rows, function(a, b)
+      if a.score ~= b.score then
+        return a.score > b.score
+      end
+      return a.rank_key < b.rank_key
+    end)
+    for index = 1, #rows do
+      rows[index].ranking = index
+    end
+    return rows
   end
   state.dataStoreBuckets = dataStoreBuckets
   state.dataStoreOpened = dataStoreOpened
@@ -1478,6 +1523,8 @@ local function make_m4_host_game(options)
     ReplicatedStorage = replicatedStorage,
     Task = taskService,
     DataStoreService = dataStoreService,
+    ArchiveService = archiveService,
+    RankService = rankService,
     ConfigService = configService,
     LogService = logService,
     AnalyticsService = analyticsService,
@@ -3397,10 +3444,26 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
 
     local historyRequest = sea_protocol.build_stats_request(session, "hist-prod", "history", "max_bounty")
     state.remote.OnServerEvent:emit(state.player, historyRequest)
-    assert.is_true(
-      (state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:production"] or 0) >= 1
-    )
+    local resolvedNames = {}
+    for _, name in ipairs(state.archiveNameCalls) do
+      resolvedNames[name] = true
+    end
+    assert.is_true(resolvedNames.se_cannon100_hist_max_bounty == true)
+    assert.is_true(resolvedNames.se_cannon100_hist_net_kills == true)
+    assert.is_true(resolvedNames.se_cannon100_hist_total_bounty == true)
+    assert.is_nil(state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:production"])
     assert.is_nil(state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:m0_test"])
+    local historyReply = nil
+    for _, message in ipairs(state.clientMessages) do
+      if message.type == constants.MESSAGE_TYPES.STATS_SYNC
+        and message.mode == "history" and message.requestId == "hist-prod" then
+        historyReply = message
+      end
+    end
+    assert.is_not_nil(historyReply)
+    assert.is_true(sea_protocol.valid_message(historyReply, session))
+    assert.are.same({}, historyReply.entriesByBoard.max_bounty)
+    assert.is_nil(historyReply.reason)
 
     remove_m4_player(state, state.player)
     local productionAfterLeave = state.dataStoreBuckets[productionKey][storageKey]

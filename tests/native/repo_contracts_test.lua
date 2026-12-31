@@ -85,6 +85,21 @@ local function bare_rawequal_violations(path, src, hits)
   end
 end
 
+local LEGACY_HISTORY_RANK_IDENTIFIERS = {
+  GetOrderedDataStore = true,
+  make_three_ordered_stores = true,
+  build_write_metadata = true,
+}
+
+-- 历史三榜已迁到 ArchiveService/RankService，三端源码禁止回流旧有序存储实现。
+local function legacy_history_rank_violations(path, src, hits)
+  for _, tok in ipairs(arch_scan.tokenize(src)) do
+    if tok.kind == "ident" and LEGACY_HISTORY_RANK_IDENTIFIERS[tok.value] then
+      hits[#hits + 1] = string.format("%s:%d：历史榜禁止回流旧有序存储接口 %s", path, tok.line, tok.value)
+    end
+  end
+end
+
 -- 玩法单测目录（tests/unit/se_cannon100/**）禁止反向耦合 tools/（含 require 与 loadfile/dofile）。
 local function strip_comments(src)
   local out = src:gsub("%-%-%[(=*)%[.-%]%1%]", "")
@@ -600,6 +615,35 @@ return literal, ok1, bad1, bad2, bad3
       "server/host/sample.lua:9：禁止无守卫的裸全局 rawequal( 调用",
       "server/host/sample.lua:10：禁止无守卫的裸全局 rawequal( 调用",
       "server/host/sample.lua:11：禁止无守卫的裸全局 rawequal( 调用",
+    }, sample_hits)
+  end)
+
+  it("三端源码禁止历史榜回流 OrderedDataStore 实现且守卫区分注释、字符串与真实调用", function()
+    local files, hits = {}, {}
+    for _, realm in ipairs(REALMS) do
+      walk(realm, files, generated)
+    end
+    for _, path in ipairs(files) do
+      if path:match("%.lua$") then
+        legacy_history_rank_violations(path, read(path), hits)
+      end
+    end
+    assert.are.same({}, hits, table.concat(hits, "\n"))
+
+    local sample_hits = {}
+    local sample = [==[
+-- DataStoreService:GetOrderedDataStore("se_cannon100_hist_max_bounty")
+local literal = "GetOrderedDataStore"
+local stores = DataStoreService:GetOrderedDataStore("se_cannon100_hist_max_bounty")
+local helper = make_three_ordered_stores
+local metadata = build_write_metadata(old, revision)
+return literal, stores, helper, metadata
+]==]
+    legacy_history_rank_violations("server/host/sample.lua", sample, sample_hits)
+    assert.are.same({
+      "server/host/sample.lua:3：历史榜禁止回流旧有序存储接口 GetOrderedDataStore",
+      "server/host/sample.lua:4：历史榜禁止回流旧有序存储接口 make_three_ordered_stores",
+      "server/host/sample.lua:5：历史榜禁止回流旧有序存储接口 build_write_metadata",
     }, sample_hits)
   end)
 

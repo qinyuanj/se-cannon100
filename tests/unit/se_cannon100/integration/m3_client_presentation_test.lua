@@ -428,10 +428,11 @@ describe("M3 客户端表现", function()
     deliver(s, {
       type = "stats_sync", mode = "history", requestId = query.requestId, requestedTabId = query.tabId,
       selfPlayerId = "p2", contributionVerified = false,
-      entriesByBoard = { max_bounty = { { rank = 1, playerId = "p2", value = 12000 } } },
+      entriesByBoard = { max_bounty = { { rank = 1, rank_key = "p2", value = 12000 } } },
     })
     deliver(s, msg)
     assert.is_true(node(s, "label_statsFallbackNotice").Visible)
+    assert.is_truthy(node(s, "label_statsFallbackNotice").Text:find("10 分钟", 1, true))
     assert.are.equal(0, #list:GetChildren())
     assert.are.equal("1.2 亿贝里", node(s, "label_statsSelf_value").Text)
     node(s, "btn_statsTab_2").OnClicked:Fire()
@@ -440,9 +441,9 @@ describe("M3 客户端表现", function()
     deliver(s, {
       type = "stats_sync", mode = "history", requestId = net.requestId, requestedTabId = net.tabId,
       selfPlayerId = "p2", contributionVerified = false,
-      entriesByBoard = { net_kills = { { rank = 1, playerId = "p1", value = -3 } } },
+      entriesByBoard = { net_kills = { { rank = 1, rank_key = "p1", value = -3 } } },
     })
-    assert.is_false(node(s, "label_statsFallbackNotice").Visible)
+    assert.are.equal("榜单数据同步约有 10 分钟延迟", node(s, "label_statsFallbackNotice").Text)
     assert.is_false(node(s, "panel_statsPinnedSelf").Visible)
     assert.are.equal("-3", node(s, "label_statsRow_1_value").Text)
     node(s, "btn_statsClose").OnClicked:Fire()

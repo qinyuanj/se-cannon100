@@ -749,6 +749,7 @@ describe("server.rules.asset_repair (支付补发、无缓存回读与离线待�
 end)
 
 local history_rank_sync = require("server.rules.history_rank_sync")
+local history_rank_schema = require("common.domain.history_rank_schema")
 local profile_schema = require("server.rules.profile_schema")
 local m3_test_helpers = require("tests.support.m3_test_helpers")
 
@@ -1087,19 +1088,17 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     local _, _, open_writer = build_test_harness()
     local store, _, repair = open_writer("writer-A")
 
-    -- 预置旧有序存储历史三榜：原净击杀 +8 (revision=3)，原最大赏格 2400 (revision=3)
-    local nowRef = { seconds = 500 }
-    local stores = m3_test_helpers.make_three_ordered_stores(nil, nowRef)
-    stores.max_bounty.update("acct_corrupt_1", function()
-      return 2400, { Metas = { revision = "3", boardId = "max_bounty", accountKey = "acct_corrupt_1" } }
-    end)
-    stores.net_kills.update("acct_corrupt_1", function()
-      return 8, { Metas = { revision = "3", boardId = "net_kills", accountKey = "acct_corrupt_1" } }
-    end)
-    stores.total_bounty.update("acct_corrupt_1", function()
-      return 3000, { Metas = { revision = "3", boardId = "total_bounty", accountKey = "acct_corrupt_1" } }
-    end)
-    local rankSync = history_rank_sync.new({ stores = stores })
+    -- 预置旧自定义存档历史三榜：原净击杀 +8，原最大赏格 2400，原累计赏金 3000
+    local archivePort = m3_test_helpers.make_archive_port()
+    local archiveRef = archivePort:player_ref("acct_corrupt_1")
+    archivePort:set_raw(archiveRef, "se_cannon100_hist_max_bounty", 2400)
+    archivePort:set_raw(
+      archiveRef,
+      "se_cannon100_hist_net_kills",
+      history_rank_schema.encode_board_value(history_rank_schema.BOARD_IDS.NET_KILLS, 8)
+    )
+    archivePort:set_raw(archiveRef, "se_cannon100_hist_total_bounty", 3000)
+    local rankSync = history_rank_sync.new({ port = archivePort })
 
     -- 准备一个合法的历史备份档（含 dlv_1 的 100 钻）
     local acq = store:acquire_entry({
@@ -1196,15 +1195,18 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     local okValid, validErr = profile_schema.validate_profile(recRes.profile)
     assert.is_true(okValid, tostring(validErr))
 
-    -- 核验历史三榜：net_kills 必须从 +8 下降为 -4，其余两榜升至新高，且无非整数写入
-    local netVal, netMeta = stores.net_kills:peek("acct_corrupt_1")
-    local maxVal = stores.max_bounty:peek("acct_corrupt_1")
-    local totVal = stores.total_bounty:peek("acct_corrupt_1")
-    assert.are.equal(-4, netVal)
-    assert.is_true(tonumber(netMeta.revision) > 3)
-    assert.are.equal(3600, maxVal)
-    assert.are.equal(5200, totVal)
-    assert.are.equal(0, stores.net_kills:non_integer_write_count())
+    -- 核验历史三榜：net_kills 必须从 +8 下降为 -4，其余两榜升至新高，写入值均为合法非负整数
+    local netRaw = archivePort:peek_raw(archiveRef, "se_cannon100_hist_net_kills")
+    assert.are.equal(
+      history_rank_schema.encode_board_value(history_rank_schema.BOARD_IDS.NET_KILLS, -4),
+      netRaw
+    )
+    assert.are.equal(3600, archivePort:peek_raw(archiveRef, "se_cannon100_hist_max_bounty"))
+    assert.are.equal(5200, archivePort:peek_raw(archiveRef, "se_cannon100_hist_total_bounty"))
+    assert.are.equal(3, #archivePort.writeCalls)
+    for _, call in ipairs(archivePort.writeCalls) do
+      assert.is_true(history_rank_schema.is_valid_archive_value(call.value))
+    end
   end)
 
   it("首日签到 100 钻原子写入主档且同日换 opId 重放绝不双发", function()
@@ -1707,9 +1709,8 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     assert.are.equal(2, #repair:get_freeze_locks("acct_locks_rev"))
 
     -- 先通过主档恢复 + 历史榜重建解除损坏锁：撤销锁仍生效，账号保持冻结
-    local nowRefLock = { seconds = 115 }
-    local lockStores = m3_test_helpers.make_three_ordered_stores(nil, nowRefLock)
-    local lockRankSync = history_rank_sync.new({ stores = lockStores })
+    local lockPort = m3_test_helpers.make_archive_port()
+    local lockRankSync = history_rank_sync.new({ port = lockPort })
     local curSnap = store:read_account_profile({ accountKey = "acct_locks_rev", nowSeconds = 114 })
     local recLockRes = repair:recover_corrupted_profile_and_rebuild_ranks({
       repairId = "rep-lr-recover-keep-rev-lock",
@@ -2043,9 +2044,8 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     })
     assert.is_true(offRuling.ok and offRuling.deferred)
 
-    local nowRefOrr = { seconds = 315 }
-    local orrStores = m3_test_helpers.make_three_ordered_stores(nil, nowRefOrr)
-    local orrRankSync = history_rank_sync.new({ stores = orrStores })
+    local orrPort = m3_test_helpers.make_archive_port()
+    local orrRankSync = history_rank_sync.new({ port = orrPort })
     local offRec = repair:recover_corrupted_profile_and_rebuild_ranks({
       repairId = "rep-orr-rec-off",
       accountKey = "acct_off_ruling_rec",

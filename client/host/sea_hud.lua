@@ -303,7 +303,7 @@ function sea_hud.Init(hud, root, screen)
     local ui = widgets.Init(hud, screen)
     local self = setmetatable({
         ui = ui, top = build_top(ui, root),
-        requests = {}, banner = banner.Init(ui, root),
+        requests = {}, banner = banner.Init(ui, root), onlineNames = {},
     }, Methods)
     build_actions(self, root)
     build_steer(self, root)
@@ -368,6 +368,17 @@ function Methods:show_top(rows, playerId)
     end
 end
 
+function Methods:remember_names(rows)
+    for _, row in ipairs(rows or {}) do
+        local playerId = row.playerId
+        local displayName = row.displayName
+        if type(playerId) == "string" and playerId ~= ""
+            and type(displayName) == "string" and displayName ~= "" and displayName ~= playerId then
+            self.onlineNames[playerId] = displayName
+        end
+    end
+end
+
 function Methods:reset_scope(snapshot)
     self.entryId, self.epoch = snapshot.entryId, snapshot.connectionEpoch
     self.requests = {}
@@ -425,6 +436,7 @@ local function apply_live(self, current, msg)
         return
     end
     local rows = apply_rows(current, msg)
+    self:remember_names(rows)
     if msg.mode == "hud" then
         self:show_top(rows, msg.selfPlayerId)
     else
@@ -437,7 +449,10 @@ function Methods:receive_stats(msg)
     if not matches_request(current, msg) then return end
     if msg.mode == "history" then
         self.requests.history = nil
-        self.stats:render(stats_view.build_history(msg), msg.reason and "历史榜暂不可用，请重试" or nil)
+        local opts = {}
+        for key, value in pairs(msg) do opts[key] = value end
+        opts.onlineNames = self.onlineNames
+        self.stats:render(stats_view.build_history(opts), msg.reason and "历史榜暂不可用，请重试" or nil)
         return
     end
     apply_live(self, current, msg)

@@ -1,11 +1,11 @@
 -- M3-B2 240 种净击杀乱序重放离线矩阵：
--- 组 A（120 组）：空键起步下 5 个净击杀修订（正→负→新高→深跌→微升）的 5! 全排列乱序提交与终态复放。
--- 组 B（120 组）：跨服已有高分正值起步下 5 个净击杀修订的 5! 全排列乱序提交、旧服滞后高分写拦截与写失败重传补更。
+-- 组 A（120 组）：空存档起步下 5 个净击杀修订乱序提交主档快照，只按修订号接收更新值，终态写回偏移编码。
+-- 组 B（120 组）：已有 +5 存档起步下 5 个修订乱序提交、旧服滞后高分快照拦截、瞬态写失败重试与终态复放。
 local history_schema = require("common.domain.history_rank_schema")
 local history_sync = require("server.rules.history_rank_sync")
 local m3_helpers = require("tests.support.m3_test_helpers")
 
-local generate_permutations = m3_helpers.generate_permutations
+local NET_KILLS_ARCHIVE = history_schema.BOARD_SPECS[history_schema.BOARD_IDS.NET_KILLS].archiveName
 
 local function count_strict_prefix_maxima(perm, initialRevision)
   local maxRev = initialRevision
@@ -19,74 +19,68 @@ local function count_strict_prefix_maxima(perm, initialRevision)
   return accepted
 end
 
-local function create_net_kills_store(initialEntry)
-  return m3_helpers.make_ordered_store_stub(history_schema.BOARD_IDS.NET_KILLS, {
-    initialEntry = initialEntry,
+local function snapshot_for(step)
+  return history_schema.new_history_stats({
+    revision = step.revision,
+    totalKills = 100,
+    totalDeaths = 100 - step.value,
+    dirtyBoards = { [history_schema.BOARD_IDS.NET_KILLS] = true },
+    boardRevisions = { [history_schema.BOARD_IDS.NET_KILLS] = step.revision },
   })
-end
-
-local function submit_direct_update(store, accountKey, revision, value)
-  local decisionOut = nil
-  local ok, err = pcall(store.update, accountKey, function(currentValue, currentKeyInfo)
-    local nextVal, setOpts, decision = history_sync.compute_ordered_update(
-      history_schema.BOARD_IDS.NET_KILLS,
-      currentValue,
-      currentKeyInfo,
-      {
-        accountKey = accountKey,
-        value = value,
-        revision = revision,
-      }
-    )
-    decisionOut = decision
-    return nextVal, setOpts
-  end)
-  return ok, decisionOut, err
 end
 
 local function build_cold_start_steps()
   local stats = history_schema.new_history_stats()
   local steps = {}
-
-  history_schema.record_kill(stats, 2) -- rev 1: +2
+  history_schema.record_kill(stats, 2)
   steps[1] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_death(stats, 3) -- rev 2: -1
+  history_schema.record_death(stats, 3)
   steps[2] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_kill(stats, 4) -- rev 3: +3
+  history_schema.record_kill(stats, 4)
   steps[3] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_death(stats, 5) -- rev 4: -2
+  history_schema.record_death(stats, 5)
   steps[4] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_kill(stats, 1) -- rev 5: -1
+  history_schema.record_kill(stats, 1)
   steps[5] = { revision = stats.revision, value = stats.netKills }
-
   return steps
 end
 
 local function build_resume_steps()
-  -- 初始主档：rev=10, totalKills=12, totalDeaths=7 => netKills=+5
   local stats = history_schema.new_history_stats({
     revision = 10,
     totalKills = 12,
     totalDeaths = 7,
   })
   local steps = {}
-
-  history_schema.record_death(stats, 2) -- rev 11: +3
+  history_schema.record_death(stats, 2)
   steps[1] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_death(stats, 3) -- rev 12: 0
+  history_schema.record_death(stats, 3)
   steps[2] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_death(stats, 4) -- rev 13: -4
+  history_schema.record_death(stats, 4)
   steps[3] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_kill(stats, 5) -- rev 14: +1
+  history_schema.record_kill(stats, 5)
   steps[4] = { revision = stats.revision, value = stats.netKills }
-  history_schema.record_death(stats, 3) -- rev 15: -2
+  history_schema.record_death(stats, 3)
   steps[5] = { revision = stats.revision, value = stats.netKills }
-
   return steps
 end
 
+local function new_syncer(accountKey, initialStats, initialNow, seededNetRaw)
+  local port = m3_helpers.make_archive_port()
+  if seededNetRaw ~= nil then
+    port:set_raw(accountKey, NET_KILLS_ARCHIVE, seededNetRaw)
+  end
+  local syncer = history_sync.new({ port = port })
+  syncer:enter(accountKey, initialStats, initialNow, {
+    entryId = "entry-" .. accountKey,
+    playerRef = accountKey,
+    staggerOffsetSeconds = 5,
+  })
+  return syncer, port
+end
+
 describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
-  it("冷启动 120 组与跨服续接 120 组共 240 种乱序重放全部收敛且精确匹配组合数学真源", function()
+  it("冷启动 120 组与跨服续接 120 组共 240 种乱序重放全部按修订号收敛到最新编码值", function()
     local coldSteps = build_cold_start_steps()
     assert.are.same({
       { revision = 1, value = 2 },
@@ -95,7 +89,6 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
       { revision = 4, value = -2 },
       { revision = 5, value = -1 },
     }, coldSteps)
-
     local resumeSteps = build_resume_steps()
     assert.are.same({
       { revision = 11, value = 3 },
@@ -105,8 +98,8 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
       { revision = 15, value = -2 },
     }, resumeSteps)
 
-    local coldPerms = generate_permutations(coldSteps)
-    local resumePerms = generate_permutations(resumeSteps)
+    local coldPerms = m3_helpers.generate_permutations(coldSteps)
+    local resumePerms = m3_helpers.generate_permutations(resumeSteps)
     assert.are.equal(120, #coldPerms)
     assert.are.equal(120, #resumePerms)
 
@@ -116,58 +109,42 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
     local coldStaleRejectedTotal = 0
     local coldPostReplayRejected = 0
 
-    -- 组 A：120 组空键起步乱序重放
     for idx, perm in ipairs(coldPerms) do
       totalCases = totalCases + 1
       local accountKey = string.format("cold_%03d", idx)
-      local store = create_net_kills_store(nil)
+      local syncer, port = new_syncer(accountKey, history_schema.new_history_stats(), 0)
       local acceptedCount = 0
       local staleRejectedCount = 0
-
-      for i = 1, #perm do
-        local ok, decision = submit_direct_update(store, accountKey, perm[i].revision, perm[i].value)
-        assert.is_true(ok)
-        if decision.status == "accepted" then
+      for _, step in ipairs(perm) do
+        if syncer:record_committed_profile(accountKey, snapshot_for(step), 0) then
           acceptedCount = acceptedCount + 1
-        elseif decision.status == "rejected" and decision.reason == "stale_revision" then
-          staleRejectedCount = staleRejectedCount + 1
         else
-          error("unexpected decision status: " .. tostring(decision.status))
+          staleRejectedCount = staleRejectedCount + 1
         end
       end
-
       local expectedAccepted = count_strict_prefix_maxima(perm, 0)
       assert.are.equal(expectedAccepted, acceptedCount)
       assert.are.equal(5 - expectedAccepted, staleRejectedCount)
       coldAcceptedTotal = coldAcceptedTotal + acceptedCount
       coldStaleRejectedTotal = coldStaleRejectedTotal + staleRejectedCount
 
-      local finalVal, finalMetas = store:peek(accountKey)
-      assert.are.equal(-1, finalVal)
-      assert.are.equal("5", finalMetas.revision)
-      assert.are.equal(0, store:non_integer_write_count())
+      local tick = syncer:tick(5)
+      assert.are.equal(1, tick.attempted)
+      assert.are.equal(1, tick.succeeded)
+      local expectedEncoded = history_schema.encode_board_value(history_schema.BOARD_IDS.NET_KILLS, -1)
+      assert.are.equal(expectedEncoded, port:peek_raw(accountKey, NET_KILLS_ARCHIVE))
+      assert.are.equal(0, syncer:get_account_state(accountKey).boards.net_kills.writeFailures)
 
-      -- 终态后再重放全部 5 笔旧写：100% 拒绝且终态不变
       for i = 1, #coldSteps do
-        local okReplay, replayDec = submit_direct_update(
-          store,
-          accountKey,
-          coldSteps[i].revision,
-          coldSteps[i].value
-        )
-        assert.is_true(okReplay)
-        assert.are.equal("rejected", replayDec.status)
-        assert.are.equal("stale_revision", replayDec.reason)
+        assert.is_false(syncer:record_committed_profile(accountKey, snapshot_for(coldSteps[i]), 5))
         coldPostReplayRejected = coldPostReplayRejected + 1
       end
-
-      local afterReplayVal, afterReplayMetas = store:peek(accountKey)
-      assert.are.equal(-1, afterReplayVal)
-      assert.are.equal("5", afterReplayMetas.revision)
+      local replayTick = syncer:tick(65)
+      assert.are.equal(0, replayTick.attempted)
+      assert.are.equal(expectedEncoded, port:peek_raw(accountKey, NET_KILLS_ARCHIVE))
       passedCases = passedCases + 1
     end
 
-    -- 独立组合数学真源：5! * H_5 = 120 * (137 / 60) = 274；过期拒绝 = 600 - 274 = 326
     assert.are.equal(274, coldAcceptedTotal)
     assert.are.equal(326, coldStaleRejectedTotal)
     assert.are.equal(600, coldPostReplayRejected)
@@ -177,58 +154,55 @@ describe("M3-B2 240 组净击杀乱序重放离线矩阵", function()
     local legacyLateRejected = 0
     local faultRecoveredCount = 0
 
-    -- 组 B：120 组跨服已有高分正值起步 + 旧服滞后高分写 + 瞬态失败重传
     for idx, perm in ipairs(resumePerms) do
       totalCases = totalCases + 1
       local accountKey = string.format("resume_%03d", idx)
-      local store = create_net_kills_store({
-        accountKey = accountKey,
+      local initialStats = history_schema.new_history_stats({
         revision = 10,
-        value = 5,
+        totalKills = 12,
+        totalDeaths = 7,
+        boardRevisions = { [history_schema.BOARD_IDS.NET_KILLS] = 10 },
+        syncedRevisions = { [history_schema.BOARD_IDS.NET_KILLS] = 10 },
       })
+      local seeded = history_schema.encode_board_value(
+        history_schema.BOARD_IDS.NET_KILLS,
+        5
+      )
+      local syncer, port = new_syncer(accountKey, initialStats, 0, seeded)
 
       local acceptedCount = 0
       local staleRejectedCount = 0
-
-      for i = 1, #perm do
-        if i == 1 then
-          -- 注入首笔瞬态写失败并验证重试后可正常收敛
-          store:queue_fault(accountKey, "transient_ordered_write_error")
-          local okFail = submit_direct_update(store, accountKey, perm[i].revision, perm[i].value)
-          assert.is_false(okFail)
-          faultRecoveredCount = faultRecoveredCount + 1
-        end
-
-        local ok, decision = submit_direct_update(store, accountKey, perm[i].revision, perm[i].value)
-        assert.is_true(ok)
-        if decision.status == "accepted" then
+      for i, step in ipairs(perm) do
+        if syncer:record_committed_profile(accountKey, snapshot_for(step), 0) then
           acceptedCount = acceptedCount + 1
-        elseif decision.status == "rejected" and decision.reason == "stale_revision" then
-          staleRejectedCount = staleRejectedCount + 1
         else
-          error("unexpected decision status: " .. tostring(decision.status))
+          staleRejectedCount = staleRejectedCount + 1
         end
-
         if i == 3 then
-          -- 插入旧服滞后高分写（rev=10, value=+99）：必须按元数据修订号拒绝
-          local okLate, lateDec = submit_direct_update(store, accountKey, 10, 99)
-          assert.is_true(okLate)
-          assert.are.equal("rejected", lateDec.status)
-          assert.are.equal("stale_revision", lateDec.reason)
+          local legacyLate = snapshot_for({ revision = 10, value = 99 })
+          assert.is_false(syncer:record_committed_profile(accountKey, legacyLate, 0))
           legacyLateRejected = legacyLateRejected + 1
         end
       end
-
       local expectedAccepted = count_strict_prefix_maxima(perm, 10)
       assert.are.equal(expectedAccepted, acceptedCount)
       assert.are.equal(5 - expectedAccepted, staleRejectedCount)
       resumeAcceptedTotal = resumeAcceptedTotal + acceptedCount
       resumeStaleRejectedTotal = resumeStaleRejectedTotal + staleRejectedCount
 
-      local finalVal, finalMetas = store:peek(accountKey)
-      assert.are.equal(-2, finalVal)
-      assert.are.equal("15", finalMetas.revision)
-      assert.are.equal(0, store:non_integer_write_count())
+      port:queue_write_fault(accountKey, NET_KILLS_ARCHIVE, "unavailable", "transient")
+      local failed = syncer:tick(5)
+      assert.are.equal(1, failed.attempted)
+      assert.are.equal(1, failed.failed)
+      assert.is_true(syncer:get_account_state(accountKey).dirtyBoards.net_kills)
+      local retried = syncer:tick(10)
+      assert.are.equal(1, retried.attempted)
+      assert.are.equal(1, retried.succeeded)
+      faultRecoveredCount = faultRecoveredCount + 1
+
+      local expectedEncoded = history_schema.encode_board_value(history_schema.BOARD_IDS.NET_KILLS, -2)
+      assert.are.equal(expectedEncoded, port:peek_raw(accountKey, NET_KILLS_ARCHIVE))
+      assert.are.equal(0, syncer:get_account_state(accountKey).boards.net_kills.writeFailures)
       passedCases = passedCases + 1
     end
 

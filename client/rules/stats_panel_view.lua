@@ -85,7 +85,7 @@ local function is_self_row(raw, selfPlayerId)
   if selfPlayerId == nil then
     return false
   end
-  return raw.playerId == selfPlayerId or raw.accountKey == selfPlayerId
+  return raw.playerId == selfPlayerId or raw.accountKey == selfPlayerId or raw.rank_key == selfPlayerId
 end
 
 ---将原始行列表分离为「移出本人的滚动区」与「固定底部的本人行」，滚动区严格保留他人原排名。
@@ -231,6 +231,22 @@ function stats_panel_view.build_history(opts)
   local effectiveTabId = resolved.activeBoardId
   local effectiveTab = HISTORY_TAB_BY_ID[effectiveTabId] or stats_panel_view.HISTORY_TABS[1]
   local rawRows = resolved.entries
+  local onlineNames = type(opts.onlineNames) == "table" and opts.onlineNames or {}
+
+  local function resolve_display_name(raw, rankKey)
+    local resolvedName = raw.displayName
+    if type(resolvedName) ~= "string" or resolvedName == "" or resolvedName == rankKey then
+      resolvedName = nil
+    end
+    if resolvedName ~= nil then
+      return resolvedName
+    end
+    local onlineName = onlineNames[rankKey]
+    if type(onlineName) == "string" and onlineName ~= "" and onlineName ~= rankKey then
+      return onlineName
+    end
+    return rankKey
+  end
 
   local scrollRows, pinnedSelfRow = partition_rows_with_pinned_self(
     rawRows,
@@ -241,12 +257,14 @@ function stats_panel_view.build_history(opts)
       local numeric = type(raw.value) == "number" and raw.value
         or (type(raw.score) == "number" and raw.score or 0)
       local valueText, valueExact = format_history_value(numeric, effectiveTab.valueFormat)
-      local playerId = raw.playerId or raw.accountKey or raw.rank_key or ""
+      local playerId = raw.rank_key or raw.playerId or raw.accountKey or ""
+      local displayName = resolve_display_name(raw, playerId)
       return {
         rank = rank,
         playerId = playerId,
+        rankKey = playerId,
         accountKey = raw.accountKey,
-        displayName = raw.displayName or playerId,
+        displayName = displayName,
         value = numeric,
         valueText = valueText,
         valueExact = valueExact,
@@ -270,6 +288,13 @@ function stats_panel_view.build_history(opts)
       badgeText = (isContribution and resolved.pendingVerification) and "待核实" or nil,
     }
   end
+  local delaySeconds = resolved.embedRankMaxDelaySeconds
+  local delayMinutes = math.max(1, math.floor(delaySeconds / 60 + 0.5))
+  local syncDelayNotice = string.format("榜单数据同步约有 %d 分钟延迟", delayMinutes)
+  local fallbackNotice = resolved.fallbackApplied
+    and "贡献榜口径待核实，当前默认展示历史最大赏格"
+    or nil
+  local displayNotice = fallbackNotice and (fallbackNotice .. "；" .. syncDelayNotice) or syncDelayNotice
 
   return {
     mode = "history",
@@ -283,9 +308,9 @@ function stats_panel_view.build_history(opts)
     fallbackApplied = resolved.fallbackApplied,
     contributionStatus = resolved.contributionStatus,
     contributionBadgeText = resolved.pendingVerification and "待核实" or nil,
-    fallbackNotice = resolved.fallbackApplied
-      and "贡献榜口径待核实，当前默认展示历史最大赏格"
-      or nil,
+    fallbackNotice = fallbackNotice,
+    syncDelayNotice = syncDelayNotice,
+    displayNotice = displayNotice,
     tabs = tabs,
     totalCount = #rawRows,
     scrollRows = scrollRows,
