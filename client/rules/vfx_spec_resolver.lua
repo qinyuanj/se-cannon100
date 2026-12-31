@@ -46,17 +46,17 @@ end
 vfx_spec_resolver.EXPLOSION = {
   uri = "official://effect/1405",
   candidates = { "official://effect/1405", "official://effect/2270" },
-  base = 0.24,
-  gain = 0.11,
-  min = 0.30,
-  max = 0.48,
+  base = 0.58,
+  gain = 0.14,
+  min = 0.60,
+  max = 0.95,
   multiplier = 1.0,
   grapeScale = 0.28,
   crowdedPlayRate = 1.25,
   crowdThreshold = 0.75,
   terrainScale = 0.22,
   gateScale = 0.95,
-  calibration = { base = 0.24, gain = 0.11, min = 0.30, max = 0.48, multiplier = 1.0 },
+  calibration = { base = 0.58, gain = 0.14, min = 0.60, max = 0.95, multiplier = 1.0 },
 }
 
 local function explosion_config(patch)
@@ -406,6 +406,7 @@ function vfx_spec_resolver.new(settings)
       preempted = 0,
       pendingDestroy = 0,
       peakActive = 0,
+      p0HardDropped = 0,
     },
   }
 
@@ -689,6 +690,7 @@ function vfx_spec_resolver.new(settings)
           elseif priority == "P0" then
             instance.stats.emergencyColdCreates = instance.stats.emergencyColdCreates + 1
             instance.stats.rejected = instance.stats.rejected + 1
+            instance.stats.p0HardDropped = instance.stats.p0HardDropped + 1
             return nil, "p0_budget_full"
           else
             instance.stats.rejected = instance.stats.rejected + 1

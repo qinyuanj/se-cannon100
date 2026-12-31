@@ -133,7 +133,7 @@ describe("纯规则 EffectSpec 解析器", function()
       group = "hit_explosion", isSelf = true, voyageId = "self",
       targetVoyageId = "a", position = { x = 0, y = 0, z = 5 }, radius = 9, ammo = "solid",
     }, ctx)
-    assert.is_near(0.48, solid.scale.x, 1e-6)
+    assert.is_near(0.95, solid.scale.x, 1e-6)
     local grape = r:resolve({
       group = "hit_explosion", isSelf = true, voyageId = "self",
       targetVoyageId = "b", position = { x = 0, y = 0, z = 5 }, radius = 9, ammo = "grape",
@@ -404,6 +404,80 @@ describe("纯规则 EffectSpec 解析器", function()
     assert.is_true(snapshot.emergencyColdCreates >= 1 or snapshot.preempted >= 1)
   end)
 
+  it("96 个 P0 预算全满且无可抢占时单列硬丢弃，不混入低优先级拒绝", function()
+    local r = resolver.new()
+    local ctx = observer()
+    local now = 300
+    local function try(event)
+      event.priority = "P0"
+      event.now = now
+      return r:resolve(event, ctx)
+    end
+    for index = 1, 12 do
+      assert.is_truthy(try({ group = "muzzle_cannon", voyageId = "m" .. index, position = { x = 50, y = 0, z = 0 } }))
+    end
+    for index = 1, 18 do
+      assert.is_truthy(try({
+        group = "hit_explosion", voyageId = "h" .. index, targetVoyageId = "ht" .. index,
+        position = { x = 50, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 6 do
+      assert.is_truthy(try({
+        group = "shield_ripple", voyageId = "r" .. index, targetVoyageId = "rt" .. index,
+        position = { x = 50, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 11 do
+      local offsetX = ((index % 3) - 1) * 4
+      local offsetZ = math.floor((index - 1) / 3) * 4
+      assert.is_truthy(try({
+        group = "surface_hit", voyageId = "s" .. index,
+        position = { x = 50 + offsetX, y = 0, z = offsetZ },
+      }))
+    end
+    for index = 1, 5 do
+      assert.is_truthy(try({
+        group = "ship_sink", voyageId = "k" .. index, targetVoyageId = "kt" .. index,
+        position = { x = 50, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 12 do
+      assert.is_truthy(try({
+        group = "shield_aura", isLooping = true, voyageId = "a" .. index,
+        position = { x = 50, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 14 do
+      assert.is_truthy(try({
+        group = "torpedo_trail", isLooping = true, voyageId = "p" .. index,
+        position = { x = 40, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 10 do
+      assert.is_truthy(try({
+        group = "ship_wake", isLooping = true, voyageId = "w" .. index,
+        position = { x = 40, y = 0, z = 0 },
+      }))
+    end
+    for index = 1, 8 do
+      assert.is_truthy(try({
+        group = "status_loop", isLooping = true, voyageId = "q" .. index,
+        position = { x = 30, y = 0, z = 0 },
+      }))
+    end
+    assert.are.equal(96, r:count_active())
+    local rejected, reason = try({
+      group = "hit_explosion", voyageId = "overflow", targetVoyageId = "overflowTarget",
+      position = { x = 0, y = 1, z = 0 },
+    })
+    assert.is_nil(rejected)
+    assert.are.equal("p0_budget_full", reason)
+    local snapshot = r:snapshot()
+    assert.are.equal(1, snapshot.p0HardDropped)
+    assert.are.equal(96, snapshot.active)
+  end)
+
   it("七类表面各自唯一路由：ship/chest/terrain 走纯火球，shield/gate 走波纹，water 走水花，boundary 静默", function()
     local ctx = observer()
     local function resolve(surface, extra)
@@ -531,19 +605,30 @@ describe("纯规则 EffectSpec 解析器", function()
     local medium = solid(4)
     local large = solid(9)
     local huge = solid(25)
-    assert.is_near(0.35, small.scale.x, 1e-6)
-    assert.is_near(0.46, medium.scale.x, 1e-6)
-    assert.is_near(0.48, large.scale.x, 1e-6)
-    assert.is_near(0.48, huge.scale.x, 1e-6)
+    assert.is_near(0.72, small.scale.x, 1e-6)
+    assert.is_near(0.86, medium.scale.x, 1e-6)
+    assert.is_near(0.95, large.scale.x, 1e-6)
+    assert.is_near(0.95, huge.scale.x, 1e-6)
     assert.is_true(small.scale.x < medium.scale.x and medium.scale.x < large.scale.x)
-    assert.is_true(huge.scale.x <= 0.48 + 1e-9)
+    assert.is_true(huge.scale.x <= 0.95 + 1e-9)
+    local explosive = assert((resolver.new()):resolve({
+      surface = "ship", voyageId = "self", targetVoyageId = "explosive",
+      position = { x = 0, y = 1, z = 4 }, radius = 2, ammo = "explosive", now = 100,
+    }, ctx))
+    assert.is_near(0.58 + 0.14 * math.sqrt(2), explosive.scale.x, 1e-6)
+    assert.are.equal(0.58, resolver.EXPLOSION.calibration.base)
+    assert.are.equal(0.14, resolver.EXPLOSION.calibration.gain)
+    assert.are.equal(0.60, resolver.EXPLOSION.calibration.min)
+    assert.are.equal(0.95, resolver.EXPLOSION.calibration.max)
     assert.are.equal("official://effect/1405", large.effectUri)
     assert.are.equal("official://effect/1405", resolver.EXPLOSION.uri)
     local tunedConfig = resolver.explosion_config({
-      uri = "official://effect/2270", base = 0.30, gain = 0.05, max = 0.50,
+      uri = "official://effect/2270", base = 0.30, gain = 0.05, min = 0.30, max = 0.50,
     })
     assert.are.equal("official://effect/2270", tunedConfig.uri)
-    local tuned = solid(4, resolver.new({ explosion = { uri = "official://effect/2270", base = 0.30, gain = 0.05, max = 0.50 } }))
+    local tuned = solid(4, resolver.new({
+      explosion = { uri = "official://effect/2270", base = 0.30, gain = 0.05, min = 0.30, max = 0.50 },
+    }))
     assert.are.equal("official://effect/2270", tuned.effectUri)
     assert.are.equal("official://effect/2270|once", tuned.bucketKey)
     assert.is_near(0.40, tuned.scale.x, 1e-6)

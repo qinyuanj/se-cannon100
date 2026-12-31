@@ -227,10 +227,16 @@ function probe.read(bounds)
     "idleEffects=" .. view.idleEffects, "activeRemoteShips=" .. tostring(view.activeRemoteShips),
     "idleFloats=" .. view.idleFloats,
     "pendingDestroy=" .. view.pendingDestroy,
+    "peakActive=" .. (view.peakActive or 0),
+    "loopReused=" .. (view.loopReused or 0),
+    "loopCreated=" .. (view.loopCreated or 0),
+    "loopReuseRate=" .. string.format("%.6f", tonumber(view.loopReuseRate) or 0),
+    "p0HardDropped=" .. (view.p0HardDropped or 0),
     "loggedFrames=" .. (loggedFrames or 0),
     "projectiles=" .. view.activeProjectileCount, "effects=" .. view.activeEffectCount,
     "floats=" .. view.activeFloatCount, "bars=" .. view.nearbyHpBars,
-    "wakes=" .. view.wakeEffectCount, "shields=" .. view.shieldEffectCount, "cleaned=" .. tostring(cleaned),
+    "wakes=" .. view.wakeEffectCount, "shields=" .. view.shieldEffectCount,
+    "statuses=" .. (view.statusEffectCount or 0), "cleaned=" .. tostring(cleaned),
   }, " ")
   if bounds then
     observe_clock(world:GetServerTime(), false)

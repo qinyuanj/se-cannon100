@@ -213,7 +213,7 @@ local ENTRIES = {
     officialName = "火光闪现",
     csvRef = { file = "effectunit.csv", id = "2273", name = "火光闪现" },
     candidates = { "official://effect/2612", "official://effect/3985" },
-    notes = "挂接于齐射炮口节点，开炮瞬间单次触发。",
+    notes = "挂接物理船壳并写入缩放后的局部炮口偏移，仅火炮齐射单次触发。",
   }),
   selected_entry({
     key = "vfx_hit_explosion",
@@ -224,7 +224,7 @@ local ENTRIES = {
     officialName = "火箭小爆炸",
     csvRef = { file = "effectunit.csv", id = "1405", name = "火箭小爆炸" },
     candidates = { "official://effect/2270" },
-    notes = "纯火球命中爆炸，默认 1405，可按配置切换 2270，不静默回退 1288；非霰弹按半径次线性缩放并设硬封顶，霰弹使用紧凑值。",
+    notes = "纯火球命中爆炸，默认 1405，可按配置切换 2270，不静默回退 1288；非霰弹按 0.58 + 0.14 * sqrt(radius) 次线性缩放并钳制在 0.60~0.95，霰弹固定紧凑值 0.28（再乘距离衰减）。",
   }),
   selected_entry({
     key = "vfx_water_splash",
@@ -268,7 +268,7 @@ local ENTRIES = {
     officialName = "治愈光环",
     csvRef = { file = "effectunit.csv", id = "2220", name = "治愈光环" },
     candidates = { "official://effect/2400", "official://effect/3292" },
-    notes = "释放损坏管制清负面并持续 10 次回血期间环绕船体显示。",
+    notes = "释放损管清除负面并持续回血期间环绕物理船壳显示，公域 repairUntil 到期后归池。",
   }),
   selected_entry({
     key = "vfx_shield",
@@ -279,7 +279,7 @@ local ENTRIES = {
     officialName = "水环环绕",
     csvRef = { file = "effectunit.csv", id = "2728", name = "水环环绕" },
     candidates = { "official://effect/713", "official://effect/4645" },
-    notes = "复活 5 秒护盾与漂流瓶 10 秒无敌盾共用，按十杀倍率同步缩放。",
+    notes = "复活 5 秒护盾与漂流瓶 10 秒无敌盾共用，按水线包络非均匀缩放（长宽比不超过 1.45）并挂接物理船壳。",
   }),
   selected_entry({
     key = "vfx_shield_ripple",
@@ -299,7 +299,7 @@ local ENTRIES = {
     assetUri = "official://effect/1850",
     officialName = "暴雨",
     csvRef = { file = "effectunit.csv", id = "1850", name = "暴雨" },
-    notes = "大风暴命中时，拾取方与被减速的舰船各自播放 2 秒。",
+    notes = "大风暴命中时仅在本船物理船壳播放（固定尺度 2.0），逻辑时长不超过 2 秒。",
   }),
   selected_entry({
     key = "vfx_burn_dot",
@@ -310,7 +310,7 @@ local ENTRIES = {
     officialName = "火焰1",
     csvRef = { file = "effectunit.csv", id = "786", name = "火焰1" },
     candidates = { "official://effect/2433", "official://effect/2578" },
-    notes = "燃烧弹叠层点燃期间挂接于甲板中心，损管清除或到期立即关闭。",
+    notes = "燃烧弹叠层点燃期间挂接物理船壳甲板中部，恒静音，损管清除或到期立即关闭归池。",
   }),
   selected_entry({
     key = "vfx_chain_slow",
@@ -320,7 +320,7 @@ local ENTRIES = {
     assetUri = "official://effect/2989",
     officialName = "寒冰环绕",
     csvRef = { file = "effectunit.csv", id = "2989", name = "寒冰环绕" },
-    notes = "链弹减速期间挂接于船舷高度，按水线跨度缩放并随层数状态显隐。",
+    notes = "链弹减速期间挂接物理船壳船舷高度，按水线跨度缩放并随公域 chainStacks 生灭。",
   }),
 
   selected_entry({

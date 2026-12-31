@@ -1801,8 +1801,14 @@ function combat_vfx.new(deps)
         poolSnapshot.merged = resolverSnapshot.merged
         poolSnapshot.rejected = (poolSnapshot.rejected or 0) + (resolverSnapshot.rejected or 0)
         poolSnapshot.pendingDestroy = (poolSnapshot.pendingDestroy or 0) + (resolverSnapshot.pendingDestroy or 0)
+        poolSnapshot.p0HardDropped = (poolSnapshot.p0HardDropped or 0) + (resolverSnapshot.p0HardDropped or 0)
         local effectCount = poolSnapshot.active
         local idleEffects = poolSnapshot.idle
+        local peakActive = poolSnapshot.peakActive or 0
+        local loopReused = poolSnapshot.loopReused or 0
+        local loopCreated = poolSnapshot.loopCreated or 0
+        local loopReuseRate = poolSnapshot.loopReuseRate or 0
+        local p0HardDropped = poolSnapshot.p0HardDropped or 0
         local pendingDestroy = 0
         for _ in pairs(self.pendingDestroy) do pendingDestroy = pendingDestroy + 1 end
         local shieldCount, wakeCount, statusCount, activeRemoteShips = 0, 0, 0, 0
@@ -1836,6 +1842,11 @@ function combat_vfx.new(deps)
             wakeEffectCount = wakeCount,
             statusEffectCount = statusCount,
             activeEffectCount = effectCount,
+            peakActive = peakActive,
+            loopReused = loopReused,
+            loopCreated = loopCreated,
+            loopReuseRate = loopReuseRate,
+            p0HardDropped = p0HardDropped,
             effectPool = poolSnapshot,
             effectResolver = resolverSnapshot,
             activeFloatCount = #self.floats,

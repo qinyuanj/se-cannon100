@@ -24,10 +24,17 @@ local function vec3(v)
   return Vector3.New(v and v.x or 0, v and v.y or 0, v and v.z or 0)
 end
 
-local function angles(x, y, z)
-  local cf = rawget(_G, "CFrame")
-  if cf and cf.Angles then return cf.Angles(x, y, z) end
+local function quaternion(x, y, z)
+  local api = rawget(_G, "Quaternion") or Quaternion
+  if api and api.FromEulerAngles then return api.FromEulerAngles(x, y, z) end
   return { x = x, y = y, z = z }
+end
+
+local function color(value)
+  if type(value) ~= "table" then return value end
+  local api = rawget(_G, "Color") or Color
+  if api and api.New then return api.New(value.r or 0, value.g or 0, value.b or 0, value.a or 1) end
+  return value
 end
 
 local function bucket_key(uri, isLooping)
@@ -66,6 +73,9 @@ function effect_pool.new(options)
       active = 0,
       idle = 0,
       peakActive = 0,
+      loopReused = 0,
+      loopCreated = 0,
+      p0HardDropped = 0,
     },
   }
   local stats = instance.stats
@@ -108,20 +118,20 @@ function effect_pool.new(options)
     index(node, host)
     local localOffset = spec.localOffset or { x = 0, y = 0, z = 0 }
     node.PivotLocalOffset = vec3(localOffset)
-    node.PivotLocalRotation = angles(
+    node.PivotLocalRotation = quaternion(
       math.rad((spec.localEulerDeg and spec.localEulerDeg.x) or 0),
       math.rad((spec.localEulerDeg and spec.localEulerDeg.y) or 0),
       math.rad((spec.localEulerDeg and spec.localEulerDeg.z) or 0)
     )
     if spec.anchorMode == "world" or spec.anchorMode == nil then
       node.Position = vec3(spec.worldPosition)
-      node.Rotation = angles(0, 0, 0)
+      node.Rotation = quaternion(0, 0, 0)
     end
     node.Scale = vec3(spec.scale or { x = 1, y = 1, z = 1 })
     node.PlayRate = spec.playRate or 1
     node.EnableColor = spec.enableColor == true
     if spec.enableColor and spec.color then
-      node.Color = spec.color
+      node.DiffuseColor = color(spec.color)
     end
     if node.SetMute then
       safe(function() node:SetMute(spec.mute == true) end)
@@ -145,6 +155,7 @@ function effect_pool.new(options)
       Volume = spec.volume or 100,
       PlayRate = spec.playRate or 1,
       EnableColor = spec.enableColor == true,
+      DiffuseColor = spec.enableColor and spec.color and color(spec.color) or nil,
       Name = spec.group == "rain" and "fx_奖励暴雨" or ("fx_" .. spec.group .. "_" .. tostring(instance.serial + 1)),
     }
   end
@@ -219,6 +230,7 @@ function effect_pool.new(options)
       end)
       if resetOk then
         stats.reused = stats.reused + 1
+        if spec.isLooping then stats.loopReused = stats.loopReused + 1 end
         instance.entries[node] = {
           bucketKey = key,
           effectUri = spec.effectUri,
@@ -243,33 +255,35 @@ function effect_pool.new(options)
     local used = emergency and self.frameEmergency or self.frameCold
     if used >= limit then
       stats.rejected = stats.rejected + 1
+      if spec.priority == "P0" then stats.p0HardDropped = stats.p0HardDropped + 1 end
       return nil, "cold_throttled"
     end
     local props = build_props(spec)
     if parent and spec.anchorMode ~= "world" then
       props.Parent = parent
       props.PivotLocalOffset = vec3(spec.localOffset)
-      props.PivotLocalRotation = angles(0, 0, 0)
+      props.PivotLocalRotation = quaternion(0, 0, 0)
     end
     local node = safe(self.create, spec.effectUri, props, parent)
     if not node then
       stats.rejected = stats.rejected + 1
+      if spec.priority == "P0" then stats.p0HardDropped = stats.p0HardDropped + 1 end
       return nil, "create_failed"
     end
     if parent and node.Parent ~= parent then node.Parent = parent end
     if parent and spec.anchorMode ~= "world" then
       node.PivotLocalOffset = vec3(spec.localOffset)
-      node.PivotLocalRotation = angles(
+      node.PivotLocalRotation = quaternion(
         math.rad((spec.localEulerDeg and spec.localEulerDeg.x) or 0),
         math.rad((spec.localEulerDeg and spec.localEulerDeg.y) or 0),
         math.rad((spec.localEulerDeg and spec.localEulerDeg.z) or 0)
       )
     else
       node.Position = vec3(spec.worldPosition)
-      node.Rotation = angles(0, 0, 0)
+      node.Rotation = quaternion(0, 0, 0)
     end
     node.EnableColor = spec.enableColor == true
-    if spec.enableColor and spec.color then node.Color = spec.color end
+    if spec.enableColor and spec.color then node.DiffuseColor = color(spec.color) end
     index(node, host)
     self.serial = self.serial + 1
     if emergency then
@@ -280,6 +294,7 @@ function effect_pool.new(options)
     end
     stats.coldCreates = stats.coldCreates + 1
     stats.created = stats.created + 1
+    if spec.isLooping then stats.loopCreated = stats.loopCreated + 1 end
     instance.entries[node] = {
       bucketKey = key,
       effectUri = spec.effectUri,
@@ -397,6 +412,7 @@ function effect_pool.new(options)
     self.idleCount = self.idleCount + 1
     stats.created = stats.created + 1
     stats.warmCreated = stats.warmCreated + 1
+    if spec.isLooping then stats.loopCreated = stats.loopCreated + 1 end
     stats.idle = self.idleCount
     return true
   end
@@ -430,6 +446,8 @@ function effect_pool.new(options)
     for _ in pairs(self.entries) do out.active = out.active + 1 end
     out.idle = self.idleCount
     out.pendingDestroy = stats.pendingDestroy
+    local loopAttempts = stats.loopReused + stats.loopCreated
+    out.loopReuseRate = loopAttempts > 0 and stats.loopReused / loopAttempts or 0
     return out
   end
 

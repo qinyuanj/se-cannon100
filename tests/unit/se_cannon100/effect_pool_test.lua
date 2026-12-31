@@ -1,20 +1,29 @@
 local effect_pool = require("client.host.effect_pool")
 
-local previousVector3, previousCFrame
+local previousVector3, previousCFrame, previousQuaternion, previousColor
 
 local function install_math_globals()
-  previousVector3, previousCFrame = rawget(_G, "Vector3"), rawget(_G, "CFrame")
+  previousVector3, previousCFrame, previousQuaternion, previousColor =
+    rawget(_G, "Vector3"), rawget(_G, "CFrame"), rawget(_G, "Quaternion"), rawget(_G, "Color")
   rawset(_G, "Vector3", {
     New = function(x, y, z) return { x = x or 0, y = y or 0, z = z or 0 } end,
   })
   rawset(_G, "CFrame", {
     Angles = function(x, y, z) return { x = x, y = y, z = z } end,
   })
+  rawset(_G, "Quaternion", {
+    FromEulerAngles = function(x, y, z) return { quaternion = true, x = x, y = y, z = z } end,
+  })
+  rawset(_G, "Color", {
+    New = function(r, g, b, a) return { color = true, r = r, g = g, b = b, a = a } end,
+  })
 end
 
 local function restore_math_globals()
   rawset(_G, "Vector3", previousVector3)
   rawset(_G, "CFrame", previousCFrame)
+  rawset(_G, "Quaternion", previousQuaternion)
+  rawset(_G, "Color", previousColor)
 end
 
 local function make_fake_world()
@@ -42,6 +51,22 @@ local function make_fake_node(uri, props, log)
   function node:Restart() self.restarts = self.restarts + 1; log[#log + 1] = "restart" end
   function node:SetMute(value) self.IsMute = value; log[#log + 1] = value and "mute" or "unmute" end
   function node:Destroy() self.destroyed = self.destroyed + 1; log[#log + 1] = "destroy" end
+  setmetatable(node, {
+    __newindex = function(target, key, value)
+      if key == "Rotation" or key == "PivotLocalRotation" then
+        if type(value) ~= "table" or value.quaternion ~= true then
+          error("EffectUnit." .. key .. " expects Quaternion, got table")
+        end
+      elseif key == "Color" then
+        error("EffectUnit has no Color property; use DiffuseColor")
+      elseif key == "DiffuseColor" then
+        if type(value) ~= "table" or value.color ~= true then
+          error("EffectUnit.DiffuseColor expects Color")
+        end
+      end
+      rawset(target, key, value)
+    end,
+  })
   return node
 end
 
@@ -79,7 +104,8 @@ describe("宿主分桶 EffectPool", function()
     local onceSpec = spec({ anchorMode = "hull_local" })
     local loopSpec = spec({
       group = "shield_aura", effectUri = "official://effect/2728", isLooping = true,
-      anchorMode = "hull_local", priority = "P0", enableColor = true, color = "blue",
+      anchorMode = "hull_local", priority = "P0", enableColor = true,
+      color = { r = 0, g = 0, b = 1, a = 1 },
       mute = true, volume = 0,
     })
     local host = { Kind = "WorldUnit" }
@@ -165,8 +191,37 @@ describe("宿主分桶 EffectPool", function()
     assert.are.equal(12, count)
     assert.are.equal(4, pool:snapshot().coldCreates - pool:snapshot().emergencyColdCreates)
     assert.are.equal(8, pool:snapshot().emergencyColdCreates)
+    assert.are.equal(1, pool:snapshot().p0HardDropped)
     pool:begin_frame(2, true)
     assert.is_truthy(pool:acquire(spec({ ownerKey = "next" }), nil))
+  end)
+
+  it("循环池单独统计复用命中率，单次复用不计入循环分子", function()
+    local world = make_fake_world()
+    local pool = effect_pool.new({
+      world = world,
+      create = function(uri, props) return make_fake_node(uri, props, {}) end,
+    })
+    local loopSpec = spec({
+      group = "shield_aura", effectUri = "official://effect/2728", isLooping = true,
+      anchorMode = "hull_local", priority = "P1",
+    })
+    local onceSpec = spec({ group = "muzzle_cannon" })
+    pool:begin_frame(1, true)
+    local loop = assert(pool:acquire(loopSpec, nil))
+    local once = assert(pool:acquire(onceSpec, nil))
+    pool:release(loop, 1)
+    pool:release(once, 1)
+    assert.are.equal(1, pool:snapshot().loopCreated)
+    assert.are.equal(0, pool:snapshot().loopReused)
+    pool:begin_frame(2, true)
+    assert.are.equal(once, assert(pool:acquire(onceSpec, nil)))
+    assert.are.equal(0, pool:snapshot().loopReused)
+    assert.are.equal(loop, assert(pool:acquire(loopSpec, nil)))
+    local snapshot = pool:snapshot()
+    assert.are.equal(1, snapshot.loopCreated)
+    assert.are.equal(1, snapshot.loopReused)
+    assert.are.equal(0.5, snapshot.loopReuseRate)
   end)
 
   it("宿主销毁前显式解挂：改回 world、隐藏、静音并推回闲置桶，不连带销毁", function()
@@ -214,10 +269,31 @@ describe("宿主分桶 EffectPool", function()
       pool:warm_one(warmSpec, now)
     end
     assert.are.equal(4, pool:snapshot().idle)
+    assert.are.equal(0, pool:snapshot().loopCreated)
     assert.is_false(pool:warm_one(warmSpec, 21))
     pool:expire(100)
     assert.are.equal(0, pool:snapshot().idle)
     assert.are.equal(4, pool:snapshot().destroyed)
+  end)
+
+  it("预热循环体计入 loopCreated，复用率不因预热被高估", function()
+    local world = make_fake_world()
+    local pool = effect_pool.new({
+      world = world,
+      create = function(uri, props) return make_fake_node(uri, props, {}) end,
+    })
+    local loopSpec = spec({
+      group = "shield_aura", effectUri = "official://effect/2728", isLooping = true,
+      anchorMode = "hull_local", priority = "P0",
+    })
+    assert.is_true(pool:warm_one(loopSpec, 1))
+    assert.are.equal(1, pool:snapshot().loopCreated)
+    assert.are.equal(0, pool:snapshot().loopReused)
+    pool:begin_frame(2, true)
+    assert.is_truthy(pool:acquire(loopSpec, nil))
+    assert.are.equal(1, pool:snapshot().loopCreated)
+    assert.are.equal(1, pool:snapshot().loopReused)
+    assert.are.equal(0.5, pool:snapshot().loopReuseRate)
   end)
 
   it("百船压力下活跃峰值不超过 96 且低优先级实例可被安全淘汰归池", function()
