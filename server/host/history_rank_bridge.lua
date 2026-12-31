@@ -418,7 +418,7 @@ function bridge:_maybe_refresh_rank(_runtime, now)
 end
 
 function bridge:_send_history(runtime, current, request)
-  local boardId = sea.history_board(request.tabId)
+  local boardId = request.tabId
   local rows = nil
   if self.rank.errors[boardId] == nil then
     rows = copy_rows(self.rank.boards[boardId] or {})

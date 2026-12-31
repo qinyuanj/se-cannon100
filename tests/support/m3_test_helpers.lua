@@ -159,7 +159,7 @@ function m3_test_helpers.make_archive_port(opts)
     if not id then
       return err == "archive_not_configured" and "not_configured" or "unavailable", err
     end
-    if not history_schema.is_valid_archive_value(raw) then
+    if not history_schema.validate_board_value(name, raw) then
       return "unavailable", "invalid_archive_value"
     end
     self:set_raw(playerRef, name, raw)

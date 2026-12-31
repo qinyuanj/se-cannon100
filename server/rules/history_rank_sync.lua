@@ -1,5 +1,5 @@
 -- 服务端全服历史三榜 Archive 同步状态机（纯 Lua，零引擎依赖）。
--- 写入目标为 SE 自定义存档的非负整数；net_kills 通过 +2^30 偏移编码。
+-- 三项存档直接保存榜值，净击杀允许负数。
 -- 不变式：进房先异步读取并校验旧档，读取失败或非法读数禁止覆盖；写回只写最新绝对值；
 -- 令牌失效后排队任务不得落盘；离房、关服与异常档案重建同步排空补写。
 local history_schema = require("common.domain.history_rank_schema")
@@ -305,10 +305,11 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
         else
           board.status = "unavailable"
         end
-      elseif value == nil then
+      elseif value == nil or value == 0 then
+        -- Studio 新建整数存档实测返回 0，已有主档也需要补齐默认值。
         board.status = "ready"
         board.archiveValue = 0
-        board.loadedRaw = nil
+        board.loadedRaw = value
         board.loadFailures = 0
         board.needsInitialLoad = false
         board.lastError = nil
@@ -316,11 +317,9 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
         local latest = account.latestValues[id]
         local boardRev = account.boardRevisions[id] or 0
         local syncedRev = account.syncedRevisions[id] or 0
-        local legacyZero = id == BOARD_IDS.NET_KILLS
+        local legacyZero = value == nil and id == BOARD_IDS.NET_KILLS
           and ((account.latestTotalKills or 0) > 0 or (account.latestTotalDeaths or 0) > 0)
-        if latest ~= nil
-          and (latest ~= 0 or legacyZero)
-          and boardRev <= syncedRev then
+        if latest ~= nil and (latest ~= 0 or legacyZero) and boardRev <= syncedRev then
           account.migrationBoards[id] = true
         end
       else

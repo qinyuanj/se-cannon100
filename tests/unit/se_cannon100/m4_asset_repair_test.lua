@@ -1091,13 +1091,13 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     -- 预置旧自定义存档历史三榜：原净击杀 +8，原最大赏格 2400，原累计赏金 3000
     local archivePort = m3_test_helpers.make_archive_port()
     local archiveRef = archivePort:player_ref("acct_corrupt_1")
-    archivePort:set_raw(archiveRef, "se_cannon100_hist_max_bounty", 2400)
+    archivePort:set_raw(archiveRef, "max_bounty", 2400)
     archivePort:set_raw(
       archiveRef,
-      "se_cannon100_hist_net_kills",
+      "net_kills",
       history_rank_schema.encode_board_value(history_rank_schema.BOARD_IDS.NET_KILLS, 8)
     )
-    archivePort:set_raw(archiveRef, "se_cannon100_hist_total_bounty", 3000)
+    archivePort:set_raw(archiveRef, "total_bounty", 3000)
     local rankSync = history_rank_sync.new({ port = archivePort })
 
     -- 准备一个合法的历史备份档（含 dlv_1 的 100 钻）
@@ -1195,17 +1195,17 @@ describe("server.rules.asset_repair (撤销挂起、补偿、阵亡对账、主�
     local okValid, validErr = profile_schema.validate_profile(recRes.profile)
     assert.is_true(okValid, tostring(validErr))
 
-    -- 核验历史三榜：net_kills 必须从 +8 下降为 -4，其余两榜升至新高，写入值均为合法非负整数
-    local netRaw = archivePort:peek_raw(archiveRef, "se_cannon100_hist_net_kills")
+    -- 核验历史三榜：net_kills 必须从 +8 下降为 -4，其余两榜升至新高，按各榜的整数范围验证写入值
+    local netRaw = archivePort:peek_raw(archiveRef, "net_kills")
     assert.are.equal(
       history_rank_schema.encode_board_value(history_rank_schema.BOARD_IDS.NET_KILLS, -4),
       netRaw
     )
-    assert.are.equal(3600, archivePort:peek_raw(archiveRef, "se_cannon100_hist_max_bounty"))
-    assert.are.equal(5200, archivePort:peek_raw(archiveRef, "se_cannon100_hist_total_bounty"))
+    assert.are.equal(3600, archivePort:peek_raw(archiveRef, "max_bounty"))
+    assert.are.equal(5200, archivePort:peek_raw(archiveRef, "total_bounty"))
     assert.are.equal(3, #archivePort.writeCalls)
     for _, call in ipairs(archivePort.writeCalls) do
-      assert.is_true(history_rank_schema.is_valid_archive_value(call.value))
+      assert.is_true(history_rank_schema.validate_board_value(call.name, call.value))
     end
   end)
 

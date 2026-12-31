@@ -3448,9 +3448,9 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     for _, name in ipairs(state.archiveNameCalls) do
       resolvedNames[name] = true
     end
-    assert.is_true(resolvedNames.se_cannon100_hist_max_bounty == true)
-    assert.is_true(resolvedNames.se_cannon100_hist_net_kills == true)
-    assert.is_true(resolvedNames.se_cannon100_hist_total_bounty == true)
+    assert.is_true(resolvedNames.max_bounty == true)
+    assert.is_true(resolvedNames.net_kills == true)
+    assert.is_true(resolvedNames.total_bounty == true)
     assert.is_nil(state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:production"])
     assert.is_nil(state.dataStoreOpened["se_cannon100_m3_hist_max_bounty:m0_test"])
     local historyReply = nil

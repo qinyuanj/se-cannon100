@@ -28,11 +28,6 @@ local function fill(labels, row)
     end
 end
 
-local function tab_label(tab)
-    if tab.badgeText then return tab.label .. " · " .. tab.badgeText end
-    return tab.label
-end
-
 local function render_tabs(self, model)
     local active, other = self.ui.colors.ACCENT_GOLD, self.ui.hud.colors.cyan
     local history = model.mode == "history"
@@ -42,7 +37,7 @@ local function render_tabs(self, model)
         local tab = model.tabs[i]
         button.Visible = tab ~= nil
         if tab then
-            button.ButtonText = tab_label(tab)
+            button.ButtonText = tab.label
             button.ButtonNormalColor = tab.active and active or other
         end
     end
@@ -96,7 +91,7 @@ end
 function Methods:render(model, notice)
     self.model = model
     render_tabs(self, model)
-    local text = notice or model.displayNotice or model.fallbackNotice or ""
+    local text = notice or model.displayNotice or ""
     if notice and model.displayNotice and notice ~= model.displayNotice then
         text = notice .. "；" .. model.displayNotice
     end

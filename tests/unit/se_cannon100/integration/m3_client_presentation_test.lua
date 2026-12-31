@@ -387,7 +387,7 @@ describe("M3 客户端表现", function()
     end
   end)
 
-  it("统计五榜九列固定本人真实名次，历史贡献回退保留负分，过期页回包无效", function()
+  it("统计五榜九列固定本人真实名次，历史三榜默认最大赏格且保留负分，过期页回包无效", function()
     local s = scene.start()
     node(s, "btn_entryStats").OnClicked:Fire()
     local request = last_request(s, "realtime")
@@ -427,15 +427,17 @@ describe("M3 客户端表现", function()
     end
     node(s, "btn_statsModeHistory").OnClicked:Fire()
     local query = last_request(s, "history")
-    assert.are.equal("contribution", query.tabId)
+    assert.are.equal("max_bounty", query.tabId)
+    assert.is_false(node(s, "btn_statsTab_4").Visible)
+    assert.is_false(node(s, "btn_statsTab_5").Visible)
     deliver(s, {
       type = "stats_sync", mode = "history", requestId = query.requestId, requestedTabId = query.tabId,
-      selfPlayerId = "p2", contributionVerified = false,
+      selfPlayerId = "p2",
       entriesByBoard = { max_bounty = { { rank = 1, rank_key = "p2", value = 12000 } } },
     })
     deliver(s, msg)
     assert.is_true(node(s, "label_statsFallbackNotice").Visible)
-    assert.is_truthy(node(s, "label_statsFallbackNotice").Text:find("10 分钟", 1, true))
+    assert.are.equal("榜单数据同步约有 10 分钟延迟", node(s, "label_statsFallbackNotice").Text)
     assert.are.equal(0, #list:GetChildren())
     assert.are.equal("1.2 亿贝里", node(s, "label_statsSelf_value").Text)
     node(s, "btn_statsTab_2").OnClicked:Fire()
@@ -443,7 +445,7 @@ describe("M3 客户端表现", function()
     assert.are.equal("net_kills", net.tabId)
     deliver(s, {
       type = "stats_sync", mode = "history", requestId = net.requestId, requestedTabId = net.tabId,
-      selfPlayerId = "p2", contributionVerified = false,
+      selfPlayerId = "p2",
       entriesByBoard = { net_kills = { { rank = 1, rank_key = "p1", value = -3 } } },
     })
     assert.are.equal("榜单数据同步约有 10 分钟延迟", node(s, "label_statsFallbackNotice").Text)
@@ -453,13 +455,19 @@ describe("M3 客户端表现", function()
     local retryNet = last_request(s, "history")
     deliver(s, {
       type = "stats_sync", mode = "history", requestId = retryNet.requestId, requestedTabId = retryNet.tabId,
-      selfPlayerId = "p2", contributionVerified = false,
+      selfPlayerId = "p2",
       entriesByBoard = { net_kills = {} }, reason = "history_unavailable",
     })
     local notice = node(s, "label_statsFallbackNotice")
     assert.is_true(notice.Visible)
     assert.is_truthy(notice.Text:find("历史榜暂不可用", 1, true))
     assert.is_truthy(notice.Text:find("10 分钟", 1, true))
+    node(s, "btn_statsTab_3").OnClicked:Fire()
+    assert.are.equal("total_bounty", last_request(s, "history").tabId)
+    node(s, "btn_statsModeRealtime").OnClicked:Fire()
+    assert.is_true(node(s, "btn_statsTab_5").Visible)
+    node(s, "btn_statsModeHistory").OnClicked:Fire()
+    assert.are.equal("max_bounty", last_request(s, "history").tabId)
     node(s, "btn_statsClose").OnClicked:Fire()
     assert.are.equal("close", last_request(s, "close").mode)
     assert.is_false(node(s, "mask_modalBackdrop").Visible)
@@ -830,7 +838,7 @@ describe("M3 客户端表现", function()
     assert.are.equal("net_kills", query.tabId)
     local msg = {
       type = "stats_sync", mode = "history", requestId = query.requestId, requestedTabId = query.tabId,
-      selfPlayerId = "one", contributionVerified = false,
+      selfPlayerId = "one",
       entriesByBoard = { net_kills = {} }, reason = "history_unavailable",
     }
     deliver(s, msg)

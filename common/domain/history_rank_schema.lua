@@ -3,7 +3,8 @@
 
 local MAX_SAFE_INTEGER = 9007199254740991
 local MAX_ARCHIVE_VALUE = 2147483647
-local NET_KILLS_OFFSET = 1073741824
+local MIN_NET_KILLS = -1073741824
+local MAX_NET_KILLS = 1073741823
 local RANK_KEY_MAX_BYTES = 128
 
 ---@enum HistoryBoardId
@@ -34,14 +35,6 @@ local BOUNTY_SOURCE = {
   SPEND = "spend",
 }
 
-local CONTRIBUTION_BOARD_ID = "contribution"
-
----@enum ContributionStatus
-local CONTRIBUTION_STATUS = {
-  PENDING_VERIFICATION = "pending_verification",
-  VERIFIED = "verified",
-}
-
 -- 对应 EggyAPI RankService:GetEmbedRankListAsync 文档列出的平台内嵌榜最大延迟（约 10 分钟）。
 local EMBED_RANK_MAX_DELAY_SECONDS = 600
 
@@ -58,7 +51,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.MAX_BOUNTY] = {
     id = BOARD_IDS.MAX_BOUNTY,
     displayName = "历史最大赏格",
-    archiveName = "se_cannon100_hist_max_bounty",
+    archiveName = BOARD_IDS.MAX_BOUNTY,
     updateMode = UPDATE_MODE.HIGH_WATERMARK,
     allowNegative = false,
     grantsRealtimeTitle = false,
@@ -66,7 +59,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.NET_KILLS] = {
     id = BOARD_IDS.NET_KILLS,
     displayName = "累计净击杀",
-    archiveName = "se_cannon100_hist_net_kills",
+    archiveName = BOARD_IDS.NET_KILLS,
     updateMode = UPDATE_MODE.LATEST_BY_REVISION,
     allowNegative = true,
     grantsRealtimeTitle = false,
@@ -74,7 +67,7 @@ local BOARD_SPECS = {
   [BOARD_IDS.TOTAL_BOUNTY] = {
     id = BOARD_IDS.TOTAL_BOUNTY,
     displayName = "累计赏金",
-    archiveName = "se_cannon100_hist_total_bounty",
+    archiveName = BOARD_IDS.TOTAL_BOUNTY,
     updateMode = UPDATE_MODE.HIGH_WATERMARK,
     allowNegative = false,
     grantsRealtimeTitle = false,
@@ -95,7 +88,6 @@ local BOARD_SPECS = {
 local history_rank_schema = {
   MAX_SAFE_INTEGER = MAX_SAFE_INTEGER,
   MAX_ARCHIVE_VALUE = MAX_ARCHIVE_VALUE,
-  NET_KILLS_OFFSET = NET_KILLS_OFFSET,
   RANK_KEY_MAX_BYTES = RANK_KEY_MAX_BYTES,
   EMBED_RANK_LIMIT = 100,
   BOARD_IDS = BOARD_IDS,
@@ -104,8 +96,6 @@ local history_rank_schema = {
   BOUNTY_SOURCE = BOUNTY_SOURCE,
   BOARD_SPECS = BOARD_SPECS,
 
-  CONTRIBUTION_BOARD_ID = CONTRIBUTION_BOARD_ID,
-  CONTRIBUTION_STATUS = CONTRIBUTION_STATUS,
   EMBED_RANK_MAX_DELAY_SECONDS = EMBED_RANK_MAX_DELAY_SECONDS,
 
   BATCH_INTERVAL_SECONDS = 60,
@@ -147,14 +137,6 @@ function history_rank_schema.get_board_spec(boardId)
   }
 end
 
----@param value any
----@return boolean
-function history_rank_schema.is_valid_archive_value(value)
-  return history_rank_schema.is_valid_integer(value)
-    and value >= 0
-    and value <= MAX_ARCHIVE_VALUE
-end
-
 ---@param boardId any
 ---@param value any
 ---@return boolean, string?
@@ -167,7 +149,7 @@ function history_rank_schema.validate_board_value(boardId, value)
     return false, "non_integer_value"
   end
   if spec.id == BOARD_IDS.NET_KILLS then
-    if value < -NET_KILLS_OFFSET or value > NET_KILLS_OFFSET - 1 then
+    if value < MIN_NET_KILLS or value > MAX_NET_KILLS then
       return false, "out_of_range"
     end
     return true, nil
@@ -189,30 +171,10 @@ function history_rank_schema.encode_board_value(boardId, value)
   if not valid then
     return nil
   end
-  local integerValue = math.floor(value)
-  if boardId == BOARD_IDS.NET_KILLS then
-    return integerValue + NET_KILLS_OFFSET
-  end
-  return integerValue
+  return math.floor(value)
 end
 
----@param boardId string
----@param storedValue any
----@return integer?
-function history_rank_schema.decode_board_value(boardId, storedValue)
-  if not history_rank_schema.is_valid_board_id(boardId)
-    or not history_rank_schema.is_valid_archive_value(storedValue) then
-    return nil
-  end
-  local decoded = math.floor(storedValue)
-  if boardId == BOARD_IDS.NET_KILLS then
-    decoded = decoded - NET_KILLS_OFFSET
-  end
-  local valid = history_rank_schema.validate_board_value(boardId, decoded)
-  return valid and decoded or nil
-end
-history_rank_schema.encode_archive_value = history_rank_schema.encode_board_value
-history_rank_schema.decode_archive_value = history_rank_schema.decode_board_value
+history_rank_schema.decode_board_value = history_rank_schema.encode_board_value
 
 local function valid_rank_key(value)
   return type(value) == "string"
@@ -468,86 +430,6 @@ function history_rank_schema.extract_board_values(stats)
     [BOARD_IDS.MAX_BOUNTY] = math.floor(tonumber(stats.maxBounty) or 0),
     [BOARD_IDS.NET_KILLS] = netKills,
     [BOARD_IDS.TOTAL_BOUNTY] = math.floor(tonumber(stats.totalBounty) or 0),
-  }
-end
-
-local function clone_entries(entries)
-  if type(entries) ~= "table" then
-    return {}
-  end
-  local out = {}
-  for index = 1, #entries do
-    local row = entries[index]
-    if type(row) == "table" then
-      local copy = {}
-      for key, value in pairs(row) do
-        copy[key] = value
-      end
-      out[index] = copy
-    end
-  end
-  return out
-end
-
----贡献榜口径核实前默认兜底展示历史最大赏格，保留待核实状态标记与原始统计。
----@param params? table
----@return table
-function history_rank_schema.resolve_default_history_view(params)
-  local input = type(params) == "table" and params or {}
-  local requestedBoardId = type(input.requestedBoardId) == "string" and input.requestedBoardId or CONTRIBUTION_BOARD_ID
-  local contributionStatus = input.contributionStatus == CONTRIBUTION_STATUS.VERIFIED
-    and CONTRIBUTION_STATUS.VERIFIED
-    or CONTRIBUTION_STATUS.PENDING_VERIFICATION
-  local pendingVerification = contributionStatus ~= CONTRIBUTION_STATUS.VERIFIED
-
-  local entriesByBoard = type(input.entriesByBoard) == "table" and input.entriesByBoard or {}
-  local maxBountyEntries = input.maxBountyEntries or entriesByBoard[BOARD_IDS.MAX_BOUNTY] or {}
-  local rawContributionEntries = input.contributionEntries or entriesByBoard[CONTRIBUTION_BOARD_ID] or {}
-
-  local activeBoardId
-  local fallbackApplied
-  local activeEntries
-
-  if requestedBoardId == CONTRIBUTION_BOARD_ID then
-    if pendingVerification then
-      activeBoardId = BOARD_IDS.MAX_BOUNTY
-      fallbackApplied = true
-      activeEntries = clone_entries(maxBountyEntries)
-    else
-      activeBoardId = CONTRIBUTION_BOARD_ID
-      fallbackApplied = false
-      activeEntries = clone_entries(rawContributionEntries)
-    end
-  elseif history_rank_schema.is_valid_board_id(requestedBoardId) then
-    activeBoardId = requestedBoardId
-    fallbackApplied = false
-    if requestedBoardId == BOARD_IDS.MAX_BOUNTY then
-      activeEntries = clone_entries(maxBountyEntries)
-    else
-      activeEntries = clone_entries(entriesByBoard[requestedBoardId] or {})
-    end
-  else
-    activeBoardId = BOARD_IDS.MAX_BOUNTY
-    fallbackApplied = true
-    activeEntries = clone_entries(maxBountyEntries)
-  end
-
-  local delaySeconds = history_rank_schema.is_valid_integer(input.embedRankMaxDelaySeconds)
-    and input.embedRankMaxDelaySeconds > 0
-    and math.floor(input.embedRankMaxDelaySeconds)
-    or EMBED_RANK_MAX_DELAY_SECONDS
-
-  return {
-    requestedBoardId = requestedBoardId,
-    activeBoardId = activeBoardId,
-    fallbackApplied = fallbackApplied,
-    contributionStatus = contributionStatus,
-    pendingVerification = pendingVerification,
-    grantsRealtimeTitle = false,
-    embedRankMaxDelaySeconds = delaySeconds,
-    entries = activeEntries,
-    rawContributionEntries = clone_entries(rawContributionEntries),
-    rawStats = type(input.rawStats) == "table" and history_rank_schema.clone_history_stats(input.rawStats) or nil,
   }
 end
 

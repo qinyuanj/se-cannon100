@@ -69,7 +69,7 @@
     │   ├── btn_statsModeHistory [Button]  左上角
     │   ├── panel_statsTabs [Layout]  贴顶
     │   │   ├── btn_statsTab_{i} [Button]  居中
-    │   │   └── ... 实时模式共5个, 历史模式共4个, 水平排列
+    │   │   └── ... 实时模式共5个, 历史模式共3个, 水平排列
     │   ├── label_statsFallbackNotice [TextLabel]  贴顶 ◇
     │   ├── list_statsRows [ListView]  居中
     │   ├── img_statsSelfDivider [Image]  靠下 ◇
@@ -147,10 +147,10 @@
 | `panel_statsModal` | Layout | `panel_m3HudRoot` | false | 数据统计弹窗容器（同服实时五榜与历史三榜） |
 | `btn_statsClose` | Button | `panel_statsModal` | true | 关闭数据统计弹窗按钮 |
 | `btn_statsModeRealtime` | Button | `panel_statsModal` | true | 切换至同服实时五榜模式 |
-| `btn_statsModeHistory` | Button | `panel_statsModal` | true | 切换至历史三榜与贡献榜模式 |
+| `btn_statsModeHistory` | Button | `panel_statsModal` | true | 切换至历史三榜，默认选中历史最大赏格 |
 | `panel_statsTabs` | Layout | `panel_statsModal` | true | 榜单页签栏 |
-| `btn_statsTab_{i}` | Button | `panel_statsTabs` | true | 实时五榜或历史四榜页签按钮 |
-| `label_statsFallbackNotice` | TextLabel | `panel_statsModal` | false | 贡献榜待核实兜底说明文案，触发兜底时显示 |
+| `btn_statsTab_{i}` | Button | `panel_statsTabs` | true | 实时五榜或历史三榜页签按钮 |
+| `label_statsFallbackNotice` | TextLabel | `panel_statsModal` | false | 展示读取状态、同步延迟和读取失败提示 |
 | `list_statsRows` | ListView | `panel_statsModal` | true | 榜单滚动区（移出本人并保留他人原名次） |
 | `img_statsSelfDivider` | Image | `panel_statsModal` | false | 本人固定底行上方的分隔线，本人在榜时显示 |
 | `panel_statsPinnedSelf` | Layout | `panel_statsModal` | false | 固定在底部的本人完整行，显示本人真实名次 |
@@ -243,19 +243,19 @@
 | `mask_modalBackdrop` | 点击 `btn_statsClose` 后 Visible = false |
 | `panel_statsModal` | 点击 `btn_statsClose` 后 Visible = false |
 
-#### 交互 4：切换至历史榜并触发贡献榜兜底
+#### 交互 4：切换至历史榜并查看历史最大赏格
 
 | 字段 | 内容 |
 |------|------|
 | 触发方式 | 点击 |
 | 触发节点 | `btn_statsModeHistory` |
-| 效果描述 | 切换至历史三榜视图；当贡献榜口径尚未核实时，默认兜底展示历史最大赏格并显示待核实提示文案，同时保持本人底行固定与他人原名次不变 |
+| 效果描述 | 每次切入历史页默认选中历史最大赏格，可切换至累计净击杀、累计赏金。本人上榜时固定在底行，其他玩家保留原名次 |
 
 **中间态：**
 
 | 节点 | 属性变化 | 持续时间 |
 |------|---------|---------|
-| `label_statsFallbackNotice` | 贡献榜未核实时 Visible = true，核实后 Visible = false | 持续至切回实时榜或关闭弹窗 |
+| `label_statsFallbackNotice` | Visible = true，显示榜单数据同步约有 10 分钟延迟 | 持续至切回实时榜或关闭弹窗 |
 
 **结束态：**
 
