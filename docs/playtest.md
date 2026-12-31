@@ -13,6 +13,21 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 - **证据汇总**默认扫描 `tmp/asset-previews`，可用 `-PreviewDir` 指定目录。按[命名规范](asset-official-selection.md#65-文件命名与存放路径约定)核对 PNG 文件头和宽高。可用 `-ReopenDir` 指向对应批次的历史回执目录，其中 `sessions.json` 记录不同的 `oldPid`、`newPid` 及 `cleanBefore`、`cleanAfter`，`saved.json` 和 `reopened.json` 的 `prefabs` 按 URI 映射名称。缺少回执时 `reopen` 标为 `pending`。图像或重开证据缺失时 `assets.evidence_complete` 为假。美术验收按[资产流程](assets-and-map.md#混合搬迁流水线与保底重组)审图。
 - **`-Voyage`** 使用正常键盘输入，要求单人单船、位于东港泊位的新航次。从西北门出港，沿岛西侧抵达北检查点，依次经过东、南、西，再回北岸。完成绕岛会按正常记账链路增加测试进度。重复完整试航需重开试玩。
 
+## 地图百人规则配置修正与重开回读（#134）
+
+2026-12-31 在 SE Studio PC 的绑定草稿《百人海战大乱斗》完成出生点容量修正、保存重开落盘核验与单实例正常入口启动核验。修改前解码编辑器落盘数据，`campspawn.max_player_count=2`，同阵营两处 `SpawnLocationUnit` 的 `capacity` 均为 `1`，`desc.min_play_num_new=1`；原始落盘备份及前后对读见忽略目录 `tmp/issue134/before-after.json`。
+
+| 核验项 | 实测结果 | 原始回执 |
+| --- | --- | --- |
+| 编辑器内调整与重开回读 | 用 `editor-cli editor-unit set-property` 将两处 `SpawnLocationUnit.Capacity` 均设为 `50`，逐项实时回读均为 `50`；重开后再逐项回读仍均为 `50`。 | `tmp/issue134/spawn-1-capacity.json`、`tmp/issue134/spawn-2-capacity.json`、`tmp/issue134/sea-spawn-capacity.png` |
+| 保存 | 经编辑器保存管线写入绑定草稿，`map dirty` 回报 `dirty=false`、`state=finished`、`progress=100`、`save_result.status=success`；随后 `map reopen` 成功重开同一地图。 | `tmp/issue134/sea-editor-after-save.png`、`tmp/issue134/reopen-receipt.json` |
+| 重开后落盘回读 | 解码重开后的 `campspawn.mm`：`max_player_count=100`，两处出生点 `capacity` 均为 `50`，位置分别为 `(181.5, 0, 0)`、`(193.5, 0, 0)`，预设均为 `official://preset/1`；`desc.mm` 的 `min_play_num_new=1` 保持不变。 | `tmp/issue134/saved-readback.json` |
+| 重开后运行时启动日志 | 正常入口 `play start --wait-ready` 会话 `4ce75bb`，`ready=true`、`ready_runtime=client`；服务端日志 `12:27:45.812` 输出 `spawn_points=2 total_capacity=100`。`play stop --wait-idle` 返回 `idle=true`，`log trace` 为 `FRESH_COMPLETE`、`errorCount=0`、`warningCount=0`，退场后 `map dirty` 为 `dirty=false`。 | `tmp/issue134/play-start.json`、`tmp/issue134/runtime-spawn-log.json`、`tmp/issue134/play-stop.json` |
+
+现场只改动了出生点容量并保存，`max_player_count` 即由 `2` 更新为 `100`，与两处容量合计一致；本次保存重开未单独修改其他规则字段。
+
+**未验范围。** 本轮未执行工单要求的 **2 名真实客户端、约 5 分钟定向联机剧本**。同房独立泊位与出船、互见船体/弹道/血条/名牌、互击沉后的五榜与广播一致、迟入或断线重连恢复、离房席位与主档租约释放均未获得双真人实测证据。会话 `4ce75bb` 只用于验证重开后的单实例正常入口与出生点启动日志，本地机器人、单人启动或离线规则测试均不计作真人联机验收；#134 的这些验收项仍待人工在双真实客户端补验。
+
 ## M3 五岛四港视觉层与动态信标实机回归（#126）
 
 2026-12-30 在 SE Studio PC 对已保存并重开的绑定草稿（含 #124 服务端 `rawequal` 修复、#125 客户端宝箱光柱/漂流瓶水圈/大气雾兜底、#126 五岛四港独立静态视觉层与双桶静态优化）执行单次正常入口 PC 试玩回归，会话 `99ce69a`，代码同步核验 `differs/only-local/only-on-map=0/0/0`（`unchanged=158`），本机原始回执与 12 张 `1185×889` 实拍原图留存忽略目录 `tmp/visual-126/live/`，脱敏汇总见 [M3 场景回执的 `visualLayer`](m3-scene-receipt.json)。
