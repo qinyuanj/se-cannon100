@@ -1,6 +1,7 @@
 -- 数据统计面板视图模型（纯 Lua，零引擎依赖）。
 -- 不变式：实时五榜、共用九列与历史三榜元数据均取自 common/domain 单一真源；
 -- 本人行经分隔线固定在面板底部并展示真实全局名次；滚动区移出本人并严格保留他人原排名。
+local constants = require("common.core.constants")
 local bounty_rules = require("common.domain.bounty_rules")
 local currency_format = require("common.core.currency_format")
 local history_rank_schema = require("common.domain.history_rank_schema")
@@ -119,6 +120,8 @@ local function format_currency_pair(amountWan)
   return "0 万贝里", "0 万贝里"
 end
 
+local AI_PLAYER_ID = "^" .. constants.AI_POPULATION.ACCOUNT_PREFIX .. "%d+$"
+
 local function project_realtime_row(raw, fallbackRank, isSelf)
   local rank = type(raw.rank) == "number" and raw.rank or fallbackRank
   local alive = raw.alive ~= false and raw.isAlive ~= false
@@ -133,9 +136,11 @@ local function project_realtime_row(raw, fallbackRank, isSelf)
   end
 
   local playerId = raw.playerId or raw.accountKey or ""
+  local isAI = type(playerId) == "string" and playerId:match(AI_PLAYER_ID)
   return {
     rank = rank,
     playerId = playerId,
+    playerIdText = isAI and raw.displayName or playerId,
     accountKey = raw.accountKey,
     displayName = raw.displayName or playerId,
     level = type(raw.level) == "number" and raw.level or 1,

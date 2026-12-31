@@ -1,4 +1,6 @@
 -- M0 双端共享常量与枚举（零引擎依赖）。
+local ROOM_CAPACITY = 100
+
 local constants = {
   PROTOCOL_VERSION = 7,
   BUILD_TAG = "m1-c3-r2",
@@ -9,6 +11,13 @@ local constants = {
   AREA_VIEW_DISTANCE = 100,
   CONTROL_INPUT_TIMEOUT_SECONDS = 0.5,
   CONTROL_INPUT_KEEPALIVE_SECONDS = 0.15,
+  ROOM_CAPACITY = ROOM_CAPACITY,
+  AI_POPULATION = {
+    DEFAULT_TARGET = 80,
+    ACCOUNT_PREFIX = "production_ai_",
+    MAX = ROOM_CAPACITY,
+    MAX_BOTS = ROOM_CAPACITY - 1,
+  },
 
   SHIP_BASE_SPEED = 10,
   SHIP_COLLISION_RADIUS = 2.5,
@@ -29,6 +38,7 @@ local constants = {
   ACTOR_KINDS = {
     PLAYER = "player",
     LOCAL_BOT = "local_bot",
+    PRODUCTION_AI = "production_ai",
   },
 
   MESSAGE_TYPES = {

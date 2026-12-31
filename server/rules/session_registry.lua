@@ -11,7 +11,7 @@ local harbor_router = require("server.rules.harbor_router")
 local kill_settlement = require("server.rules.kill_settlement")
 
 local session_registry = {}
-local MULTI_PORT_CAPACITY = 100
+local MULTI_PORT_CAPACITY = constants.ROOM_CAPACITY
 -- 四港的 1 号门均在西北，选泊位和建船使用同一航向。
 local MULTI_PORT_HEADING_DEG = 315
 
@@ -662,7 +662,9 @@ function session_registry.leave_session(state, accountKey, nowSeconds)
 
   release_berth(state, session)
   if state.router then harbor_router.release(state.router, accountKey) end
-  state.closedEntryIds[entryId] = true
+  if session.actorKind ~= constants.ACTOR_KINDS.PRODUCTION_AI then
+    state.closedEntryIds[entryId] = true
+  end
   state.sessionsByAccount[accountKey] = nil
   session.state = constants.SESSION_STATE.LEFT
   session.updatedAtSeconds = nowSeconds
@@ -725,6 +727,15 @@ function session_registry.update_combat_state(state, sender, entryId, voyageId, 
     nextState.killReward = combat.copy(session.combat.killReward)
   end
   session.combat = nextState
+  session.snapshotVersion = session.snapshotVersion + 1
+  return build_snapshot_message(session, session.lastRequestId)
+end
+
+function session_registry.set_pickup_receipt(state, accountKey, entryId, voyageId, receipt)
+  local session = state.sessionsByAccount[accountKey]
+  if not session or session.entryId ~= entryId or session.voyageId ~= voyageId
+    or not session.combat then return nil end
+  session.combat.pickup = receipt
   session.snapshotVersion = session.snapshotVersion + 1
   return build_snapshot_message(session, session.lastRequestId)
 end

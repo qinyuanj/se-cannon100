@@ -1,6 +1,7 @@
 -- M4-B1 观测薄桥接层：连接 LogService.MessageOut 与 AnalyticsService，聚合、重入防护与埋点守卫委托 telemetry_guard。
 local telemetry_guard = require("server.rules.telemetry_guard")
 local local_bot = require("server.rules.local_bot")
+local constants = require("common.core.constants")
 
 local telemetry_bridge = {}
 
@@ -68,6 +69,7 @@ function telemetry_bridge.new(config)
       skippedDuplicate = 0,
       skippedUnconfirmed = 0,
       skippedLocalBot = 0,
+      skippedProductionAi = 0,
       skippedSimulated = 0,
       skippedInvalid = 0,
       flushErrorCount = 0,
@@ -195,6 +197,9 @@ end
 function BridgeMethods:record_player_event(eventName, player, session)
   local info = type(session) == "table" and session or {}
   local actorKind = info.actorKind or "player"
+  if actorKind == constants.ACTOR_KINDS.PRODUCTION_AI then
+    return self:_skip_event("production_ai", eventName)
+  end
   return self:_safe_custom_event({
     player = player,
     eventName = eventName,
@@ -234,6 +239,10 @@ function BridgeMethods:record_confirmed_economy(player, params)
   local input = type(params) == "table" and params or {}
   local session = input.session
   local actorKind = (session and session.actorKind) or input.actorKind or "player"
+  if actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+    or (session and session.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI) then
+    return self:_skip_event("production_ai", "economy_event")
+  end
   return self:_safe_economy_event({
     player = player,
     confirmed = input.confirmed == true,
@@ -280,6 +289,10 @@ end
 local function classify_actor(player, session, extra)
   local info = type(session) == "table" and session or {}
   local payload = type(extra) == "table" and extra or {}
+  if info.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI
+    or payload.actorKind == constants.ACTOR_KINDS.PRODUCTION_AI then
+    return "production_ai"
+  end
   if player == nil then
     return "missing_real_player"
   end
@@ -377,6 +390,8 @@ function BridgeMethods:_skip_event(reason, detail)
     stats.skippedUnconfirmed = stats.skippedUnconfirmed + 1
   elseif reason == "local_bot" then
     stats.skippedLocalBot = stats.skippedLocalBot + 1
+  elseif reason == "production_ai" then
+    stats.skippedProductionAi = stats.skippedProductionAi + 1
   elseif reason == "simulated" then
     stats.skippedSimulated = stats.skippedSimulated + 1
   else

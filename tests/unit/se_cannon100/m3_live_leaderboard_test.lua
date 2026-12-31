@@ -211,6 +211,84 @@ describe("M3 五榜九列排序、同分决胜、阵亡待复活与自损致死"
     assert.is_nil(killsBoard[1].boardTitle)
   end)
 
+  it("赏格同分先按击杀数降序、再按达成时刻序号与账号键升序", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "acc_a", level = 32 }, 10).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_b", level = 32 }, 20).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_c", level = 32 }, 15).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_z", level = 32 }, 25).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_y", level = 32 }, 25).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_v", level = 1 }, 21).ok)
+    assert.is_true(lb:record_kill({
+      deathId = "bounty_tie_kills",
+      killerAccountKey = "acc_b",
+      victimAccountKey = "acc_v",
+      nowSeconds = 30,
+    }).ok)
+
+    local row = lb:get_player_snapshot("acc_b")
+    assert.are.equal(1100, row.currentBounty)
+    assert.are.equal(1, row.kills)
+    local board = lb:get_board(bounty_rules.BOARDS.BOUNTY)
+    assert.are.same({
+      "acc_b", "acc_a", "acc_c", "acc_y", "acc_z", "acc_v",
+    }, {
+      board[1].accountKey,
+      board[2].accountKey,
+      board[3].accountKey,
+      board[4].accountKey,
+      board[5].accountKey,
+      board[6].accountKey,
+    })
+    assert.are.equal("acc_b", lb:get_leaders().bounty.accountKey)
+  end)
+
+  it("赏格同分同刻按达成序号升序，后达成的小账号键不再越过先达成者", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "acc_z", level = 1 }, 10).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_a", level = 1 }, 10).ok)
+    local initial = lb:get_board(bounty_rules.BOARDS.BOUNTY)
+    assert.are.same({ "acc_a", "acc_z" }, { initial[1].accountKey, initial[2].accountKey })
+
+    assert.is_true(lb:set_player_level("acc_z", 2, 20).ok)
+    assert.is_true(lb:set_player_level("acc_a", 2, 20).ok)
+    local board = lb:get_board(bounty_rules.BOARDS.BOUNTY)
+    assert.are.equal(board[1].currentBounty, board[2].currentBounty)
+    assert.are.same({ "acc_z", "acc_a" }, { board[1].accountKey, board[2].accountKey })
+    assert.are.equal("acc_z", lb:get_leaders().bounty.accountKey)
+  end)
+
+  it("补房 AI 退场回收其阵亡去重记录且重放同一击沉不重复结算", function()
+    local lb = live_leaderboard.new()
+    assert.is_true(lb:enter_player({ accountKey = "acc_human", level = 5 }, 1).ok)
+    assert.is_true(lb:enter_player({ accountKey = "production_ai_0001", level = 5 }, 2).ok)
+    assert.is_true(lb:enter_player({ accountKey = "acc_victim", level = 5 }, 2).ok)
+    local event = {
+      deathId = "ai-victim-death",
+      killerAccountKey = "acc_human",
+      victimAccountKey = "production_ai_0001",
+      nowSeconds = 10,
+    }
+    assert.is_true(lb:record_kill(event).ok)
+    local aiKill = {
+      deathId = "ai-killer-death",
+      killerAccountKey = "production_ai_0001",
+      victimAccountKey = "acc_victim",
+      nowSeconds = 11,
+    }
+    assert.is_true(lb:record_kill(aiKill).ok)
+    assert.is_not_nil(lb._processedDeaths[event.deathId])
+    assert.is_not_nil(lb._processedDeaths[aiKill.deathId])
+
+    assert.is_true(lb:leave_player("production_ai_0001", { purgeDeaths = true }).ok)
+    assert.is_nil(lb._processedDeaths[event.deathId])
+    assert.is_nil(lb._processedDeaths[aiKill.deathId])
+    local replay = lb:record_kill(event)
+    assert.is_false(replay.ok)
+    assert.are.equal("player_not_found", replay.reason)
+    assert.are.equal(1, lb:get_player_snapshot("acc_human").kills)
+  end)
+
   it("自损致死计死亡且净击杀减 1，阵亡保留行显待复活并暂退出赏格榜首，全员阵亡无海贼王", function()
     local lb = live_leaderboard.new()
     assert.is_true(lb:enter_player({ accountKey = "acc_z", playerId = "Z", level = 1 }, 10).ok)
