@@ -14,6 +14,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
 $repo = (Resolve-Path "$PSScriptRoot/../..").ProviderPath
 if ((Get-Location).ProviderPath -ne $repo) { throw "请在仓库根运行" }
 $allDrills = @(
