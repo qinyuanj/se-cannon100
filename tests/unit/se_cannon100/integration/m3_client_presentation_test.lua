@@ -401,6 +401,7 @@ describe("M3 客户端表现", function()
         maxStreak = 1, earnedBounty = 10000, currentBounty = 20000 - i, alive = true,
       }
     end
+    rows[1].playerId, rows[1].displayName = "production_ai_0001", "咸鱼船长"
     local msg = {
       type = "stats_sync", requestId = request.requestId, mode = "realtime", tabId = "bounty",
       selfPlayerId = "p2", version = 1, totalCount = 100, rows = rows,
@@ -414,6 +415,8 @@ describe("M3 客户端表现", function()
     assert.are.equal(9, #pinned:GetChildren())
     assert.are.equal("2", node(s, "label_statsSelf_rank").Text)
     assert.are.equal("p2", node(s, "label_statsSelf_playerId").Text)
+    assert.are.equal("咸鱼船长", node(s, "label_statsRow_1_playerId").Text)
+    assert.are.equal("p3", node(s, "label_statsRow_2_playerId").Text)
     assert.are.equal("-2", node(s, "label_statsSelf_netKills").Text)
     assert.are.equal("10,000 万贝里", node(s, "label_statsSelf_earnedBounty").Text)
     assert.are.equal("3", node(s, "label_statsRow_2_rank").Text)

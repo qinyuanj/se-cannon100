@@ -1,4 +1,5 @@
 local ai_population = require("server.rules.ai_population")
+local ai_names = require("server.rules.ai_names")
 
 local PREFIX = "production_ai_"
 
@@ -28,9 +29,9 @@ local function fill_max_bots(population)
 end
 
 describe("正式服 AI 人口状态机", function()
-  it("默认目标为 32，每 2 秒巡检一次且每轮最多补 4 艘", function()
+  it("默认目标为 80，每 2 秒巡检一次且每轮最多补 4 艘", function()
     local population = ai_population.new({ nextPatrolAt = 0 })
-    assert.are.equal(32, population.targetPopulation)
+    assert.are.equal(80, population.targetPopulation)
     assert.are.equal(100, population.maxPopulation)
     assert.are.equal(99, population.maxBots)
 
@@ -51,6 +52,39 @@ describe("正式服 AI 人口状态机", function()
     assert.are.equal(4, #second.actions)
     assert.are.equal(8, second.botCount)
     assert.are.equal(PREFIX .. "0005", second.actions[1].accountKey)
+    for now = 4, 40, 2 do
+      step(population, now, { realCount = 1 })
+    end
+    assert.are.equal(79, population:snapshot().botCount)
+    assert.are.equal(0, step(ai_population.new(), 0, { realCount = 80 }).botCount)
+  end)
+
+  it("中文昵称至少 300 个且互异，避开在线真人和待复活对手，退场可复用", function()
+    local function name_set(sessions)
+      local set = {}
+      for _, name in ipairs(ai_names.available(sessions)) do
+        assert.is_nil(set[name], name)
+        assert.is_true(#name > 0 and #name <= 128)
+        for _, code in utf8.codes(name) do
+          assert.is_true(code >= 0x4E00 and code <= 0x9FFF, name)
+        end
+        set[name] = true
+      end
+      return set
+    end
+    assert.is_true(#ai_names.available({}) >= 300)
+    local sessions = {
+      alpha = { displayName = "咸鱼船长" },
+      production_ai_0001 = { displayName = "困困海獭", combat = { death = {} } },
+    }
+    local taken = name_set(sessions)
+    assert.is_nil(taken["咸鱼船长"])
+    assert.is_nil(taken["困困海獭"])
+    sessions.production_ai_0001 = nil
+    local released = name_set(sessions)
+    assert.is_true(released["困困海獭"])
+    assert.is_nil(released["咸鱼船长"])
+    assert.is_true(name_set({})["咸鱼船长"])
   end)
 
   it("目标人数扣除真人与已有 AI，且最多补到 99 艘", function()

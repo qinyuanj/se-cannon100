@@ -84,13 +84,13 @@ local function fire(runtime, session, operationId, direction)
 end
 
 describe("正式服补房 AI 宿主装配", function()
-  it("关测正式服默认目标为 32，每 2 秒至多补 4 艘且首轮选好首选技能", function()
+  it("关测正式服默认目标为 80，每 2 秒至多补 4 艘且首轮选好首选技能", function()
     local bus = start_production({})
     local runtime = bus.server
     local config = runtime.production_ai_config()
     assert.is_true(config.enabled)
-    assert.are.equal(32, config.targetPopulation)
-    assert.are.equal(32, runtime.productionAI:snapshot().targetPopulation)
+    assert.are.equal(80, config.targetPopulation)
+    assert.are.equal(80, runtime.productionAI:snapshot().targetPopulation)
 
     bus:step(0.1)
     assert.are.equal(4, #ai_sessions(runtime))
@@ -108,8 +108,15 @@ describe("正式服补房 AI 宿主装配", function()
     assert.are.equal(9, runtime.registry.occupiedCapacity)
     assert.are.equal(8, runtime.productionAI:snapshot().botCount)
     assert.are.equal(9, #runtime.rankings.board:get_board("bounty"))
+    local names = {}
     for _, item in ipairs(bots) do
       assert.are.same({ 10 }, item.session.combat.growth.skills)
+      local name = item.session.displayName
+      assert.is_nil(names[name])
+      names[name] = true
+      assert.are.equal(item.accountKey, item.session.playerId)
+      assert.are.equal(name, runtime.rankings.board:get_player_snapshot(item.accountKey).displayName)
+      assert.are.equal(name, runtime.areaState.objects[item.session.voyageId].overhead.displayName)
     end
   end)
 
@@ -333,7 +340,13 @@ describe("正式服补房 AI 宿主装配", function()
     local bots = ai_sessions(runtime)
     assert.are.equal(99, #bots)
     assert.are.equal(100, runtime.registry.occupiedCapacity)
+    local available = {}
+    for _, name in ipairs(require("server.rules.ai_names").available({})) do
+      available[name] = true
+    end
     for _, item in ipairs(bots) do
+      assert.is_true(available[item.session.displayName])
+      available[item.session.displayName] = nil
       disable_ai_strategy(runtime, item.accountKey)
     end
     local deadKey = bots[1].accountKey
@@ -500,6 +513,7 @@ describe("正式服补房 AI 宿主装配", function()
     bus:step(0)
     fire(runtime, registry.get_session(runtime.registry, attackerKey), "ai-kill", { x = 0, z = -1 })
     local oldVoyage = registry.get_session(runtime.registry, victimKey).voyageId
+    local victimName = bots[2].session.displayName
     bus:step(1.25)
     local victim = registry.get_session(runtime.registry, victimKey)
     local death = assert(victim and victim.combat.death)
@@ -519,6 +533,8 @@ describe("正式服补房 AI 宿主装配", function()
     local revived = registry.get_session(runtime.registry, victimKey)
     assert.is_nil(revived.combat.death)
     assert.are_not.equal(oldVoyage, revived.voyageId)
+    assert.are.equal(victimName, revived.displayName)
+    assert.are.equal(victimName, runtime.rankings.board:get_player_snapshot(victimKey).displayName)
     assert.are.same({ 10 }, revived.combat.growth.skills)
     assert.is_true(revived.combat.shieldUntil > bus.now)
     assert.is_true(runtime.rankings.board:get_player_snapshot(victimKey).alive)
