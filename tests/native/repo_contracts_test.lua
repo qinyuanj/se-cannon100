@@ -227,6 +227,8 @@ local function parse_workflow(body)
             in_needs_list = true
           end
         end
+        local condition = line:match("^    if:%s*(%S+)")
+        if condition then current_job.condition = condition end
         local uses = line:match("^%s+uses:%s*(%S+)")
         if uses == "./.github/actions/setup-toolchain" then
           current_job.uses_setup = true
@@ -520,14 +522,21 @@ describe("仓库机械契约", function()
   it("CI 工作流与五层测试金字塔及工具链动作对齐", function()
     assert.is_true(fs.exists(ROOT .. "/.github/actions/setup-toolchain/action.yml"),
       "缺少共享工具链复合动作 .github/actions/setup-toolchain/action.yml")
-    local wf = parse_workflow(read(".github/workflows/test.yml"))
+    local body = read(".github/workflows/test.yml")
+    local wf = parse_workflow(body)
+    assert.is_truthy(body:find("workflow_dispatch:", 1, true))
+    assert.is_truthy(body:find("types: [opened, synchronize, reopened, labeled]", 1, true))
+    assert.is_truthy(body:find("  schedule:\n    - cron:", 1, true))
+    assert.is_truthy(body:find("if: &full github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')", 1, true))
     assert.are.equal("read", wf.permissions_contents)
 
+    assert.is_truthy(body:find("busted --run=full tests/native/probes/m3_scene_test.lua tests/native/probes/m4_fault_and_audit_probe_test.lua", 1, true))
+    assert.is_truthy(body:find("        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')\n        shell: pwsh\n        run: ./tools/check.ps1 -Tier l2 -Fresh", 1, true))
     local expected_jobs = {
-      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" }, needs = {} },
-      { id = "l2-integration", tier = "l2", tiers = { "l2" }, needs = { "fast-gate" } },
-      { id = "l2-5-formal", tier = "l2.5", tiers = { "l2.5" }, needs = { "fast-gate" } },
-      { id = "l3-slow", tier = "l3", tiers = { "l3" }, needs = { "fast-gate" } },
+      { id = "fast-gate", tier = "l0,l1", tiers = { "l0", "l1" } },
+      { id = "l2-integration", tier = "l2", tiers = { "l2" } },
+      { id = "l2-5-formal", tier = "l2.5", tiers = { "l2.5" }, condition = "&full" },
+      { id = "l3-slow", tier = "l3", tiers = { "l3" }, condition = "*full" },
     }
     local expected_ids = {}
     local covered_tiers = {}
@@ -535,7 +544,8 @@ describe("仓库机械契约", function()
       expected_ids[#expected_ids + 1] = spec.id
       local job = assert(wf.jobs[spec.id], "CI 缺少金字塔作业：" .. spec.id)
       assert.is_true(job.uses_setup, spec.id .. " 必须复用 ./.github/actions/setup-toolchain")
-      assert.are.same(spec.needs, job.needs, spec.id .. " 的 needs 依赖图不匹配")
+      assert.are.same({}, job.needs, spec.id .. " 必须独立启动")
+      assert.are.equal(spec.condition, job.condition, spec.id)
       assert.are.same({ spec.tier }, job.tier_runs,
         spec.id .. " 必须执行 ./tools/check.ps1 -Tier " .. spec.tier .. " -Fresh")
       for _, tier in ipairs(spec.tiers) do

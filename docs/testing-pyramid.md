@@ -8,22 +8,18 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | **L0 静态与契约** | LF/BOM/换行、目录边界、架构单向依赖、spoke 清单、Lua 语法、Luacheck 零告警、EmmyLua 基线 | `tests/native/repo_contracts_test.lua`、`tests/native/lint_test.lua`、`lua tools/cli.lua emmylua` | `Contracts`、`Lint`、`Emmy`（默认，标 `l0`） | `fast` 含 `Contracts`+`Lint` | Inner Loop + `pre-commit` + CI（`fast-gate`） | 热缓存合计 ≤ 10s |
 | **L1 纯规则与轻工具** | 零引擎依赖纯规则、协议编解码、视图投影、CLI/工程工具单测 | `tests/unit/se_cannon100/*.lua`、`tests/native/cli/*_test.lua` | `UnitRules`、`CliTools`（默认，标 `l1`） | `fast` 含 `UnitRules`；`tools` 含 `CliTools` | Inner Loop + `pre-commit` + CI（`fast-gate`） | `test fast` ≤ 18s；`CliTools` ~17s |
-| **L2 离线宿主集成与守卫** | 双端宿主场景替身、百船客户端、77 组外观、24 项商品集成、轻量 E2E 探针、快速矩阵/机器人、三项定向变异 | `tests/unit/se_cannon100/integration/*_test.lua`、`tests/native/probes/*_test.lua`、`FastMatrices`、`tools/check_mutations.ps1` | `UnitHost`、`E2EProbes`、`FastMatrices`、`Mutations`（默认，标 `l2`） | `game` 含 `integration`+`slow`；`tools` 含 `probes` | `pre-commit` + CI（`l2-integration`） | 单页 3–30s，本地 `pre-commit` 关键路径目标 ≤ 30s |
-| **L2.5 形式化模型** | 入场围栏、争宝、反杀状态机并发交错不变量（TLC + 负例自测） | `tests/tla/*`、`tools/check_gameplay.ps1` | `Gameplay`（默认，标 `l2.5`，含 TLC 二级缓存） | — | `pre-commit` + CI（`l2-5-formal`） | 导出表未变 ~5s；冷跑 ~27s |
-| **L3 重型离线矩阵与传输** | 百船压测探针与日志解析、真实 Git/Hook/索引传输、720 组复活重放、209,764 选卡状态枚举、300 钻石 720 组补发重放 | `tests/native/load/*_test.lua`、`tests/native/slow/*_test.lua`、`m2_revive_matrix_test.lua`、`m2_offline_enumeration_test.lua`、`m4_repair_matrix_test.lua` | `LoadProbes`、`Transport`、`Revive`、`Growth`、`RepairMatrix`（均标 `l3` 与 `slow`） | `game`/`tools`/`full` | PR CI（`l3-slow`）+ 本地按需 `-All` / `-Tier l3` / `-Page` | 单页 16–75s |
+| **L2 离线宿主集成与守卫** | 双端宿主场景替身、百船客户端、77 组外观、24 项商品集成、轻量 E2E 探针、快速矩阵/机器人、三项定向变异 | `tests/unit/se_cannon100/integration/*_test.lua`、`tests/native/probes/*_test.lua`、`FastMatrices`、`tools/check_mutations.ps1` | `UnitHost`、`E2EProbes`、`FastMatrices`、`Mutations`（默认，标 `l2`） | `game` 含 `integration`+`slow`；`tools` 含 `probes` | `pre-commit` + 完整 CI，普通 PR 运行两组探针 | 单页 3–30s，本地 `pre-commit` 关键路径目标 ≤ 30s |
+| **L2.5 形式化模型** | 入场围栏、争宝、反杀状态机并发交错不变量（TLC + 负例自测） | `tests/tla/*`、`tools/check_gameplay.ps1` | `Gameplay`（默认，标 `l2.5`，含 TLC 二级缓存） | — | `pre-commit` + 完整 CI（`l2-5-formal`） | 导出表未变 ~5s；冷跑 ~27s |
+| **L3 重型离线矩阵与传输** | 百船压测探针与日志解析、真实 Git/Hook/索引传输、720 组复活重放、209,764 选卡状态枚举、300 钻石 720 组补发重放 | `tests/native/load/*_test.lua`、`tests/native/slow/*_test.lua`、`m2_revive_matrix_test.lua`、`m2_offline_enumeration_test.lua`、`m4_repair_matrix_test.lua` | `LoadProbes`、`Transport`、`Revive`、`Growth`、`RepairMatrix`（均标 `l3` 与 `slow`） | `game`/`tools`/`full` | 完整 CI（`l3-slow`）+ 本地按需 `-All` / `-Tier l3` / `-Page` | 单页 16–75s |
 | **L4 Studio PC E2E** | 真实引擎物理/射线/碰撞、EUI 渲染与分辨率遮挡、DataStore 真实配额、手感签核 | `tools/e2e/*.ps1` + `*_probe.lua` | —（离线门禁不运行编辑器） | — | 按下方改动域矩阵与里程碑收口触发 | 分钟级～小时级 |
 
 ### PR CI 分层拓扑
 
-`.github/workflows/test.yml` 将离线五层组织为 2 级波次、4 个 GitHub Actions 作业，共享复合动作 `.github/actions/setup-toolchain/action.yml`，并由 Gate 页 frontmatter 的 `"tags"` 作为分层单一真源：
+普通 PR 并行启动 `fast-gate`（L0+L1）和 `l2-integration` 中的 `m3_scene_test.lua`、`m4_fault_and_audit_probe_test.lua`。两个作业都必须通过，后者专门检查干净 Windows 环境的脚本和编码回归。
 
-```text
-fast-gate (L0+L1) -> l2-integration (L2)
-                  -> l2-5-formal    (L2.5)
-                  -> l3-slow        (L3)
-```
+添加 `ci-full` 标签后，当前 PR 和带标签的后续推送会跑完整 L2，并额外启动 `l2-5-formal`（L2.5）和 `l3-slow`（L3）。Actions 手动选择 `test` 的分支、推送 `main` 和每天 18:43 UTC 也并行运行四个作业。夜间失败只报告，不阻塞发布。
 
-首波 `fast-gate` 在同一 runner 内并行执行 `./tools/check.ps1 -Tier l0,l1 -Fresh`，静态契约或纯规则失败时快速止损；通过后并行拉起 `L2`、`L2.5` 与 `L3`，将 Windows runner 冷启次数从 4 级串行压减为 2 级。
+各作业通过共享工具链动作准备依赖。完整运行执行 `./tools/check.ps1 -Tier <tier> -Fresh`。Gate 页头的 `tags` 决定分层，完整运行覆盖 15 页。
 
 ## 2. 常用命令与职责边界
 

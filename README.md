@@ -74,7 +74,7 @@ lua tools/cli.lua deploy
 pwsh -NoProfile -File tools/check.ps1                    # 提交前门禁（10 个默认页增量并行）
 pwsh -NoProfile -File tools/check.ps1 -Tier l0,l1        # 按金字塔层级筛选运行（可与 -Fresh 组合）
 pwsh -NoProfile -File tools/check.ps1 -All               # 补跑 5 个慢页（LoadProbes/Transport/Revive/Growth/RepairMatrix）
-pwsh -NoProfile -File tools/check.ps1 -Fresh             # 里程碑收口全量冷跑 15 页（PR CI 按层级分作业跑 -Tier <tier> -Fresh）
+pwsh -NoProfile -File tools/check.ps1 -Fresh             # 里程碑收口全量冷跑 15 页（完整 CI 按层级分作业跑 -Tier <tier> -Fresh）
 pwsh -NoProfile -File tools/check.ps1 -Page Contracts,Lint # 定向并行跑指定 Gate 页（日常勿加 -Fresh）
 lua tools/cli.lua test                        # 缺省 fast
 lua tools/cli.lua test fast --compact         # L0 契约+语法/Lint + L1 纯规则单测
@@ -94,7 +94,7 @@ lua tools/cli.lua emmylua
 - **L0 静态与契约**：[repo_contracts_test.lua](tests/native/repo_contracts_test.lua)（`Contracts` 页）核验架构分层、目录与编码契约；[lint_test.lua](tests/native/lint_test.lua)（`Lint` 页）编译加载全仓 `.lua` 并按 `.luacheckrc` 要求 Luacheck 零告警；`emmylua`（`Emmy` 页）用 `emmylua_check` 0.25.1 扫描三端，超出 `tools/emmylua_baseline.txt` 即失败。
 - **L1/L2 车道**：`fast` 跑 L1 纯规则单测（`tests/unit/se_cannon100/`）加 `Contracts` 与 `Lint`；`game` 在 `fast` 上加跑 `integration/`（宿主集成）与 `slow/`（矩阵/枚举）；`tools` 跑 `tests/native/` 下的契约、Lint、`cli/`、`probes/`、`load/` 与 `slow/` 传输集成；`full` 合并 `game` 与 `tools`，裸跑 `busted` 亦使用此档。`--compact` 通过时只输出末行汇总，失败时保留完整详情；`--` 之后的参数原样追加给 busted。
 - **TLA+ 与定向变异**：`Gameplay` 用 Java 21 运行 [TLC](tools/check_gameplay.ps1)（首次自动下载并校验 `tla2tools.jar`，反例在 `tmp/tlc/<运行号>/`）；`Mutations` 在临时副本中分别破坏 `ship_control` 的重复输入与过期连接守卫、`profile_store` 的账本重放守卫，要求杀除率 100%。
-- CI（`.github/workflows/test.yml`，`windows-latest`，权限 `contents: read`，共享复合动作 `.github/actions/setup-toolchain/action.yml`）按 `fast-gate (L0+L1) → L2 ∥ L2.5 ∥ L3` 分 2 波 4 作业分别执行 `./tools/check.ps1 -Tier <tier> -Fresh`，覆盖全部 15 个门禁页。
+- [CI 门禁](docs/testing-pyramid.md)在普通 PR 并行运行 L0+L1 与场景、发布审计探针。为 PR 添加 `ci-full` 或手动运行 `test` 可检查全部 15 页。
 - 这些门禁全是静态 / 离线检查，不启动编辑器、不试玩、也不验证玩法运行时；全部通过不代表地图可玩。
 
 新增测试夹具或依赖外部资料时，用 `--tracked-only` 在临时目录中测试当前 Git 索引。先暂存需要验证的修改，工作区中尚未暂存的修改和被忽略的本地资料不参与该轮检查。
