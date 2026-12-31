@@ -13,6 +13,22 @@ pwsh -File tools/e2e/m0_smoke.ps1 -EditorInstance 百人海战大乱斗 -Voyage 
 - **证据汇总**默认扫描 `tmp/asset-previews`，可用 `-PreviewDir` 指定目录。按[命名规范](asset-official-selection.md#65-文件命名与存放路径约定)核对 PNG 文件头和宽高。可用 `-ReopenDir` 指向对应批次的历史回执目录，其中 `sessions.json` 记录不同的 `oldPid`、`newPid` 及 `cleanBefore`、`cleanAfter`，`saved.json` 和 `reopened.json` 的 `prefabs` 按 URI 映射名称。缺少回执时 `reopen` 标为 `pending`。图像或重开证据缺失时 `assets.evidence_complete` 为假。美术验收按[资产流程](assets-and-map.md#混合搬迁流水线与保底重组)审图。
 - **`-Voyage`** 使用正常键盘输入，要求单人单船、位于东港泊位的新航次。从西北门出港，沿岛西侧抵达北检查点，依次经过东、南、西，再回北岸。完成绕岛会按正常记账链路增加测试进度。重复完整试航需重开试玩。
 
+## #137/#144 VFX 对象池、父跟随与纯火球阶段实测（部分完成，2026-12-31）
+
+本节记录 `integration/vfx-137`（含 #141、#142、#143 及 #144 部分验收修复）在绑定草稿《百人海战大乱斗》（SE Studio PC，编辑器/CLI 0.24.2）上的阶段性实机核对。实机在隔离 Snapshot 测试域 stage 中运行，使用服务端真实发射与结算链路，未伪造客户端命中参数；测试应用户要求提前停止，未完成的验收项见本节末尾，`#144` 保持开启。
+
+### 已实测通过
+
+- **EffectUnit 属性契约与修复验证**：实机确认 `EffectUnit.Rotation` 与 `PivotLocalRotation` 必须赋 `Quaternion`（旧实现 `CFrame.Angles` 导致属性写入报错并令客户端命中特效静默失败），颜色字段应为 `DiffuseColor`（类型 `Color`，与 `EnableColor` 配合）。改为 `Quaternion.FromEulerAngles`（参数单位弧度，已与 `EggyAPI.lua` 核对）与 `Color.New` 后，客户端命中特效恢复播放。`tools/e2e/m2_load_client.lua` 同步在 `M2_VIEW` 回执中补充 `peakActive`、`loopReused`、`loopCreated`、`loopReuseRate`、`p0HardDropped` 与 `statuses` 字段（`cleaned` 保持原有清场语义不变）。
+- **D4-A 纯火球初步缩放与四类弹药自然命中**：`official://effect/1405` 非霰弹曲线定为 `clamp(0.58 + 0.14 * sqrt(radius), 0.60, 0.95) * distFactor`，`grape` 固定 `0.28 * distFactor`。固定机位下实心弹、爆破弹、鱼雷、霰弹均由服务端真实发射并命中靶船（飞行约 `1002–1035ms`，服务端 `surface="ship"`，靶船 HP 分别结算至 `260 / 290 / 400 / 380`），截图中无 `1288` 漫画字涂鸦，船体与头顶血条清晰可见。原始回执在本机忽略目录 `tmp/issue144/receipts/d4a_*_peak.json`，截图在 `tmp/issue144/shots/d4a_*_peak.png`。
+- **漂流瓶盾自然链路**：靶船持有漂流瓶盾时本船实弹直击，服务端回报 `surface="shield"` 与 `shieldedVoyageId`、不填 `targetVoyageId/hp/deathId`（靶船 HP 保持 `500`），客户端 `shieldRipples` 计数增（回执累计 `12`）、`waterSplashes` 为 `0`、常驻水环 `official://effect/2728` 保持挂载。回执 `tmp/issue144/receipts/b_bottle_shield.json`，截图 `tmp/issue144/shots/b_bottle_shield.png`。
+
+### 未完成的实机边界（#144 继续跟踪）
+
+- D4-A 截图回执只记录 `play test` 步骤耗时，未记录截图引擎帧相对服务端命中的精确毫秒偏移，故严格的“命中后 `250~300ms` 峰值帧”时间标定与量化 `>=60%` 可见比例冷眼审图尚未闭环。
+- 复活盾独立对比、港门/地形/宝箱/海面/边界五类非船表面实弹核对、燃烧/链弹/损管全周期、无畏撞击、大风暴仅本船暴雨、升级/购买音效去抖、十杀高速急转弯换肤（`skin_01/07/10`）均未完成本轮实机回执。
+- `32 / 64 / 100` 满阶舰自瞄压测实机回执（最高活跃 `<= 96`、循环池复用率 `>= 90%`、P0 硬丢弃 `= 0`、清场后活跃/闲置/在途弹体/待销毁均为 `0`、日志零错误零警告）尚未执行。
+
 ## 地图百人规则配置修正与重开回读（#134）
 
 2026-12-31 在 SE Studio PC 的绑定草稿《百人海战大乱斗》完成出生点容量修正、保存重开落盘核验与单实例正常入口启动核验。修改前解码编辑器落盘数据，`campspawn.max_player_count=2`，同阵营两处 `SpawnLocationUnit` 的 `capacity` 均为 `1`，`desc.min_play_num_new=1`；原始落盘备份见忽略目录 `tmp/issue134/campspawn.mm`、`tmp/issue134/desc.mm`，前后数值摘要见 `tmp/issue134/before-after.json`。
