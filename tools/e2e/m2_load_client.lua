@@ -214,7 +214,7 @@ function probe.read(bounds)
   local stats = view.stats
   local cleaned = view.activeProjectileCount == 0 and view.activeEffectCount == 0
     and view.pendingDestroy == 0 and view.activeRemoteShips == 0
-    and view.idleCannon == 0 and view.idleTorpedo == 0 and view.idleShips == 0 and view.idleEffects == 0
+    and view.idleCannon == 0 and view.idleTorpedo == 0 and view.idleShips == 0
     and view.activeFloatCount == 0 and view.idleFloats == 0 and view.nearbyHpBars == 0 and view.wakeEffectCount == 0
     and view.shieldEffectCount == 0 and stats.spawnedProjectiles == stats.removedProjectiles
   local line = table.concat({

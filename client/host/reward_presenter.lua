@@ -1,5 +1,7 @@
 -- 只消费正式快照字段与 onPickupClaim 钩子；探针接口为 get_models() 与 get_notice()。
 local official_catalog = require("common.assets.official_catalog")
+local effect_pool = require("client.host.effect_pool")
+local vfx_spec_resolver = require("client.rules.vfx_spec_resolver")
 local hud_layout = require("client.rules.hud_layout")
 local reward_view = require("client.rules.reward_view")
 
@@ -34,9 +36,6 @@ local BOTTLE_RING_TRANSPARENT_MODE = 2
 local BOTTLE_RING_ALPHA = 0.46
 local BOTTLE_RING_EMISSIVE_INTENSITY_1 = 1.2
 local NO_COLLIDE_FIELDS = { "CanCollide", "CanQuery", "CanTouch", "PhysicsActive" }
-local RAIN_EFFECT_URI = official_catalog.get_entry("vfx_rain").assetUri
-local RAIN_Y_OFFSET = 6.0
-local RAIN_SCALE = 2.0
 local ROW_HEIGHT = 28
 local PANEL_PADDING = 10
 local NOTICE_GAP = 9
@@ -170,6 +169,9 @@ function reward_presenter.new(options)
         noticeQueue = {},
         rainUnit = nil,
         rainSerial = nil,
+        rainHost = nil,
+        rainOwner = nil,
+        vfxResolver = vfx_spec_resolver.new(),
         colors = nil,
     }, Methods)
 end
@@ -627,10 +629,35 @@ end
 
 function Methods:_destroy_rain()
     if self.rainUnit then
-        destroy_unit(self.rainUnit)
+        local pool = effect_pool.for_world(self.world)
+        if pool then pool:release(self.rainUnit, self._lastSyncNow or 0) end
         self.rainUnit = nil
     end
     self.rainSerial = nil
+    if self.rainOwner and self.vfxResolver then
+        self.vfxResolver:release_owner(self.rainOwner)
+    end
+    self.rainOwner = nil
+end
+
+local function rain_host(shipPresentation)
+    local shipUnit = shipPresentation and shipPresentation.get_bound_ship_unit
+        and shipPresentation:get_bound_ship_unit() or nil
+    if not shipUnit then return nil, nil end
+    local host = safe_call(function()
+        if shipUnit.Kind == "WorldUnit" or shipUnit.Kind == "RenderUnit" then return shipUnit end
+        local isPart = shipUnit.IsA and shipUnit:IsA("BasePart")
+        if isPart then return shipUnit end
+        local child = shipUnit.FindFirstChildWhichIsA
+            and (shipUnit:FindFirstChildWhichIsA("WorldUnit", true)
+                or shipUnit:FindFirstChildWhichIsA("RenderUnit", true))
+        if child then return child end
+        if isPart == nil and shipUnit.Kind ~= "ModelUnit" then return shipUnit end
+        return nil
+    end)
+    local pivot = safe_call(function() return shipUnit:GetPivot() end)
+    if not host or not pivot then return nil, nil end
+    return host, pivot.Position.y - host.Position.y
 end
 
 function Methods:_sync_rain(runtimeInstance, snapshot, now)
@@ -642,29 +669,52 @@ function Methods:_sync_rain(runtimeInstance, snapshot, now)
         return
     end
     local position = self:_ship_position(runtimeInstance, snapshot)
-    if self.rainUnit and self.rainSerial == rain.serial then
-        if position then
-            safe_call(function()
-                self.rainUnit.Position = Vector3.New(
-                    position.x, position.y + RAIN_Y_OFFSET, position.z
-                )
-            end)
-        end
-        return
-    end
     if not position then return end
-    self:_destroy_rain()
-    local effect = safe_call(function()
-        return self.world:CreateUnit("EffectUnit", {
-            Name = "fx_奖励暴雨", EffectId = RAIN_EFFECT_URI,
-            Position = Vector3.New(position.x, position.y + RAIN_Y_OFFSET, position.z),
-            Scale = Vector3.New(RAIN_SCALE, RAIN_SCALE, RAIN_SCALE),
-            Duration = remaining, ForceLoop = false,
+    local host, dy = rain_host(self.shipPresentation)
+    if not host then return end
+    local pool = effect_pool.for_world(self.world)
+    self._lastSyncNow = now
+    if pool.now ~= now or pool.beganAt ~= now then
+        pool.beganAt = now
+        pool:begin_frame(now, false)
+    end
+    local appearance = self.shipPresentation and self.shipPresentation.get_visible_appearance
+        and self.shipPresentation:get_visible_appearance() or nil
+    local snapshotId = snapshot and (snapshot.voyageId or (snapshot.combat and snapshot.combat.voyageId)) or "self"
+    local event = {
+        group = "rain",
+        isLooping = true,
+        isSelf = true,
+        voyageId = snapshotId,
+        position = { x = position.x, y = position.y, z = position.z },
+        hullKey = appearance and appearance.key or "ship_lv1",
+        scaleMultiplier = appearance and appearance.scaleMultiplier or 1,
+        pivotYOffset = dy or 0,
+        duration = math.min(2, remaining),
+        id = "rain|" .. tostring(rain.serial),
+    }
+    if self.rainUnit and self.rainSerial == rain.serial then
+        local updated = self.vfxResolver:refresh_owner(snapshotId, {
+            appearance = appearance,
+            hullKey = event.hullKey,
+            hullTier = 1,
+            scaleMultiplier = event.scaleMultiplier,
+            pivotYOffset = dy or 0,
+            selfVoyageId = snapshotId,
         })
-    end)
+        if updated.rain and pool:refresh(self.rainUnit, updated.rain) then return end
+    end
+    self:_destroy_rain()
+    local spec = self.vfxResolver:resolve(event, {
+        now = now,
+        selfVoyageId = snapshotId,
+        observerPosition = position,
+    })
+    if not spec then return end
+    local effect = pool:acquire(spec, host)
     if not effect then return end
-    safe_call(function() effect.Parent = self.world end)
-    self.rainUnit, self.rainSerial = effect, rain.serial
+    self.rainUnit, self.rainSerial, self.rainHost = effect, rain.serial, host
+    self.rainOwner = tostring(snapshotId)
 end
 
 function Methods:on_snapshot(runtimeInstance, snapshot)

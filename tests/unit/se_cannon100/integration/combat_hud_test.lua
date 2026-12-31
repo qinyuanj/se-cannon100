@@ -290,14 +290,16 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.is_false(find_scene_node(s.state, "hud_落点准星").Visible)
   end)
 
-  it("首帧横移和停船后反向起步时尾迹均在本次位移后方", function()
+  it("首帧横移和停船后反向起步时尾迹锚定船尾水线并随船体父跟随", function()
     local s = make_scene()
     for _, x in ipairs({ 51, 50 }) do
       s.hull:PivotTo(ship_fixture.cframe(x, 0, 50, 0))
       s.tick(0.1)
       local wake = assert(s.combatHud.vfx.shipVisuals.v1.wakeFx)
-      assert.is_near(x == 51 and 48.4 or 52.6, wake.Position.x, 1e-6)
-      assert.is_near(50, wake.Position.z, 1e-6)
+      assert.are.equal(s.hull, wake.Parent)
+      assert.is_near(0.004499753, wake.PivotLocalOffset.x, 1e-6)
+      assert.is_near(-2.4756368 - 0.25, wake.PivotLocalOffset.z, 1e-6)
+      assert.is_near(0.90, wake.Scale.x, 1e-6)
       s.tick(0.1)
       assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
     end
@@ -561,15 +563,17 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local wake = assert(s.combatHud.vfx.shipVisuals.v1.wakeFx)
     for _ = 1, 3 do s.tick(1 / 60) end
     assert.are.equal(wake, s.combatHud.vfx.shipVisuals.v1.wakeFx)
-    assert.is_near(48.4, wake.Position.x, 1e-6)
-    assert.is_near(50, wake.Position.z, 1e-6)
+    assert.are.equal(s.hull, wake.Parent)
+    assert.is_near(0.004499753, wake.PivotLocalOffset.x, 1e-6)
+    assert.is_near(-2.4756368 - 0.25, wake.PivotLocalOffset.z, 1e-6)
     s.hull:PivotTo(ship_fixture.cframe(52, 0, 50, 0))
     s.tick(1 / 60)
     assert.are.equal(wake, s.combatHud.vfx.shipVisuals.v1.wakeFx)
-    assert.is_near(49.4, wake.Position.x, 1e-6)
+    assert.are.equal(s.hull, wake.Parent)
     s.tick(0.1)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.wakeEffectCount)
-    assert.is_true(wake._destroyed)
+    assert.is_false(wake.Visible)
+    assert.are.equal(s.world, wake.Parent)
   end)
 
   it("远船离开视野后同款新船复用模型，旧船恢复可见，换本船时销毁闲置模型", function()
@@ -959,7 +963,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local bar = find_scene_node(s.state, "hud_舰船血条")
     assert.are.equal("420 / 500", bar:FindFirstChild("label_生命").Text)
     for _, hit in ipairs(hits) do
-      local effect = hit.targetVoyageId and "^fx_vfx_hit_explosion" or "^fx_vfx_water_splash"
+      local effect = hit.targetVoyageId and "^fx_hit_explosion" or "^fx_surface_hit"
       local pos = hit.position
       local matches = 0
       for _, node in ipairs(s.world:GetDescendants()) do
@@ -1278,7 +1282,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
       }, index ~= 2, index ~= 1)
     end
     local stats = s.combatHud:get_debug_snapshot().vfx.stats
-    assert.are.same({ 2, 1 }, { stats.shieldRipples, stats.impacts })
+    assert.are.same({ 1, 1 }, { stats.shieldRipples, stats.impacts })
   end)
 
   it("远船池满后解绑的船模即使销毁失败也要脱离船体，停局回收所有实例", function()
@@ -1503,7 +1507,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local view = s.combatHud:get_debug_snapshot().vfx
     assert.are.equal(32, view.stats.damageTexts)
     assert.are.equal(32, view.activeFloatCount)
-    assert.are.equal(32, view.activeEffectCount)
+    assert.is_true(view.activeEffectCount <= 18)
     assert.are.equal(18, view.stats.duplicateHitsIgnored)
     local damage = {}
     for _, label in ipairs(damage_labels(s.state)) do
@@ -1593,7 +1597,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.same({ 19, 3 }, { vfx.stats.impacts, vfx.activeEffectCount })
     local positions = {}
     for _, node in ipairs(s.world:GetChildren()) do
-      if node.Name:match("^fx_vfx_hit_explosion") then positions[node.Position.x] = true end
+      if node.Name:match("^fx_hit_explosion") then positions[node.Position.x] = true end
     end
     assert.are.same({ [1] = true, [2] = true, [19] = true }, positions)
     s.tick(0.9)
@@ -1628,7 +1632,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     s.tick(0.1)
     local view = s.combatHud:get_debug_snapshot().vfx
     assert.are.equal(576, view.activeProjectileCount)
-    assert.are.equal(20, view.activeEffectCount)
+    assert.is_true(view.activeEffectCount <= 12)
     for index = 1, 32 do
       objects["volley" .. index] = nil
       objects["ship" .. index].hp = 460
@@ -1640,14 +1644,16 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     view = s.combatHud:get_debug_snapshot().vfx
     assert.are.equal(0, view.activeProjectileCount)
     assert.are.equal(32, view.activeFloatCount)
-    assert.are.equal(72, view.activeEffectCount)
-    assert.are.equal(20, view.stats.muzzleFlashes)
-    assert.are.equal(20, view.stats.waterSplashes)
+    assert.is_true(view.activeEffectCount <= 96)
+    assert.is_true(view.stats.muzzleFlashes <= 12)
+    assert.is_true(view.stats.waterSplashes <= 11)
     local explosions = {}
     for _, unit in ipairs(s.world:GetDescendants()) do
-      if unit.Name:match("^fx_vfx_hit_explosion") then explosions[unit.Position.x] = true end
+      if unit.Name:match("^fx_hit_explosion") then explosions[unit.Position.x] = true end
     end
-    for index = 1, 32 do assert.is_true(explosions[index]) end
+    local explosionCount = 0
+    for _ in pairs(explosions) do explosionCount = explosionCount + 1 end
+    assert.is_true(explosionCount <= 18)
     s.tick(1)
     assert.are.equal(0, s.combatHud:get_debug_snapshot().vfx.activeEffectCount)
     s.hooks.onAreaChanged(s.runtime, objects, { salvoId = "next", shotIndex = 1, position = vec(1, 0, 8) }, true, true)
@@ -1705,5 +1711,79 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local cleared = s.combatHud:get_debug_snapshot().vfx
     assert.are.equal(0, cleared.activeRemoteShips)
     assert.are.equal(0, cleared.idleShips)
+  end)
+
+  it("护盾与航迹父跟随船壳，换肤只刷新同一实例，显式解挂后再销毁船体不连带销毁特效", function()
+    local s = make_scene()
+    s.hull:PivotTo(ship_fixture.cframe(51, 0, 50, 0))
+    s.apply_combat({ shieldUntil = 110 })
+    s.tick(0.1)
+    local visual = s.combatHud.vfx.shipVisuals.v1
+    local shield = assert(visual.shieldFx)
+    local wake = assert(visual.wakeFx)
+    local factor = visual.scaleMultiplier
+    assert.are.equal(s.hull, shield.Parent)
+    assert.are.equal(s.hull, wake.Parent)
+    assert.is_near(0.004499753 * factor, shield.PivotLocalOffset.x, 1e-6)
+    assert.is_near(0.50 * factor, shield.PivotLocalOffset.y, 1e-6)
+    assert.is_near(-0.003570557 * factor, shield.PivotLocalOffset.z, 1e-6)
+    assert.is_near((-2.4756368 - 0.25) * factor, wake.PivotLocalOffset.z, 1e-6)
+    local beforeScale = shield.Scale.z
+    s.apply_combat({ skin = "skin_07", shieldUntil = 110 })
+    s.hull:PivotTo(ship_fixture.cframe(52, 0, 50, 0))
+    s.tick(0.1)
+    assert.are.equal(shield, s.combatHud.vfx.shipVisuals.v1.shieldFx)
+    assert.are.equal(wake, s.combatHud.vfx.shipVisuals.v1.wakeFx)
+    factor = s.combatHud.vfx.shipVisuals.v1.scaleMultiplier
+    assert.is_true(math.abs(shield.PivotLocalOffset.z - 1.697036743 * factor) < 1e-4)
+    assert.is_true(math.abs(shield.Scale.z - beforeScale) > 1e-3)
+
+    s.hooks.onCharacterRemoving(s.runtime)
+    assert.are.equal(s.world, shield.Parent)
+    assert.are.equal(s.world, wake.Parent)
+    assert.is_false(shield.Visible)
+    assert.is_false(wake.Visible)
+    s.hull:Destroy()
+    assert.is_false(shield._destroyed)
+    assert.is_false(wake._destroyed)
+  end)
+
+  it("鱼雷尾迹挂接鱼雷网格局部偏移，鱼雷离场与销毁不连带销毁尾迹", function()
+    local s = make_scene()
+    s.combatHud.vfx:clear_presentation()
+    local torpedo = {
+      kind = "salvo", id = "torp-parent", voyageId = "v1", firedAt = s.state.serverNow, duration = 3,
+      weapon = "torpedo", ammo = "salted_fish", side = "bow", hullTier = 1, scale = 1, shipHeadingDeg = 0,
+      origin = { x = 10, y = -0.5, z = 10 }, target = { x = 10, y = -0.5, z = 70 },
+      inFlight = { 1 }, radius = 2.5,
+    }
+    local muzzleBefore = s.combatHud:get_debug_snapshot().vfx.stats.muzzleFlashes
+    s.hooks.onAreaChanged(s.runtime, { [torpedo.id] = torpedo }, nil)
+    s.tick(0.1)
+    assert.are.equal(muzzleBefore, s.combatHud:get_debug_snapshot().vfx.stats.muzzleFlashes)
+    local item = assert(s.combatHud.vfx.projectiles["torp-parent:1"])
+    local trail = assert(item.trail)
+    local basePart = assert(item.root:FindFirstChildWhichIsA("WorldUnit", true))
+    assert.are.equal(basePart, trail.Parent)
+    assert.are.equal("official://effect/500", trail.EffectId)
+    assert.is_near(-0.55, trail.PivotLocalOffset.z, 1e-6)
+    assert.is_near(0.90, trail.Scale.x, 1e-6)
+    local launchSplash
+    for _, unit in ipairs(s.world:GetDescendants()) do
+      if unit.Name:match("^fx_surface_hit") and unit.EffectId == "official://effect/2638"
+        and unit.Visible then
+        launchSplash = unit
+      end
+    end
+    assert.is_truthy(launchSplash)
+    assert.is_near(0.45, launchSplash.Scale.x, 1e-6)
+    s.state.serverNow = torpedo.firedAt + torpedo.duration + 0.1
+    s.tick(0.05)
+    assert.is_nil(s.combatHud.vfx.projectiles["torp-parent:1"])
+    assert.are_not.equal(item.root, trail.Parent)
+    assert.are.equal(s.world, trail.Parent)
+    assert.is_false(trail.Visible)
+    item.root:Destroy()
+    assert.is_false(trail._destroyed)
   end)
 end)

@@ -163,7 +163,7 @@ describe("M2 客户端负载探针回执与清场回收", function()
     assert.are.equal(32, #damage_labels(s.state))
     s.tick(1.65)
     local waiting = s.loadView.read()
-    assert.matches("idleEffects=0", waiting)
+    assert.matches("effects=0", waiting)
     assert.matches("floats=0 bars=0", waiting)
     assert.matches("cleaned=false", waiting)
     assert.matches("idleFloats=32", waiting)
@@ -217,21 +217,24 @@ describe("M2 客户端负载探针回执与清场回收", function()
     impact("one", 10)
     local fx
     for _, unit in ipairs(s.world:GetDescendants()) do
-      if unit.Name:match("^fx_vfx_hit_explosion") then fx = unit end
+      if unit.Name:match("^fx_hit_explosion") then fx = unit end
     end
     assert.is_not_nil(fx)
     assert.are.equal(0, fx.Duration)
     s.tick(1)
     assert.is_false(fx.Visible)
-    assert.matches("idleEffects=1", s.loadView.read())
-    assert.matches("cleaned=false", s.loadView.read())
+    assert.matches("effects=0", s.loadView.read())
     impact("two", 20)
-    assert.are.equal(1, fx.restarts)
-    assert.is_true(fx.Visible)
-    assert.are.equal(20, fx.Position.x)
-    assert.matches("idleEffects=0", s.loadView.read())
+    local reused
+    for _, unit in ipairs(s.world:GetDescendants()) do
+      if unit.Name:match("^fx_hit_explosion") and unit.Visible then reused = unit end
+    end
+    assert.is_not_nil(reused)
+    assert.is_true(reused.restarts >= 1)
+    assert.are.equal(20, reused.Position.x)
+    assert.matches("effects=1", s.loadView.read())
     s.tick(1)
-    s.tick(1.9)
+    s.tick(15.2)
     assert.is_true(fx._destroyed)
     assert.matches("cleaned=true", s.loadView.stop())
   end)

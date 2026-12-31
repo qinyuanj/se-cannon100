@@ -47,7 +47,8 @@
 | `vfx_torpedo_trail` | 鱼雷尾迹 | `official://effect/500` | 拖尾-小水滴 | `effectunit.csv#500` | 备选 `2508`、`2291`；挂接水下鱼雷尾部持续播放 |
 | `vfx_ship_wake` | 船体航迹 | `official://effect/2246` | 水面波动-小 | `effectunit.csv#2246` | 备选 `3556`、`2171`；挂接船尾水线，随航速显隐 |
 | `vfx_damage_control_heal` | 损管恢复 | `official://effect/2220` | 治愈光环 | `effectunit.csv#2220` | 备选 `2400`、`3292`；损管 10 次回血期间环绕船体 |
-| `vfx_shield` | 护盾 | `official://effect/3290` | 护盾 | `effectunit.csv#3290` | 备选 `713`、`4645`；复活盾与漂流瓶无敌盾共用，随十杀倍率缩放 |
+| `vfx_shield` | 护盾 | `official://effect/2728` | 水环环绕 | `effectunit.csv#2728` | 备选 `713`、`4645`；复活盾与漂流瓶无敌盾共用，随十杀倍率缩放 |
+| `vfx_shield_ripple` | 护盾受击波纹 | `official://effect/3290` | 护盾 | `effectunit.csv#3290` | 护盾期间受击在命中点单次触发，按受击舰水线跨度缩放 |
 | `vfx_rain` | 大风暴暴雨 | `official://effect/1850` | 暴雨 | `effectunit.csv#1850` | 拾取者与被减速的舰船各播放 2 秒 |
 | `vfx_burn_dot` | 点燃持续效果 | `official://effect/786` | 火焰1 | `effectunit.csv#786` | 备选 `2433`（DUP）、`2578`；挂接甲板中心，损管清层即停 |
 

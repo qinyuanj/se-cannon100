@@ -476,6 +476,16 @@ local function find_unit(state, name)
     return nil
 end
 
+local function active_effect_count(state)
+    local count = 0
+    for _, unit in ipairs(state.units) do
+        if not unit._destroyed and unit.Kind == "EffectUnit" and unit.Visible ~= false then
+            count = count + 1
+        end
+    end
+    return count
+end
+
 local function alive_count(state, kind)
     local count = 0
     for _, unit in ipairs(state.units) do
@@ -988,28 +998,30 @@ describe("M1 奖励宿主表现与生命周期", function()
         local rain_unit = find_unit(h.state, "fx_奖励暴雨")
         assert.is_truthy(rain_unit)
         assert.are.equal("official://effect/1850", rain_unit.EffectId)
-        assert.are.equal(2, rain_unit.Duration)
-        assert.are.equal(6, rain_unit.Position.y)
-        assert.are.equal(15, rain_unit.Position.x)
-        assert.are.equal(25, rain_unit.Position.z)
+        assert.are.equal(0, rain_unit.Duration)
+        assert.is_true(rain_unit.ForceLoop)
+        assert.are.equal(2, rain_unit.Scale.x)
+        assert.are.equal(h.ship, rain_unit.Parent)
+        assert.are.equal(6, rain_unit.PivotLocalOffset.y)
         assert.is_true(h.presenter.labels.effectsA.Text:find("暴雨", 1, true) ~= nil)
         h.tick(1.9)
         assert.is_false(rain_unit._destroyed)
         h.tick(0.2)
-        assert.is_true(rain_unit._destroyed)
-        assert.is_nil(find_unit(h.state, "fx_奖励暴雨"))
+        assert.is_false(rain_unit.Visible)
+        assert.are.equal(h.world, rain_unit.Parent)
         assert.are.equal(1, created_count(h.state, "EffectUnit", "fx_奖励暴雨"))
 
         apply_snapshot(h, hooks, { hp = 500, stormUntil = 110 })
         h.tick(0.1)
         assert.are.equal(1, created_count(h.state, "EffectUnit", "fx_奖励暴雨"))
         apply_snapshot(h, hooks, { hp = 500, stormUntil = 115 })
-        assert.are.equal(2, created_count(h.state, "EffectUnit", "fx_奖励暴雨"))
+        assert.are.equal(1, created_count(h.state, "EffectUnit", "fx_奖励暴雨"))
         local refreshed = find_unit(h.state, "fx_奖励暴雨")
         h.ship.Position = { x = 30, y = 0, z = 40 }
         h.tick(0.2)
-        assert.are.equal(30, refreshed.Position.x)
-        assert.are.equal(40, refreshed.Position.z)
+        assert.are.equal(rain_unit, refreshed)
+        assert.are.equal(h.ship, refreshed.Parent)
+        assert.are.equal(6, refreshed.PivotLocalOffset.y)
 
         apply_snapshot(h, hooks, {
             hp = 500, stormUntil = 115,
@@ -1022,19 +1034,19 @@ describe("M1 奖励宿主表现与生命周期", function()
         })
         assert.is_nil(h.presenter:get_notice())
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
         assert.is_false(find_unit(h.state, "panel_奖励状态").Visible)
         assert.is_false(find_unit(h.state, "panel_奖励提示").Visible)
         h.tick(0.1)
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
 
         apply_snapshot(h, hooks, { hp = 500 }, "v2")
         assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
         assert.are.equal(1, alive_beacon_count(h.state))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
         hooks.onStop(h.runtime)
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
     end)
 
     it("角色移除与 stop 清理全部节点、模型、暴雨、提示与连接，并保留既有 hooks", function()
@@ -1060,7 +1072,7 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.same({ "snapshot", "area", "claim" }, calls)
         assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
         assert.are.equal(1, alive_beacon_count(h.state))
-        assert.are.equal(1, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(1, active_effect_count(h.state))
         assert.is_truthy(h.presenter:get_notice())
 
         local ui_nodes = {}
@@ -1072,7 +1084,7 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.is_true(h.presenter.pausedForCharacter)
         assert.is_nil(h.presenter:get_notice())
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
         assert.is_false(find_unit(h.state, "panel_奖励状态").Visible)
         assert.is_false(find_unit(h.state, "panel_奖励提示").Visible)
         assert.is_true(#ui_nodes > 0)
@@ -1082,7 +1094,7 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.is_true(h.presenter.stopped)
         for _, unit in ipairs(ui_nodes) do assert.is_true(unit._destroyed) end
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
         assert.are.equal(0, #h.presenter.connections)
         assert.are.equal(0, #h.presenter.nodes)
         h.presenter:stop()
@@ -1104,13 +1116,13 @@ describe("M1 奖励宿主表现与生命周期", function()
         hooks.onAreaChanged(h.runtime, h.runtime.syncState.area.objects, nil)
         assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
         assert.are.equal(1, alive_beacon_count(h.state))
-        assert.are.equal(1, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(1, active_effect_count(h.state))
         h.runtime.syncState.characterId = nil
         hooks.onCharacterRemoving(h.runtime)
         assert.is_true(h.presenter.pausedForCharacter)
         assert.is_false(find_unit(h.state, "panel_奖励状态").Visible)
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
 
         h.tick(0.1)
         assert.is_true(h.presenter.pausedForCharacter)
@@ -1121,12 +1133,12 @@ describe("M1 奖励宿主表现与生命周期", function()
         assert.are.equal(1, #h.presenter:get_models())
         assert.are.equal(1, alive_matching(h.state, "RenderUnit", "pickup_"))
         assert.are.equal(1, alive_beacon_count(h.state))
-        assert.are.equal(1, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(1, active_effect_count(h.state))
         assert.is_true(find_unit(h.state, "panel_奖励状态").Visible)
         assert.is_nil(h.presenter:get_notice())
         hooks.onStop(h.runtime)
         assert.are.equal(0, alive_count(h.state, "RenderUnit"))
-        assert.are.equal(0, alive_count(h.state, "EffectUnit"))
+        assert.are.equal(0, active_effect_count(h.state))
     end)
 
     it("击沉到账触发升级时，排队的双杀提示沿用最新赏格栏", function()

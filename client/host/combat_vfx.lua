@@ -4,6 +4,8 @@ local ship_stats = require("common.domain.ship_stats")
 local official_catalog = require("common.assets.official_catalog")
 local migrated_manifest = require("common.assets.migrated_manifest")
 local salvo_replay = require("client.rules.salvo_replay")
+local vfx_spec_resolver = require("client.rules.vfx_spec_resolver")
+local effect_pool = require("client.host.effect_pool")
 local ship_appearance_resolver = require("client.rules.ship_appearance_resolver")
 local banner_view = require("client.rules.broadcast_banner_view")
 local widgets = require("client.host.hud_widgets")
@@ -41,27 +43,26 @@ local FLOAT_MERGE_SECONDS = FLOAT_DURATION / 2
 -- #93 百舰交火曾同时显示 32 条飘字。按首次显示计时，长帧也不延后清场。
 local MAX_IDLE_FLOATS = 32
 local FLOAT_RETENTION_SECONDS = 3
--- #93 保留双雷的两次反馈，避免满舷 18 发在一艘船上叠出整片不透明火光。
-local MAX_EXPLOSIONS_PER_TARGET = 2
-local EFFECT_LIMITS = {
-    vfx_muzzle_flash = 20,
-    vfx_water_splash = 20,
-    vfx_hit_explosion = 32,
-    shieldRipple = 8,
-    sinkSplash = 8,
-}
-
 -- #62 百艘满阶舰一轮齐射的闲置上限，仅约束已离场的实例。
 local IDLE_LIMIT = { cannon = 1800, torpedo = 200 }
 -- #93 八船样板首轮仅两艘满阶舰在视野内，同帧冷建 40 弹就可能错过整次按键。
 local MIN_WARMUP_PROJECTILES = 40
 local PROJECTILE_IDLE_SECONDS = 10
-local EFFECT_IDLE_SECONDS = 2
 local SHIP_IDLE_SECONDS = 30
 -- #97 百舰密集交火可同时有超过半数七阶舰阵亡待复活，复用池上限对齐满员容量，避免复活同步重加载 242 子件预设卡顿。
 local MAX_IDLE_SHIP_MODELS = 100
 local STOP_DESTROY_RETRIES = 2
 local STAGING_Y_METERS = -500
+local WARM_ORDER = {
+    { "muzzle_cannon", "vfx_muzzle_flash", false, 0.35 },
+    { "hit_explosion", "vfx_hit_explosion", false, 0.75 },
+    { "surface_hit", "vfx_water_splash", false, 0.65 },
+    { "shield_ripple", "vfx_shield_ripple", false, 0.50 },
+    { "ship_sink", "vfx_water_splash", false, 1.35 },
+    { "shield_aura", "vfx_shield", true, nil },
+    { "ship_wake", "vfx_ship_wake", true, nil },
+    { "torpedo_trail", "vfx_torpedo_trail", true, nil },
+}
 
 local PROJECTILE_ASSET_KEY = {
     cannon = "projectile_normal",
@@ -238,10 +239,6 @@ local function pivot_projectile(root, position, direction, up)
     root:PivotTo(ok and cf or CFrame.New(p))
 end
 
-local function move_trail(trail, point)
-    trail.Position = vector3(point)
-end
-
 local function disable_collision_tree(root)
     if not root then
         return
@@ -293,23 +290,13 @@ local function keep_idle(pool, item, expiresAt)
     pool[pool.tail] = item
 end
 
-local function restart_effect(fx, position)
-    fx.Position = vector3(position)
-    fx.Visible = true
-    fx:Restart()
-    return fx
-end
-
 function combat_vfx.new(deps)
     local up = Vector3.New(0, 1, 0)
-    local explosionsByTarget = {}
+    local world = assert(deps.world, "world required")
     local idleFloats = {}
     local idle = { cannon = { head = 1, tail = 0 }, torpedo = { head = 1, tail = 0 } }
-    for group in pairs(EFFECT_LIMITS) do
-        idle[group] = { head = 1, tail = 0 }
-    end
     local instance = {
-        world = assert(deps.world, "world required"),
+        world = world,
         sceneGui = deps.sceneGui or safe_call(function()
             return game:GetService("SceneGui")
         end),
@@ -326,8 +313,9 @@ function combat_vfx.new(deps)
         pendingDestroy = {},
         staging = { parent = deps.world, pivot = CFrame.New(0, STAGING_Y_METERS, 0) },
         shipIndex = nil,
-        effects = {},
-        effectCounts = {},
+        effectPool = deps.effectPool or effect_pool.for_world(world),
+        vfxResolver = vfx_spec_resolver.new(),
+        effectNodes = {},
         floats = {},
         pendingDamage = {},
         pendingTargets = {},
@@ -379,79 +367,44 @@ function combat_vfx.new(deps)
         end)
     end
 
-    local function create_effect(key, position, scale, looping)
-        local uri = uri_for(key)
-        if not uri then
-            return nil
-        end
-        local fx = create_eui(instance.world, "EffectUnit", {
-            EffectId = uri,
-            Position = vector3(position),
-            Scale = Vector3.New(scale or 1, scale or 1, scale or 1),
-            -- SE 的正 Duration 会销毁实例。短时特效由客户端按世界时钟隐藏和重播。
-            Duration = 0,
-            ForceLoop = looping,
-            Name = next_name("fx_" .. key),
-        })
-        if not fx then
-            return nil
-        end
-        safe_call(function()
-            fx.Scale = Vector3.New(scale or 1, scale or 1, scale or 1)
-            fx.Parent = instance.world
-        end)
-        return fx
+    local function pool_host(unit)
+        if not unit then return nil end
+        if unit.Kind == "WorldUnit" or unit.Kind == "RenderUnit" then return unit end
+        local isPart = safe_call(function() return unit:IsA("BasePart") end)
+        if isPart then return unit end
+        local child = safe_call(function() return unit:FindFirstChildWhichIsA("WorldUnit", true) end)
+            or safe_call(function() return unit:FindFirstChildWhichIsA("RenderUnit", true) end)
+        if child then return child end
+        if isPart == nil and unit.Kind ~= "ModelUnit" then return unit end
+        return nil
     end
 
-    local function spawn_effect(key, position, scale, duration, group)
-        group = group or key
-        local count = instance.effectCounts[group] or 0
-        if EFFECT_LIMITS[group] and count >= EFFECT_LIMITS[group] then
-            return nil
+    local function begin_effect_frame(now, inCombat)
+        if instance.effectPool.now ~= now or instance.effectPool.beganAt ~= now then
+            instance.effectPool.beganAt = now
+            instance.effectPool:begin_frame(now, inCombat == true)
         end
-        local item = idle[group] and take_idle(idle[group])
-        local fx
-        if item then
-            fx = safe_call(restart_effect, item.root, position)
-            if not fx then release_root(instance, item.root) end
-        end
-        fx = fx or create_effect(key, position, scale, duration == nil)
-        if not fx then return nil end
-        instance.effectCounts[group] = count + 1
-        instance.effects[fx] = {
-            group = group,
-            expiresAt = duration and (instance.currentNow or 0) + duration or nil,
+    end
+
+    local function acquire_effect(event, host)
+        instance.currentNow = instance.currentNow or 0
+        begin_effect_frame(instance.currentNow, next(instance.projectiles) ~= nil or event.inCombat == true)
+        event.now = instance.currentNow
+        local ctx = {
+            selfVoyageId = instance.selfVoyageId,
+            observerPosition = instance.observerPosition or instance.currentPosition,
+            now = instance.currentNow,
         }
-        return fx
+        local spec, reason = instance.vfxResolver:resolve(event, ctx)
+        if not spec then return nil, reason end
+        local node, status = instance.effectPool:acquire(spec, host)
+        if node then instance.effectNodes[node] = true end
+        return node, reason, spec, status
     end
 
-    local function show_explosion(targetId, position)
-        local count = explosionsByTarget[targetId] or 0
-        if count >= MAX_EXPLOSIONS_PER_TARGET then return end
-        local fx = spawn_effect("vfx_hit_explosion", position, 0.3, 0.8)
-        if fx then
-            instance.effects[fx].targetId = targetId
-            explosionsByTarget[targetId] = count + 1
-        end
-    end
-
-    local function remove_effect(unit, now)
-        local entry = instance.effects[unit]
-        if not entry then return end
-        instance.effects[unit] = nil
-        instance.effectCounts[entry.group] = instance.effectCounts[entry.group] - 1
-        if entry.targetId then
-            local remaining = explosionsByTarget[entry.targetId] - 1
-            explosionsByTarget[entry.targetId] = remaining > 0 and remaining or nil
-        end
-        local pool = idle[entry.group]
-        if now and pool and now < entry.expiresAt + EFFECT_IDLE_SECONDS then
-            if pcall(function() unit.Visible = false end) then
-                keep_idle(pool, { root = unit }, entry.expiresAt + EFFECT_IDLE_SECONDS)
-                return
-            end
-        end
-        release_root(instance, unit)
+    local function release_effect(node, now)
+        if not node then return end
+        instance.effectPool:release(node, now or instance.currentNow or 0)
     end
 
     local function make_bar_nodes(node, width, accent)
@@ -622,18 +575,56 @@ function combat_vfx.new(deps)
         end
     end
 
-    local function ensure_ship_fx(visual, shieldActive, wakeActive)
+    local function ensure_ship_fx(visual, shieldActive, wakeActive, speed)
+        local host = visual.vfxHost or pool_host(visual.hull)
+        visual.vfxHost = host
+        local appearance = {
+            key = visual.vfxHullKey or visual.appearanceKey or ("ship_lv" .. tostring(visual.hullTier or 1)),
+            scaleMultiplier = visual.scaleMultiplier or 1,
+            hullTier = visual.hullTier or 1,
+        }
+        local baseEvent = {
+            voyageId = visual.voyageId,
+            isSelf = visual.isSelf == true,
+            position = visual.lastPos or { x = 0, y = 0, z = 0 },
+            hullKey = appearance.key,
+            hullTier = appearance.hullTier,
+            scaleMultiplier = appearance.scaleMultiplier,
+            appearance = appearance,
+            pivotYOffset = visual.pivotYOffset or 0,
+            speed = speed,
+            inCombat = true,
+        }
+        if visual.shieldFx and not instance.effectPool.entries[visual.shieldFx] then
+            instance.vfxResolver:release_owner_group(visual.voyageId, "shield_aura")
+            visual.shieldFx = nil
+        end
+        if visual.wakeFx and not instance.effectPool.entries[visual.wakeFx] then
+            instance.vfxResolver:release_owner_group(visual.voyageId, "ship_wake")
+            visual.wakeFx = nil
+        end
         if shieldActive and not visual.shieldFx then
-            local position = visual.lastPos or { x = 0, y = 0, z = 0 }
-            visual.shieldFx = spawn_effect("vfx_shield", { x = position.x, y = position.y + 0.8, z = position.z }, 2.1, nil)
+            local event = {}
+            for key, value in pairs(baseEvent) do event[key] = value end
+            event.group = "shield_aura"
+            event.isLooping = true
+            event.id = "shield_aura|" .. tostring(visual.voyageId)
+            visual.shieldFx = acquire_effect(event, host)
         elseif not shieldActive and visual.shieldFx then
-            remove_effect(visual.shieldFx)
+            instance.vfxResolver:release_owner_group(visual.voyageId, "shield_aura")
+            release_effect(visual.shieldFx)
             visual.shieldFx = nil
         end
         if wakeActive and not visual.wakeFx then
-            visual.wakeFx = spawn_effect("vfx_ship_wake", visual.lastPos or { x = 0, y = 0, z = 0 }, 1.1, nil)
+            local event = {}
+            for key, value in pairs(baseEvent) do event[key] = value end
+            event.group = "ship_wake"
+            event.isLooping = true
+            event.id = "ship_wake|" .. tostring(visual.voyageId)
+            visual.wakeFx = acquire_effect(event, host)
         elseif not wakeActive and visual.wakeFx then
-            remove_effect(visual.wakeFx)
+            instance.vfxResolver:release_owner_group(visual.voyageId, "ship_wake")
+            release_effect(visual.wakeFx)
             visual.wakeFx = nil
         end
     end
@@ -646,8 +637,17 @@ function combat_vfx.new(deps)
         detach_ship(instance, visual)
         remove_ship_bar(visual)
         remove_overhead(visual)
-        remove_effect(visual.shieldFx)
-        remove_effect(visual.wakeFx)
+        if visual.vfxHost then
+            instance.effectPool:release_by_host(visual.vfxHost)
+        end
+        if visual.hull then
+            local host = pool_host(visual.hull)
+            if host then instance.effectPool:release_by_host(host) end
+        end
+        release_effect(visual.shieldFx)
+        release_effect(visual.wakeFx)
+        instance.vfxResolver:release_owner(key)
+        visual.shieldFx, visual.wakeFx = nil, nil
         instance.shipVisuals[key] = nil
         instance.shieldUntilById[key] = nil
         if not instance.pendingTargets[key] then instance.lastHp[key] = nil end
@@ -744,7 +744,17 @@ function combat_vfx.new(deps)
         item.expiresAt = nil
         item.movedAt = action.now
         if salvo.weapon == "torpedo" then
-            item.trail = spawn_effect("vfx_torpedo_trail", action.position, 0.9, nil)
+            local host = pool_host(item.root)
+            item.trail = acquire_effect({
+                group = "torpedo_trail",
+                isLooping = true,
+                ownerKey = key,
+                hostKey = key,
+                isSelf = tostring(salvo.voyageId) == tostring(instance.selfVoyageId),
+                position = action.position,
+                anchorMode = "projectile_local",
+                id = "torpedo_trail|" .. key,
+            }, host)
         end
         instance.projectiles[key] = item
         instance.stats.spawnedProjectiles = instance.stats.spawnedProjectiles + 1
@@ -756,7 +766,7 @@ function combat_vfx.new(deps)
         if not item then
             return false
         end
-        remove_effect(item.trail)
+        release_effect(item.trail)
         local weapon = item.salvo.weapon
         local pool = idle[weapon]
         if not clearing and pool.tail - pool.head + 1 < IDLE_LIMIT[weapon]
@@ -832,28 +842,84 @@ function combat_vfx.new(deps)
             elseif action.type == "remove_projectile" then
                 remove_projectile(action.salvoId, action.index)
             elseif action.type == "muzzle" then
-                if spawn_effect("vfx_muzzle_flash", action.position, 1.5, 0.35) then
+                local salvo = action.salvo
+                local visual = salvo and instance.shipVisuals[tostring(salvo.voyageId)]
+                local key = visual and (visual.vfxHullKey or visual.appearanceKey) or ("ship_lv" .. tostring(salvo and salvo.hullTier or 1))
+                local entry = migrated_manifest.get_entry(key)
+                local muzzle = entry and entry.calibration and entry.calibration.muzzleOffset
+                    or { x = 1.10, y = 0.32, z = 0 }
+                local host = visual and pool_host(visual.hull)
+                if acquire_effect({
+                    group = "muzzle_cannon",
+                    voyageId = salvo and salvo.voyageId,
+                    side = salvo and salvo.side,
+                    position = action.position,
+                    hullKey = key,
+                    hullTier = salvo and salvo.hullTier or 1,
+                    scaleMultiplier = visual and visual.scaleMultiplier or migrated_manifest.SHIP_VISUAL_SCALE,
+                    muzzleOffset = muzzle,
+                    pivotYOffset = visual and visual.pivotYOffset or 0,
+                }, host) then
                     instance.stats.muzzleFlashes = instance.stats.muzzleFlashes + 1
                 end
                 play_sound("sfx_cannon_fire", 55)
+            elseif action.type == "torpedo_launch" then
+                local salvo = action.salvo
+                acquire_effect({
+                    group = "surface_hit",
+                    voyageId = salvo and salvo.voyageId,
+                    position = action.position,
+                    launch = true,
+                    radius = 0.45,
+                    ammo = salvo and salvo.ammo,
+                    id = "torpedo_launch|" .. tostring(salvo and salvo.id),
+                    isSelf = tostring(salvo and salvo.voyageId) == tostring(instance.selfVoyageId),
+                })
             elseif action.type == "impact" then
                 local hit = action.hit
                 local pos = hit.position or { x = 0, y = 0, z = 0 }
                 local shielded = false
                 local targetId = hit.targetVoyageId
+                local sourceVoyage = action.voyageId or hit.voyageId
+                if targetId == nil and sourceVoyage == nil then
+                    sourceVoyage = instance.selfVoyageId
+                end
                 if targetId and (instance.shieldUntilById[targetId] or 0) > (instance.currentNow or 0) then
                     shielded = true
                 end
                 if shielded then
-                    if spawn_effect("vfx_shield", pos, 1.6, 0.5, "shieldRipple") then
+                    local visual = instance.shipVisuals[tostring(targetId)]
+                    if acquire_effect({
+                        group = "shield_ripple",
+                        voyageId = targetId,
+                        targetVoyageId = targetId,
+                        position = pos,
+                        hullKey = visual and visual.vfxHullKey or "ship_lv1",
+                        hullTier = visual and visual.hullTier or 1,
+                        scaleMultiplier = visual and visual.scaleMultiplier or 1,
+                    }) then
                         instance.stats.shieldRipples = instance.stats.shieldRipples + 1
                     end
                 elseif targetId ~= nil then
-                    show_explosion(targetId, pos)
+                    acquire_effect({
+                        group = "hit_explosion",
+                        voyageId = sourceVoyage,
+                        targetVoyageId = targetId,
+                        position = pos,
+                        ammo = action.ammo,
+                        ammoId = action.ammoId,
+                        radius = action.radius,
+                    })
                     play_sound("sfx_cannon_hit", 48)
                     instance.stats.impacts = instance.stats.impacts + 1
                 else
-                    if spawn_effect("vfx_water_splash", pos, 0.6, 0.9) then
+                    if acquire_effect({
+                        group = "surface_hit",
+                        voyageId = sourceVoyage,
+                        position = pos,
+                        ammo = action.ammo,
+                        radius = action.radius or 1,
+                    }) then
                         instance.stats.waterSplashes = instance.stats.waterSplashes + 1
                     end
                     play_sound("sfx_cannon_hit", 32)
@@ -866,7 +932,20 @@ function combat_vfx.new(deps)
                 end
             elseif action.type == "sink" then
                 play_sound("sfx_ship_sink", 65)
-                spawn_effect("vfx_water_splash", action.hit.position, 2.4, 1.4, "sinkSplash")
+                local hit = action.hit
+                local pos = hit.position or { x = 0, y = 0, z = 0 }
+                local targetId = hit.targetVoyageId or hit.voyageId
+                local visual = targetId and instance.shipVisuals[tostring(targetId)]
+                acquire_effect({
+                    group = "ship_sink",
+                    voyageId = action.voyageId,
+                    targetVoyageId = targetId,
+                    position = { x = pos.x, y = 0.15, z = pos.z },
+                    hullKey = visual and visual.vfxHullKey or "ship_lv1",
+                    hullTier = visual and visual.hullTier or hit.hullTier or 1,
+                    scaleMultiplier = visual and visual.scaleMultiplier or 1,
+                    deathId = hit.deathId,
+                })
                 instance.stats.sinkSounds = instance.stats.sinkSounds + 1
             end
         end
@@ -1073,9 +1152,9 @@ function combat_vfx.new(deps)
     end
 
     local function update_one_ship(visual, position, hp, maxHp, shieldUntil, serverNow, showBar)
-        local dx, dz, speed = 0, 0, 0
+        local speed = 0
         if visual.lastPos and serverNow > visual.lastAt then
-            dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
+            local dx, dz = position.x - visual.lastPos.x, position.z - visual.lastPos.z
             speed = math.sqrt(dx * dx + dz * dz) / (serverNow - visual.lastAt)
         end
         local lastPos = visual.lastPos
@@ -1096,23 +1175,32 @@ function combat_vfx.new(deps)
         if moving then visual.lastWakeAt = serverNow end
         local holdWake = visual.wakeFx and visual.lastWakeAt and serverNow >= visual.lastWakeAt
             and serverNow - visual.lastWakeAt < WAKE_HOLD_SECONDS
-        ensure_ship_fx(visual, shieldUntil > serverNow, moving or holdWake)
-        if moving and visual.wakeFx then
-            local yawRad = math.atan(dx, dz)
-            local backX = -math.sin(yawRad) * 2.6
-            local backZ = -math.cos(yawRad) * 2.6
-            safe_call(function()
-                visual.wakeFx.Position = Vector3.New(position.x + backX, position.y + 0.05, position.z + backZ)
-                local q = rawget(_G, "Quaternion")
-                if q and q.FromEulerAngles then
-                    visual.wakeFx.Rotation = q.FromEulerAngles(0, yawRad, 0)
-                end
-            end)
-        end
-        if shieldUntil > serverNow and visual.shieldFx then
-            safe_call(function()
-                visual.shieldFx.Position = Vector3.New(position.x, position.y + 0.8, position.z)
-            end)
+        ensure_ship_fx(visual, shieldUntil > serverNow, moving or holdWake, speed)
+        local signature = table.concat({
+            tostring(visual.vfxHullKey), tostring(visual.scaleMultiplier),
+            tostring(visual.pivotYOffset),
+        }, "|")
+        if visual.vfxSignature ~= signature then
+            visual.vfxSignature = signature
+            local appearance = {
+                key = visual.vfxHullKey,
+                scaleMultiplier = visual.scaleMultiplier,
+                hullTier = visual.hullTier,
+            }
+            local updated = instance.vfxResolver:refresh_owner(visual.voyageId, {
+                appearance = appearance,
+                hullKey = visual.vfxHullKey,
+                hullTier = visual.hullTier,
+                scaleMultiplier = visual.scaleMultiplier,
+                pivotYOffset = visual.pivotYOffset,
+                selfVoyageId = instance.selfVoyageId,
+            })
+            if visual.shieldFx and updated.shield_aura then
+                instance.effectPool:refresh(visual.shieldFx, updated.shield_aura)
+            end
+            if visual.wakeFx and updated.ship_wake then
+                instance.effectPool:refresh(visual.wakeFx, updated.ship_wake)
+            end
         end
     end
 
@@ -1146,6 +1234,7 @@ function combat_vfx.new(deps)
         snapshot = snapshot or {}
         local combat = snapshot.combat or {}
         local selfId = snapshot.voyageId or combat.voyageId or (snapshot.voyage and snapshot.voyage.voyageId)
+        self.selfVoyageId = selfId
         local sunk = combat_protocol.is_sunk(combat)
         local activeKeys = {}
 
@@ -1171,7 +1260,11 @@ function combat_vfx.new(deps)
                 end
                 local unit = find_ship_unit(shipPresentation, voyageId, isSelf, visual.hull)
                 local pivot = unit and unit:GetPivot()
+                local host = pool_host(unit)
                 local livePos = pivot and pivot.Position
+                visual.isSelf = isSelf
+                visual.vfxHost = host
+                visual.pivotYOffset = pivot and host and (pivot.Position.y - host.Position.y) or 0
                 if not isSelf and pivot then
                     follow_remote_ship(instance, visual, unit, pivot, object)
                 elseif visual.hull then
@@ -1215,6 +1308,15 @@ function combat_vfx.new(deps)
                     end
                     apply_effective_appearance(self, visual, effective,
                         isSelf and combat.skin or (object and object.skin))
+                    visual.hullTier = tier
+                    visual.vfxHullKey = isSelf
+                        and (combat.skin or ("ship_lv" .. tostring(tier or 1)))
+                        or visual.appearanceKey
+                        or ("ship_lv" .. tostring(tier or 1))
+                    if isSelf then
+                        self.currentPosition = { x = position.x, y = position.y, z = position.z }
+                        self.observerPosition = self.currentPosition
+                    end
                     if hp and not self.pendingTargets[voyageId] then
                         self.lastHp[voyageId] = hp
                     end
@@ -1332,12 +1434,33 @@ function combat_vfx.new(deps)
             return
         end
         self.currentNow = serverNow
+        begin_effect_frame(serverNow, next(self.projectiles) ~= nil)
         for root in pairs(self.pendingDestroy) do release_root(self, root) end
         release_idle(serverNow)
         if not next(self.projectiles) and not prepare_one("cannon") then prepare_one("torpedo") end
         retire_floats(serverNow)
         flush_damage(self, serverNow)
         apply_actions(self.replay:tick(serverNow))
+        if next(self.projectiles) == nil and self.replay:count_active() == 0 then
+            self.warmCursor = ((self.warmCursor or 0) % #WARM_ORDER) + 1
+            local item = WARM_ORDER[self.warmCursor]
+            local uri = uri_for(item[2])
+            if uri then
+                self.effectPool:warm_one({
+                    group = item[1],
+                    effectUri = uri,
+                    isLooping = item[3],
+                    bucketKey = uri .. "|" .. (item[3] and "loop" or "once"),
+                    scale = { x = 1, y = 1, z = 1 },
+                    worldPosition = { x = 0, y = 0, z = 0 },
+                    duration = item[4],
+                    mute = true,
+                    volume = 0,
+                    playRate = 1,
+                    enableColor = false,
+                }, serverNow)
+            end
+        end
         local samples = {}
         for _, item in pairs(self.projectiles) do
             if item.movedAt ~= serverNow then
@@ -1354,19 +1477,28 @@ function combat_vfx.new(deps)
                 point.y = sample.point.y + offset.y
                 point.z = sample.point.z + offset.z
                 local pivoted = pcall(pivot_projectile, item.root, point, sample.direction, up)
-                local trailMoved = not item.trail or pcall(move_trail, item.trail, point)
+                local trailMoved = true
                 if pivoted and trailMoved then
                     item.movedAt = serverNow
                     self.stats.updatedProjectiles = self.stats.updatedProjectiles + 1
                 end
             end
-        end
-
-        for unit, entry in pairs(self.effects) do
-            if entry.expiresAt and serverNow >= entry.expiresAt then
-                remove_effect(unit, serverNow)
+            if item.salvo.weapon == "torpedo"
+                and (not item.trail or not self.effectPool.entries[item.trail]) then
+                local key = item.salvo.id .. ":" .. tostring(item.index)
+                self.vfxResolver:release_owner_group(key, "torpedo_trail")
+                local host = pool_host(item.root)
+                item.trail = acquire_effect({
+                    group = "torpedo_trail", isLooping = true, ownerKey = key, hostKey = key,
+                    isSelf = tostring(item.salvo.voyageId) == tostring(self.selfVoyageId),
+                    position = item.position, anchorMode = "projectile_local",
+                    id = "torpedo_trail|" .. key,
+                }, host)
             end
         end
+
+        self.effectPool:expire(serverNow)
+        self.vfxResolver:expire(serverNow)
 
         update_damage_texts(serverNow)
     end
@@ -1380,9 +1512,13 @@ function combat_vfx.new(deps)
         idle.cannon.shrinkAt, idle.torpedo.shrinkAt = nil, nil
         release_idle(math.huge)
         self.shieldUntilById = {}
-        for unit in pairs(self.effects) do
-            remove_effect(unit)
+        for node in pairs(self.effectNodes) do
+            if self.effectPool.entries[node] then
+                self.effectPool:release(node, self.currentNow or 0)
+            end
         end
+        self.effectNodes = {}
+        self.vfxResolver:reset()
         for _, item in ipairs(self.floats) do
             destroy_scene_node(self, item.node)
         end
@@ -1430,15 +1566,16 @@ function combat_vfx.new(deps)
             }
         end
         local barCount = 0
-        local effectCount = 0
-        for _, count in pairs(self.effectCounts) do effectCount = effectCount + count end
-        local idleEffects = 0
+        local poolSnapshot = self.effectPool:snapshot()
+        local resolverSnapshot = self.vfxResolver:snapshot()
+        poolSnapshot.preempted = resolverSnapshot.preempted
+        poolSnapshot.merged = resolverSnapshot.merged
+        poolSnapshot.rejected = (poolSnapshot.rejected or 0) + (resolverSnapshot.rejected or 0)
+        poolSnapshot.pendingDestroy = (poolSnapshot.pendingDestroy or 0) + (resolverSnapshot.pendingDestroy or 0)
+        local effectCount = poolSnapshot.active
+        local idleEffects = poolSnapshot.idle
         local pendingDestroy = 0
         for _ in pairs(self.pendingDestroy) do pendingDestroy = pendingDestroy + 1 end
-        for group in pairs(EFFECT_LIMITS) do
-            local pool = idle[group]
-            idleEffects = idleEffects + (pool.tail - pool.head + 1)
-        end
         local shieldCount, wakeCount, activeRemoteShips = 0, 0, 0
         for _, visual in pairs(self.shipVisuals) do
             if visual.handle then activeRemoteShips = activeRemoteShips + 1 end
@@ -1468,6 +1605,8 @@ function combat_vfx.new(deps)
             shieldEffectCount = shieldCount,
             wakeEffectCount = wakeCount,
             activeEffectCount = effectCount,
+            effectPool = poolSnapshot,
+            effectResolver = resolverSnapshot,
             activeFloatCount = #self.floats,
             stats = self.stats,
         }
