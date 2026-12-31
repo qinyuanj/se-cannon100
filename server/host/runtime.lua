@@ -989,10 +989,14 @@ function runtime.start(hooks, bootContextInput)
     if finishHistory then finishers[#finishers + 1] = finishHistory end
     if #finishers == 0 then return nil, prerequisite end
     return function(now)
-      local result = (finishDeath and finishDeath(now)) or (finishLoot and finishLoot(now))
-        or (finishActivity and finishActivity(now))
-      local historyResult = finishHistory and finishHistory(now)
-      return result or historyResult
+      local firstResult = nil
+      for _, finish in ipairs(finishers) do
+        local result = finish(now)
+        if firstResult == nil and result ~= nil then
+          firstResult = result
+        end
+      end
+      return firstResult
     end, prerequisite
   end
 

@@ -81,8 +81,18 @@ end
 
 local function reset_boards(account)
   account.boards = {}
+  account.migrationBoards = {}
   for _, id in ipairs(BOARD_ORDER) do
     account.boards[id] = new_board_state()
+  end
+end
+
+local function reset_latest(account)
+  account.latestRevision = 0
+  account.latestTotalKills = 0
+  account.latestTotalDeaths = 0
+  for _, id in ipairs(BOARD_ORDER) do
+    account.latestValues[id] = 0
   end
 end
 
@@ -120,6 +130,8 @@ local function new_account(accountKey, _nowSeconds, opts, intervalSeconds)
     staggerOffsetSeconds = stagger,
     nextFlushAt = 0,
     latestRevision = 0,
+    latestTotalKills = 0,
+    latestTotalDeaths = 0,
     latestValues = {
       [BOARD_IDS.MAX_BOUNTY] = 0,
       [BOARD_IDS.NET_KILLS] = 0,
@@ -139,6 +151,7 @@ local function new_account(accountKey, _nowSeconds, opts, intervalSeconds)
     lastErrorByBoard = {},
     failedAttempts = 0,
     inFlight = false,
+    migrationBoards = {},
     boards = {},
   }
   reset_boards(account)
@@ -205,6 +218,8 @@ local function merge_stats(account, historyStats)
   end
   local values = history_schema.extract_board_values(normalized)
   account.latestRevision = normalized.revision
+  account.latestTotalKills = normalized.totalKills
+  account.latestTotalDeaths = normalized.totalDeaths
   for _, id in ipairs(BOARD_ORDER) do
     local remoteSynced = normalized.syncedRevisions[id] or 0
     if remoteSynced > account.syncedRevisions[id] then
@@ -299,14 +314,14 @@ function SyncMethods:_load_boards(account, nowSeconds, token, opts)
         board.lastError = nil
         account.lastErrorByBoard[id] = nil
         local latest = account.latestValues[id]
-        if latest ~= nil and latest ~= 0 then
-          account.boardRevisions[id] = math.max(
-            account.boardRevisions[id] or 0,
-            account.latestRevision or 0,
-            (account.syncedRevisions[id] or 0) + 1,
-            1
-          )
-          account.dirtyBoards[id] = true
+        local boardRev = account.boardRevisions[id] or 0
+        local syncedRev = account.syncedRevisions[id] or 0
+        local legacyZero = id == BOARD_IDS.NET_KILLS
+          and ((account.latestTotalKills or 0) > 0 or (account.latestTotalDeaths or 0) > 0)
+        if latest ~= nil
+          and (latest ~= 0 or legacyZero)
+          and boardRev <= syncedRev then
+          account.migrationBoards[id] = true
         end
       else
         local decoded = history_schema.decode_board_value(id, value)
@@ -334,7 +349,8 @@ function SyncMethods._needs_work(account, nowSeconds)
   for _, id in ipairs(BOARD_ORDER) do
     local board = account.boards[id]
     local rev = account.boardRevisions[id] or 0
-    local dirty = account.dirtyBoards[id] == true and rev > (account.syncedRevisions[id] or 0)
+    local dirty = (account.dirtyBoards[id] == true and rev > (account.syncedRevisions[id] or 0))
+      or account.migrationBoards[id] == true
     if board.needsInitialLoad == true and board.status ~= "skipped" and board.status ~= "blocked"
       and nowSeconds >= (board.nextLoadAt or 0) then
       return true
@@ -359,7 +375,8 @@ end
 local function has_pending_dirty(account)
   for _, id in ipairs(BOARD_ORDER) do
     local board = account.boards[id]
-    if account.dirtyBoards[id] == true and board ~= nil and board.status ~= "skipped" then
+    if (account.dirtyBoards[id] == true or account.migrationBoards[id] == true)
+      and board ~= nil and board.status ~= "skipped" then
       return true
     end
   end
@@ -410,11 +427,14 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
     local spec = history_schema.BOARD_SPECS[id]
     local board = account.boards[id]
     local rev = account.boardRevisions[id] or 0
-    local dirty = account.dirtyBoards[id] == true and rev > (account.syncedRevisions[id] or 0)
+    local realDirty = account.dirtyBoards[id] == true and rev > (account.syncedRevisions[id] or 0)
+    local migrating = account.migrationBoards[id] == true
+    local dirty = realDirty or migrating
     if board.status == "skipped" then
       if dirty then
         summary.skipped = summary.skipped + 1
         summary.unconfigured = summary.unconfigured + 1
+        account.migrationBoards[id] = nil
       end
     elseif dirty then
       if (board.status == "unloaded" or board.status == "unavailable")
@@ -446,11 +466,14 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
       elseif spec.updateMode == history_schema.UPDATE_MODE.HIGH_WATERMARK
         and account.latestValues[id] <= (board.archiveValue or 0) then
         summary.skipped = summary.skipped + 1
-        account.syncedRevisions[id] = math.max(account.syncedRevisions[id], rev)
-        account.dirtyBoards[id] = nil
+        account.migrationBoards[id] = nil
+        if realDirty then
+          account.syncedRevisions[id] = math.max(account.syncedRevisions[id], rev)
+          account.dirtyBoards[id] = nil
+          summary.confirmed[id] = rev
+        end
         board.lastError = nil
         account.lastErrorByBoard[id] = nil
-        summary.confirmed[id] = rev
       elseif opts.allow_leave ~= true
         and (board.retryExhausted == true or nowSeconds < (board.nextWriteAt or 0)) then
         summary.hasPendingDirty = true
@@ -502,16 +525,20 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
             board.retryExhausted = false
             board.lastError = nil
             account.lastErrorByBoard[id] = nil
-            account.syncedRevisions[id] = math.max(account.syncedRevisions[id], rev)
-            if account.boardRevisions[id] <= account.syncedRevisions[id] then
-              account.dirtyBoards[id] = nil
+            account.migrationBoards[id] = nil
+            if realDirty then
+              account.syncedRevisions[id] = math.max(account.syncedRevisions[id], rev)
+              if account.boardRevisions[id] <= account.syncedRevisions[id] then
+                account.dirtyBoards[id] = nil
+              end
+              summary.confirmed[id] = rev
             end
             summary.succeeded = summary.succeeded + 1
-            summary.confirmed[id] = rev
             self.metrics.totalSucceeded = self.metrics.totalSucceeded + 1
           elseif status == "not_configured" then
             board.status = "skipped"
             board.configured = false
+            account.migrationBoards[id] = nil
             board.lastError = err
             summary.skipped = summary.skipped + 1
             summary.unconfigured = summary.unconfigured + 1
@@ -532,7 +559,8 @@ function SyncMethods:_flush_sync(account, nowSeconds, opts)
       end
     end
     local currentDirty = account.dirtyBoards[id] == true
-    if currentDirty and board.status ~= "skipped" then
+    local currentMigration = account.migrationBoards[id] == true
+    if (currentDirty or currentMigration) and board.status ~= "skipped" then
       summary.hasPendingDirty = true
     end
   end
@@ -663,6 +691,7 @@ function SyncMethods:enter(accountKey, historyStats, nowSeconds, opts)
     reset_boards(account)
     account.inFlight = false
     account.dirtyBoards = {}
+    account.migrationBoards = {}
     account.syncedRevisions = {
       [BOARD_IDS.MAX_BOUNTY] = 0,
       [BOARD_IDS.NET_KILLS] = 0,
@@ -673,7 +702,7 @@ function SyncMethods:enter(accountKey, historyStats, nowSeconds, opts)
       [BOARD_IDS.NET_KILLS] = 0,
       [BOARD_IDS.TOTAL_BOUNTY] = 0,
     }
-    account.latestRevision = 0
+    reset_latest(account)
   end
   merge_stats(account, historyStats)
   local hasUnloadedBoard = false
@@ -909,7 +938,7 @@ function SyncMethods:on_player_reenter(accountKey, latestHistoryStats, nowSecond
     [BOARD_IDS.NET_KILLS] = 0,
     [BOARD_IDS.TOTAL_BOUNTY] = 0,
   }
-  account.latestRevision = 0
+  reset_latest(account)
   merge_stats(account, latestHistoryStats)
   self:_load_boards(account, nowSeconds, account.token, {
     sync = true,

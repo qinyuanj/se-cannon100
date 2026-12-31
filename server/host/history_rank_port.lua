@@ -208,13 +208,17 @@ function PortMethods:spawn(fn)
     return false
   end
   local taskService = self:_service("Task")
-  if taskService == nil or type(taskService.Spawn) ~= "function" then
+  if taskService == nil or type(taskService.Spawn) ~= "function"
+    or type(taskService.Wait) ~= "function" then
     return false
   end
+  local waitFailed = false
   local ok, result = pcall(function()
     return taskService:Spawn(function()
-      if type(taskService.Wait) == "function" then
-        pcall(taskService.Wait, taskService, 0)
+      local waited = pcall(taskService.Wait, taskService, 0)
+      if not waited then
+        waitFailed = true
+        return
       end
       local ran, err = pcall(fn)
       if not ran then
@@ -222,7 +226,7 @@ function PortMethods:spawn(fn)
       end
     end)
   end)
-  if not ok or result == false then
+  if not ok or result == false or waitFailed then
     return false
   end
   return true

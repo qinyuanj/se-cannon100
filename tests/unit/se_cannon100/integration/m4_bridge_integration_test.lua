@@ -3462,7 +3462,9 @@ describe("server/main 与 server.host.runtime (M4-B1 关测开关与版本握手
     end
     assert.is_not_nil(historyReply)
     assert.is_true(sea_protocol.valid_message(historyReply, session))
-    assert.are.same({}, historyReply.entriesByBoard.max_bounty)
+    assert.are.same({
+      { rank = 1, rank_key = "1001", displayName = "alpha", value = 60 },
+    }, historyReply.entriesByBoard.max_bounty)
     assert.is_nil(historyReply.reason)
 
     remove_m4_player(state, state.player)

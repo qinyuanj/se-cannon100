@@ -63,10 +63,12 @@ function bridge.new(profiles, opts)
       boards = {},
       errors = {},
       ready = false,
+      namesPending = false,
       inFlight = false,
       nextRefreshAt = nil,
       seq = 0,
     },
+    pendingRequests = {},
   }, bridge)
   self.sync = sync.new({
     port = port,
@@ -214,6 +216,9 @@ function bridge:_on_confirmed(accountKey, entryId, confirmed, token)
   local runtime = self.runtime
   if runtime ~= nil and type(self.profiles.enqueue_write) == "function" then
     self.profiles:enqueue_write(runtime, params, function(store, fields, nowSeconds)
+      if not self:_is_current(accountKey, token) then
+        return { ok = false, reason = "stale_confirmation" }
+      end
       return store:apply_account_mutation(fields, nowSeconds)
     end, function(result, _valid)
       if result and result.ok then
@@ -377,11 +382,23 @@ function bridge:_maybe_refresh_rank(_runtime, now)
         self.rank.errors = ok and errors or {}
         self.rank.ready = true
         self.rank.inFlight = false
-        if ok and type(self.port.spawn) == "function" then
+        if ok then
           local namedBoards = self.rank.boards
-          self.port:spawn(function()
+          self.rank.namesPending = true
+          local namesScheduled = self.port:spawn(function()
             pcall(self._resolve_board_names, self, namedBoards)
+            if self.rank.seq == seq then
+              self.rank.namesPending = false
+              self:_flush_pending_requests()
+            end
           end)
+          if not namesScheduled then
+            self.rank.namesPending = false
+            self:_flush_pending_requests()
+          end
+        else
+          self.rank.namesPending = false
+          self:_flush_pending_requests()
         end
       end
     end)
@@ -394,7 +411,37 @@ function bridge:_maybe_refresh_rank(_runtime, now)
     self.rank.boards = empty
     self.rank.errors = {}
     self.rank.ready = true
+    self.rank.namesPending = false
     self.rank.inFlight = false
+    self:_flush_pending_requests()
+  end
+end
+
+function bridge:_send_history(runtime, current, request)
+  local boardId = sea.history_board(request.tabId)
+  local rows = nil
+  if self.rank.errors[boardId] == nil then
+    rows = copy_rows(self.rank.boards[boardId] or {})
+  end
+  local message = sea.build_history_sync(current, request, rows)
+  runtime:send_message(current.accountKey, message)
+end
+
+function bridge:_flush_pending_requests()
+  if not self.rank.ready or self.rank.namesPending then
+    return
+  end
+  local runtime = self.runtime
+  if runtime == nil then
+    return
+  end
+  local pending = self.pendingRequests
+  self.pendingRequests = {}
+  for accountKey, request in pairs(pending) do
+    local current = runtime.registry and runtime.registry.sessionsByAccount[accountKey] or nil
+    if current ~= nil and sea.valid_request(request, current) then
+      self:_send_history(runtime, current, request)
+    end
   end
 end
 
@@ -409,13 +456,14 @@ function bridge:request(runtime, session, request)
   if current == nil or not sea.valid_request(request, current) then
     return
   end
-  local boardId = sea.history_board(request.tabId)
-  local rows = nil
-  if self.rank.errors[boardId] == nil then
-    rows = copy_rows(self.rank.boards[boardId] or {})
+  if not self.rank.ready or self.rank.namesPending then
+    self.pendingRequests[current.accountKey] = request
+    if not self.rank.inFlight then
+      self:_maybe_refresh_rank(runtime, self:_now(runtime))
+    end
+    return
   end
-  local message = sea.build_history_sync(current, request, rows)
-  runtime:send_message(current.accountKey, message)
+  self:_send_history(runtime, current, request)
 end
 
 function bridge:prepare_leave(session)
@@ -428,6 +476,7 @@ function bridge:prepare_leave(session)
   end
   state.active = false
   self.players[session.accountKey] = nil
+  self.pendingRequests[session.accountKey] = nil
   self.onlineNames[state.playerId] = nil
   self.sync:invalidate_account(session.accountKey, session.entryId)
   local key = session.accountKey
@@ -460,6 +509,7 @@ function bridge:stop(runtime)
     self.runtime = runtime
   end
   local now = self:_now(runtime)
+  self.pendingRequests = {}
   for key, state in pairs(self.players) do
     local stats = self.profiles.store:get_committed_history(key, state.entryId)
     if stats ~= nil then

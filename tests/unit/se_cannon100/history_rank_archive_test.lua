@@ -5,6 +5,7 @@ local helpers = require("tests.support.m3_test_helpers")
 local history_bridge = require("server.host.history_rank_bridge")
 local sea_protocol = require("common.protocol.sea_protocol")
 local stats_view = require("client.rules.stats_panel_view")
+local runtime_fixture = require("tests.support.combat_runtime_fixture")
 
 describe("全服历史榜 Archive 口径与端口同构", function()
   it("三榜按约定存档名解析，net_kills 使用 +2^30 偏移编码并校验非负整数边界", function()
@@ -174,6 +175,24 @@ describe("全服历史榜 Archive 口径与端口同构", function()
     local status, reason = port:fetch_embed_rank("se_cannon100_hist_max_bounty", 100)
     assert.are.equal("unavailable", status)
     assert.are.equal("invalid_rank_rows", reason)
+
+    local spawnCalled, waitFailedExecuted = false, false
+    task = {
+      Spawn = function(_, fn)
+        spawnCalled = true
+        fn()
+      end,
+    }
+    assert.is_false(port:spawn(function() waitFailedExecuted = true end))
+    assert.is_false(spawnCalled)
+    assert.is_false(waitFailedExecuted)
+
+    task = {
+      Spawn = function(_, fn) fn() end,
+      Wait = function() error("wait_not_available") end,
+    }
+    assert.is_false(port:spawn(function() waitFailedExecuted = true end))
+    assert.is_false(waitFailedExecuted)
   end)
 end)
 
@@ -373,6 +392,26 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     assert.are.equal(120, port:peek_raw("p-legacy", "se_cannon100_hist_max_bounty"))
     assert.are.equal(340, port:peek_raw("p-legacy", "se_cannon100_hist_total_bounty"))
     assert.are.equal(1073741829, port:peek_raw("p-legacy", "se_cannon100_hist_net_kills"))
+  end)
+
+  it("旧主档净击杀为零的已同步玩家进房仍补建新榜记录", function()
+    local tasks = {}
+    local port = helpers.make_archive_port({ tasks = tasks })
+    local sync = history_sync.new({ port = port })
+    local oldStats = history_schema.new_history_stats({
+      revision = 7,
+      totalKills = 2,
+      totalDeaths = 2,
+      dirtyBoards = {},
+      boardRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
+      syncedRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
+    })
+    sync:enter("legacy-zero", oldStats, 100, {
+      entryId = "legacy-zero-entry", token = { entryId = "legacy-zero-entry" },
+      playerRef = "p-legacy-zero", staggerOffsetSeconds = 0,
+    })
+    port:run_tasks()
+    assert.are.equal(1073741824, port:peek_raw("p-legacy-zero", "se_cannon100_hist_net_kills"))
   end)
 
   it("单榜写失败后的退避不被同账号其他榜就绪绕过", function()
@@ -709,6 +748,93 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     assert.are.equal(calls + 3, #fixture.port.readCalls)
   end)
 
+  it("全局修订高于单榜脏修订时迁移写回不改写该榜确认修订且不会重复写净击杀", function()
+    local fixture = make_bridge_fixture({})
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 8,
+      totalKills = 5,
+      totalDeaths = 2,
+      maxBounty = 80,
+      totalBounty = 120,
+      dirtyBoards = { max_bounty = true },
+      boardRevisions = { max_bounty = 5, net_kills = 8, total_bounty = 8 },
+      syncedRevisions = { max_bounty = 0, net_kills = 8, total_bounty = 8 },
+    }))
+    fixture.set_now(200)
+    fixture.bridge:step(fixture.runtime, 200)
+    fixture:run_tasks()
+    local stats = fixture.store:get_committed_history("alpha", session.entryId)
+    assert.are.equal(5, stats.syncedRevisions.max_bounty)
+    assert.are.equal(5, stats.boardRevisions.max_bounty)
+    assert.is_nil(stats.dirtyBoards.max_bounty)
+    assert.is_true(stats.syncedRevisions.max_bounty <= stats.boardRevisions.max_bounty)
+    assert.is_true(stats.boardRevisions.max_bounty <= stats.revision)
+    local writes = #fixture.port.writeCalls
+    fixture.set_now(260)
+    fixture.bridge:step(fixture.runtime, 260)
+    fixture:run_tasks()
+    assert.are.equal(writes, #fixture.port.writeCalls)
+  end)
+
+  it("顶号后已排队的旧主档确认在执行前重验令牌，不清除新玩家的脏榜", function()
+    local fixture = make_bridge_fixture({})
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    local queued = {}
+    fixture.profiles.enqueue_write = function(_, _runtime, params, writeFn, onComplete)
+      queued[#queued + 1] = { params = params, writeFn = writeFn, onComplete = onComplete }
+      return { ok = true }
+    end
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 1, maxBounty = 55, dirtyBoards = { max_bounty = true }, boardRevisions = { max_bounty = 1 },
+    }))
+    fixture.set_now(200)
+    fixture.bridge:step(fixture.runtime, 200)
+    fixture:run_tasks()
+    assert.are.equal(1, #queued)
+
+    session.connectionEpoch = 2
+    fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
+      revision = 1, maxBounty = 88, dirtyBoards = { max_bounty = true }, boardRevisions = { max_bounty = 1 },
+    }))
+    local replacement = { UserId = "alpha", GetName = function() return "Alpha2" end }
+    fixture.runtime.playersByAccount.alpha = replacement
+    fixture.bridge:enter(session, fixture.runtime, replacement)
+    local result = queued[1].writeFn(fixture.store, queued[1].params, 201)
+    assert.is_false(result.ok)
+    local stats = fixture.store:get_committed_history("alpha", session.entryId)
+    assert.is_true(stats.dirtyBoards.max_bounty == true)
+    assert.are.equal(0, stats.syncedRevisions.max_bounty)
+  end)
+
+  it("首轮拉榜未完成时暂存客户端请求，榜单与昵称就绪后自动回推而不提前返回空榜", function()
+    local fixture = make_bridge_fixture({
+      fetchRows = {
+        se_cannon100_hist_max_bounty = {
+          { rank_key = "offline-1", score = 1234, ranking = 1 },
+        },
+      },
+      nameResults = { ["offline-1"] = "解析昵称" },
+    })
+    local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
+    fixture:run_tasks()
+    fixture.set_now(100)
+    fixture.bridge:step(fixture.runtime, 100)
+    local request = sea_protocol.build_stats_request(session, "r-pending", "history", "max_bounty")
+    fixture.bridge:request(fixture.runtime, session, request)
+    assert.are.equal(0, #fixture.runtime.sent)
+    fixture:run_tasks()
+    assert.are.equal(1, #fixture.runtime.sent)
+    local message = fixture.runtime.sent[1].message
+    assert.is_true(sea_protocol.valid_message(message, session))
+    assert.is_nil(message.reason)
+    assert.are.equal(1, #message.entriesByBoard.max_bounty)
+    assert.are.equal("offline-1", message.entriesByBoard.max_bounty[1].rank_key)
+    assert.are.equal("解析昵称", message.entriesByBoard.max_bounty[1].displayName)
+  end)
+
   it("主档确认失败后保留脏状态并在后续刷新窗口重试结清", function()
     local fixture = make_bridge_fixture({})
     local _, session = fixture:add_player("alpha", "entry-1", "Alpha")
@@ -759,5 +885,34 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     assert.is_function(finish)
     finish(300)
     assert.are.equal(88, fixture.port:peek_raw("player:alpha", "se_cannon100_hist_max_bounty"))
+  end)
+
+  it("离场前置结算失败时仍执行历史榜补写并保留首个失败回执", function()
+    local order = {}
+    local bus = runtime_fixture.start({
+      progression = {
+        revival = {
+          prepare_leave = function()
+            return function()
+              order[#order + 1] = "death"
+              return { reason = "death_write_failed" }
+            end
+          end,
+        },
+      },
+      history = {
+        enter = function() end,
+        prepare_leave = function()
+          return function()
+            order[#order + 1] = "history"
+          end
+        end,
+      },
+    })
+    local finish = bus.server:prepare_leave({ accountKey = "alpha", entryId = "entry-1" })
+    assert.is_function(finish)
+    local result = finish(10)
+    assert.are.same({ "death", "history" }, order)
+    assert.are.equal("death_write_failed", result.reason)
   end)
 end)
