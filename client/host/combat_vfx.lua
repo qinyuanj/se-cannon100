@@ -878,31 +878,72 @@ function combat_vfx.new(deps)
             elseif action.type == "impact" then
                 local hit = action.hit
                 local pos = hit.position or { x = 0, y = 0, z = 0 }
-                local shielded = false
                 local targetId = hit.targetVoyageId
                 local sourceVoyage = action.voyageId or hit.voyageId
                 if targetId == nil and sourceVoyage == nil then
                     sourceVoyage = instance.selfVoyageId
                 end
-                if targetId and (instance.shieldUntilById[targetId] or 0) > (instance.currentNow or 0) then
-                    shielded = true
-                end
-                if shielded then
-                    local visual = instance.shipVisuals[tostring(targetId)]
-                    if acquire_effect({
-                        group = "shield_ripple",
-                        voyageId = targetId,
-                        targetVoyageId = targetId,
-                        position = pos,
-                        hullKey = visual and visual.vfxHullKey or "ship_lv1",
-                        hullTier = visual and visual.hullTier or 1,
-                        scaleMultiplier = visual and visual.scaleMultiplier or 1,
-                    }) then
-                        instance.stats.shieldRipples = instance.stats.shieldRipples + 1
+                local surface = hit.surface
+                local legacy = surface == nil or (surface ~= "ship" and surface ~= "shield"
+                    and surface ~= "chest" and surface ~= "terrain" and surface ~= "gate"
+                    and surface ~= "water" and surface ~= "boundary")
+                if legacy then
+                    local shielded = targetId
+                        and (instance.shieldUntilById[targetId] or 0) > (instance.currentNow or 0)
+                    if shielded then
+                        local visual = instance.shipVisuals[tostring(targetId)]
+                        if acquire_effect({
+                            group = "shield_ripple",
+                            voyageId = targetId,
+                            targetVoyageId = targetId,
+                            position = pos,
+                            hullKey = visual and visual.vfxHullKey or "ship_lv1",
+                            hullTier = visual and visual.hullTier or 1,
+                            scaleMultiplier = visual and visual.scaleMultiplier or 1,
+                        }) then
+                            instance.stats.shieldRipples = instance.stats.shieldRipples + 1
+                        end
+                    elseif targetId ~= nil then
+                        acquire_effect({
+                            group = "hit_explosion",
+                            voyageId = sourceVoyage,
+                            targetVoyageId = targetId,
+                            position = pos,
+                            ammo = action.ammo,
+                            ammoId = action.ammoId,
+                            radius = action.radius,
+                        })
+                        instance.stats.impacts = instance.stats.impacts + 1
+                        play_sound("sfx_cannon_hit", 48)
+                    else
+                        if acquire_effect({
+                            group = "surface_hit",
+                            voyageId = sourceVoyage,
+                            position = pos,
+                            ammo = action.ammo,
+                            radius = action.radius or 1,
+                        }) then
+                            instance.stats.waterSplashes = instance.stats.waterSplashes + 1
+                        end
+                        play_sound("sfx_cannon_hit", 32)
                     end
-                elseif targetId ~= nil then
+                elseif surface == "ship" then
                     acquire_effect({
                         group = "hit_explosion",
+                        surface = "ship",
+                        voyageId = sourceVoyage,
+                        targetVoyageId = targetId,
+                        position = pos,
+                        ammo = action.ammo,
+                        ammoId = action.ammoId,
+                        radius = action.radius,
+                    })
+                    instance.stats.impacts = instance.stats.impacts + 1
+                    play_sound("sfx_cannon_hit", 48)
+                elseif surface == "chest" then
+                    acquire_effect({
+                        group = "hit_explosion",
+                        surface = "chest",
                         voyageId = sourceVoyage,
                         targetVoyageId = targetId,
                         position = pos,
@@ -911,10 +952,44 @@ function combat_vfx.new(deps)
                         radius = action.radius,
                     })
                     play_sound("sfx_cannon_hit", 48)
-                    instance.stats.impacts = instance.stats.impacts + 1
-                else
+                elseif surface == "terrain" then
+                    acquire_effect({
+                        group = "hit_explosion",
+                        surface = "terrain",
+                        voyageId = sourceVoyage,
+                        targetVoyageId = targetId,
+                        position = pos,
+                        radius = action.radius,
+                    })
+                elseif surface == "shield" then
+                    local shieldedId = hit.shieldedVoyageId
+                    local visual = shieldedId and instance.shipVisuals[tostring(shieldedId)]
+                    if acquire_effect({
+                        group = "shield_ripple",
+                        surface = "shield",
+                        voyageId = sourceVoyage,
+                        shieldedVoyageId = shieldedId,
+                        position = pos,
+                        hullKey = visual and visual.vfxHullKey or "ship_lv1",
+                        hullTier = visual and visual.hullTier or hit.hullTier or 1,
+                        scaleMultiplier = visual and visual.scaleMultiplier or hit.scaleMultiplier or 1,
+                        isSelf = tostring(sourceVoyage) == tostring(instance.selfVoyageId)
+                            or tostring(shieldedId) == tostring(instance.selfVoyageId),
+                    }) then
+                        instance.stats.shieldRipples = instance.stats.shieldRipples + 1
+                    end
+                elseif surface == "gate" then
+                    acquire_effect({
+                        group = "shield_ripple",
+                        surface = "gate",
+                        voyageId = sourceVoyage,
+                        position = pos,
+                        gateKey = hit.gateKey,
+                    })
+                elseif surface == "water" then
                     if acquire_effect({
                         group = "surface_hit",
+                        surface = "water",
                         voyageId = sourceVoyage,
                         position = pos,
                         ammo = action.ammo,

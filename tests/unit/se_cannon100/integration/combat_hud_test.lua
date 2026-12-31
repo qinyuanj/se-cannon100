@@ -924,7 +924,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     assert.are.equal(500, registry.get_session(bus.server.registry, "target").combat.hp)
     assert.are.equal(500, area[target.voyageId].hp)
     assert.are.equal(0, partial.stats.damageTexts)
-    assert.are.equal(1, partial.stats.waterSplashes)
+    assert.are.equal(0, partial.stats.waterSplashes)
     assert.are.equal(0, partial.stats.impacts)
 
     local beforeExpiry = 1.2
@@ -963,7 +963,7 @@ describe("M1-A7 战斗 HUD 与齐射宿主表现", function()
     local bar = find_scene_node(s.state, "hud_舰船血条")
     assert.are.equal("420 / 500", bar:FindFirstChild("label_生命").Text)
     for _, hit in ipairs(hits) do
-      local effect = hit.targetVoyageId and "^fx_hit_explosion" or "^fx_surface_hit"
+      local effect = "^fx_hit_explosion"
       local pos = hit.position
       local matches = 0
       for _, node in ipairs(s.world:GetDescendants()) do

@@ -42,7 +42,7 @@
 | 业务键 | 表现用途 | 主选官方 URI | 官方名称 | CSV 复核 | 备选与挂接要点 |
 | --- | --- | --- | --- | --- | --- |
 | `vfx_muzzle_flash` | 炮口火光 | `official://effect/2273` | 火光闪现 | `effectunit.csv#2273` | 备选 `2612`、`3985`；挂接齐射炮口点单次触发 |
-| `vfx_hit_explosion` | 命中爆炸 | `official://effect/1288` | 爆炸-烈焰 | `effectunit.csv#1288` | 备选 `1405`、`2270`；爆破弹按爆炸半径比例缩放 |
+| `vfx_hit_explosion` | 命中爆炸 | `official://effect/1405` | 火箭小爆炸 | `effectunit.csv#1405` | 备选 `2270`；纯火球默认 1405，可配置切换 2270 与校准系数，不静默回退 `1288`；非霰弹按爆炸半径次线性缩放并设硬封顶，霰弹固定紧凑值 |
 | `vfx_water_splash` | 水花溅射 | `official://effect/2638` | 水花-炸开 | `effectunit.csv#2638` | 备选 `498`、`3402`；落水未命中或沉船溅水触发 |
 | `vfx_torpedo_trail` | 鱼雷尾迹 | `official://effect/500` | 拖尾-小水滴 | `effectunit.csv#500` | 备选 `2508`、`2291`；挂接水下鱼雷尾部持续播放 |
 | `vfx_ship_wake` | 船体航迹 | `official://effect/2246` | 水面波动-小 | `effectunit.csv#2246` | 备选 `3556`、`2171`；挂接船尾水线，随航速显隐 |

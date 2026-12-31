@@ -359,15 +359,25 @@ function combat.valid_object(obj)
 end
 
 function combat.valid_hit(hit)
+  local isTable = type(hit) == "table"
+  local surface = isTable and hit.surface or nil
+  local validSurface = surface == nil or surface == "ship" or surface == "shield"
+    or surface == "chest" or surface == "terrain" or surface == "gate"
+    or surface == "boundary" or surface == "water"
+  local damageVictim = isTable and (hit.targetVoyageId ~= nil or hit.hp ~= nil or hit.deathId ~= nil)
   return only_fields(hit, {
     salvoId = true, voyageId = true, shotIndex = true, targetVoyageId = true, position = true,
-    radius = true, hp = true, deathId = true,
+    radius = true, hp = true, deathId = true, surface = true, shieldedVoyageId = true,
   }) and identifier(hit.salvoId) and identifier(hit.voyageId)
     and integer(hit.shotIndex) and hit.shotIndex > 0 and position(hit.position)
     and (hit.radius == nil or (finite(hit.radius) and hit.radius >= 0))
     and (hit.targetVoyageId == nil or identifier(hit.targetVoyageId))
     and (hit.hp == nil or (finite(hit.hp) and hit.hp >= 0))
     and (hit.deathId == nil or identifier(hit.deathId))
+    and validSurface
+    and (hit.shieldedVoyageId == nil or identifier(hit.shieldedVoyageId))
+    and (hit.shieldedVoyageId == nil or surface == "shield")
+    and (surface ~= "shield" or (hit.shieldedVoyageId ~= nil and not damageVictim))
 end
 
 function combat.build_versions(session, areaVersion)

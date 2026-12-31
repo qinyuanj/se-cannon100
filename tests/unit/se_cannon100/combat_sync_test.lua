@@ -375,6 +375,39 @@ describe("本人战斗同步", function()
     assert.are.same({}, client.area.objects)
   end)
 
+  it("护盾命中经协议保留 surface/shieldedVoyageId 并投递给受击舰观察者", function()
+    local area = require("server.rules.area_sync")
+    local combat = require("common.protocol.combat_protocol")
+    local field = area.new(10)
+    local protected = {
+      entryId = "protected-entry", voyageId = "protected-voyage", connectionEpoch = 1,
+      shipPosition = { x = 500, y = 0, z = 0 },
+    }
+    local stranger = {
+      entryId = "stranger-entry", voyageId = "stranger-voyage", connectionEpoch = 1,
+      shipPosition = { x = 600, y = 0, z = 0 },
+    }
+    assert.is_not_nil(area.refresh(field, protected, 1, combat.build_area_request(protected, "r1")))
+    assert.is_not_nil(area.refresh(field, stranger, 1, combat.build_area_request(stranger, "r2")))
+    local volley = salvo()
+    volley.inFlight = { 1 }
+    area.publish(field, volley)
+    local finished, hit = area.finish_shot(field, volley.id, 1, {
+      position = { x = 0, y = 0.5, z = 0 }, radius = 2,
+      surface = "shield", shieldedVoyageId = protected.voyageId,
+    })
+    assert.is_true(finished)
+    assert.are.equal("shield", hit.surface)
+    assert.are.equal(protected.voyageId, hit.shieldedVoyageId)
+    assert.is_nil(hit.targetVoyageId)
+    local delta = area.refresh(field, protected, 1.1, nil, { hit })
+    assert.is_not_nil(delta)
+    assert.are.equal(1, #delta.hits)
+    assert.are.equal("shield", delta.hits[1].surface)
+    assert.are.equal(protected.voyageId, delta.hits[1].shieldedVoyageId)
+    assert.is_nil(area.refresh(field, stranger, 1.1, nil, { hit }))
+  end)
+
   it("宝箱移除随同一增量公布胜者，附近可见，远处与重发不重复播报", function()
     local combat = require("common.protocol.combat_protocol")
     local area = require("server.rules.area_sync")
@@ -695,5 +728,53 @@ describe("本人战斗同步", function()
     sync.handle_server_message(client, old, 2)
     assert.is_true(sync.get_status_summary(client).awaitingSnapshot)
     assert.are.equal(current.requestId, sync.tick(client, 3).message.requestId)
+  end)
+
+  it("命中表面字段向后兼容，仅接纳合法表面与护盾组合", function()
+    local combat = require("common.protocol.combat_protocol")
+    local base = {
+      salvoId = "burst", voyageId = "winner", shotIndex = 1,
+      position = { x = 1, y = 0, z = 2 }, radius = 2,
+    }
+    assert.is_true(combat.valid_hit(base))
+    local function with(extra)
+      local hit = combat.copy(base)
+      for key, value in pairs(extra) do hit[key] = value end
+      return hit
+    end
+    for _, surface in ipairs({ "ship", "chest", "terrain", "gate", "boundary", "water" }) do
+      local hit = with({ surface = surface })
+      if surface == "ship" then hit.targetVoyageId, hit.hp = "victim", 350 end
+      assert.is_true(combat.valid_hit(hit), surface)
+    end
+    assert.is_true(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected",
+    })))
+    assert.is_true(combat.valid_hit(with({
+      surface = "ship", targetVoyageId = "victim", hp = 0, deathId = "victim:death",
+    })))
+    assert.is_false(combat.valid_hit(with({ surface = "island" })))
+    assert.is_false(combat.valid_hit(with({ surface = 3 })))
+    assert.is_false(combat.valid_hit(with({ shieldedVoyageId = "protected" })))
+    assert.is_false(combat.valid_hit(with({ surface = "ship", shieldedVoyageId = "protected" })))
+    assert.is_false(combat.valid_hit(with({ surface = "shield" })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", targetVoyageId = "victim",
+    })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", hp = 500,
+    })))
+    assert.is_false(combat.valid_hit(with({
+      surface = "shield", shieldedVoyageId = "protected", deathId = "victim:death",
+    })))
+    assert.is_false(combat.valid_hit(with({ surface = "ship", extra = true })))
+
+    local session = { entryId = "entry", voyageId = "winner", connectionEpoch = 1 }
+    local delta = combat.build_area_message(
+      session, 2, nil, {}, {}, { with({ surface = "shield", shieldedVoyageId = "protected" }) }
+    )
+    assert.is_true(combat.valid_area_message(delta))
+    delta.hits[1].shieldedVoyageId = nil
+    assert.is_false(combat.valid_area_message(delta))
   end)
 end)

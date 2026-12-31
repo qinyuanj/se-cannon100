@@ -481,6 +481,7 @@ function runtime.start(hooks, bootContextInput)
         local extra = combat.copy(hit)
         local victim = impact.victims[i]
         extra.targetVoyageId, extra.hp, extra.deathId = victim.targetVoyageId, victim.hp, victim.deathId
+        extra.surface, extra.shieldedVoyageId = "ship", nil
         pendingHits[#pendingHits + 1] = extra
       end
     end

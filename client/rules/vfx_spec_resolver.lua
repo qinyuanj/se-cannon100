@@ -1,6 +1,7 @@
 local migrated_manifest = require("common.assets.migrated_manifest")
 local official_catalog = require("common.assets.official_catalog")
 local ship_stats = require("common.domain.ship_stats")
+local scene_config = require("common.domain.scene_config")
 
 local vfx_spec_resolver = {}
 
@@ -33,6 +34,94 @@ vfx_spec_resolver.IDLE_LIMITS = {
 vfx_spec_resolver.MAX_ACTIVE = 96
 vfx_spec_resolver.REF_SPAN = 7.42
 vfx_spec_resolver.MERGE_WINDOW_SECONDS = 0.15
+
+local function copy_table(source)
+  local result = {}
+  for key, value in pairs(source or {}) do
+    result[key] = type(value) == "table" and copy_table(value) or value
+  end
+  return result
+end
+
+vfx_spec_resolver.EXPLOSION = {
+  uri = "official://effect/1405",
+  candidates = { "official://effect/1405", "official://effect/2270" },
+  base = 0.24,
+  gain = 0.11,
+  min = 0.30,
+  max = 0.48,
+  multiplier = 1.0,
+  grapeScale = 0.28,
+  crowdedPlayRate = 1.25,
+  crowdThreshold = 0.75,
+  terrainScale = 0.22,
+  gateScale = 0.95,
+  calibration = { base = 0.24, gain = 0.11, min = 0.30, max = 0.48, multiplier = 1.0 },
+}
+
+local function explosion_config(patch)
+  patch = patch or {}
+  local config = copy_table(vfx_spec_resolver.EXPLOSION)
+  local uri = patch.uri or patch.effectUri
+  if uri ~= nil then config.uri = uri end
+  local calibration = type(patch.calibration) == "table" and patch.calibration or {}
+  local function take(field, ...)
+    for _, key in ipairs({ ... }) do
+      if patch[key] ~= nil then
+        config[field] = patch[key]
+        return
+      end
+      if calibration[key] ~= nil then
+        config[field] = calibration[key]
+        return
+      end
+    end
+  end
+  take("base", "base", "baseScale", "baseline", "baseCoefficient")
+  take("gain", "gain", "radiusGain", "gainCoefficient")
+  take("min", "min", "minScale")
+  take("max", "max", "maxScale", "cap", "capScale")
+  take("multiplier", "multiplier", "calibrationScale", "scaleMultiplier")
+  take("grapeScale", "grapeScale", "grape")
+  take("crowdedPlayRate", "crowdedPlayRate", "playRateCrowded")
+  take("crowdThreshold", "crowdThreshold")
+  take("terrainScale", "terrainScale")
+  take("gateScale", "gateScale")
+  local allowed = false
+  for _, candidate in ipairs(config.candidates) do
+    if candidate == config.uri then
+      allowed = true
+      break
+    end
+  end
+  if not allowed then
+    error("unsupported explosion effect: " .. tostring(config.uri))
+  end
+  config.calibration = {
+    base = config.base, gain = config.gain, min = config.min, max = config.max,
+    multiplier = config.multiplier,
+  }
+  return config
+end
+
+vfx_spec_resolver.explosion_config = explosion_config
+
+function vfx_spec_resolver.configure_explosion(patch)
+  local config = explosion_config(patch)
+  for key, value in pairs(config) do
+    vfx_spec_resolver.EXPLOSION[key] = value
+  end
+  return vfx_spec_resolver.EXPLOSION
+end
+
+local SURFACE_ROUTE = {
+  ship = "hit_explosion",
+  chest = "hit_explosion",
+  terrain = "hit_explosion",
+  shield = "shield_ripple",
+  gate = "shield_ripple",
+  water = "surface_hit",
+}
 
 local PRIORITY_RANK = { P0 = 4, P1 = 3, P2 = 2, P3 = 1 }
 local DECAY = { P0 = 1.0, P1 = 1.0, P2 = 0.80, P3 = 0.65 }
@@ -135,7 +224,8 @@ local function uniform_spec(spec, scale)
   return spec
 end
 
-local function apply_geometry(spec, event, ctx, bounds, factor, anchor)
+local function apply_geometry(spec, event, ctx, bounds, factor, anchor, explosion)
+  explosion = explosion or vfx_spec_resolver.EXPLOSION
   local dy = event.pivotYOffset or ctx.pivotYOffset or ctx.dy or 0
   local world = position_of(event) or copy_vec3(0, 0, 0)
   local wlCenter, wlSize = bounds.waterlineCenter, bounds.waterlineSize
@@ -176,12 +266,26 @@ local function apply_geometry(spec, event, ctx, bounds, factor, anchor)
     spec.localOffset = copy_vec3(0, 6.0 + dy, 0)
     uniform_spec(spec, 2.0)
   elseif group == "shield_ripple" then
-    uniform_spec(spec,
-      clamp(1.95 * (span / vfx_spec_resolver.REF_SPAN), 1.50, 3.10))
+    if spec.surface == "gate" then
+      uniform_spec(spec, explosion.gateScale * spec.distanceFactor)
+    else
+      uniform_spec(spec,
+        clamp(1.95 * (span / vfx_spec_resolver.REF_SPAN), 1.50, 3.10))
+    end
   elseif group == "hit_explosion" then
     local radius = event.radius or 2.2
-    local amount = spec.ammo == "grape" and 0.28
-      or clamp(0.24 + 0.11 * math.sqrt(math.max(0, radius)), 0.30, 0.48)
+    local amount
+    if spec.surface == "terrain" then
+      amount = explosion.terrainScale
+    elseif spec.ammo == "grape" then
+      amount = explosion.grapeScale
+    else
+      local curve = clamp(
+        explosion.base + explosion.gain * math.sqrt(math.max(0, radius)),
+        explosion.min, explosion.max
+      )
+      amount = clamp(curve * (explosion.multiplier or 1), explosion.min, explosion.max)
+    end
     uniform_spec(spec, amount * spec.distanceFactor)
   elseif group == "surface_hit" then
     local radius = event.radius or (event.launch and 0.45 or 1.0)
@@ -199,8 +303,57 @@ local function apply_geometry(spec, event, ctx, bounds, factor, anchor)
   return spec
 end
 
-function vfx_spec_resolver.new()
+local function point_segment_distance_squared(px, pz, ax, az, bx, bz)
+  local dx, dz = bx - ax, bz - az
+  local lengthSquared = dx * dx + dz * dz
+  local ratio = 0
+  if lengthSquared > 0 then
+    ratio = clamp(((px - ax) * dx + (pz - az) * dz) / lengthSquared, 0, 1)
+  end
+  local qx, qz = ax + dx * ratio, az + dz * ratio
+  local ox, oz = px - qx, pz - qz
+  return ox * ox + oz * oz
+end
+
+local function gate_identity(event)
+  if event.gateKey ~= nil then return tostring(event.gateKey) end
+  local pos = position_of(event) or copy_vec3(0, 0, 0)
+  local scene = scene_config.get_scene()
+  local bestName, bestDistance
+  for _, gate in ipairs(scene.harbor and scene.harbor.gates or {}) do
+    local distance = point_segment_distance_squared(
+      pos.x or 0, pos.z or 0, gate.a.x, gate.a.z, gate.b.x, gate.b.z
+    )
+    if not bestDistance or distance < bestDistance then
+      bestName, bestDistance = gate.name, distance
+    end
+  end
+  if bestName and bestDistance and bestDistance <= 16.0 then
+    return bestName
+  end
+  return string.format("%d:%d", math.floor((pos.x or 0) / 4), math.floor((pos.z or 0) / 4))
+end
+
+local function explosion_options(options)
+  local patch = options and options.explosion
+  local hasTopLevel = options and (
+    options.explosionUri ~= nil or options.explosion_uri ~= nil or options.impactEffectUri ~= nil
+    or options.calibration ~= nil or options.explosionScale ~= nil
+  )
+  if not hasTopLevel then
+    return explosion_config(patch)
+  end
+  local combined = {}
+  for key, value in pairs(patch or {}) do combined[key] = value end
+  combined.uri = combined.uri or options.explosionUri or options.explosion_uri or options.impactEffectUri
+  if options.calibration ~= nil then combined.calibration = options.calibration end
+  if options.explosionScale ~= nil then combined.multiplier = options.explosionScale end
+  return explosion_config(combined)
+end
+
+function vfx_spec_resolver.new(settings)
   local instance = {
+    explosion = explosion_options(settings),
     entries = {},
     groupCounts = {},
     deathIds = {},
@@ -283,8 +436,19 @@ function vfx_spec_resolver.new()
   local function check_merge(spec, event, ownerKey, ctx, now)
     local group = spec.group
     local mergeKey
-    if group == "shield_ripple" or (group == "hit_explosion" and spec.ammo == "grape") then
-      mergeKey = group .. "|" .. tostring(event.targetVoyageId or event.shipId or ownerKey)
+    if group == "shield_ripple" then
+      if spec.surface == "gate" then
+        mergeKey = "shield_ripple|gate:" .. gate_identity(event)
+      else
+        mergeKey = "shield_ripple|" .. tostring(
+          event.shieldedVoyageId or event.targetVoyageId or event.shipId or ownerKey
+        )
+      end
+    elseif group == "hit_explosion" and spec.ammo == "grape"
+      and (spec.surface == "ship" or spec.surface == nil) then
+      mergeKey = group .. "|" .. tostring(
+        event.targetVoyageId or event.shieldedVoyageId or event.shipId or ownerKey
+      )
     elseif group == "surface_hit" then
       local pos = spec.worldPosition
       if event.isSelf == true or (ctx.selfVoyageId and tostring(ownerKey) == tostring(ctx.selfVoyageId)) then
@@ -300,9 +464,8 @@ function vfx_spec_resolver.new()
         return false
       end
       local gx = math.floor((pos.x or 0) / 4)
-      local gy = math.floor((pos.y or 0) / 4)
       local gz = math.floor((pos.z or 0) / 4)
-      mergeKey = string.format("surface:%d:%d:%d", gx, gy, gz)
+      mergeKey = string.format("surface:%d:%d", gx, gz)
     end
     if mergeKey then
       local last = instance.mergeAt[mergeKey]
@@ -329,21 +492,42 @@ function vfx_spec_resolver.new()
     ctx = ctx or {}
     local now = event.now or ctx.now or 0
     prune(now)
+    local surface = event.surface
+    if surface == "boundary" then return nil, "silent_surface" end
     local group = event.group or event.type
+    if surface ~= nil then
+      group = SURFACE_ROUTE[surface]
+      if not group then return nil, "invalid_surface" end
+    elseif group == "impact" then
+      return nil, "invalid_surface"
+    end
     local limit = vfx_spec_resolver.LIMITS[group]
     if not limit then return nil, "unknown_group" end
-    local ownerKey = tostring(owner_of(event, ctx))
-    local selfOwned = is_self(event, ctx, ownerKey)
+    local attackerKey = tostring(owner_of(event, ctx))
+    local shieldedId = surface == "shield" and (event.shieldedVoyageId or event.targetVoyageId) or nil
+    local ownerKey = shieldedId ~= nil and tostring(shieldedId) or attackerKey
+    local attackerSelf = is_self(event, ctx, attackerKey)
+    local targetSelf = ctx.selfVoyageId ~= nil and shieldedId ~= nil
+      and tostring(shieldedId) == tostring(ctx.selfVoyageId)
+    local selfOwned = attackerSelf or targetSelf
     local pos = position_of(event) or copy_vec3(0, 0, 0)
     local anchor = event.anchorPosition or ctx.observerPosition or copy_vec3(0, 0, 0)
     local distance = event.distance or (not selfOwned and distance_between(pos, anchor) or 0)
-    local priority = event.priority or classify_priority(group, distance, selfOwned, event)
+    local priority = event.priority
+    if not priority then
+      if attackerSelf and (surface == "water" or surface == "gate" or surface == "terrain") then
+        priority = "P1"
+      else
+        priority = classify_priority(group, distance, selfOwned, event)
+      end
+    end
     if not priority then
       instance.stats.rejected = instance.stats.rejected + 1
       return nil, "out_of_range"
     end
     local spec = {
       group = group,
+      surface = surface,
       isLooping = event.isLooping == true,
       priority = priority,
       rank = PRIORITY_RANK[priority],
@@ -353,7 +537,7 @@ function vfx_spec_resolver.new()
       ammo = event.ammo,
       ammoId = event.ammoId,
       side = event.side,
-      targetId = event.targetVoyageId or event.targetId,
+      targetId = shieldedId or event.targetVoyageId or event.targetId,
       deathId = event.deathId,
       playRate = 1,
       mute = false,
@@ -361,7 +545,7 @@ function vfx_spec_resolver.new()
       enableColor = false,
       color = nil,
     }
-    spec.effectUri = uri_for(group)
+    spec.effectUri = group == "hit_explosion" and instance.explosion.uri or uri_for(group)
     if not spec.effectUri then return nil, "missing_asset" end
     spec.bucketKey = spec.effectUri .. "|" .. (spec.isLooping and "loop" or "once")
     spec.distanceFactor = DECAY[priority]
@@ -369,13 +553,13 @@ function vfx_spec_resolver.new()
     local anchorMode = event.anchorMode or (group == "torpedo_trail" and "projectile_local"
       or (group == "rain" or group == "shield_aura" or group == "muzzle_cannon"
         or group == "ship_wake" or group == "status_loop") and "hull_local" or "world")
-    apply_geometry(spec, event, ctx, bounds, factor, anchorMode)
+    apply_geometry(spec, event, ctx, bounds, factor, anchorMode, instance.explosion)
 
-    if group == "hit_explosion" and spec.ammo == "grape" then
-      spec.playRate = 1
-    elseif group == "hit_explosion" then
+    if group == "hit_explosion" then
       local count = instance.groupCounts[group] or 0
-      if count / limit > 0.75 then spec.playRate = 1.25 end
+      if count / limit > instance.explosion.crowdThreshold then
+        spec.playRate = instance.explosion.crowdedPlayRate
+      end
     end
     spec.duration = event.duration
     if not spec.duration then
@@ -391,7 +575,8 @@ function vfx_spec_resolver.new()
 
     instance.serial = (instance.serial or 0) + 1
     local id = event.id or (group .. "|" .. ownerKey .. "|"
-      .. tostring(event.targetVoyageId or event.targetId or event.slot or "") .. "|" .. tostring(instance.serial))
+      .. tostring(shieldedId or event.targetVoyageId or event.targetId or event.slot or "")
+      .. "|" .. tostring(instance.serial))
     if event.deathId then
       if instance.deathIds[tostring(event.deathId)] then
         instance.stats.merged = instance.stats.merged + 1
@@ -500,7 +685,7 @@ function vfx_spec_resolver.new()
           pivotYOffset = options and options.pivotYOffset,
         }
         local bounds, factor = bounds_for(event, options or {})
-        apply_geometry(spec, event, options or {}, bounds, factor, spec.anchorMode)
+        apply_geometry(spec, event, options or {}, bounds, factor, spec.anchorMode, instance.explosion)
         updated[spec.group] = spec
       end
     end

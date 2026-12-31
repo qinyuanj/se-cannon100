@@ -133,6 +133,7 @@ function area.finish_shot(field, id, index, impact)
           salvoId = id, voyageId = salvo.voyageId, shotIndex = index,
           targetVoyageId = impact.targetVoyageId, position = combat.copy(impact.position), radius = impact.radius,
           hp = impact.hp, deathId = impact.deathId,
+          surface = impact.surface, shieldedVoyageId = impact.shieldedVoyageId,
         }
         if not combat.valid_hit(hit) then return false end
       end
@@ -177,6 +178,7 @@ local function visible_events(events, field, session, now)
   local relevant = {}
   for _, event in ipairs(events or {}) do
     if session.voyageId == event.voyageId or session.voyageId == event.targetVoyageId
+      or session.voyageId == event.shieldedVoyageId
       or nearby(session.shipPosition, event, field.distance, now) then
       relevant[#relevant + 1] = event
     end

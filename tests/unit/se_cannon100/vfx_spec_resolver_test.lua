@@ -403,4 +403,190 @@ describe("纯规则 EffectSpec 解析器", function()
     assert.is_true(snapshot.active <= 96)
     assert.is_true(snapshot.emergencyColdCreates >= 1 or snapshot.preempted >= 1)
   end)
+
+  it("七类表面各自唯一路由：ship/chest/terrain 走纯火球，shield/gate 走波纹，water 走水花，boundary 静默", function()
+    local ctx = observer()
+    local function resolve(surface, extra)
+      local event = {
+        group = "impact", surface = surface, voyageId = "self",
+        position = { x = 2, y = 1, z = 4 }, radius = 4, now = 100,
+      }
+      for key, value in pairs(extra or {}) do event[key] = value end
+      return resolver.new():resolve(event, ctx)
+    end
+    local ship = assert(resolve("ship", { targetVoyageId = "enemy", ammo = "solid" }))
+    assert.are.equal("hit_explosion", ship.group)
+    assert.are.equal("official://effect/1405", ship.effectUri)
+    assert.are.equal("official://effect/1405|once", ship.bucketKey)
+    assert.are.equal(0.75, ship.duration)
+    local chest = assert(resolve("chest"))
+    assert.are.equal("hit_explosion", chest.group)
+    assert.are.equal("official://effect/1405", chest.effectUri)
+    local terrain = assert(resolve("terrain"))
+    assert.are.equal("hit_explosion", terrain.group)
+    assert.are.equal("official://effect/1405", terrain.effectUri)
+    assert.is_near(0.22, terrain.scale.x, 1e-6)
+    local shield = assert(resolve("shield", {
+      shieldedVoyageId = "ally", targetVoyageId = nil,
+      hullKey = "skin_07", hullTier = 7, scaleMultiplier = 1.5,
+    }))
+    assert.are.equal("shield_ripple", shield.group)
+    assert.are.equal("official://effect/3290", shield.effectUri)
+    assert.are.equal("ally", shield.targetId)
+    assert.is_near(3.10, shield.scale.x, 1e-6)
+    assert.are.equal(0.50, shield.duration)
+    local gate = assert(resolve("gate", { targetVoyageId = nil }))
+    assert.are.equal("shield_ripple", gate.group)
+    assert.are.equal("official://effect/3290", gate.effectUri)
+    assert.is_near(0.95, gate.scale.x, 1e-6)
+    assert.are.equal(0.50, gate.duration)
+    local water = assert(resolve("water"))
+    assert.are.equal("surface_hit", water.group)
+    assert.are.equal("official://effect/2638", water.effectUri)
+    assert.is_near(0.64, water.scale.x, 1e-6)
+    local boundary, boundaryReason = resolve("boundary")
+    assert.is_nil(boundary)
+    assert.are.equal("silent_surface", boundaryReason)
+    for _, spec in ipairs({ ship, chest, terrain, shield, gate, water }) do
+      assert.are_not.equal("official://effect/1288", spec.effectUri)
+      assert.is_true(spec.bucketKey == spec.effectUri .. "|once")
+    end
+  end)
+
+  it("护盾波纹按受击船水线跨度快照缩放、同船 150ms 合并并剔除 75m 外目标", function()
+    local r = resolver.new()
+    local ctx = observer()
+    local function ripple(now, shielded, attacker, x)
+      return r:resolve({
+        surface = "shield", shieldedVoyageId = shielded, voyageId = attacker or "enemy",
+        position = { x = x or 20, y = 1, z = 0 }, radius = 1, now = now,
+        hullKey = "skin_07", hullTier = 7, scaleMultiplier = 1.5,
+      }, ctx)
+    end
+    local first = assert(ripple(100, "ally"))
+    assert.are.equal("P1", first.priority)
+    assert.is_near(3.10, first.scale.x, 1e-6)
+    local merged, reason = ripple(100.10, "ally")
+    assert.is_nil(merged)
+    assert.are.equal("merged", reason)
+    assert.is_truthy(ripple(100.16, "ally"))
+    assert.is_nil(ripple(101, "farAlly", "enemy", 80))
+    local smallCtx = observer()
+    smallCtx.selfVoyageId = "self"
+    local small = resolver.new():resolve({
+      surface = "shield", shieldedVoyageId = "small", voyageId = "enemy",
+      position = { x = 10, y = 1, z = 0 }, hullKey = "ship_lv1", hullTier = 1,
+      scaleMultiplier = 1, now = 100,
+    }, smallCtx)
+    assert.is_truthy(small)
+    local bounds = require("common.assets.migrated_manifest").resolve_vfx_bounds("ship_lv1", {
+      scaleMultiplier = 1, hullSize = require("common.domain.ship_stats").hull(1, 0).size,
+    })
+    local span = math.max(bounds.waterlineSize.x, bounds.waterlineSize.z)
+    local expected = math.max(1.50, math.min(3.10, 1.95 * span / resolver.REF_SPAN))
+    assert.is_near(expected, small.scale.x, 1e-6)
+  end)
+
+  it("本船同轮 18 发落水在 150ms 内最多 3 簇，他船落水 4m 网格去重且 60m 外剔除", function()
+    local r = resolver.new()
+    local ctx = observer()
+    local accepted = 0
+    for index = 1, 18 do
+      local spec, reason = r:resolve({
+        surface = "water", voyageId = "self", position = { x = index * 0.5, y = 0, z = 3 },
+        radius = 1, now = 100,
+      }, ctx)
+      if spec then
+        accepted = accepted + 1
+        assert.are.equal("surface_hit", spec.group)
+      else
+        assert.are.equal("merged", reason)
+      end
+    end
+    assert.are.equal(3, accepted)
+    local other = assert(r:resolve({
+      surface = "water", voyageId = "enemy", position = { x = 50, y = 0, z = 3 },
+      radius = 1, now = 100,
+    }, ctx))
+    assert.are.equal("P3", other.priority)
+    assert.is_nil(r:resolve({
+      surface = "water", voyageId = "enemy", position = { x = 50.5, y = 0, z = 3.5 },
+      radius = 1, now = 100.1,
+    }, ctx))
+    assert.is_nil(r:resolve({
+      surface = "water", voyageId = "enemy", position = { x = 61, y = 0, z = 3 },
+      radius = 1, now = 100.2,
+    }, ctx))
+  end)
+
+  it("纯火球默认 1405，保留 2270 与校准系数配置口，非霰弹严格单调且硬封顶", function()
+    local ctx = observer()
+    local function solid(radius, instance)
+      return assert((instance or resolver.new()):resolve({
+        surface = "ship", voyageId = "self", targetVoyageId = "t" .. tostring(radius),
+        position = { x = 0, y = 1, z = 4 }, radius = radius, ammo = "solid", now = 100,
+      }, ctx))
+    end
+    local small = solid(1)
+    local medium = solid(4)
+    local large = solid(9)
+    local huge = solid(25)
+    assert.is_near(0.35, small.scale.x, 1e-6)
+    assert.is_near(0.46, medium.scale.x, 1e-6)
+    assert.is_near(0.48, large.scale.x, 1e-6)
+    assert.is_near(0.48, huge.scale.x, 1e-6)
+    assert.is_true(small.scale.x < medium.scale.x and medium.scale.x < large.scale.x)
+    assert.is_true(huge.scale.x <= 0.48 + 1e-9)
+    assert.are.equal("official://effect/1405", large.effectUri)
+    assert.are.equal("official://effect/1405", resolver.EXPLOSION.uri)
+    local tunedConfig = resolver.explosion_config({
+      uri = "official://effect/2270", base = 0.30, gain = 0.05, max = 0.50,
+    })
+    assert.are.equal("official://effect/2270", tunedConfig.uri)
+    local tuned = solid(4, resolver.new({ explosion = { uri = "official://effect/2270", base = 0.30, gain = 0.05, max = 0.50 } }))
+    assert.are.equal("official://effect/2270", tuned.effectUri)
+    assert.are.equal("official://effect/2270|once", tuned.bucketKey)
+    assert.is_near(0.40, tuned.scale.x, 1e-6)
+    assert.has_error(function()
+      resolver.explosion_config({ uri = "official://effect/1288" })
+    end)
+  end)
+
+  it("grape 霰弹固定 0.28 紧凑值、同船 150ms 最多 1 主爆且拥挤桶加速 PlayRate", function()
+    local r = resolver.new()
+    local ctx = observer()
+    local function shot(ammo, target, now, radius)
+      return r:resolve({
+        surface = "ship", voyageId = "self", targetVoyageId = target,
+        position = { x = 0, y = 1, z = 4 }, radius = radius or 9, ammo = ammo, now = now,
+      }, ctx)
+    end
+    local solid = assert(shot("solid", "a", 100))
+    local grape = assert(shot("grape", "b", 100))
+    assert.is_near(0.28, grape.scale.x, 1e-6)
+    assert.is_true(grape.scale.x <= solid.scale.x)
+    assert.are.equal(1, grape.playRate)
+    local chestGrape = assert(r:resolve({
+      surface = "chest", voyageId = "self", position = { x = 0, y = 1, z = 4 },
+      radius = 9, ammo = "grape", now = 100,
+    }, ctx))
+    assert.is_near(0.28, chestGrape.scale.x, 1e-6)
+    local second, reason = shot("grape", "b", 100.05)
+    assert.is_nil(second)
+    assert.are.equal("merged", reason)
+    assert.is_truthy(shot("grape", "b", 100.2))
+    ctx.now = 101
+    local crowded = resolver.new()
+    local function crowdShot(index, ammo)
+      return crowded:resolve({
+        surface = "ship", voyageId = "self", targetVoyageId = "target" .. index,
+        position = { x = 0, y = 1, z = 4 }, radius = 4, ammo = ammo, now = 101,
+      }, ctx)
+    end
+    for index = 1, 14 do assert.is_truthy(crowdShot(index, "solid")) end
+    local accelerated = assert(crowdShot(15, "solid"))
+    assert.are.equal(1.25, accelerated.playRate)
+    local acceleratedGrape = assert(crowdShot(16, "grape"))
+    assert.are.equal(1.25, acceleratedGrape.playRate)
+  end)
 end)
