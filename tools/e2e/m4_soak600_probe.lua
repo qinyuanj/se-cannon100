@@ -358,6 +358,57 @@ function plan.duel_route(slot, target)
   return { { x = target.x, z = target.z } }
 end
 
+function plan.duel_depart_route(slot, harborId, target)
+  if type(target) ~= "table" or type(slot) ~= "table" then return {} end
+  if harborId == slot.harborId then
+    local routes = { slot.gate, slot.gateExit }
+    for _, point in ipairs(plan.duel_route(slot, target)) do routes[#routes + 1] = point end
+    return routes
+  end
+  local info = harborInfo[harborId]
+  if not info then return {} end
+  local bestGate, bestScore
+  for _, gate in ipairs(info.inner) do
+    local exitPt = gate_exit(gate)
+    local dx, dz = target.x - exitPt.x, target.z - exitPt.z
+    local score = dx * dx + dz * dz
+    if not bestScore or score < bestScore then
+      bestGate, bestScore = gate, score
+    end
+  end
+  if not bestGate then return {} end
+  local exitPt = gate_exit(bestGate)
+  local routes = {
+    { x = bestGate.x, z = bestGate.z },
+    { x = exitPt.x, z = exitPt.z },
+  }
+  if harborId == "harbor_south" then
+    routes[#routes + 1] = { x = 240, z = -24 }
+  end
+  routes[#routes + 1] = { x = target.x, z = target.z }
+  return routes
+end
+
+function plan.duel_stations_ready(ace, victim)
+  if type(ace) ~= "table" or type(victim) ~= "table" then return false end
+  if ace.dead or ace.deathId or victim.dead or victim.deathId then return false end
+  if ace.godlikeTransit or ace.godlikeTransitDone or victim.godlikeTransit then return false end
+  return ace.arrived == true and victim.arrived == true
+    and ace.targetKey == "duel:ace" and victim.targetKey == "duel:victim"
+end
+
+function plan.duel_isolation_accounts(boats, aceKey, victimKey)
+  local keys = {}
+  for _, boat in ipairs(boats or {}) do
+    if type(boat) == "table" and boat.key ~= nil and boat.key ~= aceKey and boat.key ~= victimKey
+      and not boat.reserve and boat.harborId == "harbor_east" then
+      keys[#keys + 1] = boat.key
+    end
+  end
+  table.sort(keys, function(first, second) return tostring(first) < tostring(second) end)
+  return keys
+end
+
 function plan.hunt_target(sceneArg, ship, pose, candidates, selfKey, at)
   if not (sceneArg and ship and pose and pose.position and candidates) then return nil end
   local now = tonumber(at) or 0
@@ -550,9 +601,9 @@ function plan.ensure_route(boat, position, at, phaseIdx)
       local desiredKey = "duel_out:" .. tostring(slot.key)
       if boat.targetKey == desiredKey and boat.routes then return end
       boat.targetKey = desiredKey
-      local afterExit = plan.duel_route(slot, target)
-      boat.routes = { slot.gate, slot.gateExit }
-      for _, point in ipairs(afterExit) do boat.routes[#boat.routes + 1] = point end
+      local currentInfo = harbor_of(position)
+      local currentHarborId = currentInfo and currentInfo.harbor.id or slot.harborId
+      boat.routes = plan.duel_depart_route(slot, currentHarborId, target)
       boat.wp = 1
       boat.arrived = false
       boat.meleeMoving = false
@@ -1400,6 +1451,65 @@ local function set_duel_auto_aim(session, enabled, at, tag)
   return true, "ok"
 end
 
+local function restore_duel_aim(duel, at, tag)
+  if not duel then return true end
+  local restored = true
+  if duel.aimDisabled and duel.victim then
+    local session = reg.sessionsByAccount[duel.victim.key]
+    if session then
+      local ok, reason = set_duel_auto_aim(session, true, at, tag or "on")
+      if ok then duel.aimDisabled = false
+      else
+        duel.reason = "aim_on_" .. tostring(reason)
+        restored = false
+      end
+    else
+      duel.aimDisabled = false
+    end
+  end
+  if duel.isolated then
+    local keys = {}
+    for key in pairs(duel.isolated) do keys[#keys + 1] = key end
+    table.sort(keys, function(first, second) return tostring(first) < tostring(second) end)
+    for _, key in ipairs(keys) do
+      local session = reg.sessionsByAccount[key]
+      if session then
+        local ok, reason = set_duel_auto_aim(session, true, at, "iso_on")
+        if ok then
+          duel.isolated[key] = nil
+        else
+          duel.reason = "iso_on_" .. tostring(reason)
+          restored = false
+        end
+      else
+        duel.isolated[key] = nil
+      end
+    end
+  end
+  return restored
+end
+
+local function isolate_duel_attackers(duel, at)
+  if not duel or not duel.ace or not duel.victim then return 0 end
+  duel.isolated = duel.isolated or {}
+  local count = 0
+  for _, key in ipairs(plan.duel_isolation_accounts(batch.mainBoats, duel.ace.key, duel.victim.key)) do
+    if not duel.isolated[key] then
+      local session = reg.sessionsByAccount[key]
+      if session and session.entitlements and session.entitlements.autoAimEnabled then
+        local ok, reason = set_duel_auto_aim(session, false, at, "iso_off")
+        if ok then
+          duel.isolated[key] = true
+          count = count + 1
+        else
+          duel.reason = "iso_off_" .. tostring(reason)
+        end
+      end
+    end
+  end
+  return count
+end
+
 local function pick_duel_pair()
   local candidates = {}
   for _, boat in ipairs(batch.mainBoats) do
@@ -1442,16 +1552,24 @@ local function update_godlike_duel(at)
     local aceEntry, victimEntry = perBot[ace.key], perBot[victim.key]
     if at - started >= GODLIKE_DUEL.MIN_ELAPSED
       and (aceEntry and (aceEntry.fires or 0) >= 1)
-      and (victimEntry and (victimEntry.fires or 0) >= 1) then
+      and (victimEntry and (victimEntry.fires or 0) >= 1)
+      and plan.duel_stations_ready(ace, victim) then
+      local aceSession = reg.sessionsByAccount[ace.key]
       local victimSession = reg.sessionsByAccount[victim.key]
-      if not victimSession then return end
+      if not aceSession or not victimSession then return end
+      if fleetGeometry.in_harbor(scene, aceSession.shipPosition)
+        or fleetGeometry.in_harbor(scene, victimSession.shipPosition) then
+        return
+      end
       local ok, reason = set_duel_auto_aim(victimSession, false, at, "off")
       if ok then
         duel.aimDisabled = true
         duel.state = "running"
         duel.reason = "running"
-        print(string.format("M4_SOAK DUEL start run=%s ace=%s victim=%s elapsed=%.3f",
-          runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), duelElapsed))
+        local isolated = isolate_duel_attackers(duel, at)
+        duel.isolatedCount = isolated
+        print(string.format("M4_SOAK DUEL start run=%s ace=%s victim=%s isolated=%d elapsed=%.3f",
+          runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), isolated, duelElapsed))
       else
         duel.reason = "aim_off_" .. tostring(reason)
       end
@@ -1459,12 +1577,7 @@ local function update_godlike_duel(at)
     return
   end
   if duel.state == "running" and ace.godlikeTransitDone then
-    local victimSession = reg.sessionsByAccount[victim.key]
-    if victimSession and duel.aimDisabled then
-      local ok, reason = set_duel_auto_aim(victimSession, true, at, "on")
-      if ok then duel.aimDisabled = false
-      else duel.reason = "aim_on_" .. tostring(reason) end
-    end
+    if not restore_duel_aim(duel, at, "on") then return end
     ace.duelRole = nil
     victim.duelRole = nil
     if ace.routes then ace.targetKey, ace.routes, ace.arrived = nil, nil, false end
@@ -2077,6 +2190,7 @@ end
 local function finish_window(at, eval)
   finalEval = eval
   batch.phase = "completed"
+  restore_duel_aim(batch.duel, at, "on")
   local missingFire = #eval.missingFireSegments
   local missingHit = #eval.missingHitSegments
   local inactive = #eval.inactiveBotIds
@@ -2769,6 +2883,7 @@ end
 function probe.stop()
   if batch and not stopped then
     stopped = now()
+    pcall(restore_duel_aim, batch.duel, stopped, "on")
     if not finalEval and soak then
       local eval = soak:evaluate(stopped)
       if eval.ok then finalEval = eval end

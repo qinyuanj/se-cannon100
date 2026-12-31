@@ -1024,4 +1024,65 @@ describe("tools/e2e/m4_soak600_probe", function()
       from = point
     end
   end)
+
+  it("十杀对局仅在双方到达远海射位后开打，并隔离东港其它攻击者", function()
+    local planner = loadProbe()
+    local ace = { key = "bot_ace", arrived = false, targetKey = "duel:ace", harborId = "harbor_east" }
+    local victim = { key = "bot_victim", arrived = true, targetKey = "duel:victim", harborId = "harbor_east" }
+    assert.is_false(planner.duel_stations_ready(ace, victim))
+    ace.arrived = true
+    assert.is_true(planner.duel_stations_ready(ace, victim))
+    victim.dead = true
+    assert.is_false(planner.duel_stations_ready(ace, victim))
+    victim.dead = nil
+    victim.targetKey = "park:harbor_east:1:02"
+    assert.is_false(planner.duel_stations_ready(ace, victim))
+    local boats = {
+      ace, victim,
+      { key = "bot_001", harborId = "harbor_east" },
+      { key = "bot_002", harborId = "harbor_west" },
+      { key = "bot_r01", harborId = "harbor_east", reserve = true },
+      { key = "bot_003", harborId = "harbor_east" },
+    }
+    local isolated = planner.duel_isolation_accounts(boats, ace.key, victim.key)
+    assert.are.equal(2, #isolated)
+    assert.are.equal("bot_001", isolated[1])
+    assert.are.equal("bot_003", isolated[2])
+  end)
+
+  it("十杀对局复活在任意港口均从当前港内侧闸门出港并直达射位", function()
+    local planner = loadProbe()
+    local scene = seaMap.get_scene()
+    local obstacles = seaObstaclesModule.build(scene)
+    local layout = planner.new_layout()
+    local slot
+    for _, candidate in ipairs(layout.harbor_east.free) do
+      if candidate.gateIndex == 1 and candidate.park.z == 6 then slot = candidate break end
+    end
+    assert.is_not_nil(slot)
+    local target = planner.GODLIKE_DUEL_VICTIM
+    for _, harborId in ipairs(HARBOR_IDS) do
+      local routes = planner.duel_depart_route(slot, harborId, target)
+      assert.is_true(#routes >= 3)
+      assert.are.equal(target.x, routes[#routes].x)
+      assert.are.equal(target.z, routes[#routes].z)
+      local exitPt = routes[2]
+      assert.is_false(geometry.in_harbor(scene, { x = exitPt.x, y = 0, z = exitPt.z }),
+        harborId .. "_exit_inside")
+      local from = exitPt
+      for index = 3, #routes do
+        local to = routes[index]
+        for step = 0, 200 do
+          local ratio = step / 200
+          local x = from.x + (to.x - from.x) * ratio
+          local z = from.z + (to.z - from.z) * ratio
+          assert.is_false(geometry.in_harbor(scene, { x = x, y = 0, z = z }),
+            harborId .. "_crosses_harbor@" .. tostring(ratio))
+          assert.is_false(seaObstaclesModule.in_any_island(obstacles, { x = x, z = z }, 3.0),
+            harborId .. "_crosses_island@" .. tostring(ratio))
+        end
+        from = to
+      end
+    end
+  end)
 end)
