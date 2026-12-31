@@ -2,19 +2,24 @@ name: test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
+  workflow_dispatch:
+  schedule:
+    - cron: '43 18 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci-full') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fast-gate:
+    if: &regular github.event.action != 'labeled' || github.event.label.name == 'ci-full'
     name: L0+L1 静态契约与纯规则
     runs-on: windows-latest
     timeout-minutes: 10
@@ -33,7 +38,7 @@ jobs:
 
   l2-integration:
     name: L2 离线宿主集成与守卫
-    needs: [fast-gate]
+    if: *regular
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -51,7 +56,7 @@ jobs:
 
   l2-5-formal:
     name: L2.5 形式化模型
-    needs: [fast-gate]
+    if: &full (github.event.action != 'labeled' || github.event.label.name == 'ci-full') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -75,7 +80,7 @@ jobs:
 
   l3-slow:
     name: L3 重型离线矩阵与传输
-    needs: [fast-gate]
+    if: *full
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
