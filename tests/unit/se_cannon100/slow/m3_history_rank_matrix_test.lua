@@ -1,5 +1,5 @@
 -- M3-B2 240 种净击杀乱序重放离线矩阵：
--- 组 A（120 组）：空存档起步下 5 个净击杀修订乱序提交主档快照，只按修订号接收更新值，终态写回偏移编码。
+-- 组 A（120 组）：空存档起步下 5 个净击杀修订乱序提交主档快照，只按修订号接收更新值，终态写回实际净击杀。
 -- 组 B（120 组）：已有 +5 存档起步下 5 个修订乱序提交、旧服滞后高分快照拦截、瞬态写失败重试与终态复放。
 local history_schema = require("common.domain.history_rank_schema")
 local history_sync = require("server.rules.history_rank_sync")

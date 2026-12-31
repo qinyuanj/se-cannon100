@@ -22,9 +22,9 @@ describe("M3 历史三榜 Schema 与主档统计规则", function()
     assert.is_false(totalBounty.allowNegative)
     assert.is_false(totalBounty.grantsRealtimeTitle)
 
-    assert.are.equal("se_cannon100_hist_max_bounty", maxBounty.archiveName)
-    assert.are.equal("se_cannon100_hist_net_kills", netKills.archiveName)
-    assert.are.equal("se_cannon100_hist_total_bounty", totalBounty.archiveName)
+    assert.are.equal("max_bounty", maxBounty.archiveName)
+    assert.are.equal("net_kills", netKills.archiveName)
+    assert.are.equal("total_bounty", totalBounty.archiveName)
     assert.is_nil(maxBounty.storeName)
     for _, spec in ipairs({ maxBounty, netKills, totalBounty }) do
       assert.is_truthy(spec.archiveName:match("^[%w_]+$"))
@@ -32,7 +32,7 @@ describe("M3 历史三榜 Schema 与主档统计规则", function()
     end
   end)
 
-  it("按榜校验业务值边界，亿级净击杀用偏移量编码为自定义存档非负整数", function()
+  it("按榜校验业务值边界，亿级净击杀以有符号整数原值写入", function()
     assert.is_true(history_schema.validate_board_value("max_bounty", 0))
     assert.is_true(history_schema.validate_board_value("max_bounty", history_schema.MAX_ARCHIVE_VALUE))
     assert.is_false(history_schema.validate_board_value("max_bounty", -1))
@@ -45,19 +45,15 @@ describe("M3 历史三榜 Schema 与主档统计规则", function()
     assert.is_true(history_schema.validate_board_value("net_kills", 0))
     assert.is_true(history_schema.validate_board_value("net_kills", 15))
     assert.is_true(history_schema.validate_board_value("net_kills", -42))
-    assert.is_true(history_schema.validate_board_value("net_kills", -history_schema.NET_KILLS_OFFSET))
-    assert.is_true(history_schema.validate_board_value("net_kills", history_schema.NET_KILLS_OFFSET - 1))
-    assert.is_false(history_schema.validate_board_value("net_kills", -history_schema.NET_KILLS_OFFSET - 1))
-    assert.is_false(history_schema.validate_board_value("net_kills", history_schema.NET_KILLS_OFFSET))
+    assert.is_true(history_schema.validate_board_value("net_kills", -1073741824))
+    assert.is_true(history_schema.validate_board_value("net_kills", 1073741823))
+    assert.is_false(history_schema.validate_board_value("net_kills", -1073741825))
+    assert.is_false(history_schema.validate_board_value("net_kills", 1073741824))
     assert.is_false(history_schema.validate_board_value("net_kills", -1.5))
-
-    assert.are.equal(0, history_schema.encode_board_value("net_kills", -history_schema.NET_KILLS_OFFSET))
-    assert.are.equal(history_schema.NET_KILLS_OFFSET, history_schema.encode_board_value("net_kills", 0))
-    assert.are.equal(history_schema.MAX_ARCHIVE_VALUE, history_schema.encode_board_value(
-      "net_kills",
-      history_schema.NET_KILLS_OFFSET - 1
-    ))
-    assert.is_nil(history_schema.encode_board_value("net_kills", history_schema.NET_KILLS_OFFSET))
+    assert.are.equal(-100000000, history_schema.encode_board_value("net_kills", -100000000))
+    assert.are.equal(0, history_schema.encode_board_value("net_kills", 0))
+    assert.are.equal(100000000, history_schema.encode_board_value("net_kills", 100000000))
+    assert.is_nil(history_schema.encode_board_value("net_kills", 1073741824))
     assert.are.equal(-42, history_schema.decode_board_value(
       "net_kills",
       history_schema.encode_board_value("net_kills", -42)
@@ -128,63 +124,9 @@ describe("M3 历史三榜 Schema 与主档统计规则", function()
     assert.are.equal(-3, stats.netKills)
   end)
 
-  it("贡献榜口径未核实前默认展示历史最大赏格，保留待核实状态与原始统计；核实后切换贡献榜", function()
-    local maxEntries = {
-      { rank_key = "p1", value = 12100 },
-      { rank_key = "p2", value = 5500 },
-    }
-    local rawContrib = {
-      { rank_key = "p2", score = 999, ranking = 1 },
-    }
-    local rawStats = history_schema.new_history_stats({
-      revision = 9,
-      totalKills = 12,
-      totalDeaths = 4,
-      maxBounty = 12100,
-      totalBounty = 20000,
-    })
-
-    local defaultView = history_schema.resolve_default_history_view({
-      maxBountyEntries = maxEntries,
-      contributionEntries = rawContrib,
-      rawStats = rawStats,
-    })
-    assert.are.equal(history_schema.CONTRIBUTION_BOARD_ID, defaultView.requestedBoardId)
-    assert.are.equal(history_schema.BOARD_IDS.MAX_BOUNTY, defaultView.activeBoardId)
-    assert.is_true(defaultView.fallbackApplied)
-    assert.are.equal(history_schema.CONTRIBUTION_STATUS.PENDING_VERIFICATION, defaultView.contributionStatus)
-    assert.is_true(defaultView.pendingVerification)
-    assert.is_false(defaultView.grantsRealtimeTitle)
-    assert.are.equal(600, defaultView.embedRankMaxDelaySeconds)
-    assert.are.same(maxEntries, defaultView.entries)
-    assert.are.same(rawContrib, defaultView.rawContributionEntries)
-    assert.are.equal(12100, defaultView.rawStats.maxBounty)
-    assert.are.equal(8, defaultView.rawStats.netKills)
-
-    local verifiedView = history_schema.resolve_default_history_view({
-      requestedBoardId = history_schema.CONTRIBUTION_BOARD_ID,
-      contributionStatus = history_schema.CONTRIBUTION_STATUS.VERIFIED,
-      maxBountyEntries = maxEntries,
-      contributionEntries = rawContrib,
-      rawStats = rawStats,
-    })
-    assert.are.equal(history_schema.CONTRIBUTION_BOARD_ID, verifiedView.activeBoardId)
-    assert.is_false(verifiedView.fallbackApplied)
-    assert.are.equal(history_schema.CONTRIBUTION_STATUS.VERIFIED, verifiedView.contributionStatus)
-    assert.is_false(verifiedView.pendingVerification)
-    assert.are.same(rawContrib, verifiedView.entries)
-
-    local netView = history_schema.resolve_default_history_view({
-      requestedBoardId = history_schema.BOARD_IDS.NET_KILLS,
-      entriesByBoard = {
-        net_kills = { { rank_key = "p1", value = -2 } },
-      },
-      rawStats = rawStats,
-    })
-    assert.are.equal(history_schema.BOARD_IDS.NET_KILLS, netView.activeBoardId)
-    assert.is_false(netView.fallbackApplied)
-    assert.is_true(netView.pendingVerification)
-    assert.are.same({ { rank_key = "p1", value = -2 } }, netView.entries)
+  it("历史榜只接受三项已配置的榜单标识", function()
+    assert.is_false(history_schema.is_valid_board_id("contribution"))
+    assert.are.equal(600, history_schema.EMBED_RANK_MAX_DELAY_SECONDS)
   end)
 end)
 
@@ -221,9 +163,9 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     assert.are.equal(3, flushRes.attempted)
     assert.are.equal(3, flushRes.succeeded)
     assert.are.equal(3, #port.writeCalls)
-    assert.are.equal(10000, port:peek_raw("p_merge", "se_cannon100_hist_max_bounty"))
-    assert.are.equal(5000, port:peek_raw("p_merge", "se_cannon100_hist_total_bounty"))
-    assert.are.equal(1073741834, port:peek_raw("p_merge", "se_cannon100_hist_net_kills"))
+    assert.are.equal(10000, port:peek_raw("p_merge", "max_bounty"))
+    assert.are.equal(5000, port:peek_raw("p_merge", "total_bounty"))
+    assert.are.equal(10, port:peek_raw("p_merge", "net_kills"))
 
     local idleRes = syncer:tick(195)
     assert.are.equal(0, idleRes.attempted)
@@ -232,8 +174,8 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
 
   it("已存在的更高存档值直接确认清脏而不覆盖写", function()
     local port = m3_helpers.make_archive_port()
-    port:set_raw("p_high", "se_cannon100_hist_max_bounty", 500)
-    port:set_raw("p_high", "se_cannon100_hist_total_bounty", 600)
+    port:set_raw("p_high", "max_bounty", 500)
+    port:set_raw("p_high", "total_bounty", 600)
     local stats = history_schema.new_history_stats({
       revision = 3,
       maxBounty = 100,
@@ -246,8 +188,8 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
       entryId = "e1", playerRef = "p_high", staggerOffsetSeconds = 5,
     })
     assert.are.equal(0, #port.writeCalls)
-    assert.are.equal(500, port:peek_raw("p_high", "se_cannon100_hist_max_bounty"))
-    assert.are.equal(600, port:peek_raw("p_high", "se_cannon100_hist_total_bounty"))
+    assert.are.equal(500, port:peek_raw("p_high", "max_bounty"))
+    assert.are.equal(600, port:peek_raw("p_high", "total_bounty"))
     local state = syncer:get_account_state("p_high")
     assert.is_nil(state.dirtyBoards.max_bounty)
     assert.is_nil(state.dirtyBoards.total_bounty)
@@ -310,13 +252,13 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     for i = 1, playerCount do
       local key = string.format("player_%03d", i)
       local st = statsByPlayer[key]
-      assert.are.equal(st.maxBounty, port:peek_raw(key, "se_cannon100_hist_max_bounty"), key .. " max_bounty")
+      assert.are.equal(st.maxBounty, port:peek_raw(key, "max_bounty"), key .. " max_bounty")
       assert.are.equal(
         history_schema.encode_board_value("net_kills", st.netKills),
-        port:peek_raw(key, "se_cannon100_hist_net_kills"),
+        port:peek_raw(key, "net_kills"),
         key .. " net_kills"
       )
-      assert.are.equal(st.totalBounty, port:peek_raw(key, "se_cannon100_hist_total_bounty"), key .. " total_bounty")
+      assert.are.equal(st.totalBounty, port:peek_raw(key, "total_bounty"), key .. " total_bounty")
     end
     assert.are.equal(0, syncer:get_metrics(240).dirtyBoardsCount)
   end)
@@ -333,7 +275,7 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     history_schema.record_kill(stats, 3)
     history_schema.record_death(stats, 5)
     syncer:record_committed_profile("p_fault", stats, 0)
-    port:queue_write_fault("p_fault", "se_cannon100_hist_net_kills", "unavailable", "transient")
+    port:queue_write_fault("p_fault", "net_kills", "unavailable", "transient")
 
     local first = syncer:tick(5)
     assert.are.equal(3, first.attempted)
@@ -350,11 +292,11 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     local retried = syncer:tick(10)
     assert.are.equal(1, retried.attempted)
     assert.are.equal(1, retried.succeeded)
-    assert.are.equal(5500, port:peek_raw("p_fault", "se_cannon100_hist_max_bounty"))
-    assert.are.equal(5500, port:peek_raw("p_fault", "se_cannon100_hist_total_bounty"))
+    assert.are.equal(5500, port:peek_raw("p_fault", "max_bounty"))
+    assert.are.equal(5500, port:peek_raw("p_fault", "total_bounty"))
     assert.are.equal(
       history_schema.encode_board_value("net_kills", -2),
-      port:peek_raw("p_fault", "se_cannon100_hist_net_kills")
+      port:peek_raw("p_fault", "net_kills")
     )
     assert.are.same({}, syncer:get_account_state("p_fault").dirtyBoards)
     local writes = #port.writeCalls
@@ -384,7 +326,7 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     assert.are.equal(2, firstTick.attempted)
     assert.are.equal(2, firstTick.succeeded)
     assert.are.equal(1, firstTick.deferredByBudget)
-    assert.is_nil(port:peek_raw("p_budget", "se_cannon100_hist_total_bounty"))
+    assert.is_nil(port:peek_raw("p_budget", "total_bounty"))
     assert.is_true(syncer:get_account_state("p_budget").dirtyBoards.total_bounty)
 
     local blockedTick = syncer:tick(30)
@@ -395,7 +337,7 @@ describe("M3 历史三榜 Archive 错峰合批、预算与重试", function()
     assert.are.equal(1, recoveredTick.attempted)
     assert.are.equal(1, recoveredTick.succeeded)
     assert.are.equal(0, recoveredTick.deferredByBudget)
-    assert.are.equal(3300, port:peek_raw("p_budget", "se_cannon100_hist_total_bounty"))
+    assert.are.equal(3300, port:peek_raw("p_budget", "total_bounty"))
     assert.are.equal(0, syncer:get_metrics(61).dirtyBoardsCount)
   end)
 end)

@@ -253,7 +253,7 @@ describe("M3-D1 完整主屏 HUD 响应式布局与五固定弹位", function()
   end)
 end)
 
-describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史贡献榜兜底", function()
+describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史三榜", function()
   local stats_view = require("client.rules.stats_panel_view")
 
   it("声明实时五榜与共用九列定义，与 common.m3.bounty_rules 单一真源完全一致", function()
@@ -369,10 +369,8 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
     assert.are.equal(5, #absent.scrollRows)
   end)
 
-  it("历史榜在贡献榜未核实前默认兜底展示历史最大赏格并对齐 history_rank_schema 榜单 ID", function()
+  it("历史页默认选中历史最大赏格，只展示三个历史榜", function()
     local view = stats_view.build_history({
-      requestedTabId = "contribution",
-      contributionVerified = false,
       selfPlayerId = "p2",
       rowsByTab = {
         max_bounty = {
@@ -383,11 +381,13 @@ describe("M3-D1 数据统计面板：本人固定底行、九列数据与历史�
       },
     })
 
-    assert.are.equal("contribution", view.requestedTabId)
-    assert.are.equal("max_bounty", view.effectiveTabId)
-    assert.is_true(view.fallbackApplied)
-    assert.are.equal("pending_verification", view.contributionStatus)
-    assert.are.equal("待核实", view.contributionBadgeText)
+    assert.are.equal("max_bounty", view.requestedTabId)
+    assert.are.same({
+      { id = "max_bounty", label = "历史最大赏格", active = true },
+      { id = "net_kills", label = "累计净击杀", active = false },
+      { id = "total_bounty", label = "累计赏金", active = false },
+    }, view.tabs)
+    assert.are.equal("榜单数据同步约有 10 分钟延迟", view.displayNotice)
     assert.is_true(view.hasSeparator)
     assert.are.equal(2, view.pinnedSelfRow.rank)
     assert.are.equal("5,500 万贝里", view.pinnedSelfRow.valueText)
@@ -712,7 +712,7 @@ end)
 
 describe("M3 前后端零契约漂移集成校验（真实服务端/公共输出直传客户端视图）", function()
   local bounty_rules = require("common.domain.bounty_rules")
-  local history_rank_schema = require("common.domain.history_rank_schema")
+  local sea = require("common.protocol.sea_protocol")
   local activity_catalog = require("common.domain.activity_catalog")
   local live_leaderboard = require("server.rules.live_leaderboard")
   local activity_ledger = require("server.rules.activity_ledger")
@@ -794,31 +794,17 @@ describe("M3 前后端零契约漂移集成校验（真实服务端/公共输出
     assert.are.equal(3, banners[2].multiplier)
   end)
 
-  it("history_rank_schema 与 activity_ledger 真实输出零转译直传 stats_panel_view 与 activity_panel_view", function()
-    -- 1. history_rank_schema.resolve_default_history_view 直传 stats_panel_view.build_history
-    local resolved = history_rank_schema.resolve_default_history_view({
-      requestedBoardId = history_rank_schema.CONTRIBUTION_BOARD_ID,
-      contributionStatus = history_rank_schema.CONTRIBUTION_STATUS.PENDING_VERIFICATION,
-      entriesByBoard = {
-        [history_rank_schema.BOARD_IDS.MAX_BOUNTY] = {
-          { ranking = 1, accountKey = "p1", value = 12100 },
-          { ranking = 2, accountKey = "p2", value = 5500 },
-        },
-      },
+  it("历史榜消息与 activity_ledger 真实输出直传统计和活动视图", function()
+    local message = sea.build_history_sync({ playerId = "p2" }, { tabId = "max_bounty" }, {
+      { rank = 1, rank_key = "p1", value = 12100 },
+      { rank = 2, rank_key = "p2", value = 5500 },
     })
-    local histView = stats_view.build_history({
-      requestedTabId = resolved.requestedBoardId,
-      contributionVerified = not resolved.pendingVerification,
-      entriesByBoard = { [resolved.activeBoardId] = resolved.entries },
-      selfPlayerId = "p2",
-    })
-    assert.are.equal(history_rank_schema.BOARD_IDS.MAX_BOUNTY, histView.effectiveTabId)
-    assert.is_true(histView.fallbackApplied)
+    local histView = stats_view.build_history(message)
+    assert.are.equal("max_bounty", histView.requestedTabId)
     assert.are.equal(2, histView.pinnedSelfRow.rank)
     assert.are.equal("5,500 万贝里", histView.pinnedSelfRow.valueText)
     assert.are.equal("1.21 亿贝里", histView.scrollRows[1].valueText)
 
-    -- 2. activity_ledger 真实快照直传 activity_panel_view.build
     local day1 = 1767196800 + 3600
     local ledgerState = activity_ledger.new_state()
     ledgerState = activity_ledger.claim_sign_in(ledgerState, { serverTimeSeconds = day1 })

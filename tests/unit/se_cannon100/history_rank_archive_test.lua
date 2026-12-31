@@ -8,24 +8,20 @@ local stats_view = require("client.rules.stats_panel_view")
 local runtime_fixture = require("tests.support.combat_runtime_fixture")
 
 describe("全服历史榜 Archive 口径与端口同构", function()
-  it("三榜按约定存档名解析，net_kills 使用 +2^30 偏移编码并校验非负整数边界", function()
-    assert.are.equal("se_cannon100_hist_max_bounty", history_schema.BOARD_SPECS.max_bounty.archiveName)
-    assert.are.equal("se_cannon100_hist_net_kills", history_schema.BOARD_SPECS.net_kills.archiveName)
-    assert.are.equal("se_cannon100_hist_total_bounty", history_schema.BOARD_SPECS.total_bounty.archiveName)
+  it("三榜按约定存档名解析，净击杀原值读写并校验各榜边界", function()
+    assert.are.equal("max_bounty", history_schema.BOARD_SPECS.max_bounty.archiveName)
+    assert.are.equal("net_kills", history_schema.BOARD_SPECS.net_kills.archiveName)
+    assert.are.equal("total_bounty", history_schema.BOARD_SPECS.total_bounty.archiveName)
 
     assert.is_true(history_schema.validate_board_value("net_kills", -1073741824))
     assert.is_true(history_schema.validate_board_value("net_kills", 1073741823))
     assert.is_false(history_schema.validate_board_value("net_kills", -1073741825))
     assert.is_false(history_schema.validate_board_value("net_kills", 1073741824))
 
-    assert.are.equal(0, history_schema.encode_board_value("net_kills", -1073741824))
-    assert.are.equal(1073741823, history_schema.encode_board_value("net_kills", -1))
-    assert.are.equal(1073741824, history_schema.encode_board_value("net_kills", 0))
-    assert.are.equal(2147483647, history_schema.encode_board_value("net_kills", 1073741823))
-    assert.are.equal(-1073741824, history_schema.decode_board_value("net_kills", 0))
-    assert.are.equal(-1, history_schema.decode_board_value("net_kills", 1073741823))
-    assert.are.equal(0, history_schema.decode_board_value("net_kills", 1073741824))
-    assert.are.equal(1073741823, history_schema.decode_board_value("net_kills", 2147483647))
+    for _, value in ipairs({ -1073741824, -7, -1, 0, 1, 1073741823 }) do
+      assert.are.equal(value, history_schema.encode_board_value("net_kills", value))
+      assert.are.equal(value, history_schema.decode_board_value("net_kills", value))
+    end
 
     assert.are.equal(2147483647, history_schema.encode_board_value("max_bounty", 2147483647))
     assert.are.equal(0, history_schema.encode_board_value("total_bounty", 0))
@@ -33,7 +29,7 @@ describe("全服历史榜 Archive 口径与端口同构", function()
     assert.is_nil(history_schema.encode_board_value("max_bounty", 2147483648))
     assert.is_nil(history_schema.encode_board_value("total_bounty", 1.5))
     assert.is_nil(history_schema.encode_board_value("max_bounty", "10"))
-    assert.is_nil(history_schema.decode_board_value("net_kills", -1))
+    assert.is_nil(history_schema.decode_board_value("net_kills", -1073741825))
     assert.is_nil(history_schema.decode_board_value("net_kills", 2147483648))
     assert.is_nil(history_schema.decode_board_value("net_kills", 1.5))
     assert.is_nil(history_schema.decode_board_value("net_kills", nil))
@@ -42,12 +38,12 @@ describe("全服历史榜 Archive 口径与端口同构", function()
 
   it("内嵌榜原始行按排名连续、rank_key 与整数分数严格校验后投影为榜值", function()
     local rows = history_schema.normalize_embed_rank_rows("net_kills", {
-      { rank_key = "1002", score = 1073741823, ranking = 1 },
-      { rank_key = "1001", score = 1073741824, ranking = 2 },
+      { rank_key = "1002", score = -1, ranking = 1 },
+      { rank_key = "1001", score = -7, ranking = 2 },
     }, 100)
     assert.are.same({
       { rank = 1, rankKey = "1002", value = -1 },
-      { rank = 2, rankKey = "1001", value = 0 },
+      { rank = 2, rankKey = "1001", value = -7 },
     }, rows)
 
     assert.is_nil(history_schema.normalize_embed_rank_rows("max_bounty", {
@@ -70,9 +66,9 @@ describe("全服历史榜 Archive 口径与端口同构", function()
   it("宿主端口按名称动态解析存档 ID，单榜未配置或服务不可用时逐项返回状态", function()
     local archive = {
       GetCustomArchiveIdByName = function(_, name)
-        if name == "se_cannon100_hist_net_kills" then
+        if name == "net_kills" then
           return nil
-        elseif name == "se_cannon100_hist_total_bounty" then
+        elseif name == "total_bounty" then
           error("archive service unavailable")
         end
         return 501
@@ -107,28 +103,28 @@ describe("全服历史榜 Archive 口径与端口同构", function()
       end,
     }
     local port = history_port.new({ game = gameObject })
-    local id, err = port:resolve_archive_id("se_cannon100_hist_max_bounty")
+    local id, err = port:resolve_archive_id("max_bounty")
     assert.are.equal(501, id)
     assert.is_nil(err)
 
-    local status, missing = port:read_archive("player-1", "se_cannon100_hist_net_kills")
+    local status, missing = port:read_archive("player-1", "net_kills")
     assert.are.equal("not_configured", status)
     assert.are.equal("archive_not_configured", missing)
 
-    status = port:read_archive("player-1", "se_cannon100_hist_total_bounty")
+    status = port:read_archive("player-1", "total_bounty")
     assert.are.equal("unavailable", status)
 
-    local readStatus, value = port:read_archive("player-1", "se_cannon100_hist_max_bounty")
+    local readStatus, value = port:read_archive("player-1", "max_bounty")
     assert.are.equal("ok", readStatus)
     assert.are.equal(321, value)
-    status = port:write_archive("player-1", "se_cannon100_hist_max_bounty", 321)
+    status = port:write_archive("player-1", "max_bounty", 321)
     assert.are.equal("ok", status)
 
-    local fetchedStatus, rows = port:fetch_embed_rank("se_cannon100_hist_max_bounty", 100)
+    local fetchedStatus, rows = port:fetch_embed_rank("max_bounty", 100)
     assert.are.equal("ok", fetchedStatus)
     assert.are.equal(1, #rows)
-    assert.are.equal("not_configured", port:fetch_embed_rank("se_cannon100_hist_net_kills", 100))
-    assert.are.equal("unavailable", port:fetch_embed_rank("se_cannon100_hist_total_bounty", 100))
+    assert.are.equal("not_configured", port:fetch_embed_rank("net_kills", 100))
+    assert.are.equal("unavailable", port:fetch_embed_rank("total_bounty", 100))
   end)
 
   it("宿主端口 Task 缺失时 spawn 返回 false 且不同步执行查询或写入", function()
@@ -172,7 +168,7 @@ describe("全服历史榜 Archive 口径与端口同构", function()
     end))
     assert.is_true(waited)
     assert.is_true(executed)
-    local status, reason = port:fetch_embed_rank("se_cannon100_hist_max_bounty", 100)
+    local status, reason = port:fetch_embed_rank("max_bounty", 100)
     assert.are.equal("unavailable", status)
     assert.are.equal("invalid_rank_rows", reason)
 
@@ -205,7 +201,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     return stats
   end
 
-  it("进房异步读取合法存档，按错峰窗口异步提交编码后的非负整数最新值", function()
+  it("进房异步读取合法存档，按错峰窗口异步提交实际榜值", function()
     local tasks = {}
     local port = helpers.make_archive_port({ tasks = tasks })
     local sync = history_sync.new({ port = port })
@@ -234,10 +230,9 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     for _, call in ipairs(port.writeCalls) do
       byName[call.name] = call.value
     end
-    assert.are.equal(55, byName.se_cannon100_hist_max_bounty)
-    assert.are.equal(60, byName.se_cannon100_hist_total_bounty)
-    assert.are.equal(history_schema.encode_board_value("net_kills", 1), byName.se_cannon100_hist_net_kills)
-    assert.are.equal(1073741825, byName.se_cannon100_hist_net_kills)
+    assert.are.equal(55, byName.max_bounty)
+    assert.are.equal(60, byName.total_bounty)
+    assert.are.equal(1, byName.net_kills)
 
     local state = sync:get_account_state("acc1")
     assert.are.equal(1, state.syncedRevisions.max_bounty)
@@ -248,11 +243,11 @@ describe("全服历史榜 Archive 异步写回状态机", function()
   it("读取失败、非整数或超界旧档严格禁止覆盖写，其他正常榜仍逐项工作", function()
     local tasks = {}
     local port = helpers.make_archive_port({ tasks = tasks })
-    port:set_raw("p1", "se_cannon100_hist_net_kills", -7)
-    port:set_raw("p1", "se_cannon100_hist_max_bounty", 10)
-    port:queue_read_fault("p1", "se_cannon100_hist_total_bounty", "unavailable", "archive_read_failed")
+    port:set_raw("p1", "net_kills", -1073741825)
+    port:set_raw("p1", "max_bounty", 10)
+    port:queue_read_fault("p1", "total_bounty", "unavailable", "archive_read_failed")
     for _ = 2, 10 do
-      port:queue_read_fault("p1", "se_cannon100_hist_total_bounty", "unavailable", "archive_read_failed")
+      port:queue_read_fault("p1", "total_bounty", "unavailable", "archive_read_failed")
     end
     local sync = history_sync.new({ port = port })
     local stats = dirty_stats()
@@ -271,11 +266,11 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     for _, call in ipairs(port.writeCalls) do
       written[call.name] = call.value
     end
-    assert.are.equal(55, written.se_cannon100_hist_max_bounty)
-    assert.is_nil(written.se_cannon100_hist_net_kills, "非法旧档禁止覆盖")
-    assert.is_nil(written.se_cannon100_hist_total_bounty, "读取失败禁止覆盖")
-    assert.are.equal(-7, port:peek_raw("p1", "se_cannon100_hist_net_kills"))
-    assert.is_nil(port:peek_raw("p1", "se_cannon100_hist_total_bounty"))
+    assert.are.equal(55, written.max_bounty)
+    assert.is_nil(written.net_kills, "非法旧档禁止覆盖")
+    assert.is_nil(written.total_bounty, "读取失败禁止覆盖")
+    assert.are.equal(-1073741825, port:peek_raw("p1", "net_kills"))
+    assert.is_nil(port:peek_raw("p1", "total_bounty"))
   end)
 
   it("进房读取或写回任务在令牌失效、顶号后不得读入新会话或覆盖旧档", function()
@@ -330,7 +325,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     sync:record_committed_profile("acc", latest, 101)
     sync:tick(120)
     -- 排队中的异步任务尚未执行即离场：离场同步排空应直接写，随后旧异步任务不得重复写
-    port:queue_write_fault("p1", "se_cannon100_hist_net_kills", "unavailable", "leave_timeout")
+    port:queue_write_fault("p1", "net_kills", "unavailable", "leave_timeout")
     sync:invalidate_account("acc", "e1")
     local leave = sync:on_player_leave("acc", latest, 125, {
       entryId = "e1", playerRef = "p1", allow_leave = true,
@@ -340,8 +335,8 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     assert.are.equal(1, leave.failed)
     assert.is_true(leave.hasPendingDirty)
     assert.is_true(leave.dirtyBoards.net_kills == true)
-    assert.are.equal(55, port:peek_raw("p1", "se_cannon100_hist_max_bounty"))
-    assert.is_nil(port:peek_raw("p1", "se_cannon100_hist_net_kills"))
+    assert.are.equal(55, port:peek_raw("p1", "max_bounty"))
+    assert.is_nil(port:peek_raw("p1", "net_kills"))
     local writesAfterLeave = #port.writeCalls
     port:run_tasks()
     assert.are.equal(writesAfterLeave, #port.writeCalls, "旧异步任务不得重复写")
@@ -352,7 +347,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     assert.are.equal(1, retry.attempted)
     assert.are.equal(1, retry.succeeded)
     assert.is_false(retry.hasPendingDirty)
-    assert.are.equal(1073741825, port:peek_raw("p1", "se_cannon100_hist_net_kills"))
+    assert.are.equal(1, port:peek_raw("p1", "net_kills"))
 
     -- 关服时对在线仍脏的账号排空
     local shutStats = dirty_stats()
@@ -366,10 +361,10 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     local summary = sync:on_shutdown(160)
     assert.are.equal(1, summary.accounts)
     assert.is_true(summary.succeeded >= 1)
-    assert.are.equal(80, port:peek_raw("p2", "se_cannon100_hist_max_bounty"))
+    assert.are.equal(80, port:peek_raw("p2", "max_bounty"))
   end)
 
-  it("旧主档已同步修订进房时仍按现有统计补齐空的新自定义存档", function()
+  it("旧主档已同步修订进房时仍按现有统计补齐默认值为零的新自定义存档", function()
     local tasks = {}
     local port = helpers.make_archive_port({ tasks = tasks })
     local sync = history_sync.new({ port = port })
@@ -383,15 +378,18 @@ describe("全服历史榜 Archive 异步写回状态机", function()
       boardRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
       syncedRevisions = { max_bounty = 7, net_kills = 7, total_bounty = 7 },
     })
+    port:set_raw("p-legacy", "max_bounty", 0)
+    port:set_raw("p-legacy", "net_kills", 0)
+    port:set_raw("p-legacy", "total_bounty", 0)
     sync:enter("legacy", oldStats, 100, {
       entryId = "legacy-entry", token = { entryId = "legacy-entry" }, playerRef = "p-legacy", staggerOffsetSeconds = 0,
     })
     port:run_tasks()
     assert.are.equal(3, #port.readCalls)
     assert.are.equal(3, #port.writeCalls)
-    assert.are.equal(120, port:peek_raw("p-legacy", "se_cannon100_hist_max_bounty"))
-    assert.are.equal(340, port:peek_raw("p-legacy", "se_cannon100_hist_total_bounty"))
-    assert.are.equal(1073741829, port:peek_raw("p-legacy", "se_cannon100_hist_net_kills"))
+    assert.are.equal(120, port:peek_raw("p-legacy", "max_bounty"))
+    assert.are.equal(340, port:peek_raw("p-legacy", "total_bounty"))
+    assert.are.equal(5, port:peek_raw("p-legacy", "net_kills"))
   end)
 
   it("旧主档净击杀为零的已同步玩家进房仍补建新榜记录", function()
@@ -411,7 +409,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
       playerRef = "p-legacy-zero", staggerOffsetSeconds = 0,
     })
     port:run_tasks()
-    assert.are.equal(1073741824, port:peek_raw("p-legacy-zero", "se_cannon100_hist_net_kills"))
+    assert.are.equal(0, port:peek_raw("p-legacy-zero", "net_kills"))
   end)
 
   it("单榜写失败后的退避不被同账号其他榜就绪绕过", function()
@@ -427,7 +425,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
       dirtyBoards = { max_bounty = true, net_kills = true, total_bounty = true },
     })
     sync:record_committed_profile("p_backoff", stats, 0)
-    port:queue_write_fault("p_backoff", "se_cannon100_hist_net_kills", "unavailable", "transient")
+    port:queue_write_fault("p_backoff", "net_kills", "unavailable", "transient")
     sync:tick(5)
     port:run_tasks()
     assert.is_true(sync:get_account_state("p_backoff").dirtyBoards.net_kills == true)
@@ -465,7 +463,7 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     port:run_tasks()
     assert.are.equal(3, #port.readCalls)
 
-    port:set_raw("p2", "se_cannon100_hist_net_kills", -1)
+    port:set_raw("p2", "net_kills", -1.5)
     local secondToken = { entryId = "e1", epoch = 2 }
     current.acc = secondToken
     sync:enter("acc", history_schema.new_history_stats(), 100, {
@@ -481,9 +479,9 @@ describe("全服历史榜 Archive 异步写回状态机", function()
     sync:tick(120)
     port:run_tasks()
     for _, call in ipairs(port.writeCalls) do
-      assert.are_not.equal("se_cannon100_hist_net_kills", call.name, "顶号后新玩家非法旧档不得覆盖")
+      assert.are_not.equal("net_kills", call.name, "顶号后新玩家非法旧档不得覆盖")
     end
-    assert.are.equal(-1, port:peek_raw("p2", "se_cannon100_hist_net_kills"))
+    assert.are.equal(-1.5, port:peek_raw("p2", "net_kills"))
   end)
 end)
 
@@ -589,7 +587,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     local fixture = make_bridge_fixture({
       taskAvailable = false,
       fetchRows = {
-        se_cannon100_hist_max_bounty = {
+        max_bounty = {
           { rank_key = "offline-1", score = 1234, ranking = 1 },
         },
       },
@@ -632,7 +630,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
   it("离线显示名异步解析失败写入缓存不重复查询，客户端按解析名→本房在线名→rank_key 回退并提示 10 分钟延迟", function()
     local fixture = make_bridge_fixture({
       fetchRows = {
-        se_cannon100_hist_max_bounty = {
+        max_bounty = {
           { rank_key = "offline-1", score = 100, ranking = 1 },
           { rank_key = "online-2", score = 90, ranking = 2 },
           { rank_key = "offline-3", score = 80, ranking = 3 },
@@ -665,7 +663,6 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
 
     local model = stats_view.build_history({
       requestedTabId = "max_bounty",
-      contributionVerified = false,
       entriesByBoard = msg.entriesByBoard,
       onlineNames = { ["offline-1"] = "本房在线名", ["offline-3"] = "在线覆盖名" },
     })
@@ -673,7 +670,6 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     assert.are.equal("解析显示名", model.scrollRows[3].displayName)
     local fallback = stats_view.build_history({
       requestedTabId = "max_bounty",
-      contributionVerified = false,
       entriesByBoard = msg.entriesByBoard,
     })
     assert.are.equal("offline-1", fallback.scrollRows[1].playerId)
@@ -684,7 +680,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
   it("超长解析昵称按失败缓存并在下发前回退 rank_key，不拖垮整条榜单消息", function()
     local fixture = make_bridge_fixture({
       fetchRows = {
-        se_cannon100_hist_max_bounty = {
+        max_bounty = {
           { rank_key = "offline-long", score = 100, ranking = 1 },
         },
       },
@@ -709,7 +705,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
 
   it("本地机器人与补房 AI 严格排除在历史榜读写之外", function()
     local fixture = make_bridge_fixture({
-      fetchRows = { se_cannon100_hist_max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } } },
+      fetchRows = { max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } } },
     })
     local _, botSession = fixture:add_player("bot-1", "entry-bot", "Bot", "local_bot")
     fixture:run_tasks()
@@ -733,7 +729,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
   it("同 entryId 新 Player 入场会重读其旧档并隔离旧会话写入", function()
     local fixture = make_bridge_fixture({
       fetchRows = {
-        se_cannon100_hist_max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } },
+        max_bounty = { { rank_key = "p1", score = 9, ranking = 1 } },
       },
     })
     fixture:add_player("alpha", "entry-1", "Alpha")
@@ -812,7 +808,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
   it("首轮拉榜未完成时暂存客户端请求，榜单与昵称就绪后自动回推而不提前返回空榜", function()
     local fixture = make_bridge_fixture({
       fetchRows = {
-        se_cannon100_hist_max_bounty = {
+        max_bounty = {
           { rank_key = "offline-1", score = 1234, ranking = 1 },
         },
       },
@@ -874,7 +870,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     }))
     fixture.bridge.sync:record_committed_profile("alpha", fixture.store:get_committed_history("alpha", session.entryId), 200)
     fixture.bridge:stop(fixture.runtime)
-    assert.are.equal(77, fixture.port:peek_raw("player:alpha", "se_cannon100_hist_max_bounty"))
+    assert.are.equal(77, fixture.port:peek_raw("player:alpha", "max_bounty"))
     assert.is_nil(fixture.store:get_committed_history("alpha", session.entryId).dirtyBoards.max_bounty)
 
     fixture:set_stats("alpha", session.entryId, history_schema.new_history_stats({
@@ -884,7 +880,7 @@ describe("全服历史榜 Bridge 共享内嵌榜与协议", function()
     local finish = fixture.bridge:prepare_leave(session)
     assert.is_function(finish)
     finish(300)
-    assert.are.equal(88, fixture.port:peek_raw("player:alpha", "se_cannon100_hist_max_bounty"))
+    assert.are.equal(88, fixture.port:peek_raw("player:alpha", "max_bounty"))
   end)
 
   it("离场前置结算失败时仍执行历史榜补写并保留首个失败回执", function()

@@ -41,10 +41,6 @@ function sea.build_activity_request(snapshot, requestId, action)
   return msg
 end
 
-local function history_tab(id)
-  return id == history.CONTRIBUTION_BOARD_ID or history.is_valid_board_id(id)
-end
-
 local function matches_fields(msg, allowed)
   for key in pairs(msg) do
     if allowed[key] == nil then return false end
@@ -55,7 +51,7 @@ end
 local function valid_tab(mode, tab)
   if mode == "hud" or mode == "close" then return tab == nil end
   if mode == "realtime" then return bounty.BOARD_META[tab] ~= nil end
-  return mode == "history" and history_tab(tab)
+  return mode == "history" and history.is_valid_board_id(tab)
 end
 
 function sea.valid_request(msg, session)
@@ -177,15 +173,10 @@ local function valid_list(list, check)
   return size == #list
 end
 
-function sea.history_board(tabId)
-  return history.resolve_default_history_view({ requestedBoardId = tabId }).activeBoardId
-end
-
 function sea.build_history_sync(session, request, rows)
   local msg = header(types.STATS_SYNC, session, request.requestId)
   msg.mode, msg.requestedTabId, msg.selfPlayerId = "history", request.tabId, session.playerId
-  msg.contributionVerified = false
-  msg.entriesByBoard = { [sea.history_board(request.tabId)] = rows or {} }
+  msg.entriesByBoard = { [request.tabId] = rows or {} }
   if not rows then msg.reason = "history_unavailable" end
   return msg
 end
@@ -200,9 +191,8 @@ local function valid_history_rows(rows, id, reason)
 end
 
 local function valid_history(msg)
-  if not history_tab(msg.requestedTabId) or msg.contributionVerified ~= false
-    or not record(msg.entriesByBoard) then return false end
-  local id = sea.history_board(msg.requestedTabId)
+  local id = msg.requestedTabId
+  if not history.is_valid_board_id(id) or not record(msg.entriesByBoard) then return false end
   return matches_fields(msg.entriesByBoard, { [id] = true })
     and valid_history_rows(msg.entriesByBoard[id], id, msg.reason)
 end

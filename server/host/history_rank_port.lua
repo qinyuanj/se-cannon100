@@ -96,7 +96,7 @@ end
 ---@param encodedValue integer
 ---@return string, any
 function PortMethods:write_archive(playerRef, archiveName, encodedValue)
-  if not history.is_valid_archive_value(encodedValue) then
+  if not history.validate_board_value(archiveName, encodedValue) then
     return "unavailable", "invalid_archive_value"
   end
   local archiveId, reason = self:resolve_archive_id(archiveName)

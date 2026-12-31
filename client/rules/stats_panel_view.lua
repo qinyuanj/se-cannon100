@@ -33,7 +33,6 @@ local HISTORY_VALUE_FORMATS = {
   [history_rank_schema.BOARD_IDS.MAX_BOUNTY] = "currency",
   [history_rank_schema.BOARD_IDS.NET_KILLS] = "integer",
   [history_rank_schema.BOARD_IDS.TOTAL_BOUNTY] = "currency",
-  [history_rank_schema.CONTRIBUTION_BOARD_ID] = "integer",
 }
 
 stats_panel_view.REALTIME_TABS = {}
@@ -64,13 +63,6 @@ for index = 1, #history_rank_schema.BOARD_ORDER do
   stats_panel_view.HISTORY_TABS[index] = tab
   HISTORY_TAB_BY_ID[tab.id] = tab
 end
-local contribTab = {
-  id = history_rank_schema.CONTRIBUTION_BOARD_ID,
-  label = "贡献榜",
-  valueFormat = HISTORY_VALUE_FORMATS[history_rank_schema.CONTRIBUTION_BOARD_ID],
-}
-stats_panel_view.HISTORY_TABS[#stats_panel_view.HISTORY_TABS + 1] = contribTab
-HISTORY_TAB_BY_ID[contribTab.id] = contribTab
 
 stats_panel_view.COLUMNS = {}
 for index = 1, #bounty_rules.COLUMNS do
@@ -214,28 +206,14 @@ local function format_history_value(value, valueFormat)
   return text, text
 end
 
----构建跨服历史三榜视图模型，直接委托 history_rank_schema 裁决贡献榜未核实兜底逻辑。
 ---@param opts table|nil
 ---@return table
 function stats_panel_view.build_history(opts)
   opts = type(opts) == "table" and opts or {}
-  local requestedTabId = HISTORY_TAB_BY_ID[opts.requestedTabId] and opts.requestedTabId
-    or history_rank_schema.CONTRIBUTION_BOARD_ID
-  local contributionVerified = opts.contributionVerified == true
+  local tab = HISTORY_TAB_BY_ID[opts.requestedTabId] or HISTORY_TAB_BY_ID[history_rank_schema.BOARD_IDS.MAX_BOUNTY]
   local entriesByBoard = type(opts.entriesByBoard) == "table" and opts.entriesByBoard
     or (type(opts.rowsByTab) == "table" and opts.rowsByTab or {})
-
-  local resolved = history_rank_schema.resolve_default_history_view({
-    requestedBoardId = requestedTabId,
-    contributionStatus = contributionVerified
-      and history_rank_schema.CONTRIBUTION_STATUS.VERIFIED
-      or history_rank_schema.CONTRIBUTION_STATUS.PENDING_VERIFICATION,
-    entriesByBoard = entriesByBoard,
-  })
-
-  local effectiveTabId = resolved.activeBoardId
-  local effectiveTab = HISTORY_TAB_BY_ID[effectiveTabId] or stats_panel_view.HISTORY_TABS[1]
-  local rawRows = resolved.entries
+  local rawRows = type(entriesByBoard[tab.id]) == "table" and entriesByBoard[tab.id] or {}
   local onlineNames = type(opts.onlineNames) == "table" and opts.onlineNames or {}
 
   local function resolve_display_name(raw, rankKey)
@@ -261,7 +239,7 @@ function stats_panel_view.build_history(opts)
         or (type(raw.ranking) == "number" and raw.ranking or fallbackRank)
       local numeric = type(raw.value) == "number" and raw.value
         or (type(raw.score) == "number" and raw.score or 0)
-      local valueText, valueExact = format_history_value(numeric, effectiveTab.valueFormat)
+      local valueText, valueExact = format_history_value(numeric, tab.valueFormat)
       local playerId = raw.rank_key or raw.playerId or raw.accountKey or ""
       local displayName = resolve_display_name(raw, playerId)
       return {
@@ -282,24 +260,14 @@ function stats_panel_view.build_history(opts)
   local tabs = {}
   for index = 1, #stats_panel_view.HISTORY_TABS do
     local item = stats_panel_view.HISTORY_TABS[index]
-    local isContribution = item.id == history_rank_schema.CONTRIBUTION_BOARD_ID
     tabs[index] = {
       id = item.id,
       label = item.label,
-      active = item.id == effectiveTabId,
-      status = (isContribution and resolved.pendingVerification)
-        and history_rank_schema.CONTRIBUTION_STATUS.PENDING_VERIFICATION
-        or "ready",
-      badgeText = (isContribution and resolved.pendingVerification) and "待核实" or nil,
+      active = item.id == tab.id,
     }
   end
-  local delaySeconds = resolved.embedRankMaxDelaySeconds
+  local delaySeconds = history_rank_schema.EMBED_RANK_MAX_DELAY_SECONDS
   local delayMinutes = math.max(1, math.floor(delaySeconds / 60 + 0.5))
-  local syncDelayNotice = string.format("榜单数据同步约有 %d 分钟延迟", delayMinutes)
-  local fallbackNotice = resolved.fallbackApplied
-    and "贡献榜口径待核实，当前默认展示历史最大赏格"
-    or nil
-  local displayNotice = fallbackNotice and (fallbackNotice .. "；" .. syncDelayNotice) or syncDelayNotice
 
   return {
     mode = "history",
@@ -307,15 +275,9 @@ function stats_panel_view.build_history(opts)
     listNodeName = "list_statsRows",
     separatorNodeName = "img_statsSelfDivider",
     pinnedNodeName = "panel_statsPinnedSelf",
-    requestedTabId = resolved.requestedBoardId,
-    effectiveTabId = effectiveTabId,
-    effectiveTabLabel = effectiveTab.label,
-    fallbackApplied = resolved.fallbackApplied,
-    contributionStatus = resolved.contributionStatus,
-    contributionBadgeText = resolved.pendingVerification and "待核实" or nil,
-    fallbackNotice = fallbackNotice,
-    syncDelayNotice = syncDelayNotice,
-    displayNotice = displayNotice,
+    requestedTabId = tab.id,
+    effectiveTabLabel = tab.label,
+    displayNotice = string.format("榜单数据同步约有 %d 分钟延迟", delayMinutes),
     tabs = tabs,
     totalCount = #rawRows,
     scrollRows = scrollRows,

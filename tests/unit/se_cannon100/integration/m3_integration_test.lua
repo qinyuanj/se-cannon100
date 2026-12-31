@@ -751,36 +751,36 @@ end)
 it("M3 只向自定义存档投递玩家已落盘的变化项，同键合并且已有更高赏格不降写", function()
   local port, configure = archive_engine()
   local ref = port:player_ref("alpha")
-  port:set_raw(ref, "se_cannon100_hist_max_bounty", 1000)
+  port:set_raw(ref, "max_bounty", 1000)
   port:set_raw(
     ref,
-    "se_cannon100_hist_net_kills",
+    "net_kills",
     history.encode_board_value(history.BOARD_IDS.NET_KILLS, 5)
   )
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
   sink(bus, "alpha", "bravo")
-  assert.is_nil(port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
+  assert.is_nil(port:peek_raw(ref, "total_bounty"))
   bus:drain()
   bus:step(61)
   bus:drain()
-  assert.are.equal(60, port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
-  assert.are.equal(1000, port:peek_raw(ref, "se_cannon100_hist_max_bounty"))
+  assert.are.equal(60, port:peek_raw(ref, "total_bounty"))
+  assert.are.equal(1000, port:peek_raw(ref, "max_bounty"))
   assert.are.equal(
     history.encode_board_value(history.BOARD_IDS.NET_KILLS, 1),
-    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+    port:peek_raw(ref, "net_kills")
   )
-  assert.is_nil(port:peek_raw("bravo", "se_cannon100_hist_total_bounty"))
-  assert.are.equal(0, port:count_writes("se_cannon100_hist_max_bounty"))
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
+  assert.is_nil(port:peek_raw("bravo", "total_bounty"))
+  assert.are.equal(0, port:count_writes("max_bounty"))
+  assert.are.equal(1, port:count_writes("total_bounty"))
+  assert.are.equal(1, port:count_writes("net_kills"))
   assert.are.same({}, bus:profile().historyRank.dirtyBoards)
   bus:step(61)
   bus:drain()
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
+  assert.are.equal(1, port:count_writes("total_bounty"))
+  assert.are.equal(1, port:count_writes("net_kills"))
 end)
 
-it("M3 历史面板经正式消息查询，贡献榜回落最大赏格，读失败与空榜有别", function()
+it("M3 历史面板经正式消息查询，仅开放历史三榜，读失败与空榜有别", function()
   local port, configure = archive_engine()
   local bus = start_two(nil, nil, nil, { configureHooks = configure })
   local snapshot = bus.client.syncState.currentSnapshot
@@ -793,13 +793,14 @@ it("M3 历史面板经正式消息查询，贡献榜回落最大赏格，读失�
     assert.are.equal("alpha", msg.selfPlayerId)
     return msg
   end
-  local result = query("contribution")
-  assert.is_false(result.contributionVerified)
+  local retired = sea.build_stats_request(snapshot, "retired", "history", "contribution")
+  assert.is_false(sea.valid_request(retired, snapshot))
+  local result = query("max_bounty")
   assert.are.same({ max_bounty = { { rank = 1, rank_key = "alpha", value = 60 } } }, result.entriesByBoard)
   local empty = query("total_bounty")
   assert.are.same({ total_bounty = {} }, empty.entriesByBoard)
   assert.is_nil(empty.reason)
-  port.fetchFaults["se_cannon100_hist_net_kills"] = {
+  port.fetchFaults["net_kills"] = {
     { status = "unavailable", reason = "rank_unavailable" },
   }
   bus:step(61)
@@ -814,22 +815,22 @@ it("M3 退局取最后落盘战绩，失败留脏，重新入场后补齐且已�
   local bus = start_two(nil, nil, nil, opts)
   sink(bus, "alpha", "bravo")
   bus:drain()
-  port:queue_write_fault(ref, "se_cannon100_hist_total_bounty", "unavailable", "leave_timeout")
+  port:queue_write_fault(ref, "total_bounty", "unavailable", "leave_timeout")
   bus.server.hooks.onSessionCleanup = bus.saveOnCleanup
   bus.players.PlayerRemoving:emit(bus.player)
   bus:drain()
   assert.are.equal(
     history.encode_board_value(history.BOARD_IDS.NET_KILLS, 1),
-    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+    port:peek_raw(ref, "net_kills")
   )
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
-  assert.is_nil(port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
+  assert.are.equal(1, port:count_writes("total_bounty"))
+  assert.is_nil(port:peek_raw(ref, "total_bounty"))
   local nextBus = start_two(nil, bus, bus.now + 1, opts)
   nextBus:drain()
-  assert.are.equal(60, port:peek_raw(ref, "se_cannon100_hist_total_bounty"))
-  assert.are.equal(2, port:count_writes("se_cannon100_hist_total_bounty"))
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_net_kills"))
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_max_bounty"))
+  assert.are.equal(60, port:peek_raw(ref, "total_bounty"))
+  assert.are.equal(2, port:count_writes("total_bounty"))
+  assert.are.equal(1, port:count_writes("net_kills"))
+  assert.are.equal(1, port:count_writes("max_bounty"))
   assert.are.same({}, nextBus:profile().historyRank.dirtyBoards)
 end)
 
@@ -866,7 +867,7 @@ it("M3 存档回执排队时主档新增击沉，只清旧修订并在下个窗�
   bus:drain()
   bus:step(61)
   assert.is_true(bus:drain_until(function()
-    return port:peek_raw(ref, "se_cannon100_hist_total_bounty") == 60
+    return port:peek_raw(ref, "total_bounty") == 60
   end))
   local before = bus:profile().historyRank.boardRevisions.net_kills
   local result = bus.bridge.store:apply_account_mutation({
@@ -885,9 +886,9 @@ it("M3 存档回执排队时主档新增击沉，只清旧修订并在下个窗�
   bus:drain()
   assert.are.equal(
     history.encode_board_value(history.BOARD_IDS.NET_KILLS, 2),
-    port:peek_raw(ref, "se_cannon100_hist_net_kills")
+    port:peek_raw(ref, "net_kills")
   )
-  assert.are.equal(1, port:count_writes("se_cannon100_hist_total_bounty"))
+  assert.are.equal(1, port:count_writes("total_bounty"))
   assert.are.same({}, bus:profile().historyRank.dirtyBoards)
 end)
 
