@@ -35,7 +35,7 @@
 
 2026 年 12 月 25 日开工基线显示目标图有 2 个 `SpawnLocationUnit` 且各 `Capacity=1`，本地 `campspawn.max_player_count=2`、`desc.min_play_num_new=1`。目标图导出表尚缺两件样品 `auto_aim`（20 金豆永久自瞄）与 `diamond_100`（100 乐园币得 100 钻石，永久限购 5 次）的绑定。平台规则参考[玩法规则](https://ugc.163.com/manual/se/rules/rules.html#基础规则)、[匹配大厅说明](https://ugc.163.com/manual/se/sefaq/match_hall.html#调试和确认效果)、[出生点容量](../EggyAPI.lua#L8720)与[试玩判断](../EggyAPI.lua#L5355)。
 
-**[#134](https://github.com/qinyuanj/se-cannon100/issues/134) 配置核验进展（2026-12-31）。** 已将目标图两处出生点 `Capacity` 由 `1/1` 调整为 `50/50` 并保存重开。重开后落盘回读 `campspawn.max_player_count=100`、两处 `capacity=50/50`、`desc.min_play_num_new=1`；重开后正常入口启动日志为 `spawn_points=2 total_capacity=100`。现场只修改出生点容量，保存后 `max_player_count` 由 `2` 更新为 `100`，与两处容量合计一致。**双真人验收未完成**：约 5 分钟定向联机剧本中的同房互见、互击沉后五榜与广播一致、迟入或断线重连、离房席位与主档租约释放仍待 2 名真实客户端补验，单人启动与本地机器人不计作通过；原始回执与结论见[试玩记录](playtest.md#地图百人规则配置修正与重开回读134)。
+**[#134](https://github.com/qinyuanj/se-cannon100/issues/134) 配置核验进展（2026-12-31）。** 已将目标图两处出生点 `Capacity` 由 `1/1` 调整为 `50/50` 并保存重开。重开后落盘回读 `campspawn.max_player_count=100`、两处 `capacity=50/50`、`desc.min_play_num_new=1`；重开后正常入口启动日志为 `spawn_points=2 total_capacity=100`。现场只修改出生点容量，保存后 `max_player_count` 由 `2` 更新为 `100`，与两处容量合计一致；实际采用出生点容量字段而非规则面板字段，也没有拍到可视的属性数值截图。**双真人验收未完成**：约 5 分钟定向联机剧本中的同房互见、互击沉后五榜与广播一致、迟入或断线重连、离房席位与主档租约释放仍待 2 名真实客户端补验，单人启动与本地机器人不计作通过；原始回执与结论见[试玩记录](playtest.md#地图百人规则配置修正与重开回读134)。
 
 按以下三步完成首次联调与部署检查。
 
@@ -47,7 +47,7 @@
 
 | 检查项 | 必验动作与通过条件 |
 | --- | --- |
-| 同服容量与机器人 | 登记出生点容量合计、落盘 `campspawn.max_player_count` 与 `desc.min_play_num_new`，保存重开后核对启动日志 `total_capacity`。仅在 `RunService:IsStudio()` 且开测试开关时加载本地机器人，验证单船入场、操控、销毁与重进。Studio 中 `game.JobId` 为空，按运行编号关联[玩家名单](../EggyAPI.lua#L5153)与[实例标识](../EggyAPI.lua#L4831)。多人试玩提供官方压测机器人时补测，见[多人试玩](https://ugc.163.com/manual/se/update/1224se_update.html)与[压测功能](https://ugc.163.com/manual/se/update/1217se_update.html) |
+| 同服容量与机器人 | 登记规则面板人数上限与发布页最少游玩人数。仅在 `RunService:IsStudio()` 且开测试开关时加载本地机器人，验证单船入场、操控、销毁与重进。Studio 中 `game.JobId` 为空，按运行编号关联[玩家名单](../EggyAPI.lua#L5153)与[实例标识](../EggyAPI.lua#L4831)。多人试玩提供官方压测机器人时补测，见[多人试玩](https://ugc.163.com/manual/se/update/1224se_update.html)与[压测功能](https://ugc.163.com/manual/se/update/1217se_update.html) |
 | Lv1 与「海岛2」 | 记录导出或重组结果、本图预设标识、保存重开重新实例化、三视图水线尺度、炮口与角色跟随、射线穿冠撞干及绕岛返航 |
 | 双端首包与出船 | 同一次试玩核对双端版本。依次测试丢弃首次快照请求、重复请求与延后角色加载，服务端均只建一艘船。读档中离场不得建船，正式重进后重放旧操控不影响新船 |
 | 主档五项用例 | 隔离 `DataStore` 集合按 `UserId` 测五例，包括新键建档且读失败不覆写、同操作号重放进度仍为 1、写后丢回包先以 `UseCache=false` 且 `WithKeyInfo=true` 回读再决、离场清空后重进读回、本地双写入者 A 与 B 租约接管并拒绝旧写。另验[更新选项](../EggyAPI.lua#L587)与[关服时限](../EggyAPI.lua#L4834) |
