@@ -1027,16 +1027,17 @@ describe("tools/e2e/m4_soak600_probe", function()
 
   it("十杀对局仅在双方到达远海射位后开打，并隔离东港其它攻击者", function()
     local planner = loadProbe()
-    local ace = { key = "bot_ace", arrived = false, targetKey = "duel:ace", harborId = "harbor_east" }
-    local victim = { key = "bot_victim", arrived = true, targetKey = "duel:victim", harborId = "harbor_east" }
-    assert.is_false(planner.duel_stations_ready(ace, victim))
-    ace.arrived = true
-    assert.is_true(planner.duel_stations_ready(ace, victim))
+    local ace = { key = "bot_ace", targetKey = "duel:ace", harborId = "harbor_east" }
+    local victim = { key = "bot_victim", targetKey = "duel:victim", harborId = "harbor_east" }
+    local aceTarget, victimTarget = planner.GODLIKE_DUEL_ACE, planner.GODLIKE_DUEL_VICTIM
+    assert.is_false(planner.duel_stations_ready(ace, victim, { x = 0, z = 0 }, { x = 0, z = 0 }))
+    assert.is_true(planner.duel_stations_ready(ace, victim,
+      { x = aceTarget.x - 2.5, z = aceTarget.z }, { x = victimTarget.x, z = victimTarget.z + 3.5 }))
     victim.dead = true
-    assert.is_false(planner.duel_stations_ready(ace, victim))
+    assert.is_false(planner.duel_stations_ready(ace, victim, aceTarget, victimTarget))
     victim.dead = nil
     victim.targetKey = "park:harbor_east:1:02"
-    assert.is_false(planner.duel_stations_ready(ace, victim))
+    assert.is_false(planner.duel_stations_ready(ace, victim, aceTarget, victimTarget))
     local boats = {
       ace, victim,
       { key = "bot_001", harborId = "harbor_east" },
@@ -1084,5 +1085,15 @@ describe("tools/e2e/m4_soak600_probe", function()
         from = to
       end
     end
+    local boat = {
+      key = "bot_victim", duelRole = "victim", slot = slot, harborId = slot.harborId,
+      gateIndex = slot.gateIndex, park = slot.park, targetKey = nil, routes = nil, wp = 1,
+      arrived = false, refresh = 0, route = slot.layout.gateHolders,
+    }
+    planner.ensure_route(boat, { x = 0, y = 0, z = 187.5 }, 0, 1)
+    assert.is_true(boat.meleeMoving)
+    assert.is_true(#boat.routes >= 3)
+    assert.are_not.equal(slot.gate.x, boat.routes[1].x)
+    assert.are_not.equal(slot.gate.z, boat.routes[1].z)
   end)
 end)

@@ -389,12 +389,19 @@ function plan.duel_depart_route(slot, harborId, target)
   return routes
 end
 
-function plan.duel_stations_ready(ace, victim)
+function plan.duel_stations_ready(ace, victim, acePosition, victimPosition)
+  local function near(position, target)
+    if type(position) ~= "table" then return false end
+    local dx = (tonumber(position.x) or math.huge) - target.x
+    local dz = (tonumber(position.z) or math.huge) - target.z
+    return dx * dx + dz * dz <= 4.0 * 4.0
+  end
   if type(ace) ~= "table" or type(victim) ~= "table" then return false end
   if ace.dead or ace.deathId or victim.dead or victim.deathId then return false end
   if ace.godlikeTransit or ace.godlikeTransitDone or victim.godlikeTransit then return false end
-  return ace.arrived == true and victim.arrived == true
-    and ace.targetKey == "duel:ace" and victim.targetKey == "duel:victim"
+  return ace.targetKey == "duel:ace" and victim.targetKey == "duel:victim"
+    and near(acePosition, GODLIKE_DUEL.ACE)
+    and near(victimPosition, GODLIKE_DUEL.VICTIM)
 end
 
 function plan.duel_isolation_accounts(boats, aceKey, victimKey)
@@ -598,6 +605,7 @@ function plan.ensure_route(boat, position, at, phaseIdx)
     local target = boat.duelRole == "ace" and GODLIKE_DUEL.ACE or GODLIKE_DUEL.VICTIM
     local inHarbor = fleetGeometry.in_harbor(scene, position)
     if inHarbor then
+      release_gate_lock(boat)
       local desiredKey = "duel_out:" .. tostring(slot.key)
       if boat.targetKey == desiredKey and boat.routes then return end
       boat.targetKey = desiredKey
@@ -606,7 +614,7 @@ function plan.ensure_route(boat, position, at, phaseIdx)
       boat.routes = plan.duel_depart_route(slot, currentHarborId, target)
       boat.wp = 1
       boat.arrived = false
-      boat.meleeMoving = false
+      boat.meleeMoving = true
       boat.arriveTolerance = FINAL_TOLERANCE
       boat.waypointTolerance = WAYPOINT_TOLERANCE
       boat.refresh = at
@@ -1552,28 +1560,44 @@ local function update_godlike_duel(at)
     local aceEntry, victimEntry = perBot[ace.key], perBot[victim.key]
     if at - started >= GODLIKE_DUEL.MIN_ELAPSED
       and (aceEntry and (aceEntry.fires or 0) >= 1)
-      and (victimEntry and (victimEntry.fires or 0) >= 1)
-      and plan.duel_stations_ready(ace, victim) then
+      and (victimEntry and (victimEntry.fires or 0) >= 1) then
       local aceSession = reg.sessionsByAccount[ace.key]
       local victimSession = reg.sessionsByAccount[victim.key]
       if not aceSession or not victimSession then return end
-      if fleetGeometry.in_harbor(scene, aceSession.shipPosition)
-        or fleetGeometry.in_harbor(scene, victimSession.shipPosition) then
-        return
-      end
       local ok, reason = set_duel_auto_aim(victimSession, false, at, "off")
       if ok then
         duel.aimDisabled = true
-        duel.state = "running"
-        duel.reason = "running"
+        duel.state = "staging"
+        duel.reason = "staging"
         local isolated = isolate_duel_attackers(duel, at)
         duel.isolatedCount = isolated
-        print(string.format("M4_SOAK DUEL start run=%s ace=%s victim=%s isolated=%d elapsed=%.3f",
+        print(string.format("M4_SOAK DUEL isolate run=%s ace=%s victim=%s isolated=%d elapsed=%.3f",
           runtime.banner.runId, tostring(ace.botId), tostring(victim.botId), isolated, duelElapsed))
       else
         duel.reason = "aim_off_" .. tostring(reason)
       end
     end
+    return
+  end
+  if duel.state == "staging" then
+    local aceSession = reg.sessionsByAccount[ace.key]
+    local victimSession = reg.sessionsByAccount[victim.key]
+    if not aceSession or not victimSession then return end
+    local aceReady = session_for_boat(ace)
+    local victimReady = session_for_boat(victim)
+    if not aceReady or not victimReady then return end
+    if fleetGeometry.in_harbor(scene, aceSession.shipPosition)
+      or fleetGeometry.in_harbor(scene, victimSession.shipPosition) then
+      return
+    end
+    if not plan.duel_stations_ready(ace, victim, aceSession.shipPosition, victimSession.shipPosition) then
+      return
+    end
+    duel.state = "running"
+    duel.reason = "running"
+    print(string.format("M4_SOAK DUEL start run=%s ace=%s victim=%s isolated=%d elapsed=%.3f",
+      runtime.banner.runId, tostring(ace.botId), tostring(victim.botId),
+      duel.isolatedCount or 0, duelElapsed))
     return
   end
   if duel.state == "running" and ace.godlikeTransitDone then
